@@ -1,0 +1,522 @@
+//! image/lasso_select.rye -- lasso/free-select:
+//! name every OBJECT a query POLYGON covers.
+//! Exact integers, NO float, NO tolerance --
+//! pixel is foreground AND inside polygon by
+//! even-odd ray cast in DOUBLED coordinates.
+//! Label map is arbiter, bbox only prefilter.
+//!
+//! Chapter G (Open Media Primitives) --
+//! hit_test names ONE object under a POINT,
+//! region_select names EVERY object a RECT
+//! covers; this rung names EVERY object an
+//! ARBITRARY POLYGON covers. select_in_poly
+//! returns ascending labels inside the loop.
+//!
+//! DECISIVE crux: a CONCAVE lasso EXCLUDES
+//! objects any convex query would include.
+//! A chevron's notch carves out an object the
+//! bbox and convex hull both hold. Two facts:
+//!
+//!   THE NOTCH -- chevron tip covers one
+//!   object, notch opens around a second;
+//!   bbox overlaps both yet selection names
+//!   only the tip. Marquee cannot express it.
+//!
+//!   COMPLETENESS -- small polygon around the
+//!   notch object selects it exactly; the
+//!   exclusion is geometry, never a blind spot.
+//!
+//! Parity is EXACT: DOUBLED coordinates (pixel
+//! center odd, vertex even) so scanline never
+//! lands on a vertex; i128 cross-multiplication
+//! so parity is exact integer, no float.
+//!
+//! Compose not braid. Owns point-in-polygon
+//! arbiter, polygon bbox, box-overlap prefilter.
+//! label.rye owns component map; manifest owns
+//! per-object rows; regions.rye owns bbox;
+//! contour.rye owns Point. No pixel written.
+//!
+//! All bounded: max_poly_vertices vertices;
+//! scan clamped to map; presence tally sized
+//! to count+1. DegeneratePoly if < 3 verts;
+//! off-map lasso is valid empty selection.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/lasso_select.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const contour = @import("contour.rye");
+const scene_manifest = @import("scene_manifest.rye");
+
+pub const lasso_select_version = "20260818.231441";
+
+/// Max vertices a lasso may carry; bounds every scan.
+pub const max_poly_vertices: u32 = 4096;
+
+pub const LassoSelectError = error{
+    DegeneratePoly,
+};
+
+/// Query POLYGON -- closed loop a lasso traces.
+/// 3..max_poly_vertices verts; may lie past map.
+pub const LassoPoly = struct {
+    verts: []const contour.Point,
+
+    /// TRUE when lasso encloses real area.
+    pub fn is_well_formed(self: *const LassoPoly) bool {
+        return self.verts.len >= 3 and
+            self.verts.len <=
+            @as(usize, max_poly_vertices);
+    }
+
+    /// Inclusive bbox [min_x,min_y,max_x,max_y].
+    pub fn bbox(self: *const LassoPoly) [4]u32 {
+        // invariant: well-formed lasso, >= 1 vertex.
+        assert(self.verts.len >= 3);
+        assert(self.verts.len <=
+            @as(usize, max_poly_vertices));
+        var min_x: u32 = self.verts[0].x;
+        var min_y: u32 = self.verts[0].y;
+        var max_x: u32 = self.verts[0].x;
+        var max_y: u32 = self.verts[0].y;
+        var i: usize = 1;
+        while (i < self.verts.len) : (i += 1) {
+            const v = self.verts[i];
+            if (v.x < min_x) min_x = v.x;
+            if (v.y < min_y) min_y = v.y;
+            if (v.x > max_x) max_x = v.x;
+            if (v.y > max_y) max_y = v.y;
+        }
+        // invariant: a bounding box never runs backward on either axis.
+        assert(max_x >= min_x);
+        assert(max_y >= min_y);
+        return [4]u32{ min_x, min_y, max_x, max_y };
+    }
+};
+
+/// TRUE when pixel (px,py) lies INSIDE polygon
+/// by EVEN-ODD rule. DOUBLED coords + i128
+/// cross-multiplication for exact integer parity.
+pub fn point_in_poly(
+    poly: *const LassoPoly,
+    px: u32,
+    py: u32,
+) bool {
+    // invariant: well-formed lasso, real closed area.
+    assert(poly.verts.len >= 3);
+    assert(poly.verts.len <=
+        @as(usize, max_poly_vertices));
+    // invariant: half-integer center in doubled coords.
+    const xs: i128 = 2 * @as(i128, px) + 1;
+    const ys: i128 = 2 * @as(i128, py) + 1;
+
+    var crossings: u32 = 0;
+    var i: usize = 0;
+    const n = poly.verts.len;
+    while (i < n) : (i += 1) {
+        const a = poly.verts[i];
+        const b = poly.verts[(i + 1) % n];
+        const ay: i128 = 2 * @as(i128, a.y);
+        const by: i128 = 2 * @as(i128, b.y);
+        // invariant: endpoints ordered low-to-high in y.
+        const yl: i128 = if (ay < by) ay else by;
+        const yu: i128 = if (ay < by) by else ay;
+        const xl: i128 = if (ay < by)
+            2 * @as(i128, a.x)
+        else
+            2 * @as(i128, b.x);
+        const xu: i128 = if (ay < by)
+            2 * @as(i128, b.x)
+        else
+            2 * @as(i128, a.x);
+        // invariant: horizontal edge never straddles.
+        if (ys <= yl or ys >= yu) continue;
+        const den: i128 = yu - yl; // > 0 by the straddle test
+        // invariant: sample inside edge span, den > 0.
+        assert(den > 0);
+        const t: i128 = ys - yl; // 0 < t < den
+        // crossing_x > xs cleared of division.
+        const lhs: i128 = (xu - xl) * t;
+        const rhs: i128 = (xs - xl) * den;
+        if (lhs > rhs) crossings += 1;
+    }
+    // invariant: tally never exceeds vertex count.
+    assert(crossings <= @as(u32, @intCast(n)));
+    return (crossings & 1) == 1;
+}
+
+/// TRUE when entry bbox OVERLAPS polygon bbox.
+pub fn poly_bbox_overlaps(
+    entry: scene_manifest.ObjectEntry,
+    poly: *const LassoPoly,
+) bool {
+    // invariant: a joined object's box is well-formed on both axes.
+    assert(entry.max_x >= entry.min_x);
+    assert(entry.max_y >= entry.min_y);
+    const box = poly.bbox();
+    const pmin_x = box[0];
+    const pmin_y = box[1];
+    const pmax_x = box[2];
+    const pmax_y = box[3];
+    return entry.min_x <= pmax_x and
+        pmin_x <= entry.max_x and
+        entry.min_y <= pmax_y and
+        pmin_y <= entry.max_y;
+}
+
+/// Count of bbox-overlap prefilter candidates.
+pub fn poly_bbox_overlap_count(
+    manifest: scene_manifest.Manifest,
+    poly: *const LassoPoly,
+) !u32 {
+    // invariant: one row per component.
+    assert(manifest.objects.len ==
+        @as(usize, manifest.components));
+    // invariant: bounded by pixel ceiling.
+    assert(manifest.components <=
+        label.label_max_pixels);
+    if (!poly.is_well_formed()) return error.DegeneratePoly;
+
+    var candidates: u32 = 0;
+    var i: usize = 0;
+    while (i < manifest.objects.len) : (i += 1) {
+        if (poly_bbox_overlaps(
+            manifest.objects[i],
+            poly,
+        )) candidates += 1;
+    }
+    // invariant: candidates <= object count.
+    assert(candidates <= manifest.components);
+    return candidates;
+}
+
+/// Ascending SET of labels the lasso covers.
+pub fn select_in_poly(
+    allocator: std.mem.Allocator,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    poly: *const LassoPoly,
+) ![]u32 {
+    // invariant: manifest and map are same scene.
+    assert(manifest.objects.len ==
+        @as(usize, manifest.components));
+    assert(manifest.components == map.count);
+    // invariant: one label per pixel.
+    assert(map.labels.len ==
+        @as(usize, map.width) *
+            @as(usize, map.height));
+    if (!poly.is_well_formed()) return error.DegeneratePoly;
+
+    const count: u32 = map.count;
+    // invariant: count bounded by pixel ceiling.
+    // invariant: presence tally sized count + 1.
+    assert(count <= label.label_max_pixels);
+    const present = try allocator.alloc(
+        bool,
+        @as(usize, count) + 1,
+    );
+    var p: usize = 0;
+    while (p < present.len) : (p += 1) present[p] = false;
+
+    const box = poly.bbox();
+    // scan polygon bbox clamped to map.
+    if (box[0] < map.width and box[1] < map.height) {
+        const cx1: u32 = if (box[2] < map.width)
+            box[2]
+        else
+            map.width - 1;
+        const cy1: u32 = if (box[3] < map.height)
+            box[3]
+        else
+            map.height - 1;
+        // invariant: clamped box well-formed.
+        assert(cx1 >= box[0]);
+        assert(cy1 >= box[1]);
+
+        var y: u32 = box[1];
+        while (y <= cy1) : (y += 1) {
+            var x: u32 = box[0];
+            while (x <= cx1) : (x += 1) {
+                const lbl = map.at(x, y);
+                // invariant: label <= count.
+                assert(lbl <= count);
+                if (lbl != 0 and
+                    point_in_poly(poly, x, y))
+                    present[@as(usize, lbl)] = true;
+            }
+        }
+    }
+
+    // collect present labels ascending.
+    const scratch = try allocator.alloc(
+        u32,
+        @as(usize, count),
+    );
+    var found: u32 = 0;
+    var c: u32 = 1;
+    while (c <= count) : (c += 1) {
+        if (present[@as(usize, c)]) {
+            scratch[@as(usize, found)] = c;
+            found += 1;
+        }
+    }
+    // invariant: no more labels can be selected than the scene holds.
+    assert(found <= count);
+
+    const selection = try allocator.alloc(
+        u32,
+        @as(usize, found),
+    );
+    var k: usize = 0;
+    while (k < selection.len) : (k += 1) selection[k] = scratch[k];
+    return selection;
+}
+
+/// TRUE when `want` appears in ascending selection.
+pub fn is_selected(selection: []const u32, want: u32) bool {
+    // invariant: a real query names a foreground label, never background.
+    assert(want >= 1);
+    var i: usize = 0;
+    while (i < selection.len) : (i += 1) {
+        if (selection[i] == want) return true;
+    }
+    return false;
+}
+
+// --- selftest: concavity crux, completeness,
+//     whole-scene, off-map, degenerate, determ.
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: a canvas has real extent on both axes.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 =
+        @as(u64, w) * @as(u64, h);
+    // invariant: canvas within pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    // --- THE SCENE -- 12x12 field, two objects:
+    //     notch bar x=2 rows 5..7 -> label 1,
+    //     tip bar (5,6)+(6,6) -> label 2.
+    var scene = try make_canvas(garden, 12, 12, 0);
+    set_dot(&scene, 2, 5);
+    set_dot(&scene, 2, 6);
+    set_dot(&scene, 2, 7); // notch object -> label 1
+    set_dot(&scene, 5, 6);
+    set_dot(&scene, 6, 6); // tip object -> label 2
+
+    const map = try label.label_components(garden, &scene);
+    if (map.count != 2) return error.SceneNotTwoComponents;
+    const manifest =
+        try scene_manifest.build_manifest(
+            garden,
+            &map,
+        );
+    if (scene_manifest.object_count(manifest) != 2)
+        return error.ManifestNotTwoObjects;
+    // confirm raster labeling.
+    if (map.at(2, 5) != 1) return error.NotchNotLabelOne;
+    if (map.at(5, 6) != 2) return error.TipNotLabelTwo;
+
+    // --- THE CHEVRON -- concave dart covering
+    //     both objects' boxes, hull holds notch,
+    //     yet notch pixels fall in concavity.
+    const chevron_verts = [_]contour.Point{
+        .{ .x = 2, .y = 2 },
+        .{ .x = 8, .y = 6 },
+        .{ .x = 2, .y = 10 },
+        .{ .x = 4, .y = 6 },
+    };
+    const chevron = LassoPoly{ .verts = chevron_verts[0..] };
+    if (!chevron.is_well_formed()) return error.ChevronNotWellFormed;
+
+    // raw arbiter: tip inside, notch outside.
+    if (!point_in_poly(&chevron, 6, 6))
+        return error.TipPointNotInside;
+    if (point_in_poly(&chevron, 2, 6))
+        return error.NotchPointFalselyInside;
+
+    // --- CONCAVITY CRUX -- bbox overlaps both,
+    //     arbiter selects only tip (label 2).
+    if (try poly_bbox_overlap_count(
+        manifest,
+        &chevron,
+    ) != 2) return error.ChevronCandidatesNotTwo;
+    const sel_chevron = try select_in_poly(
+        garden, manifest, &map, &chevron,
+    );
+    if (sel_chevron.len != 1)
+        return error.ChevronSelectNotOne;
+    if (sel_chevron[0] != 2)
+        return error.ChevronSelectNotTip;
+    if (is_selected(sel_chevron, 1))
+        return error.ChevronFalselyHoldsNotch;
+
+    // --- COMPLETENESS -- small quad around
+    //     notch selects it exactly (label 1).
+    const around_verts = [_]contour.Point{
+        .{ .x = 2, .y = 4 },
+        .{ .x = 4, .y = 4 },
+        .{ .x = 4, .y = 8 },
+        .{ .x = 2, .y = 8 },
+    };
+    const around = LassoPoly{ .verts = around_verts[0..] };
+    if (try poly_bbox_overlap_count(
+        manifest,
+        &around,
+    ) != 1) return error.AroundCandidatesNotOne;
+    const sel_around = try select_in_poly(
+        garden, manifest, &map, &around,
+    );
+    if (sel_around.len != 1)
+        return error.AroundSelectNotOne;
+    if (sel_around[0] != 1)
+        return error.AroundSelectNotNotch;
+    if (is_selected(sel_around, 2))
+        return error.AroundFalselyHoldsTip;
+
+    // --- WHOLE-SCENE LASSO -- selects {1, 2}.
+    const whole_verts = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 11, .y = 0 },
+        .{ .x = 11, .y = 11 },
+        .{ .x = 0, .y = 11 },
+    };
+    const whole = LassoPoly{ .verts = whole_verts[0..] };
+    if (try poly_bbox_overlap_count(
+        manifest,
+        &whole,
+    ) != 2) return error.WholeCandidatesNotTwo;
+    const sel_whole = try select_in_poly(
+        garden, manifest, &map, &whole,
+    );
+    if (sel_whole.len != 2)
+        return error.WholeSelectNotTwo;
+    if (sel_whole[0] != 1 or sel_whole[1] != 2)
+        return error.WholeSelectNotAscendingOneTwo;
+
+    // --- OFF-MAP LASSO -- valid empty selection.
+    const off_verts = [_]contour.Point{
+        .{ .x = 20, .y = 20 },
+        .{ .x = 25, .y = 20 },
+        .{ .x = 22, .y = 25 },
+    };
+    const off = LassoPoly{ .verts = off_verts[0..] };
+    const sel_off = try select_in_poly(
+        garden, manifest, &map, &off,
+    );
+    if (sel_off.len != 0)
+        return error.OffMapSelectNotEmpty;
+
+    // --- DEGENERATE -- two verts, no area.
+    const line_verts = [_]contour.Point{
+        .{ .x = 1, .y = 1 },
+        .{ .x = 5, .y = 5 },
+    };
+    const line = LassoPoly{ .verts = line_verts[0..] };
+    if (line.is_well_formed())
+        return error.DegenerateClaimedWellFormed;
+    if (poly_bbox_overlap_count(
+        manifest,
+        &line,
+    )) |_|
+        return error.DegenerateCountNotRefused
+    else |err| {
+        if (err != error.DegeneratePoly)
+            return error.WrongDegenerateCountError;
+    }
+    if (select_in_poly(
+        garden,
+        manifest,
+        &map,
+        &line,
+    )) |_|
+        return error.DegenerateSelectNotRefused
+    else |err| {
+        if (err != error.DegeneratePoly)
+            return error.WrongDegenerateSelectError;
+    }
+
+    // --- DETERMINISM -- same lasso, same result.
+    const d1 = try select_in_poly(
+        garden, manifest, &map, &whole,
+    );
+    const d2 = try select_in_poly(
+        garden, manifest, &map, &whole,
+    );
+    if (d1.len != d2.len or
+        d1[0] != d2[0] or d1[1] != d2[1])
+        return error.SelectNotDeterministic;
+
+    print("GREEN image-lasso-select: " ++
+        "query POLYGON names every " ++
+        "OBJECT it covers -- even-odd " ++
+        "ray cast in DOUBLED coords, " ++
+        "i128 cross-mult, exact int, " ++
+        "NO float -- concavity crux: " ++
+        "chevron tip selects label 2, " ++
+        "notch (label 1) excluded " ++
+        "though bbox+hull hold it; " ++
+        "completeness, whole-scene, " ++
+        "off-map empty, degenerate " ++
+        "refused, deterministic\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: lasso_select selftest\n", .{});
+    return 1;
+}

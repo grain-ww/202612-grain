@@ -1,0 +1,487 @@
+//! image/overlap_clusters.rye -- connected clusters
+//! of the scene's box-overlap graph: gather objects
+//! whose boxes overlap into one cluster, read from
+//! scene_graph's precomputed matrix. Exact integers,
+//! NO float, NO tolerance.
+//!
+//! Chapter G (Open Media Primitives) -- the scene-read
+//! family. This rung reads the GLOBAL shape those
+//! edges build: the connected clusters.
+//!
+//! The DECISIVE crux -- box-is-a-prefilter lifted to
+//! CONNECTIVITY, in two shapes:
+//!
+//!   CONNECTIVITY IS THE TRANSITIVE CLOSURE OF A
+//!   NON-TRANSITIVE RELATION. Box overlap is NOT
+//!   transitive. Connectivity is exactly its transitive
+//!   closure, so two non-overlapping dots land in the
+//!   SAME cluster, connected THROUGH the hub.
+//!
+//!   THE CLUSTER OVER-CLAIMS A TOUCHING GROUP. Every
+//!   object in the star's cluster sits 2+ pixels APART
+//!   from every other -- the connected cluster is a
+//!   group of FRAMES, never of touching substance.
+//!
+//! Compose not braid. This rung OWNS only the
+//! connectivity -- the union of objects across overlap
+//! edges and the dense cluster labeling. Everything is
+//! bounded before a byte: scene graph caps object
+//! count at scene_graph_max_objects. No network, no
+//! key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/overlap_clusters.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const scene_manifest = @import("scene_manifest.rye");
+const scene_graph = @import("scene_graph.rye");
+const overlap_degree = @import("overlap_degree.rye");
+
+pub const overlap_clusters_version = "20260819.004547";
+
+pub const OverlapClustersError = error{
+    BadObjectLabel,
+    BadClusterId,
+    NoObjects,
+};
+
+/// Scene partitioned into connected clusters.
+/// cluster_id[a-1] is object a's dense label 1..k.
+pub const Clustering = struct {
+    components: u32,
+    clusters: u32,
+    cluster_id: []u32,
+};
+
+/// Find root of x in union-find forest (iterative).
+fn uf_find(parent: []u32, x: u32) u32 {
+    // invariant: the index names a real slot in the forest.
+    assert(x < parent.len);
+    var r: u32 = x;
+    var guard: u32 = 0;
+    while (parent[r] != r) : (guard += 1) {
+        // invariant: chain <= object count.
+        assert(guard <= parent.len);
+        parent[r] = parent[parent[r]];
+        r = parent[r];
+    }
+    // invariant: root is its own parent.
+    assert(parent[r] == r);
+    return r;
+}
+
+/// Union sets of x and y (smaller root wins).
+fn uf_union(parent: []u32, x: u32, y: u32) void {
+    // invariant: both indices in range.
+    assert(x < parent.len);
+    assert(y < parent.len);
+    const rx = uf_find(parent, x);
+    const ry = uf_find(parent, y);
+    if (rx == ry) return;
+    if (rx < ry) {
+        parent[ry] = rx;
+    } else {
+        parent[rx] = ry;
+    }
+}
+
+/// Build connected clusters via union-find.
+pub fn overlap_clusters(
+    allocator: std.mem.Allocator,
+    graph: scene_graph.SceneGraph,
+) !Clustering {
+    // invariant: matrix is n*n.
+    assert(graph.relations.len ==
+        @as(usize, graph.components) *
+        @as(usize, graph.components));
+    // invariant: n <= ceiling.
+    assert(graph.components <=
+        scene_graph.scene_graph_max_objects);
+    const n: u32 = graph.components;
+    if (n < 1) return error.NoObjects;
+
+    const parent = try allocator.alloc(u32, n);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) parent[i] = i;
+
+    // union each overlapping pair (a < b).
+    var a: u32 = 1;
+    while (a <= n) : (a += 1) {
+        var b: u32 = a + 1;
+        while (b <= n) : (b += 1) {
+            const idx =
+                (@as(usize, a) - 1) *
+                @as(usize, n) +
+                (@as(usize, b) - 1);
+            const rel = graph.relations[idx];
+            if (rel.boxes_overlap)
+                uf_union(parent, a - 1, b - 1);
+        }
+    }
+
+    // relabel roots into dense ids 1..k.
+    const cluster_id = try allocator.alloc(u32, n);
+    const root_to_id = try allocator.alloc(u32, n);
+    var r: u32 = 0;
+    while (r < n) : (r += 1) root_to_id[r] = 0;
+    var next_id: u32 = 0;
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        const root = uf_find(parent, k);
+        if (root_to_id[root] == 0) {
+            next_id += 1;
+            root_to_id[root] = next_id;
+        }
+        cluster_id[k] = root_to_id[root];
+    }
+
+    // invariant: 1 <= clusters <= n.
+    assert(next_id >= 1);
+    assert(next_id <= n);
+    return Clustering{
+        .components = n,
+        .clusters = next_id,
+        .cluster_id = cluster_id,
+    };
+}
+
+/// Object count in the clustering.
+pub fn object_count(c: Clustering) u32 {
+    // invariant: one cluster id per object.
+    assert(c.cluster_id.len ==
+        @as(usize, c.components));
+    // invariant: >= 1 cluster.
+    assert(c.clusters >= 1);
+    return c.components;
+}
+
+/// Connected cluster count.
+pub fn cluster_count(c: Clustering) u32 {
+    // invariant: one cluster id per object.
+    assert(c.cluster_id.len ==
+        @as(usize, c.components));
+    // invariant: clusters <= components.
+    assert(c.clusters <= c.components);
+    return c.clusters;
+}
+
+/// Dense cluster id of object a.
+pub fn cluster_of(c: Clustering, a: u32) !u32 {
+    // invariant: one cluster id per object.
+    assert(c.cluster_id.len ==
+        @as(usize, c.components));
+    // invariant: >= 1 cluster.
+    assert(c.clusters >= 1);
+    if (a == 0 or a > c.components)
+        return error.BadObjectLabel;
+    const id = c.cluster_id[a - 1];
+    // invariant: id >= 1.
+    assert(id >= 1);
+    // invariant: id <= clusters.
+    assert(id <= c.clusters);
+    return id;
+}
+
+/// True when a and b share a connected cluster.
+pub fn same_cluster(
+    c: Clustering, a: u32, b: u32,
+) !bool {
+    // invariant: one id per object.
+    assert(c.cluster_id.len ==
+        @as(usize, c.components));
+    assert(c.clusters >= 1);
+    const ida = try cluster_of(c, a);
+    const idb = try cluster_of(c, b);
+    return ida == idb;
+}
+
+/// Size of cluster cid.
+pub fn cluster_size(
+    c: Clustering, cid: u32,
+) !u32 {
+    // invariant: one id per object.
+    assert(c.cluster_id.len ==
+        @as(usize, c.components));
+    assert(c.clusters >= 1);
+    if (cid == 0 or cid > c.clusters)
+        return error.BadClusterId;
+    var size: u32 = 0;
+    var i: u32 = 0;
+    while (i < c.components) : (i += 1) {
+        if (c.cluster_id[i] == cid) size += 1;
+    }
+    // invariant: size >= 1.
+    assert(size >= 1);
+    // invariant: size <= components.
+    assert(size <= c.components);
+    return size;
+}
+
+/// Id of the largest cluster (earliest on tie).
+pub fn largest_cluster(c: Clustering) !u32 {
+    // invariant: one cluster id per object.
+    assert(c.cluster_id.len ==
+        @as(usize, c.components));
+    assert(c.clusters >= 1);
+    if (c.components < 1)
+        return error.NoObjects;
+    var best_id: u32 = 1;
+    var best_size: u32 = 0;
+    var cid: u32 = 1;
+    while (cid <= c.clusters) : (cid += 1) {
+        const size = try cluster_size(c, cid);
+        // invariant: earliest id on tie.
+        if (cid == 1 or size > best_size) {
+            best_size = size;
+            best_id = cid;
+        }
+    }
+    // invariant: best_id >= 1.
+    assert(best_id >= 1);
+    // invariant: best_id <= clusters.
+    assert(best_id <= c.clusters);
+    return best_id;
+}
+
+// --- selftest: star scene connectivity + refusals
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32, h: u32, fill: u8,
+) !qoi.Pixmap {
+    // invariant: a canvas has real extent on both axes.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: total <= pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const sz = @as(usize, @intCast(total)) * 4;
+    const pixels = try garden.alloc(u8, sz);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: (x,y) in bounds.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a bracket-L shape.
+fn set_bracket_l(
+    img: *qoi.Pixmap,
+    x: u32, y0: u32, y1: u32, x1: u32,
+) void {
+    // invariant: arms in positive direction.
+    assert(y1 >= y0);
+    assert(x1 >= x);
+    assert(x1 < img.width);
+    assert(y1 < img.height);
+    var yy: u32 = y0;
+    while (yy <= y1) : (yy += 1)
+        set_dot(img, x, yy);
+    var xx: u32 = x;
+    while (xx <= x1) : (xx += 1)
+        set_dot(img, xx, y1);
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // --- BUILD THE STAR SCENE ---
+    // bracket-L hub + 2 dots + far dot, 13x13.
+    var scene_img = try make_canvas(garden, 13, 13, 0);
+    set_bracket_l(&scene_img, 1, 1, 9, 9); // the hub
+    set_dot(&scene_img, 4, 4); // dot A
+    set_dot(&scene_img, 6, 6); // dot B
+    set_dot(&scene_img, 11, 11); // the far dot
+
+    const map = try label.label_components(garden, &scene_img);
+    if (map.count != 4)
+        return error.SceneNotFourComponents;
+    const manifest =
+        try scene_manifest.build_manifest(garden, &map);
+    const graph = try scene_graph.build_scene_graph(
+        garden, manifest, &map,
+    );
+    if (scene_graph.object_count(graph) != 4)
+        return error.GraphNotFourObjects;
+
+    const clustering =
+        try overlap_clusters(garden, graph);
+    if (object_count(clustering) != 4)
+        return error.ClusteringNotFourObjects;
+
+    // --- TRANSITIVE CLOSURE ---
+    if (try same_cluster(clustering, 1, 2) != true)
+        return error.HubDotANotClustered;
+    if (try same_cluster(clustering, 1, 3) != true)
+        return error.HubDotBNotClustered;
+    if (try same_cluster(clustering, 2, 3) != true)
+        return error.DotsNotClustered;
+    const rel_a_b =
+        try scene_graph.relation_of(graph, 2, 3);
+    if (rel_a_b.boxes_overlap)
+        return error.DotsFalselyOverlap;
+    const edges =
+        overlap_degree.total_overlap_edges(graph);
+    if (edges != 2) return error.EdgeCountNotTwo;
+
+    // --- OVER-CLAIMS ---
+    const rel_hub_a =
+        try scene_graph.relation_of(graph, 1, 2);
+    const rel_hub_b =
+        try scene_graph.relation_of(graph, 1, 3);
+    if (rel_hub_a.nearest_cheby < 2)
+        return error.HubTouchesA;
+    if (rel_hub_b.nearest_cheby < 2)
+        return error.HubTouchesB;
+    if (rel_a_b.nearest_cheby < 2) return error.DotsTouch;
+
+    // --- FAR DOT SINGLETON ---
+    if (try is_far_dot_alone(clustering)) {
+    } else return error.FarDotNotAlone;
+    if (cluster_count(clustering) != 2)
+        return error.ClusterCountNotTwo;
+    if (!(cluster_count(clustering) <
+        object_count(clustering)))
+        return error.ClustersNotFewerThanObjects;
+    if (try overlap_degree.is_isolated(graph, 4) !=
+        true) return error.FarNotIsolated;
+
+    // star=3 objects, far=1.
+    const star_id = try cluster_of(clustering, 1);
+    const far_id = try cluster_of(clustering, 4);
+    if (star_id == far_id)
+        return error.StarAndFarNotDistinct;
+    if (try cluster_size(clustering, star_id) != 3)
+        return error.StarClusterNotThree;
+    if (try cluster_size(clustering, far_id) != 1)
+        return error.FarClusterNotOne;
+    if (try largest_cluster(clustering) != star_id)
+        return error.LargestNotStar;
+
+    // --- REFUSALS ---
+    if (cluster_of(clustering, 0)) |_| {
+        return error.ZeroLabelNotRefused;
+    } else |err| {
+        if (err != error.BadObjectLabel)
+            return error.WrongZeroLabelError;
+    }
+    if (cluster_of(clustering, 5)) |_| {
+        return error.PastLabelNotRefused;
+    } else |err| {
+        if (err != error.BadObjectLabel)
+            return error.WrongPastLabelError;
+    }
+    if (cluster_size(clustering, 0)) |_| {
+        return error.ZeroCidNotRefused;
+    } else |err| {
+        if (err != error.BadClusterId)
+            return error.WrongZeroCidError;
+    }
+    if (cluster_size(clustering, 3)) |_| {
+        return error.PastCidNotRefused;
+    } else |err| {
+        if (err != error.BadClusterId)
+            return error.WrongPastCidError;
+    }
+
+    // --- LONE SCENE ---
+    var lone_img = try make_canvas(garden, 6, 6, 0);
+    set_bracket_l(&lone_img, 1, 1, 3, 3); // one object
+    const lone_map = try label.label_components(garden, &lone_img);
+    if (lone_map.count != 1)
+        return error.LoneNotOneComponent;
+    const lone_manifest =
+        try scene_manifest.build_manifest(
+            garden, &lone_map,
+        );
+    const lone_graph =
+        try scene_graph.build_scene_graph(
+            garden, lone_manifest, &lone_map,
+        );
+    const lone_clustering =
+        try overlap_clusters(garden, lone_graph);
+    if (cluster_count(lone_clustering) != 1)
+        return error.LoneClusterCountNotOne;
+    if (try cluster_size(lone_clustering, 1) != 1)
+        return error.LoneClusterSizeNotOne;
+    if (try largest_cluster(lone_clustering) != 1)
+        return error.LoneLargestNotOne;
+    if (try same_cluster(lone_clustering, 1, 1) !=
+        true) return error.LoneNotSelfClustered;
+
+    // --- DETERMINISM ---
+    const c1 = try overlap_clusters(garden, graph);
+    const c2 = try overlap_clusters(garden, graph);
+    if (cluster_count(c1) != cluster_count(c2))
+        return error.ClusterCountNotDeterministic;
+    if (try cluster_of(c1, 2) !=
+        try cluster_of(c2, 2))
+        return error.ClusterOfNotDeterministic;
+    if (try largest_cluster(c1) !=
+        try largest_cluster(c2))
+        return error.LargestNotDeterministic;
+
+    print("GREEN image-overlap-clusters:" ++
+        " connected clusters of box-overlap" ++
+        " graph; transitive closure of a" ++
+        " non-transitive relation;" ++
+        " star scene 3 objects in 1 cluster" ++
+        " (dots connected through hub);" ++
+        " cluster over-claims touching" ++
+        " (all 2+ px apart);" ++
+        " far dot singleton; 2 clusters" ++
+        " < 4 objects;" ++
+        " refusals BadObjectLabel" ++
+        " BadClusterId;" ++
+        " lone scene; deterministic\n", .{});
+    return 0;
+}
+
+/// True when far dot is its own cluster.
+fn is_far_dot_alone(
+    c: Clustering,
+) !bool {
+    // invariant: 4-object star scene.
+    assert(c.components == 4);
+    assert(c.clusters >= 1);
+    const far_id = try cluster_of(c, 4);
+    const size = try cluster_size(c, far_id);
+    return size == 1;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: overlap_clusters selftest\n", .{});
+    return 1;
+}

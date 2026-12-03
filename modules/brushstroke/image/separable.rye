@@ -1,0 +1,791 @@
+//! image/separable.rye -- RGBA image filtered by a
+//! SEPARABLE convolution kernel in two 1D passes
+//! (Chapter G, the fast path).
+//!
+//! Chapter G (Open Media Primitives) -- the efficiency
+//! floor beneath the general NxN kernel.
+//! convolve_n.rye runs the fully general signed window
+//! at any radius, yet pays (2r+1)^2 taps per pixel --
+//! 1089 for a 33x33 window. Many kernels a surface
+//! reaches for are SEPARABLE: the 2D weight is the
+//! outer product of a horizontal and vertical 1D
+//! kernel, K[dy][dx] = v[dy] * h[dx]. Box mean, every
+//! Gaussian, and motion blur are all separable. The 2D
+//! convolution equals two 1D passes -- convolve every
+//! row by h, then every column by v -- at 2*(2r+1)
+//! taps per pixel: 66 for a 33x33 window vs 1089.
+//! Wide-kernel work drops from square to linear.
+//!
+//! THE SEPARABLE-EQUALS-GENERAL CRUX, proven
+//! byte-for-byte: the two-pass filter reproduces
+//! convolve_n.rye's output at the outer-product kernel
+//! exactly, no rounding drift, on two conditions.
+//! First, BOTH 1D normalizations are DEFERRED: the
+//! horizontal pass keeps the raw weighted sum (no
+//! divide), the vertical pass sums those, and the
+//! single divisor divides ONCE at the end. Second, the
+//! BORDER RULE is itself separable: clamp-to-edge on x
+//! depends only on x and on y only y, so clamping x in
+//! the row pass and y in the column pass lands the
+//! identical border pixel a single 2D clamp would.
+//!
+//! A SeparableKernel is a horizontal 1D weight slice
+//! and a vertical 1D weight slice (each 2r+1 signed
+//! weights), a radius, a divisor (product of the two
+//! 1D normalizations), and a bias added after the
+//! single divide. This rung owns ONE thing -- the
+//! two-pass separable window sum -- and leans only on
+//! qoi.rye for the grid. The three COLOR channels are
+//! filtered independently; ALPHA is CARRIED unchanged;
+//! window edges CLAMP to the border; the row-pass
+//! intermediate is i32 and column sum i64 so a wide
+//! kernel never wraps; the final divTrunc truncates
+//! toward zero so a filter is deterministic. A
+//! zero-extent source, bad radius, mismatched slice
+//! length, zero or over-max divisor, or over-max
+//! weight or bias refuses BY NAME before allocation.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/separable.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const convolve_n = @import("convolve_n.rye");
+
+pub const separable_version = "20260818.104500";
+
+/// Widest 1D kernel radius. r names a (2r+1)-tap
+/// 1D kernel / (2r+1)x(2r+1) equivalent window.
+/// Bounded so the two-pass sum never wraps i32.
+pub const separable_max_radius: u32 = 16;
+
+/// Widest absolute 1D weight per tap. Bounded with
+/// the radius so the i32 row sum never wraps.
+pub const separable_max_weight: i32 = 4096;
+
+/// Widest absolute divisor (product of two 1D
+/// normalizations). Bounded so the single final
+/// divide matches convolve_n.rye's divisor band.
+pub const separable_max_divisor: i32 = 65536;
+
+/// Widest absolute bias added after the divide.
+/// Bounded so the shift stays near a real byte.
+pub const separable_max_bias: i32 = 4096;
+
+/// A separable convolution kernel: horizontal and
+/// vertical 1D weight slices (each 2*radius+1 signed
+/// weights), a non-zero divisor (product of two 1D
+/// normalizations), and a bias added after the single
+/// final divide.
+pub const SeparableKernel = struct {
+    h_weights: []const i32,
+    v_weights: []const i32,
+    radius: u32,
+    divisor: i32,
+    bias: i32,
+
+    /// 1D tap count for this radius: 2r+1.
+    pub fn tap_count(radius: u32) u32 {
+        // invariant: radius >= 1 (3+ taps).
+        assert(radius >= 1);
+        return 2 * radius + 1;
+    }
+};
+
+/// 5-tap BOX MEAN 1D weights -- five 1s. Both axes
+/// over divisor 25 = the separable 5x5 box mean.
+pub const box5_1d = [5]i32{ 1, 1, 1, 1, 1 };
+
+/// 5-tap GAUSSIAN 1D weights -- binomial [1,4,6,4,1].
+/// Both axes over divisor 256 = separable 5x5 Gauss.
+pub const gaussian5_1d = [5]i32{ 1, 4, 6, 4, 1 };
+
+/// 3-tap GAUSSIAN 1D weights -- binomial [1,2,1].
+/// Both axes over divisor 16 = separable 3x3 Gauss.
+pub const gaussian3_1d = [3]i32{ 1, 2, 1 };
+
+pub const SeparableError = error{
+    EmptySource,
+    BadRadius,
+    RadiusTooLarge,
+    WeightCountMismatch,
+    ZeroDivisor,
+    DivisorTooLarge,
+    WeightTooLarge,
+    BiasTooLarge,
+};
+
+/// Clamp a signed axis position onto [0, extent-1].
+/// Clamp-to-edge on each axis independently.
+fn clamp_axis(pos: i64, extent: u32) u32 {
+    // invariant: extent >= 1 (real axis).
+    assert(extent >= 1);
+    if (pos <= 0) return 0;
+    const hi: i64 = @as(i64, extent) - 1;
+    // invariant: far clamp <= last pixel.
+    if (pos >= hi) return @intCast(hi);
+    return @intCast(pos);
+}
+
+/// Clamp a signed filtered value onto 0..255.
+fn clamp_byte(v: i64) u8 {
+    // invariant: v < 0 pins to 0.
+    if (v < 0) return 0;
+    // invariant: v > 255 pins to 255.
+    if (v > 255) return 255;
+    // invariant: 0 <= v <= 255 (cast safe).
+    assert(v >= 0);
+    assert(v <= 255);
+    return @intCast(v);
+}
+
+/// HORIZONTAL pass: fill mid with the raw
+/// (un-normalized) 1D weighted sum per pixel per
+/// color channel. Divisor is DEFERRED here.
+fn horizontal_pass(
+    mid: []i32,
+    src: []const u8,
+    w: u32,
+    h: u32,
+    h_weights: []const i32,
+    radius: u32,
+) void {
+    // invariant: mid holds 3 color lanes per pixel.
+    assert(mid.len ==
+        @as(usize, w) * @as(usize, h) * 3);
+    // invariant: h_weights.len == 2*radius+1.
+    assert(h_weights.len ==
+        @as(usize, 2 * radius + 1));
+    const r: i64 = radius;
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            var ch: u32 = 0;
+            while (ch < 3) : (ch += 1) {
+                var sum: i32 = 0;
+                var t: u32 = 0;
+                while (t < h_weights.len) : (t += 1) {
+                    const dx: i64 = @as(i64, t) - r;
+                    const sx = clamp_axis(@as(i64, x) + dx, w);
+                    const si = (@as(usize, y) *
+                        @as(usize, w) +
+                        @as(usize, sx)) * 4 +
+                        @as(usize, ch);
+                    sum += h_weights[t] *
+                        @as(i32, src[si]);
+                }
+                const mi = (@as(usize, y) *
+                    @as(usize, w) +
+                    @as(usize, x)) * 3 +
+                    @as(usize, ch);
+                mid[mi] = sum;
+            }
+        }
+    }
+}
+
+/// VERTICAL pass: sum row-pass values in the clamped
+/// vertical window, divide ONCE by the combined
+/// divisor, add bias, clamp to byte, write out.
+/// Alpha carried from src unchanged.
+fn vertical_pass(
+    out: []u8,
+    mid: []const i32,
+    src: []const u8,
+    w: u32,
+    h: u32,
+    v_weights: []const i32,
+    radius: u32,
+    divisor: i32,
+    bias: i32,
+) void {
+    // invariant: out holds w*h RGBA pixels.
+    assert(out.len ==
+        @as(usize, w) * @as(usize, h) * 4);
+    // invariant: mid holds 3 color lanes per pixel.
+    assert(mid.len ==
+        @as(usize, w) * @as(usize, h) * 3);
+    // invariant: divisor != 0.
+    assert(divisor != 0);
+    const r: i64 = radius;
+    const div64: i64 = divisor;
+    const bias64: i64 = bias;
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const base = (@as(usize, y) *
+                @as(usize, w) +
+                @as(usize, x)) * 4;
+            var ch: u32 = 0;
+            while (ch < 3) : (ch += 1) {
+                var sum: i64 = 0;
+                var t: u32 = 0;
+                while (t < v_weights.len) : (t += 1) {
+                    const dy: i64 = @as(i64, t) - r;
+                    const sy = clamp_axis(@as(i64, y) + dy, h);
+                    const mi = (@as(usize, sy) *
+                        @as(usize, w) +
+                        @as(usize, x)) * 3 +
+                        @as(usize, ch);
+                    sum += @as(i64, v_weights[t]) *
+                        @as(i64, mid[mi]);
+                }
+                out[base + ch] = clamp_byte(
+                    @divTrunc(sum, div64) + bias64);
+            }
+            // alpha carried, not convolved
+            out[base + 3] = src[base + 3];
+        }
+    }
+}
+
+/// Guard source and kernel: refuse EmptySource,
+/// BadRadius, RadiusTooLarge, WeightCountMismatch,
+/// ZeroDivisor, DivisorTooLarge, WeightTooLarge,
+/// BiasTooLarge -- each before any allocation.
+/// Returns the pixel-buffer length.
+fn guard(
+    src: *const qoi.Pixmap,
+    kernel: SeparableKernel,
+) SeparableError!usize {
+    // invariant: real source has extent on both axes.
+    if (src.width == 0 or src.height == 0)
+        return error.EmptySource;
+    // invariant: radius >= 1 (3+ taps).
+    if (kernel.radius < 1)
+        return error.BadRadius;
+    // invariant: radius stays in band.
+    if (kernel.radius > separable_max_radius)
+        return error.RadiusTooLarge;
+    const taps: usize =
+        @as(usize, 2 * kernel.radius + 1);
+    // invariant: each 1D slice == 2*radius+1 taps.
+    if (kernel.h_weights.len != taps)
+        return error.WeightCountMismatch;
+    if (kernel.v_weights.len != taps)
+        return error.WeightCountMismatch;
+    // invariant: divisor != 0.
+    if (kernel.divisor == 0)
+        return error.ZeroDivisor;
+    const abs_div: i32 = if (kernel.divisor < 0)
+        -kernel.divisor
+    else
+        kernel.divisor;
+    // invariant: |divisor| in band.
+    if (abs_div > separable_max_divisor)
+        return error.DivisorTooLarge;
+    const abs_bias: i32 = if (kernel.bias < 0)
+        -kernel.bias
+    else
+        kernel.bias;
+    // invariant: |bias| in band.
+    if (abs_bias > separable_max_bias)
+        return error.BiasTooLarge;
+    var t: u32 = 0;
+    while (t < kernel.h_weights.len) : (t += 1) {
+        const hv = kernel.h_weights[t];
+        const abs_h: i32 =
+            if (hv < 0) -hv else hv;
+        // invariant: |h_weight| in band.
+        if (abs_h > separable_max_weight)
+            return error.WeightTooLarge;
+        const vv = kernel.v_weights[t];
+        const abs_v: i32 =
+            if (vv < 0) -vv else vv;
+        // invariant: |v_weight| in band.
+        if (abs_v > separable_max_weight)
+            return error.WeightTooLarge;
+    }
+    return @as(usize, src.width) *
+        @as(usize, src.height) * 4;
+}
+
+/// Filter src by a SEPARABLE kernel in two 1D passes
+/// into a fresh same-size RGBA Pixmap. Returns a
+/// newly allocated Pixmap the caller owns.
+pub fn separable_convolve(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    kernel: SeparableKernel,
+) !qoi.Pixmap {
+    const n = try guard(src, kernel);
+    // invariant: guard proved real extent.
+    assert(n >= 4);
+    const out = try allocator.alloc(u8, n);
+    const mid = try allocator.alloc(
+        i32,
+        @as(usize, src.width) *
+            @as(usize, src.height) * 3,
+    );
+    horizontal_pass(
+        mid,
+        src.pixels,
+        src.width,
+        src.height,
+        kernel.h_weights,
+        kernel.radius,
+    );
+    vertical_pass(
+        out,
+        mid,
+        src.pixels,
+        src.width,
+        src.height,
+        kernel.v_weights,
+        kernel.radius,
+        kernel.divisor,
+        kernel.bias,
+    );
+    return qoi.Pixmap{
+        .width = src.width,
+        .height = src.height,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = out,
+    };
+}
+
+/// Separable 5x5 box mean blur.
+pub fn box_blur5(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    const kernel = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 25,
+        .bias = 0,
+    };
+    return separable_convolve(
+        allocator, src, kernel);
+}
+
+/// Separable 5x5 binomial Gaussian blur.
+pub fn gaussian5(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    const kernel = SeparableKernel{
+        .h_weights = &gaussian5_1d,
+        .v_weights = &gaussian5_1d,
+        .radius = 2,
+        .divisor = 256,
+        .bias = 0,
+    };
+    return separable_convolve(
+        allocator, src, kernel);
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas for the selftest.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: real extent.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Read one pixel's RGBA at (x, y).
+fn pixel_at(
+    img: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) color.Rgba {
+    // invariant: x < width.
+    assert(x < img.width);
+    // invariant: y < height.
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+/// Set one pixel's RGBA at (x, y).
+fn set_pixel(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    c: color.Rgba,
+) void {
+    // invariant: x < width.
+    assert(x < img.width);
+    // invariant: y < height.
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = c.r;
+    img.pixels[di + 1] = c.g;
+    img.pixels[di + 2] = c.b;
+    img.pixels[di + 3] = c.a;
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const black = color.Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    const white = color.Rgba{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+    // --- multicolor checker ---
+    var checker = try make_canvas(garden, 9, 9, black);
+    var ky: u32 = 0;
+    while (ky < 9) : (ky += 1) {
+        var kx: u32 = 0;
+        while (kx < 9) : (kx += 1) {
+            if ((kx + ky) % 2 == 0) set_pixel(&checker, kx, ky, white);
+        }
+    }
+
+    // --- separable-equals-general crux ---
+    const sep_gauss = try gaussian5(
+        garden, &checker);
+    const gen_gauss = try convolve_n.gaussian5(
+        garden, &checker);
+    if (!sep_gauss.same_bytes(&gen_gauss))
+        return error.SeparableGaussianDidNotEqualGeneral;
+    const sep_box = try box_blur5(
+        garden, &checker);
+    const gen_box = try convolve_n.box_blur5(
+        garden, &checker);
+    if (!sep_box.same_bytes(&gen_box))
+        return error.SeparableBoxDidNotEqualGeneral;
+
+    // --- parity on non-flat colored field ---
+    const mix_fill = color.Rgba{
+        .r = 30, .g = 90, .b = 210, .a = 200,
+    };
+    var mixed = try make_canvas(
+        garden, 9, 9, mix_fill);
+    set_pixel(&mixed, 4, 4, white);
+    const accent = color.Rgba{
+        .r = 200, .g = 10, .b = 60, .a = 128,
+    };
+    set_pixel(&mixed, 2, 6, accent);
+    const sep_mixed = try gaussian5(
+        garden, &mixed);
+    const gen_mixed = try convolve_n.gaussian5(
+        garden, &mixed);
+    if (!sep_mixed.same_bytes(&gen_mixed))
+        return error.SeparableParityLostOnColor;
+
+    // --- tap-count win ---
+    const r: u32 = separable_max_radius;
+    const side = 2 * r + 1;
+    const sep_taps = 2 * side;
+    const gen_taps = side * side;
+    if (!(sep_taps < gen_taps))
+        return error.SeparableWasNotCheaper;
+    if (sep_taps != 66 or gen_taps != 1089)
+        return error.TapCountMathDrifted;
+
+    // --- gaussian bell shape ---
+    var dot = try make_canvas(
+        garden, 9, 9, black);
+    set_pixel(&dot, 4, 4, white);
+    const bell = try gaussian5(
+        garden, &dot);
+    const center = pixel_at(&bell, 4, 4).r;
+    const near = pixel_at(&bell, 3, 4).r;
+    const far_px = pixel_at(&bell, 2, 4).r;
+    if (!(center > near and near > far_px
+        and far_px > 0))
+        return error.Gaussian5NotAWideBell;
+    const sym_r = pixel_at(&bell, 5, 4).r;
+    const sym_f = pixel_at(&bell, 6, 4).r;
+    if (sym_r != near or sym_f != far_px)
+        return error.Gaussian5NotSymmetric;
+    // flat field stays flat
+    const gray = color.Rgba{
+        .r = 100, .g = 100, .b = 100, .a = 255,
+    };
+    var flat100 = try make_canvas(
+        garden, 9, 9, gray);
+    _ = &flat100;
+    const bell_flat = try gaussian5(
+        garden, &flat100);
+    if (pixel_at(&bell_flat, 4, 4).r != 100)
+        return error.Gaussian5FlatNotHeld;
+
+    // --- directional (motion) kernel ---
+    var stripe = try make_canvas(
+        garden, 9, 9, black);
+    var sy: u32 = 0;
+    while (sy < 9) : (sy += 1)
+        set_pixel(&stripe, 4, sy, white);
+    var id5 = [5]i32{ 0, 0, 1, 0, 0 };
+    const motion5 = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &id5,
+        .radius = 2,
+        .divisor = 5,
+        .bias = 0,
+    };
+    const smeared = try separable_convolve(
+        garden, &stripe, motion5);
+    const top4 = pixel_at(&smeared, 4, 0).r;
+    const bot4 = pixel_at(&smeared, 4, 8).r;
+    if (!(top4 == bot4))
+        return error.MotionBlurLeakedVertically;
+    const left = pixel_at(&smeared, 3, 4).r;
+    const right = pixel_at(&smeared, 5, 4).r;
+    if (!(left > 0 and right > 0))
+        return error.MotionBlurDidNotSmearAcross;
+
+    // --- 1x1 image clamp ---
+    var one = try make_canvas(
+        garden, 1, 1, white);
+    _ = &one;
+    const one_box = try box_blur5(
+        garden, &one);
+    if (pixel_at(&one_box, 0, 0).r != 255)
+        return error.SinglePixelBoxLost;
+    if (pixel_at(&one_box, 0, 0).a != 255)
+        return error.SinglePixelAlphaLost;
+
+    // --- alpha carried, not convolved ---
+    const tr_fill = color.Rgba{
+        .r = 40, .g = 80, .b = 120, .a = 90,
+    };
+    var trans = try make_canvas(
+        garden, 7, 7, tr_fill);
+    _ = &trans;
+    const trans_blur = try gaussian5(
+        garden, &trans);
+    if (pixel_at(&trans_blur, 3, 3).a != 90)
+        return error.AlphaNotCarried;
+
+    // --- QOI round-trip ---
+    const shown = try gaussian5(
+        garden, &checker);
+    const cap = qoi.encoded_bound(
+        shown.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&shown, dst);
+    const back = try qoi.decode(
+        garden, dst[0..enc.len]);
+    if (!back.same_bytes(&shown))
+        return error.SeparableDidNotRoundTrip;
+
+    // --- refusals by name ---
+    const bad_radius = SeparableKernel{
+        .h_weights = &gaussian3_1d,
+        .v_weights = &gaussian3_1d,
+        .radius = 0,
+        .divisor = 16,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &checker, bad_radius,
+    )) |_|
+        return error.BadRadiusNotRefused
+    else |err| {
+        if (err != error.BadRadius)
+            return error.WrongBadRadiusError;
+    }
+    const big_radius = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = separable_max_radius + 1,
+        .divisor = 25,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &checker, big_radius,
+    )) |_|
+        return error.BigRadiusNotRefused
+    else |err| {
+        if (err != error.RadiusTooLarge)
+            return error.WrongBigRadiusError;
+    }
+    const wrong_count = SeparableKernel{
+        .h_weights = &gaussian3_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 16,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &checker, wrong_count,
+    )) |_|
+        return error.WrongCountNotRefused
+    else |err| {
+        if (err != error.WeightCountMismatch)
+            return error.WrongCountError;
+    }
+    const zero_div = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 0,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &checker, zero_div,
+    )) |_|
+        return error.ZeroDivisorNotRefused
+    else |err| {
+        if (err != error.ZeroDivisor)
+            return error.WrongDivisorError;
+    }
+    const big_div = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = separable_max_divisor + 1,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &checker, big_div,
+    )) |_|
+        return error.BigDivisorNotRefused
+    else |err| {
+        if (err != error.DivisorTooLarge)
+            return error.WrongBigDivisorError;
+    }
+    const big_bias = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 25,
+        .bias = separable_max_bias + 1,
+    };
+    if (separable_convolve(
+        garden, &checker, big_bias,
+    )) |_|
+        return error.BigBiasNotRefused
+    else |err| {
+        if (err != error.BiasTooLarge)
+            return error.WrongBiasError;
+    }
+    var over_h = [5]i32{ 1, 1, 1, 1, 1 };
+    over_h[2] = separable_max_weight + 1;
+    const big_weight = SeparableKernel{
+        .h_weights = &over_h,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 25,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &checker, big_weight,
+    )) |_|
+        return error.BigWeightNotRefused
+    else |err| {
+        if (err != error.WeightTooLarge)
+            return error.WrongWeightError;
+    }
+    var empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    const ek = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 25,
+        .bias = 0,
+    };
+    if (separable_convolve(
+        garden, &empty, ek,
+    )) |_|
+        return error.EmptySourceNotRefused
+    else |err| {
+        if (err != error.EmptySource)
+            return error.WrongEmptyError;
+    }
+
+    // --- convenience verbs equal general ---
+    const box_by_verb = try box_blur5(
+        garden, &checker);
+    const box_kern = SeparableKernel{
+        .h_weights = &box5_1d,
+        .v_weights = &box5_1d,
+        .radius = 2,
+        .divisor = 25,
+        .bias = 0,
+    };
+    const box_by_general = try separable_convolve(
+        garden, &checker, box_kern);
+    if (!box_by_verb.same_bytes(&box_by_general))
+        return error.Box5VerbIsNotGeneral;
+    const g_by_verb = try gaussian5(
+        garden, &checker);
+    const g_kern = SeparableKernel{
+        .h_weights = &gaussian5_1d,
+        .v_weights = &gaussian5_1d,
+        .radius = 2,
+        .divisor = 256,
+        .bias = 0,
+    };
+    const g_by_general = try separable_convolve(
+        garden, &checker, g_kern);
+    if (!g_by_verb.same_bytes(&g_by_general))
+        return error.Gaussian5VerbIsNotGeneral;
+
+    // --- determinism ---
+    const map_a = try gaussian5(
+        garden, &checker);
+    const map_b = try gaussian5(
+        garden, &checker);
+    if (!map_a.same_bytes(&map_b))
+        return error.SeparableNotDeterministic;
+
+    print("GREEN image-separable:" ++
+        " separable 2-pass equals" ++
+        " general 1-pass byte-for-byte" ++
+        " (Gaussian, box, colored field);" ++
+        " bell shape descending and" ++
+        " symmetric; flat field held;" ++
+        " motion kernel directional;" ++
+        " 1x1 clamp; alpha carried;" ++
+        " QOI round-trip; refusals" ++
+        " by name; convenience verbs" ++
+        " equal general; deterministic" ++
+        "\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: separable selftest\n", .{});
+    return 1;
+}

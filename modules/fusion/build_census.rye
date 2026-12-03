@@ -1,0 +1,1894 @@
+//! modules/fusion/build_census.rye -- which modules still build, by name, and
+//! the ceiling that only falls.
+//!
+//! Stamp: `20261201.100954` -- a module that stops building goes unseen until a
+//! person tries it, because a hub builds only the few modules that it names.
+//! This program reads the tree and holds the failures to a table of named
+//! rows. A **candidate** is a real `.rye` file with a `pub fn main` line, and
+//! a **library** is a real `.rye` file without one. A runner
+//! (`tools/fusion/build_census_run.rish`) builds each candidate as it stands
+//! and each library through a generated root (`libroot`: a pen of links to the
+//! folder of the library, and a root that references each public declaration,
+//! so each one is analyzed and not merely parsed), and it writes one result
+//! row for each; this program compares the rows with the table.
+//!
+//!   build_census selftest                  prove the readers on embedded text
+//!   build_census list OUT [ROOT]           write the candidates, one a line
+//!   build_census targets OUT [ROOT]        write `PATH TAB main|lib` for each
+//!                                          buildable file
+//!   build_census partition LIST W PREFIX   split LIST into W balanced lists,
+//!                                          each room whole to one worker
+//!   build_census affected OUT CHANGED [ROOT]  write the targets that a change
+//!                                          can reach (a closure over the
+//!                                          `@import` edges, by file name)
+//!   build_census rows TABLE OUT N [ROOT]   write the first N rows as targets
+//!   build_census libroot LIB PEN           make the pen and the root of a
+//!                                          library, below tools/.build
+//!   build_census check TABLE RESULTS [ROOT]   hold the results to the table
+//!   build_census emit TABLE STAMP COMMIT RESULTS [ROOT]   record the results
+//!   build_census report TABLE              count the failures by kind and room
+//!   build_census classify CODE LOG         print the kind of one refusal
+//!
+//! The kinds are splat, type, name, import, syntax, api, unreachable, link,
+//! target (assembly or an entry that only another target builds), timeout, and
+//! other. `classify` reads every `error: ` line of a build log, and the most
+//! basic kind wins (target, link, api, import, name, splat, type, syntax,
+//! unreachable, other), so the order of the compiler's errors moves no row. A
+//! message that starts `expected` and names a type reads `type`, and any other
+//! `expected` reads `syntax`. The exit code 124 reads `timeout`.
+//!
+//! A result row is `PATH TAB ok|fail TAB KIND`. The table keeps one row for
+//! each failure, `fail KIND PATH`, the first reading of the candidates, and
+//! the first reading of the libraries (a second line, so that the first line
+//! keeps the history that it recorded). `check` refuses by name: a failure
+//! that the table lacks reads `BuildRotted`, a recorded failure that builds
+//! reads `BuildMended` until `emit` records the gain, and a recorded path that
+//! is no longer a file of the tree reads `FileGone`. A partial result set (the
+//! files that a change reached) is welcome. The first `emit` needs a result
+//! for every candidate, and the first library reading needs one for every
+//! library.
+//!
+//! TAME bounds: at most 4,096 files, 1,024 failure rows, 4,096 file names,
+//! 65,536 import edges, and 1 MiB read from each file, all static.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261201.100954";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const format_name = "build-census-v1";
+const pen_root = "tools/.build/census_lib/";
+const root_name = "__census_root.rye";
+
+const max_files: usize = 4096;
+const max_results: usize = 4096;
+const max_rows: usize = 1024;
+const max_names: usize = 4096;
+const max_imps: usize = 65536;
+const max_path: usize = 96;
+const max_kind: usize = 16;
+const max_pool: usize = 1 << 19;
+const max_stack: usize = 2048;
+const max_findings: usize = 64;
+const read_cap: usize = 1 << 20;
+const max_rounds: usize = 32;
+const max_workers: usize = 16;
+
+// ---------------------------------------------------------------------------
+// The graph of the tree: files, names, and import edges.
+// ---------------------------------------------------------------------------
+
+const File = struct {
+    path_off: u32,
+    path_len: u16,
+    name: u16,
+    main: bool,
+    imp_first: u32,
+    imp_n: u16,
+};
+
+const Graph = struct {
+    pool: [max_pool]u8,
+    pool_n: usize,
+    files: [max_files]File,
+    n_files: usize,
+    name_off: [max_names]u32,
+    name_len: [max_names]u16,
+    n_names: usize,
+    imps: [max_imps]u16,
+    n_imps: usize,
+};
+
+const GraphError =
+    error{ TooManyFiles, TooManyNames, TooManyImports, PoolFull };
+
+fn graph_new(g: *Graph) void {
+    // invariant: a new graph holds no file, no name, and no edge.
+    // invariant: the static tables are sized for the largest tree.
+    g.pool_n = 0;
+    g.n_files = 0;
+    g.n_names = 0;
+    g.n_imps = 0;
+    assert(max_files >= max_results);
+    assert(max_names <= 65535);
+}
+
+fn pool_put(g: *Graph, bytes: []const u8) GraphError!u32 {
+    // invariant: the pool only grows, and a slice of it never moves.
+    // invariant: one put never passes the end of the pool.
+    if (g.pool_n + bytes.len > max_pool) return error.PoolFull;
+    const at: u32 = @intCast(g.pool_n);
+    @memcpy(g.pool[g.pool_n .. g.pool_n + bytes.len], bytes);
+    g.pool_n += bytes.len;
+    assert(g.pool_n <= max_pool);
+    return at;
+}
+
+fn name_at(g: *const Graph, id: u16) []const u8 {
+    // invariant: an id names an interned file name.
+    // invariant: the slice lies inside the pool.
+    assert(id < g.n_names);
+    const off: usize = g.name_off[id];
+    const len: usize = g.name_len[id];
+    assert(off + len <= g.pool_n);
+    return g.pool[off .. off + len];
+}
+
+fn path_of(g: *const Graph, f: File) []const u8 {
+    // invariant: a file names a slice of the pool.
+    // invariant: the path stays within the bound.
+    const off: usize = f.path_off;
+    const len: usize = f.path_len;
+    assert(off + len <= g.pool_n);
+    assert(len <= max_path);
+    return g.pool[off .. off + len];
+}
+
+fn intern(g: *Graph, name: []const u8) GraphError!u16 {
+    // invariant: a name is stored once, and an id stays the same.
+    // invariant: the table of names has a ceiling.
+    var i: usize = 0;
+    while (i < g.n_names) : (i += 1) {
+        if (g.name_len[i] != name.len) continue;
+        if (std.mem.eql(u8, name_at(g, @intCast(i)), name)) return @intCast(i);
+    }
+    if (g.n_names >= max_names) return error.TooManyNames;
+    const at = try pool_put(g, name);
+    g.name_off[g.n_names] = at;
+    g.name_len[g.n_names] = @intCast(name.len);
+    g.n_names += 1;
+    return @intCast(g.n_names - 1);
+}
+
+fn base_of(path: []const u8) []const u8 {
+    // invariant: the base name is what follows the last slash.
+    // invariant: a path without a slash is its own base name.
+    const cut = std.mem.lastIndexOfScalar(u8, path, '/');
+    const b = if (cut) |c| path[c + 1 ..] else path;
+    assert(b.len <= path.len);
+    return b;
+}
+
+/// A main is a line that starts `pub fn main(` once its spaces are cut, so the
+/// words inside a comment or a string never make a file a candidate.
+fn has_main(text: []const u8) bool {
+    // invariant: the scan reads each line once, and the text is bounded.
+    // invariant: only a definition line counts.
+    assert(text.len <= read_cap);
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        const l = std.mem.trimStart(u8, raw, " ");
+        if (std.mem.startsWith(u8, l, "pub fn main(")) return true;
+    }
+    return false;
+}
+
+/// Adds a file with its text: its name, whether it has a main, its imports.
+fn add_file(g: *Graph, path: []const u8, text: []const u8) GraphError!void {
+    // invariant: a file adds one entry and the edges that its text names.
+    // invariant: an import counts only when it names a `.rye` file.
+    if (g.n_files >= max_files) return error.TooManyFiles;
+    assert(path.len <= max_path);
+    const at = try pool_put(g, path);
+    const nm = try intern(g, base_of(path));
+    var f = File{
+        .path_off = at,
+        .path_len = @intCast(path.len),
+        .name = nm,
+        .main = has_main(text),
+        .imp_first = @intCast(g.n_imps),
+        .imp_n = 0,
+    };
+    const open = "@import(\"";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, open)) |p| {
+        const s = p + open.len;
+        const e = std.mem.indexOfScalarPos(u8, text, s, '"') orelse break;
+        from = e + 1;
+        const spec = text[s..e];
+        if (!std.mem.endsWith(u8, spec, ".rye")) continue;
+        if (g.n_imps >= max_imps) return error.TooManyImports;
+        g.imps[g.n_imps] = try intern(g, base_of(spec));
+        g.n_imps += 1;
+        f.imp_n += 1;
+    }
+    g.files[g.n_files] = f;
+    g.n_files += 1;
+}
+
+/// Marks every file name that a change can reach, by a closure over imports.
+fn closure(g: *const Graph, marked: *[max_names]bool) void {
+    // invariant: a marked name only gains marks, so the loop ends.
+    // invariant: the loop stops at a fixed point or after 32 rounds.
+    var round: usize = 0;
+    while (round < max_rounds) : (round += 1) {
+        var changed = false;
+        var i: usize = 0;
+        while (i < g.n_files) : (i += 1) {
+            const f = g.files[i];
+            if (marked[f.name]) continue;
+            var k: usize = 0;
+            while (k < f.imp_n) : (k += 1) {
+                if (marked[g.imps[f.imp_first + k]]) {
+                    marked[f.name] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    assert(round <= max_rounds);
+}
+
+// ---------------------------------------------------------------------------
+// The table and the results.
+// ---------------------------------------------------------------------------
+
+const Row = struct {
+    kind: [max_kind]u8,
+    kind_len: u8,
+    path: [max_path]u8,
+    path_len: u8,
+
+    fn kind_s(self: *const Row) []const u8 {
+        // invariant: the kind slice lies inside its field.
+        // invariant: a kind is at most 16 bytes.
+        assert(self.kind_len <= max_kind);
+        assert(self.kind_len >= 1);
+        return self.kind[0..self.kind_len];
+    }
+
+    fn path_s(self: *const Row) []const u8 {
+        // invariant: the path slice lies inside its field.
+        // invariant: a path is at most 96 bytes.
+        assert(self.path_len <= max_path);
+        assert(self.path_len >= 1);
+        return self.path[0..self.path_len];
+    }
+};
+
+const Table = struct {
+    commit: [40]u8,
+    commit_len: u8,
+    first_files: u32,
+    first_fail: u32,
+    files: u32,
+    first_lib_files: u32,
+    first_lib_fail: u32,
+    libs: u32,
+    rows: [max_rows]Row,
+    n_rows: usize,
+};
+
+const TableError = error{
+    MissingFormat,
+    BadFormat,
+    BadRow,
+    TooManyRows,
+    NoFirstReading,
+    BadCommit,
+};
+
+fn row_make(kind: []const u8, path: []const u8) TableError!Row {
+    // invariant: a row holds a short lowercase kind and a bounded path.
+    // invariant: a refusal builds no row.
+    if (kind.len < 1 or kind.len > max_kind) return error.BadRow;
+    if (path.len < 1 or path.len > max_path) return error.BadRow;
+    for (kind) |c| {
+        if (c < 'a' or c > 'z') return error.BadRow;
+    }
+    var r: Row = undefined;
+    @memcpy(r.kind[0..kind.len], kind);
+    r.kind_len = @intCast(kind.len);
+    @memcpy(r.path[0..path.len], path);
+    r.path_len = @intCast(path.len);
+    return r;
+}
+
+fn table_has(t: *const Table, path: []const u8) ?usize {
+    // invariant: a path is found by an exact compare.
+    // invariant: the scan never passes the filled rows.
+    assert(t.n_rows <= max_rows);
+    var i: usize = 0;
+    while (i < t.n_rows) : (i += 1) {
+        if (std.mem.eql(u8, t.rows[i].path_s(), path)) return i;
+    }
+    return null;
+}
+
+fn parse_table(text: []const u8, t: *Table) TableError!void {
+    // invariant: a table opens with its format and holds its readings.
+    // invariant: rows arrive in any order and none repeats a path.
+    t.n_rows = 0;
+    t.commit_len = 0;
+    t.first_files = 0;
+    t.first_fail = 0;
+    t.files = 0;
+    t.first_lib_files = 0;
+    t.first_lib_fail = 0;
+    t.libs = 0;
+    assert(max_rows >= 1);
+    assert(text.len <= read_cap);
+    var saw_format = false;
+    var saw_first = false;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        if (raw.len == 0 or raw[0] == '#') continue;
+        var tok = std.mem.tokenizeScalar(u8, raw, ' ');
+        const key = tok.next() orelse continue;
+        if (std.mem.eql(u8, key, "format")) {
+            const v = tok.next() orelse return error.BadFormat;
+            if (!std.mem.eql(u8, v, format_name)) return error.BadFormat;
+            saw_format = true;
+        } else if (std.mem.eql(u8, key, "stamp") or
+            std.mem.eql(u8, key, "voice"))
+        {
+            continue;
+        } else if (std.mem.eql(u8, key, "commit")) {
+            const v = tok.next() orelse return error.BadCommit;
+            if (v.len < 7 or v.len > 40) return error.BadCommit;
+            @memcpy(t.commit[0..v.len], v);
+            t.commit_len = @intCast(v.len);
+        } else if (std.mem.eql(u8, key, "first-reading")) {
+            const a = tok.next() orelse return error.BadRow;
+            const b = tok.next() orelse return error.BadRow;
+            t.first_files = std.fmt.parseInt(
+                u32,
+                a,
+                10,
+            ) catch return error.BadRow;
+            t.first_fail = std.fmt.parseInt(
+                u32,
+                b,
+                10,
+            ) catch return error.BadRow;
+            saw_first = true;
+        } else if (std.mem.eql(u8, key, "first-library-reading")) {
+            const a = tok.next() orelse return error.BadRow;
+            const b = tok.next() orelse return error.BadRow;
+            const pa = std.fmt.parseInt(u32, a, 10);
+            const pb = std.fmt.parseInt(u32, b, 10);
+            t.first_lib_files = pa catch return error.BadRow;
+            t.first_lib_fail = pb catch return error.BadRow;
+        } else if (std.mem.eql(u8, key, "libraries")) {
+            const a = tok.next() orelse return error.BadRow;
+            t.libs = std.fmt.parseInt(u32, a, 10) catch return error.BadRow;
+        } else if (std.mem.eql(u8, key, "files")) {
+            const a = tok.next() orelse return error.BadRow;
+            t.files = std.fmt.parseInt(u32, a, 10) catch return error.BadRow;
+        } else if (std.mem.eql(u8, key, "fail")) {
+            if (t.n_rows >= max_rows) return error.TooManyRows;
+            const kind = tok.next() orelse return error.BadRow;
+            const path = tok.next() orelse return error.BadRow;
+            if (tok.next() != null) return error.BadRow;
+            const r = try row_make(kind, path);
+            if (table_has(t, r.path_s()) != null) return error.BadRow;
+            t.rows[t.n_rows] = r;
+            t.n_rows += 1;
+        } else return error.BadRow;
+    }
+    if (!saw_format) return error.MissingFormat;
+    if (!saw_first) return error.NoFirstReading;
+}
+
+const Result = struct {
+    path: []const u8,
+    ok: bool,
+    kind: []const u8,
+};
+
+const ResultError = error{ BadResult, TooManyResults };
+
+fn parse_results(text: []const u8, out: []Result) ResultError!usize {
+    // invariant: each line is a path, a status, and a kind, split by tabs.
+    // invariant: the count never passes the table that the caller gave.
+    assert(out.len >= 1);
+    assert(text.len <= read_cap * 4);
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        if (raw.len == 0) continue;
+        if (n >= out.len) return error.TooManyResults;
+        var f = std.mem.splitScalar(u8, raw, tab);
+        const path = f.next() orelse return error.BadResult;
+        const st = f.next() orelse return error.BadResult;
+        const kind = f.next() orelse "-";
+        if (path.len < 1 or path.len > max_path) return error.BadResult;
+        const ok = std.mem.eql(u8, st, "ok");
+        if (!ok and !std.mem.eql(u8, st, "fail")) return error.BadResult;
+        out[n] = .{ .path = path, .ok = ok, .kind = kind };
+        n += 1;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// The comparison.
+// ---------------------------------------------------------------------------
+
+const Kind = enum { BuildRotted, BuildMended, FileGone };
+
+const Finding = struct {
+    kind: Kind,
+    path: [max_path]u8,
+    path_len: usize,
+    note: [max_kind]u8,
+    note_len: usize,
+};
+
+const Sink = struct {
+    items: [max_findings]Finding,
+    n: usize,
+    dropped: usize,
+
+    fn reset(self: *Sink) void {
+        // invariant: a fresh sink holds nothing.
+        // invariant: the table is static, and an overflow is counted.
+        self.n = 0;
+        self.dropped = 0;
+        assert(max_findings > 0);
+    }
+
+    fn add(self: *Sink, kind: Kind, path: []const u8, note: []const u8) void {
+        // invariant: the table is static; an overflow drops the finding.
+        // invariant: a path and a note are cut to their fields.
+        assert(self.n <= max_findings);
+        if (self.n >= max_findings) {
+            self.dropped += 1;
+            return;
+        }
+        const f = &self.items[self.n];
+        f.kind = kind;
+        const pl = @min(path.len, max_path);
+        @memcpy(f.path[0..pl], path[0..pl]);
+        f.path_len = pl;
+        const nlen = @min(note.len, max_kind);
+        @memcpy(f.note[0..nlen], note[0..nlen]);
+        f.note_len = nlen;
+        self.n += 1;
+    }
+
+    fn has(self: *const Sink, kind: Kind) bool {
+        // invariant: only the filled part of the table is read.
+        // invariant: a kind is found by an exact compare.
+        assert(self.n <= max_findings);
+        for (self.items[0..self.n]) |f| {
+            if (f.kind == kind) return true;
+        }
+        return false;
+    }
+};
+
+fn candidate(g: *const Graph, path: []const u8) bool {
+    // invariant: a candidate is a real file that has a main.
+    // invariant: a path is found by an exact compare.
+    var i: usize = 0;
+    while (i < g.n_files) : (i += 1) {
+        const f = g.files[i];
+        if (!f.main) continue;
+        if (std.mem.eql(u8, path_of(g, f), path)) return true;
+    }
+    return false;
+}
+
+fn count_candidates(g: *const Graph) usize {
+    // invariant: the count never passes the number of files.
+    // invariant: a candidate has a main.
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < g.n_files) : (i += 1) {
+        if (g.files[i].main) n += 1;
+    }
+    assert(n <= g.n_files);
+    return n;
+}
+
+fn library(g: *const Graph, path: []const u8) bool {
+    // invariant: a library is a real file that has no main.
+    // invariant: a path is found by an exact compare.
+    var i: usize = 0;
+    while (i < g.n_files) : (i += 1) {
+        const f = g.files[i];
+        if (f.main) continue;
+        if (std.mem.eql(u8, path_of(g, f), path)) return true;
+    }
+    return false;
+}
+
+fn buildable(g: *const Graph, path: []const u8) bool {
+    // invariant: a buildable file is a candidate or a library.
+    // invariant: any other path is no file of the tree.
+    assert(path.len > 0);
+    return candidate(g, path) or library(g, path);
+}
+
+fn count_libraries(g: *const Graph) usize {
+    // invariant: the candidates and the libraries share the files between them.
+    // invariant: the count never passes the number of files.
+    const n = g.n_files - count_candidates(g);
+    assert(n <= g.n_files);
+    return n;
+}
+
+/// The room of a path: its folder cut to two segments, so that the builds
+/// which can share a shadow name stand together in one worker.
+fn room_key(path: []const u8) []const u8 {
+    // invariant: a path with no folder reads as empty.
+    // invariant: the room is a prefix of the folder, of at most two segments.
+    const dir = std.fs.path.dirname(path) orelse return "";
+    const s1 = std.mem.indexOfScalar(u8, dir, '/') orelse return dir;
+    const s2 = std.mem.indexOfScalarPos(u8, dir, s1 + 1, '/') orelse return dir;
+    assert(s2 <= dir.len);
+    return dir[0..s2];
+}
+
+/// The path of a target line: the text before its tab, or the whole line.
+fn path_part(line: []const u8) []const u8 {
+    // invariant: a line without a tab is its own path.
+    // invariant: the path is a prefix of the line.
+    const at = std.mem.indexOfScalar(u8, line, tab) orelse return line;
+    assert(at <= line.len);
+    return line[0..at];
+}
+
+fn compare(
+    g: *const Graph,
+    t: *const Table,
+    rs: []const Result,
+    sink: *Sink,
+) void {
+    // invariant: each result is held to the table once.
+    // invariant: each recorded path is held to the tree once.
+    assert(t.n_rows <= max_rows);
+    for (rs) |r| {
+        const at = table_has(t, r.path);
+        if (!r.ok and at == null) sink.add(.BuildRotted, r.path, r.kind);
+        if (r.ok and at != null) sink.add(.BuildMended, r.path, "");
+    }
+    var i: usize = 0;
+    while (i < t.n_rows) : (i += 1) {
+        const p = t.rows[i].path_s();
+        if (!buildable(g, p)) sink.add(.FileGone, p, "");
+    }
+}
+
+fn print_findings(sink: *const Sink) void {
+    // invariant: only the filled part of the table is printed.
+    // invariant: each refusal names its kind and its path.
+    assert(sink.n <= max_findings);
+    for (sink.items[0..sink.n]) |f| {
+        print("REFUSED {s} {s}", .{ @tagName(f.kind), f.path[0..f.path_len] });
+        if (f.note_len > 0) print(" kind={s}", .{f.note[0..f.note_len]});
+        print("{c}", .{nl});
+    }
+    if (sink.dropped > 0) print("... and {d} more{c}", .{ sink.dropped, nl });
+}
+
+// ---------------------------------------------------------------------------
+// The merge that an emit writes.
+// ---------------------------------------------------------------------------
+
+const MergeError = error{ PartialResults, TooManyRows };
+
+fn merge(
+    g: *const Graph,
+    old: ?*const Table,
+    rs: []const Result,
+    out: *Table,
+) MergeError!void {
+    // invariant: a first emit needs a result for every candidate, and a first
+    // library reading needs a result for every library.
+    // invariant: a later emit applies its results to the rows that stood.
+    const cands = count_candidates(g);
+    const libs = count_libraries(g);
+    var got_c: usize = 0;
+    var got_l: usize = 0;
+    var bad_c: u32 = 0;
+    var bad_l: u32 = 0;
+    for (rs) |r| {
+        if (candidate(g, r.path)) {
+            got_c += 1;
+            if (!r.ok) bad_c += 1;
+        } else if (library(g, r.path)) {
+            got_l += 1;
+            if (!r.ok) bad_l += 1;
+        }
+    }
+    const read_before = if (old) |o| o.first_lib_files > 0 else false;
+    const lib_first = !read_before and got_l > 0;
+    if (old == null and got_c < cands) return error.PartialResults;
+    if (lib_first and got_l < libs) return error.PartialResults;
+    out.n_rows = 0;
+    out.commit_len = 0;
+    if (old) |o| {
+        var i: usize = 0;
+        while (i < o.n_rows) : (i += 1) {
+            const p = o.rows[i].path_s();
+            if (!buildable(g, p)) continue;
+            var answered = false;
+            for (rs) |r| {
+                if (std.mem.eql(u8, r.path, p)) answered = true;
+            }
+            if (answered) continue;
+            if (out.n_rows >= max_rows) return error.TooManyRows;
+            out.rows[out.n_rows] = o.rows[i];
+            out.n_rows += 1;
+        }
+    }
+    for (rs) |r| {
+        if (r.ok) continue;
+        if (out.n_rows >= max_rows) return error.TooManyRows;
+        const kind =
+            if (r.kind.len >= 1 and r.kind[0] != '-') r.kind else "other";
+        out.rows[out.n_rows] = row_make(kind, r.path) catch continue;
+        out.n_rows += 1;
+    }
+    out.files = @intCast(cands);
+    // the rows end in path order, so a table never depends on the run order
+    var a: usize = 1;
+    while (a < out.n_rows) : (a += 1) {
+        const x = out.rows[a];
+        var b = a;
+        while (b > 0) : (b -= 1) {
+            if (!std.mem.lessThan(u8, x.path_s(), out.rows[b - 1].path_s())) {
+                break;
+            }
+            out.rows[b] = out.rows[b - 1];
+        }
+        out.rows[b] = x;
+    }
+    if (old) |o| {
+        out.first_files = o.first_files;
+        out.first_fail = o.first_fail;
+        out.first_lib_files = o.first_lib_files;
+        out.first_lib_fail = o.first_lib_fail;
+    } else {
+        out.first_files = @intCast(cands);
+        out.first_fail = bad_c;
+        out.first_lib_files = 0;
+        out.first_lib_fail = 0;
+    }
+    if (lib_first) {
+        out.first_lib_files = @intCast(libs);
+        out.first_lib_fail = bad_l;
+    }
+    out.libs = if (out.first_lib_files > 0) @intCast(libs) else 0;
+    assert(out.n_rows <= max_rows);
+}
+
+// ---------------------------------------------------------------------------
+// The kind of a refusal.
+// ---------------------------------------------------------------------------
+
+fn starts(e: []const u8, head: []const u8) bool {
+    // invariant: a head longer than the line never matches.
+    // invariant: the compare reads the head's bytes and no more.
+    assert(head.len > 0);
+    return std.mem.startsWith(u8, e, head);
+}
+
+fn has(e: []const u8, part: []const u8) bool {
+    // invariant: an empty part is a mistake of the caller.
+    // invariant: the scan reads the line once.
+    assert(part.len > 0);
+    return std.mem.indexOf(u8, e, part) != null;
+}
+
+fn expected_kind(e: []const u8) []const u8 {
+    // invariant: the head of the message runs to `, found` or to its end.
+    // invariant: a head that names a type reads type, any other reads syntax.
+    assert(starts(e, "expected "));
+    const stop = std.mem.indexOf(u8, e, ", found") orelse e.len;
+    if (has(e[0..stop], "type")) return "type";
+    return "syntax";
+}
+
+fn target_bound(e: []const u8) bool {
+    // invariant: these messages name code that only its own target can build,
+    // such as assembly for another architecture or a freestanding entry.
+    // invariant: a message of another family reads false.
+    if (starts(e, "invalid mnemonic")) return true;
+    if (has(e, "naked function")) return true;
+    return starts(e, "duplicate symbol") and has(e, "_start");
+}
+
+fn api_drift(e: []const u8) bool {
+    // invariant: these messages name a member that the compiler lacks.
+    // invariant: a message of another family reads false.
+    if (starts(e, "no field named")) return true;
+    if (starts(e, "no member named")) return true;
+    if (has(e, "has no member named")) return true;
+    return starts(e, "invalid builtin");
+}
+
+fn import_gap(e: []const u8) bool {
+    // invariant: these messages name a file or a module that cannot be found.
+    // invariant: a message of another family reads false.
+    if (has(e, "FileNotFound")) return true;
+    if (starts(e, "import of file")) return true;
+    return starts(e, "no module named");
+}
+
+/// The kind of one error message, or `other` when no rule names it.
+fn kind_of_message(e: []const u8) []const u8 {
+    // invariant: each rule reads the head of one message and nothing else.
+    // invariant: a message of no known family reads `other`.
+    if (e.len == 0) return "other";
+    if (starts(e, "expected ")) return expected_kind(e);
+    if (has(e, "@splat")) return "splat";
+    if (target_bound(e)) return "target";
+    if (api_drift(e)) return "api";
+    if (import_gap(e)) return "import";
+    if (starts(e, "use of undeclared identifier")) return "name";
+    if (starts(e, "undefined symbol")) return "link";
+    if (starts(e, "reached unreachable")) return "unreachable";
+    if (starts(e, "operator ") or starts(e, "type '")) return "type";
+    return "other";
+}
+
+/// The place of a kind in the order of reasons: the most basic reads first.
+fn kind_rank(kind: []const u8) usize {
+    // invariant: the table holds ten words, from the most basic to `other`.
+    // invariant: a word that the table lacks ranks last.
+    const order = [_][]const u8{
+        "target", "link",   "api",         "import", "name",
+        "splat",  "type",   "syntax",      "unreachable", "other",
+    };
+    for (order, 0..) |w, i| {
+        if (std.mem.eql(u8, w, kind)) return i;
+    }
+    return order.len;
+}
+
+/// The kind of one refused build, from its exit code and its log. Every line
+/// that holds `error: ` is read, and the most basic kind wins, so the order in
+/// which the compiler prints its errors never moves a row from one kind to
+/// another.
+pub fn kind_of(code: u32, log: []const u8) []const u8 {
+    // invariant: the exit code of a timeout wins over the text of the log.
+    // invariant: a log without an error line reads `other`.
+    if (code == 124) return "timeout";
+    const open = "error: ";
+    var best: []const u8 = "other";
+    var seen = false;
+    var lines = std.mem.splitScalar(u8, log, nl);
+    while (lines.next()) |raw| {
+        const at = std.mem.indexOf(u8, raw, open) orelse continue;
+        const k = kind_of_message(raw[at + open.len ..]);
+        if (!seen or kind_rank(k) < kind_rank(best)) {
+            best = k;
+            seen = true;
+        }
+    }
+    return best;
+}
+
+const root_head = "//! generated by `build_census libroot`: each public " ++
+    "declaration of the\n//! library below is referenced, so each one is " ++
+    "analyzed, not merely parsed.\n\nconst std = @import(\"std\");\n" ++
+    "const lib = @import(\"";
+const root_tail = "\");\n\npub fn main() void {\n" ++
+    "    @setEvalBranchQuota(1000000);\n" ++
+    "    inline for (comptime std.meta.declarations(lib)) |name| {\n" ++
+    "        _ = &@field(lib, name);\n    }\n}\n";
+
+fn pen_ok(pen: []const u8) bool {
+    // invariant: a pen lies below the census folder of the build tree.
+    // invariant: a dot segment or a trailing slash never names a place outside.
+    if (!std.mem.startsWith(u8, pen, pen_root)) return false;
+    if (pen.len == pen_root.len) return false;
+    if (std.mem.indexOf(u8, pen, "..") != null) return false;
+    return pen[pen.len - 1] != '/';
+}
+
+fn cmd_classify(env: *const Env, code: []const u8, log: []const u8) !u8 {
+    // invariant: a log that cannot be read reads as an empty log, so `other`.
+    // invariant: the kind is the only line that this command prints.
+    const c = std.fmt.parseInt(u32, code, 10) catch 1;
+    const cwd = std.Io.Dir.cwd();
+    const limit: std.Io.Limit = .limited(read_cap);
+    const text = cwd.readFileAlloc(env.io, log, env.a, limit) catch "";
+    print("{s}{c}", .{ kind_of(c, text), nl });
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The proof on embedded text.
+// ---------------------------------------------------------------------------
+
+const SelftestFailed = error{SelftestFailed};
+
+fn fail(comptime fmt: []const u8, args: anytype) SelftestFailed {
+    // invariant: a failure names its witness before the program exits.
+    // invariant: the message ends with one newline.
+    print("SELFTEST: " ++ fmt ++ "{c}", args ++ .{nl});
+    return error.SelftestFailed;
+}
+
+const fx_a = "const b = @import(\"b.rye\");\npub fn main() void {}\n";
+const fx_b = "const c = @import(\"sub/c.rye\");\nconst s = @import(\"std\");\n";
+const fx_c = "pub fn helper() void {}\n";
+const fx_d = "pub fn main() void {}\n";
+const fx_cycle = "const x = @import(\"cyc_b.rye\");\npub fn main() void {}\n";
+const fx_cycle2 = "const y = @import(\"cyc_a.rye\");\n";
+const fx_quote = "const s = \"pub fn main\"; // pub fn main()\n";
+
+fn fixture(g: *Graph) !void {
+    // invariant: the fixture holds four files, a cycle of two, and a file
+    // that names a main only inside a string and a comment.
+    // invariant: only a.rye and d.rye and cyc_a.rye carry a main.
+    graph_new(g);
+    try add_file(g, "m/a.rye", fx_a);
+    try add_file(g, "m/b.rye", fx_b);
+    try add_file(g, "m/sub/c.rye", fx_c);
+    try add_file(g, "m/d.rye", fx_d);
+    try add_file(g, "m/cyc_a.rye", fx_cycle);
+    try add_file(g, "m/cyc_b.rye", fx_cycle2);
+    try add_file(g, "m/quote.rye", fx_quote);
+    assert(g.n_files == 7);
+}
+
+fn marks_of(g: *const Graph, base: []const u8) !u16 {
+    // invariant: the name of a fixture file is interned.
+    // invariant: an unknown name is a failure of the witness.
+    var i: u16 = 0;
+    while (i < g.n_names) : (i += 1) {
+        if (std.mem.eql(u8, name_at(g, i), base)) return i;
+    }
+    return fail("W0 the name {s} was not interned", .{base});
+}
+
+fn selftest_graph() !void {
+    // invariant: imports read as base names, and std is not an edge.
+    // invariant: the closure follows the edges up to a fixed point.
+    var g: Graph = undefined;
+    try fixture(&g);
+    if (count_candidates(&g) != 3) return fail("W1 candidates", .{});
+    if (count_libraries(&g) != 4) return fail("W1 libraries", .{});
+    if (!library(&g, "m/b.rye") or library(&g, "m/a.rye")) {
+        return fail("W1 a library has no main line", .{});
+    }
+    if (!buildable(&g, "m/quote.rye") or buildable(&g, "m/zzz.rye")) {
+        return fail("W1 buildable files", .{});
+    }
+    if (g.files[0].imp_n != 1) return fail("W1 a imports one file", .{});
+    if (g.files[1].imp_n != 1) return fail("W1 std is an edge", .{});
+    var m: [max_names]bool = @splat(false);
+    m[try marks_of(&g, "c.rye")] = true;
+    closure(&g, &m);
+    if (!m[try marks_of(&g, "b.rye")]) return fail("W2 b is reached", .{});
+    if (!m[try marks_of(&g, "a.rye")]) return fail("W2 a is reached", .{});
+    if (m[try marks_of(&g, "d.rye")]) return fail("W2 d stays out", .{});
+    var cyc: [max_names]bool = @splat(false);
+    cyc[try marks_of(&g, "cyc_b.rye")] = true;
+    closure(&g, &cyc);
+    if (!cyc[try marks_of(&g, "cyc_a.rye")])
+        return fail("W3 the cycle ends", .{});
+}
+
+const tbl_ok = "format build-census-v1\nstamp 1\nvoice Kyri\n" ++
+    "commit abcdef0\n" ++
+    "first-reading 9 3\nfiles 8\nfail splat m/a.rye\nfail syntax m/d.rye\n";
+
+fn expect_table(want: TableError, text: []const u8) !void {
+    // invariant: each malformed table is refused with its own name.
+    // invariant: a table that parses is a failure of the witness.
+    var t: Table = undefined;
+    if (parse_table(text, &t)) |_| {
+        return fail("{s} was accepted", .{@errorName(want)});
+    } else |err| {
+        if (err != want) {
+            return fail("wanted {s}, read {s}", .{
+                @errorName(want),
+                @errorName(err),
+            });
+        }
+    }
+}
+
+fn selftest_table() !void {
+    // invariant: a well-formed table parses to its rows and its readings.
+    // invariant: each malformed table is refused by name.
+    var t: Table = undefined;
+    try parse_table(tbl_ok, &t);
+    if (t.n_rows != 2 or t.first_fail != 3 or t.files != 8)
+        return fail("T1 rows", .{});
+    if (table_has(&t, "m/d.rye") == null) return fail("T1 d is recorded", .{});
+    if (t.first_lib_files != 0 or t.libs != 0) {
+        return fail("T1 the libraries stand unread", .{});
+    }
+    const with_lib = tbl_ok ++ "first-library-reading 4 1\nlibraries 4\n";
+    try parse_table(with_lib, &t);
+    if (t.first_lib_files != 4 or t.first_lib_fail != 1 or t.libs != 4) {
+        return fail("T1 the library reading", .{});
+    }
+    try expect_table(error.BadRow, tbl_ok ++ "first-library-reading x 1\n");
+    try expect_table(error.BadRow, tbl_ok ++ "libraries\n");
+    try parse_table(tbl_ok, &t);
+    const head = "format build-census-v1\ncommit abcdef0\n";
+    try expect_table(error.MissingFormat, "first-reading 1 1\n");
+    try expect_table(error.BadFormat, "format wrong\n");
+    try expect_table(error.NoFirstReading, head);
+    try expect_table(
+        error.BadRow,
+        head ++ "first-reading 1 1\nfail Splat m/a.rye\n",
+    );
+    try expect_table(error.BadRow, head ++ "first-reading 1 1\nfail splat\n");
+    try expect_table(
+        error.BadRow,
+        head ++ "first-reading 1 1\nfail a x.rye\nfail b x.rye\n",
+    );
+    try expect_table(error.BadCommit, "format build-census-v1\ncommit ab\n");
+}
+
+fn expect_kind(sink: *const Sink, kind: Kind, name: []const u8) !void {
+    // invariant: a refusal test names the kind it expects.
+    // invariant: a kind that is absent is a failure of the witness.
+    if (!sink.has(kind)) return fail("{s} was not read", .{name});
+}
+
+fn selftest_compare() !void {
+    // invariant: a held ceiling raises no finding.
+    // invariant: each drift from the table names its own kind.
+    var g: Graph = undefined;
+    try fixture(&g);
+    var t: Table = undefined;
+    try parse_table(tbl_ok, &t);
+    var sink: Sink = undefined;
+    var rs: [4]Result = undefined;
+    rs[0] = .{ .path = "m/a.rye", .ok = false, .kind = "splat" };
+    rs[1] = .{ .path = "m/d.rye", .ok = false, .kind = "syntax" };
+    sink.reset();
+    compare(&g, &t, rs[0..2], &sink);
+    if (sink.n != 0) return fail("C1 a held ceiling raised {d}", .{sink.n});
+    rs[2] = .{ .path = "m/cyc_a.rye", .ok = false, .kind = "type" };
+    sink.reset();
+    compare(&g, &t, rs[0..3], &sink);
+    try expect_kind(&sink, .BuildRotted, "C2 BuildRotted");
+    rs[0] = .{ .path = "m/a.rye", .ok = true, .kind = "-" };
+    sink.reset();
+    compare(&g, &t, rs[0..1], &sink);
+    try expect_kind(&sink, .BuildMended, "C3 BuildMended");
+    try parse_table(tbl_ok ++ "fail other m/gone.rye\n", &t);
+    sink.reset();
+    compare(&g, &t, rs[0..0], &sink);
+    try expect_kind(&sink, .FileGone, "C4 FileGone");
+}
+
+fn selftest_merge() !void {
+    // invariant: a first emit needs every candidate, and a later one does not.
+    // invariant: a mended file leaves the table, and a new failure joins it.
+    var g: Graph = undefined;
+    try fixture(&g);
+    var out: Table = undefined;
+    var rs: [3]Result = undefined;
+    rs[0] = .{ .path = "m/a.rye", .ok = false, .kind = "splat" };
+    if (merge(&g, null, rs[0..1], &out)) |_| {
+        return fail("M1 a partial first emit was accepted", .{});
+    } else |err| {
+        if (err != error.PartialResults)
+            return fail("M1 read {s}", .{@errorName(err)});
+    }
+    rs[1] = .{ .path = "m/d.rye", .ok = true, .kind = "-" };
+    rs[2] = .{ .path = "m/cyc_a.rye", .ok = true, .kind = "-" };
+    try merge(&g, null, rs[0..3], &out);
+    if (out.n_rows != 1 or out.first_fail != 1 or out.files != 3)
+        return fail("M2 first", .{});
+    var t: Table = undefined;
+    try parse_table(tbl_ok, &t);
+    rs[0] = .{ .path = "m/a.rye", .ok = true, .kind = "-" };
+    rs[1] = .{ .path = "m/cyc_a.rye", .ok = false, .kind = "type" };
+    try merge(&g, &t, rs[0..2], &out);
+    if (table_has(&out, "m/a.rye") != null)
+        return fail("M3 a left the table", .{});
+    if (table_has(&out, "m/cyc_a.rye") == null)
+        return fail("M3 cyc_a joined", .{});
+    if (table_has(&out, "m/d.rye") == null) return fail("M3 d stayed", .{});
+    if (out.first_fail != 3) return fail("M3 the first reading moved", .{});
+    // the libraries stay unread while no library answers
+    if (out.first_lib_files != 0 or out.libs != 0) {
+        return fail("M4 the libraries stay unread", .{});
+    }
+    var lr: [4]Result = undefined;
+    lr[0] = .{ .path = "m/b.rye", .ok = true, .kind = "-" };
+    lr[1] = .{ .path = "m/sub/c.rye", .ok = true, .kind = "-" };
+    lr[2] = .{ .path = "m/cyc_b.rye", .ok = false, .kind = "type" };
+    lr[3] = .{ .path = "m/quote.rye", .ok = true, .kind = "-" };
+    // a partial answer cannot make the first library reading
+    if (merge(&g, &t, lr[0..2], &out)) |_| {
+        return fail("M5 a partial library reading was accepted", .{});
+    } else |err| {
+        if (err != error.PartialResults) {
+            return fail("M5 read {s}", .{@errorName(err)});
+        }
+    }
+    // all four libraries make it, and the failure joins the rows
+    try merge(&g, &t, &lr, &out);
+    if (out.first_lib_files != 4 or out.first_lib_fail != 1 or out.libs != 4) {
+        return fail("M6 the library reading", .{});
+    }
+    if (table_has(&out, "m/cyc_b.rye") == null) {
+        return fail("M6 cyc_b joined", .{});
+    }
+    if (out.first_fail != 3) return fail("M6 the candidate reading moved", .{});
+    // a later partial emit keeps the library reading and applies the gain
+    var held: Table = undefined;
+    held = out;
+    lr[2] = .{ .path = "m/cyc_b.rye", .ok = true, .kind = "-" };
+    try merge(&g, &held, lr[2..3], &out);
+    if (table_has(&out, "m/cyc_b.rye") != null) {
+        return fail("M7 cyc_b left the table", .{});
+    }
+    if (out.first_lib_fail != 1) {
+        return fail("M7 the library reading moved", .{});
+    }
+}
+
+const RoomCase = struct { path: []const u8, want: []const u8 };
+
+const room_cases = [_]RoomCase{
+    .{ .path = "modules/apps/mycelium/x.rye", .want = "modules/apps" },
+    .{ .path = "tools/rye/x.rye", .want = "tools/rye" },
+    .{ .path = "blazepod/x.rye", .want = "blazepod" },
+    .{ .path = "x.rye", .want = "" },
+    .{ .path = "a/b/c/d/x.rye", .want = "a/b" },
+};
+
+fn selftest_rooms() !void {
+    // invariant: a room is the folder cut to two segments, so that a subfolder
+    // stands with its parent in one worker.
+    // invariant: a pen is refused unless it lies below the census folder, and
+    // a root imports its library by base name and walks each declaration.
+    for (room_cases) |c| {
+        const got = room_key(c.path);
+        if (!std.mem.eql(u8, got, c.want)) {
+            return fail("R1 the room of {s} read {s}", .{ c.path, got });
+        }
+    }
+    if (!std.mem.eql(u8, path_part("m/a.rye\tmain"), "m/a.rye")) {
+        return fail("R2 the path part of a target", .{});
+    }
+    if (!std.mem.eql(u8, path_part("m/a.rye"), "m/a.rye")) {
+        return fail("R2 the path part of a bare path", .{});
+    }
+    if (!pen_ok(pen_root ++ "w0")) {
+        return fail("R3 a pen below the folder", .{});
+    }
+    const bad = [_][]const u8{
+        "",
+        "tools",
+        "tools/.build",
+        pen_root,
+        "modules/fusion",
+        pen_root ++ "../x",
+        pen_root ++ "w0/",
+        "/tmp/w0",
+    };
+    for (bad) |b| {
+        if (pen_ok(b)) return fail("R3 the pen {s} was accepted", .{b});
+    }
+    const kept = [_][]const u8{ "modules", "active-designing-2", "corpus" };
+    for (kept) |k| {
+        if (pruned(k)) return fail("R5 the folder {s} was pruned", .{k});
+    }
+    const out = [_][]const u8{ "yonder", "active-designing", "x_corpus" };
+    for (out) |o| {
+        if (!pruned(o)) return fail("R5 the folder {s} stayed in", .{o});
+    }
+    var buf: [512]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
+        root_head,
+        "x.rye",
+        root_tail,
+    }) catch return fail("R4 the root fits", .{});
+    if (!has(text, "@import(\"x.rye\")")) {
+        return fail("R4 the root imports the library", .{});
+    }
+    if (!has(text, "std.meta.declarations(lib)")) {
+        return fail("R4 the root walks the declarations", .{});
+    }
+    if (!has(text, "pub fn main()")) return fail("R4 the root has a main", .{});
+}
+
+const KindCase = struct { c: u32, want: []const u8, log: []const u8 };
+
+// Each line is a refusal that the census has met in this tree.
+const kind_cases = [_]KindCase{
+    .{ .c = 1, .want = "api", .log = "error: no field named 'decls'" },
+    .{ .c = 1, .want = "api", .log = "error: invalid builtin function" },
+    .{ .c = 1, .want = "api", .log = "error: file struct has no member named" },
+    .{ .c = 1, .want = "import", .log = "error: FileNotFound" },
+    .{ .c = 1, .want = "import", .log = "error: import of file outside" },
+    .{ .c = 1, .want = "import", .log = "error: no module named 'a'" },
+    .{ .c = 1, .want = "name", .log = "error: use of undeclared identifier" },
+    .{ .c = 1, .want = "link", .log = "error: undefined symbol: objc_x" },
+    .{ .c = 1, .want = "type", .log = "error: expected error union type" },
+    .{ .c = 1, .want = "type", .log = "error: expected type, found 'u32'" },
+    .{ .c = 1, .want = "syntax", .log = "error: expected ';' after statement" },
+    .{ .c = 1, .want = "syntax", .log = "error: expected expression, found" },
+    .{ .c = 1, .want = "type", .log = "error: type 'T' not a function" },
+    .{ .c = 1, .want = "type", .log = "error: operator == not allowed" },
+    .{ .c = 1, .want = "unreachable", .log = "error: reached unreachable" },
+    .{ .c = 1, .want = "splat", .log = "error: @splat needs a result type" },
+    .{ .c = 124, .want = "timeout", .log = "error: no field named 'a'" },
+    .{ .c = 1, .want = "target", .log = "error: invalid mnemonic: 'ecall'" },
+    .{ .c = 1, .want = "target", .log = "error: naked function check" },
+    .{ .c = 1, .want = "target", .log = "error: duplicate symbol: _start" },
+    .{ .c = 1, .want = "other", .log = "error: duplicate symbol: main" },
+    .{
+        .c = 1,
+        .want = "api",
+        .log = "error: FileNotFound\nerror: no field named 'a'",
+    },
+    .{
+        .c = 1,
+        .want = "api",
+        .log = "x: error: no field named 'a'\nerror: FileNotFound",
+    },
+    .{
+        .c = 1,
+        .want = "target",
+        .log = "error: use of undeclared identifier\nerror: invalid mnemonic",
+    },
+    .{ .c = 1, .want = "other", .log = "no refusal text at all" },
+    .{ .c = 1, .want = "other", .log = "" },
+};
+
+fn selftest_kinds() !void {
+    // invariant: each case is read to its one kind.
+    // invariant: a parse refusal and a type refusal that both start with
+    // `expected` read as two kinds.
+    for (kind_cases) |k| {
+        const got = kind_of(k.c, k.log);
+        if (!std.mem.eql(u8, got, k.want)) {
+            return fail("K1 wanted {s}, read {s} for: {s}", .{
+                k.want,
+                got,
+                k.log,
+            });
+        }
+    }
+}
+
+fn run_selftest() !u8 {
+    // invariant: the graph, the table, the comparison, the merge, and the
+    // kinds run in turn.
+    // invariant: a failure returns before the GREEN line prints.
+    try selftest_graph();
+    try selftest_table();
+    try selftest_compare();
+    try selftest_merge();
+    try selftest_rooms();
+    try selftest_kinds();
+    print("GREEN: build_census -- graph, table, comparison, merge, rooms, " ++
+        "and kinds proven on embedded text.{c}", .{nl});
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The tree.
+// ---------------------------------------------------------------------------
+
+const Env = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+};
+
+fn pruned(name: []const u8) bool {
+    // invariant: the archive, the caches, the builds, the elder room, and the
+    // fixture corpora stay out of the census.
+    // invariant: a name is compared whole, or by its `_corpus` ending, so the
+    // twin room `active-designing-2` stays in.
+    assert(name.len > 0);
+    const out = [_][]const u8{
+        ".git",
+        ".cache",
+        ".build",
+        "node_modules",
+        "yonder",
+        "active-designing",
+    };
+    for (out) |o| {
+        if (std.mem.eql(u8, name, o)) return true;
+    }
+    return std.mem.endsWith(u8, name, "_corpus");
+}
+
+fn join(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+    // invariant: a path below the root has no leading slash.
+    // invariant: the join holds one slash between its parts.
+    assert(name.len > 0);
+    if (dir.len == 0) return try a.dupe(u8, name);
+    return try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
+}
+
+/// Reads every real `.rye` file of the tree into the graph.
+fn walk(env: *const Env, g: *Graph) !void {
+    // invariant: the walk never recurses, and the stack has a ceiling.
+    // invariant: a symlink is no home, so only real files enter the graph.
+    assert(env.root.len > 0);
+    var stack: [max_stack][]const u8 = undefined;
+    var sp: usize = 1;
+    stack[0] = "";
+    const cwd = std.Io.Dir.cwd();
+    while (sp > 0) {
+        sp -= 1;
+        const rel = stack[sp];
+        const path = if (rel.len == 0)
+            env.root
+        else
+            try std.fmt.allocPrint(env.a, "{s}/{s}", .{ env.root, rel });
+        var dir = cwd.openDir(
+            env.io,
+            path,
+            .{ .iterate = true },
+        ) catch continue;
+        defer dir.close(env.io);
+        var it = dir.iterate();
+        while (try it.next(env.io)) |e| {
+            if (e.kind == .directory) {
+                if (pruned(e.name)) continue;
+                if (sp >= max_stack) return error.TooManyFolders;
+                stack[sp] = try join(env.a, rel, e.name);
+                sp += 1;
+            } else if (e.kind == .file) {
+                if (!std.mem.endsWith(u8, e.name, ".rye")) continue;
+                const text = dir.readFileAlloc(
+                    env.io,
+                    e.name,
+                    env.a,
+                    .limited(read_cap),
+                ) catch continue;
+                const rp = try join(env.a, rel, e.name);
+                try add_file(g, rp, text);
+            }
+        }
+    }
+}
+
+fn sort_files(g: *Graph) void {
+    // invariant: the files end in path order, so an output never depends on
+    // the order of the walk.
+    // invariant: a sort moves entries and never changes them.
+    var a: usize = 1;
+    while (a < g.n_files) : (a += 1) {
+        const x = g.files[a];
+        var b = a;
+        while (b > 0) : (b -= 1) {
+            if (!std.mem.lessThan(
+                u8,
+                path_of(g, x),
+                path_of(g, g.files[b - 1]),
+            ))
+                break;
+            g.files[b] = g.files[b - 1];
+        }
+        g.files[b] = x;
+    }
+    assert(g.n_files <= max_files);
+}
+
+fn load(env: *const Env) !*Graph {
+    // invariant: one walk fills one graph, sorted by path.
+    // invariant: the graph is static in size.
+    const g = try env.a.create(Graph);
+    graph_new(g);
+    try walk(env, g);
+    sort_files(g);
+    return g;
+}
+
+fn write_lines(
+    env: *const Env,
+    path: []const u8,
+    lines: []const []const u8,
+) !void {
+    // invariant: one line for each entry, each ending in a newline.
+    // invariant: the file is replaced whole.
+    assert(path.len > 0);
+    var out: std.ArrayList(u8) = .empty;
+    for (lines) |l| {
+        try out.appendSlice(env.a, l);
+        try out.append(env.a, nl);
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(env.io, .{ .sub_path = path, .data = out.items });
+}
+
+fn cmd_list(env: *const Env, out: []const u8) !u8 {
+    // invariant: the list holds each candidate once, in path order.
+    // invariant: the count is printed with the path of the list.
+    const g = try load(env);
+    var lines: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < g.n_files) : (i += 1) {
+        const f = g.files[i];
+        if (f.main) try lines.append(env.a, path_of(g, f));
+    }
+    try write_lines(env, out, lines.items);
+    print(
+        "GREEN: build_census list -- {d} candidates of {d} files in {s}.{c}",
+        .{
+            lines.items.len, g.n_files, out, nl,
+        },
+    );
+    return 0;
+}
+
+fn target_line(env: *const Env, g: *const Graph, f: File) ![]const u8 {
+    // invariant: a target line is a path, a tab, and the word main or lib.
+    // invariant: the word follows the main line of the file.
+    const kd = if (f.main) "main" else "lib";
+    return std.fmt.allocPrint(env.a, "{s}\t{s}", .{ path_of(g, f), kd });
+}
+
+fn cmd_targets(env: *const Env, out: []const u8) !u8 {
+    // invariant: each buildable file stands once, in path order.
+    // invariant: the counts are printed with the path of the list.
+    const g = try load(env);
+    var lines: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < g.n_files) : (i += 1) {
+        try lines.append(env.a, try target_line(env, g, g.files[i]));
+    }
+    try write_lines(env, out, lines.items);
+    print("GREEN: build_census targets -- {d} candidates and {d} libraries " ++
+        "in {s}.{c}", .{ count_candidates(g), count_libraries(g), out, nl });
+    return 0;
+}
+
+fn cmd_affected(env: *const Env, out: []const u8, changed: []const u8) !u8 {
+    // invariant: a change reaches the files that import it, by name.
+    // invariant: a changed file that is no `.rye` file reaches nothing.
+    const g = try load(env);
+    const cwd = std.Io.Dir.cwd();
+    const text = cwd.readFileAlloc(
+        env.io,
+        changed,
+        env.a,
+        .limited(read_cap),
+    ) catch "";
+    var m: [max_names]bool = @splat(false);
+    var n_seed: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |l| {
+        if (!std.mem.endsWith(u8, l, ".rye")) continue;
+        var i: u16 = 0;
+        while (i < g.n_names) : (i += 1) {
+            if (std.mem.eql(u8, name_at(g, i), base_of(l))) {
+                m[i] = true;
+                n_seed += 1;
+            }
+        }
+    }
+    closure(g, &m);
+    var picked: std.ArrayList([]const u8) = .empty;
+    var n_main: usize = 0;
+    var i: usize = 0;
+    while (i < g.n_files) : (i += 1) {
+        const f = g.files[i];
+        if (!m[f.name]) continue;
+        if (f.main) n_main += 1;
+        try picked.append(env.a, try target_line(env, g, f));
+    }
+    try write_lines(env, out, picked.items);
+    print("GREEN: build_census affected -- {d} changed names reach {d} " ++
+        "candidates and {d} libraries, listed in {s}.{c}", .{
+        n_seed,
+        n_main,
+        picked.items.len - n_main,
+        out,
+        nl,
+    });
+    return 0;
+}
+
+fn cmd_rows(
+    env: *const Env,
+    table: []const u8,
+    out: []const u8,
+    count: []const u8,
+) !u8 {
+    // invariant: the first rows of the table become targets, in table order.
+    // invariant: a row whose file left the tree is skipped, never listed.
+    const t = try env.a.create(Table);
+    if (!load_table(env, table, t)) return 2;
+    const want = std.fmt.parseInt(usize, count, 10) catch t.n_rows;
+    const g = try load(env);
+    var lines: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < t.n_rows and lines.items.len < want) : (i += 1) {
+        const p = t.rows[i].path_s();
+        const kd = if (candidate(g, p))
+            "main"
+        else if (library(g, p))
+            "lib"
+        else
+            continue;
+        try lines.append(env.a, try std.fmt.allocPrint(
+            env.a,
+            "{s}\t{s}",
+            .{ p, kd },
+        ));
+    }
+    try write_lines(env, out, lines.items);
+    print("GREEN: build_census rows -- {d} rows listed in {s}.{c}", .{
+        lines.items.len, out, nl,
+    });
+    return 0;
+}
+
+/// True when the library, or a same-folder file that it imports, reaches up
+/// with `../`: such a library builds only from a root in the folder above it.
+fn reaches_up(env: *const Env, folder: []const u8, lib: []const u8) bool {
+    // invariant: the walk visits at most 64 files of one folder, each once.
+    // invariant: a file that reaches up answers yes at once, and any file that
+    // cannot be read is skipped.
+    var seen: [64][]const u8 = undefined;
+    seen[0] = std.fs.path.basename(lib);
+    var n: usize = 1;
+    const cwd = std.Io.Dir.cwd();
+    var dir = cwd.openDir(env.io, folder, .{}) catch return false;
+    defer dir.close(env.io);
+    const limit: std.Io.Limit = .limited(read_cap);
+    var at: usize = 0;
+    while (at < n) : (at += 1) {
+        const text = dir.readFileAlloc(env.io, seen[at], env.a, limit) catch {
+            continue;
+        };
+        if (std.mem.indexOf(u8, text, "@import(\"../") != null) return true;
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, "@import(\"")) |q| {
+            const s0 = q + 9;
+            const e = std.mem.indexOfScalarPos(u8, text, s0, '"') orelse break;
+            from = e + 1;
+            const spec = text[s0..e];
+            if (!std.mem.endsWith(u8, spec, ".rye")) continue;
+            if (std.mem.indexOfScalar(u8, spec, '/') != null) continue;
+            var known = false;
+            for (seen[0..n]) |x| {
+                if (std.mem.eql(u8, x, spec)) known = true;
+            }
+            if (known or n >= seen.len) continue;
+            seen[n] = spec;
+            n += 1;
+        }
+    }
+    return false;
+}
+
+fn cmd_libroot(env: *const Env, lib: []const u8, pen: []const u8) !u8 {
+    // invariant: only a pen below the census folder is ever cleared.
+    // invariant: the pen ends holding a link for each importable entry of the
+    // folder of the library, and the root that walks the library.
+    if (!pen_ok(pen)) {
+        print("RED: build_census -- PenOutsideBuild {s}{c}", .{ pen, nl });
+        return 2;
+    }
+    const lib_ok = std.mem.endsWith(u8, lib, ".rye") and
+        std.mem.indexOf(u8, lib, "..") == null;
+    if (!lib_ok) {
+        print("RED: build_census -- NotALibrary {s}{c}", .{ lib, nl });
+        return 2;
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(env.io, pen);
+    var pd = try cwd.openDir(env.io, pen, .{ .iterate = true });
+    defer pd.close(env.io);
+    var old_names: std.ArrayList([]const u8) = .empty;
+    var pit = pd.iterate();
+    while (try pit.next(env.io)) |e| {
+        try old_names.append(env.a, try env.a.dupe(u8, e.name));
+    }
+    for (old_names.items) |nm| {
+        pd.deleteFile(env.io, nm) catch try pd.deleteTree(env.io, nm);
+    }
+    const folder = std.fs.path.dirname(lib) orelse ".";
+    const up = reaches_up(env, folder, lib);
+    const above = std.fs.path.dirname(folder) orelse ".";
+    const link_dir = if (up) above else folder;
+    const abs = try cwd.realPathFileAlloc(env.io, link_dir, env.a);
+    var ld = try cwd.openDir(env.io, link_dir, .{ .iterate = true });
+    defer ld.close(env.io);
+    var linked: usize = 0;
+    var it = ld.iterate();
+    while (try it.next(env.io)) |e| {
+        if (pruned(e.name)) continue;
+        const is_dir = e.kind == .directory;
+        const is_file = e.kind == .file;
+        if (!is_dir and !is_file and e.kind != .sym_link) continue;
+        if (is_file and !std.mem.endsWith(u8, e.name, ".rye")) continue;
+        const target = try std.fmt.allocPrint(
+            env.a,
+            "{s}/{s}",
+            .{ abs, e.name },
+        );
+        const at = try std.fmt.allocPrint(env.a, "{s}/{s}", .{ pen, e.name });
+        try cwd.symLink(env.io, target, at, .{ .is_directory = is_dir });
+        linked += 1;
+    }
+    const base = std.fs.path.basename(lib);
+    const spec = if (up)
+        try std.fmt.allocPrint(
+            env.a,
+            "{s}/{s}",
+            .{ std.fs.path.basename(folder), base },
+        )
+    else
+        base;
+    const text = try std.fmt.allocPrint(
+        env.a,
+        "{s}{s}{s}",
+        .{ root_head, spec, root_tail },
+    );
+    const rp = try std.fmt.allocPrint(env.a, "{s}/{s}", .{ pen, root_name });
+    try cwd.writeFile(env.io, .{ .sub_path = rp, .data = text });
+    const from = if (up) " from the parent folder" else "";
+    print("GREEN: build_census libroot -- {d} entries linked{s}, " ++
+        "root {s}.{c}", .{ linked, from, rp, nl });
+    return 0;
+}
+
+fn cmd_partition(
+    env: *const Env,
+    list: []const u8,
+    w: usize,
+    prefix: []const u8,
+) !u8 {
+    // invariant: each room goes whole to the worker with the least load.
+    // invariant: each worker's list keeps the order of the input.
+    assert(w >= 1 and w <= max_workers);
+    const cwd = std.Io.Dir.cwd();
+    const text = try cwd.readFileAlloc(env.io, list, env.a, .limited(read_cap));
+    var paths: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |l| {
+        if (l.len > 0) try paths.append(env.a, l);
+    }
+    var load_n: [max_workers]usize = @splat(0);
+    var buckets: [max_workers]std.ArrayList([]const u8) = undefined;
+    for (&buckets) |*b| b.* = .empty;
+    var i: usize = 0;
+    while (i < paths.items.len) {
+        const d = room_key(path_part(paths.items[i]));
+        var j = i;
+        while (j < paths.items.len) : (j += 1) {
+            const dj = room_key(path_part(paths.items[j]));
+            if (!std.mem.eql(u8, d, dj)) break;
+        }
+        var best: usize = 0;
+        var k: usize = 1;
+        while (k < w) : (k += 1) {
+            if (load_n[k] < load_n[best]) best = k;
+        }
+        var q = i;
+        while (q < j) : (q += 1) {
+            try buckets[best].append(env.a, paths.items[q]);
+        }
+        load_n[best] += j - i;
+        i = j;
+    }
+    var k: usize = 0;
+    while (k < w) : (k += 1) {
+        const name = try std.fmt.allocPrint(
+            env.a,
+            "{s}{d}.txt",
+            .{ prefix, k },
+        );
+        try write_lines(env, name, buckets[k].items);
+    }
+    print("GREEN: build_census partition -- {d} paths over {d} workers.{c}", .{
+        paths.items.len, w, nl,
+    });
+    return 0;
+}
+
+fn load_table(env: *const Env, path: []const u8, t: *Table) bool {
+    // invariant: a table that cannot be read or parsed prints RED by name.
+    // invariant: a table that parses fills its rows and its readings.
+    assert(path.len > 0);
+    const cwd = std.Io.Dir.cwd();
+    const text = cwd.readFileAlloc(
+        env.io,
+        path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print(
+            "RED: build_census -- table {s} cannot be read{c}",
+            .{ path, nl },
+        );
+        return false;
+    };
+    parse_table(text, t) catch |err| {
+        print("RED: build_census -- table: {s}{c}", .{ @errorName(err), nl });
+        return false;
+    };
+    return true;
+}
+
+fn load_results(env: *const Env, path: []const u8, out: []Result) ?usize {
+    // invariant: results that cannot be read or parsed print RED by name.
+    // invariant: a path of a dash stands for an empty set of results.
+    assert(path.len > 0);
+    if (std.mem.eql(u8, path, "-")) return 0;
+    const cwd = std.Io.Dir.cwd();
+    const text = cwd.readFileAlloc(
+        env.io,
+        path,
+        env.a,
+        .limited(read_cap * 4),
+    ) catch {
+        print(
+            "RED: build_census -- results {s} cannot be read{c}",
+            .{ path, nl },
+        );
+        return null;
+    };
+    return parse_results(text, out) catch |err| {
+        print("RED: build_census -- results: {s}{c}", .{ @errorName(err), nl });
+        return null;
+    };
+}
+
+fn cmd_check(env: *const Env, table: []const u8, results: []const u8) !u8 {
+    // invariant: a check is green only when no finding stands.
+    // invariant: the results may cover a part of the candidates.
+    const t = try env.a.create(Table);
+    if (!load_table(env, table, t)) return 2;
+    const rs = try env.a.alloc(Result, max_results);
+    const n = load_results(env, results, rs) orelse return 2;
+    const g = try load(env);
+    var sink: Sink = undefined;
+    sink.reset();
+    compare(g, t, rs[0..n], &sink);
+    if (sink.n > 0) {
+        print_findings(&sink);
+        print(
+            "RED: build_census -- {d} refusal(s){c}",
+            .{ sink.n + sink.dropped, nl },
+        );
+        return 1;
+    }
+    const first = t.first_fail + t.first_lib_fail;
+    const below = @as(i64, first) - @as(i64, @intCast(t.n_rows));
+    print("GREEN: build_census -- {d} failures stand as recorded among {d} " ++
+        "candidates and {d} libraries ({d} results read), {d} below the " ++
+        "first reading of {d}.{c}", .{
+        t.n_rows,
+        count_candidates(g),
+        count_libraries(g),
+        n,
+        below,
+        first,
+        nl,
+    });
+    return 0;
+}
+
+fn cmd_emit(
+    env: *const Env,
+    table: []const u8,
+    stamp: []const u8,
+    commit: []const u8,
+    results: []const u8,
+) !u8 {
+    // invariant: an emit keeps the first reading of the table that stood.
+    // invariant: an emit records only what the results and the tree say.
+    assert(table.len > 0 and stamp.len > 0);
+    const old = try env.a.create(Table);
+    const cwd = std.Io.Dir.cwd();
+    var have = false;
+    if (cwd.readFileAlloc(env.io, table, env.a, .limited(read_cap))) |text| {
+        have = if (parse_table(text, old)) |_| true else |_| false;
+    } else |_| {}
+    const rs = try env.a.alloc(Result, max_results);
+    const n = load_results(env, results, rs) orelse return 2;
+    const g = try load(env);
+    const out = try env.a.create(Table);
+    merge(g, if (have) old else null, rs[0..n], out) catch |err| {
+        print("RED: build_census -- emit: {s}{c}", .{ @errorName(err), nl });
+        return 2;
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(
+        env.a,
+        "format {s}\nstamp {s}\nvoice Kyri\n",
+        .{ format_name, stamp },
+    );
+    try buf.print(
+        env.a,
+        "# The modules that fail to build, one row for each:\n",
+        .{},
+    );
+    try buf.print(
+        env.a,
+        "# fail KIND PATH. The ceiling only falls: a new failure\n",
+        .{},
+    );
+    try buf.print(
+        env.a,
+        "# reads BuildRotted, and a mended one reads BuildMended\n",
+        .{},
+    );
+    try buf.print(env.a, "# until build_census emit records the gain.\n", .{});
+    try buf.print(env.a, "commit {s}\n", .{commit});
+    try buf.print(
+        env.a,
+        "first-reading {d} {d}\nfiles {d}\n",
+        .{ out.first_files, out.first_fail, out.files },
+    );
+    if (out.first_lib_files > 0) {
+        try buf.print(
+            env.a,
+            "first-library-reading {d} {d}\nlibraries {d}\n",
+            .{ out.first_lib_files, out.first_lib_fail, out.libs },
+        );
+    }
+    var i: usize = 0;
+    while (i < out.n_rows) : (i += 1) {
+        try buf.print(
+            env.a,
+            "fail {s} {s}\n",
+            .{ out.rows[i].kind_s(), out.rows[i].path_s() },
+        );
+    }
+    try cwd.writeFile(env.io, .{ .sub_path = table, .data = buf.items });
+    print(
+        "GREEN: build_census emit -- {d} failures among {d} candidates and " ++
+            "{d} libraries in {s}.{c}",
+        .{ out.n_rows, out.files, out.libs, table, nl },
+    );
+    return 0;
+}
+
+fn cmd_report(env: *const Env, table: []const u8) !u8 {
+    // invariant: the report counts each failure once by kind and once by room.
+    // invariant: the report writes nothing.
+    const t = try env.a.create(Table);
+    if (!load_table(env, table, t)) return 2;
+    var kinds: [16][]const u8 = undefined;
+    var kn: [16]usize = @splat(0);
+    var nk: usize = 0;
+    var rooms: [64][]const u8 = undefined;
+    var rn: [64]usize = @splat(0);
+    var nr: usize = 0;
+    var i: usize = 0;
+    while (i < t.n_rows) : (i += 1) {
+        const k = t.rows[i].kind_s();
+        var at: ?usize = null;
+        for (kinds[0..nk], 0..) |x, j| {
+            if (std.mem.eql(u8, x, k)) at = j;
+        }
+        if (at == null and nk < 16) {
+            kinds[nk] = k;
+            at = nk;
+            nk += 1;
+        }
+        if (at) |j| kn[j] += 1;
+        const room = room_key(t.rows[i].path_s());
+        var rj: ?usize = null;
+        for (rooms[0..nr], 0..) |x, j| {
+            if (std.mem.eql(u8, x, room)) rj = j;
+        }
+        if (rj == null and nr < 64) {
+            rooms[nr] = room;
+            rj = nr;
+            nr += 1;
+        }
+        if (rj) |j| rn[j] += 1;
+    }
+    print("failures by kind:{c}", .{nl});
+    for (kinds[0..nk], 0..) |x, j| {
+        print("  {s:<14} {d:>4}{c}", .{ x, kn[j], nl });
+    }
+    print("failures by room:{c}", .{nl});
+    for (rooms[0..nr], 0..) |x, j| {
+        print("  {s:<28} {d:>4}{c}", .{ x, rn[j], nl });
+    }
+    print("{d} failures among {d} candidates and {d} libraries{c}", .{
+        t.n_rows, t.files, t.libs, nl,
+    });
+    print("first reading {d} of {d} candidates", .{
+        t.first_fail, t.first_files,
+    });
+    if (t.first_lib_files > 0) {
+        print(", {d} of {d} libraries", .{
+            t.first_lib_fail,
+            t.first_lib_files,
+        });
+    }
+    print("{c}", .{nl});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    // invariant: an unknown command prints its usage and exits two.
+    // invariant: each command touches only the paths that it is given.
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("RED: build_census -- {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+    var env = Env{ .io = init.io, .a = garden, .root = "." };
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "list") and args.len >= 3) {
+        if (args.len >= 4) env.root = args[3];
+        return cmd_list(&env, args[2]);
+    }
+    if (std.mem.eql(u8, cmd, "targets") and args.len >= 3) {
+        if (args.len >= 4) env.root = args[3];
+        return cmd_targets(&env, args[2]);
+    }
+    if (std.mem.eql(u8, cmd, "rows") and args.len >= 5) {
+        if (args.len >= 6) env.root = args[5];
+        return cmd_rows(&env, args[2], args[3], args[4]);
+    }
+    if (std.mem.eql(u8, cmd, "libroot") and args.len >= 4) {
+        return cmd_libroot(&env, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "affected") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_affected(&env, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "partition") and args.len >= 5) {
+        const w = std.fmt.parseInt(usize, args[3], 10) catch 0;
+        if (w < 1 or w > max_workers) {
+            print("RED: build_census -- workers run from 1 to 16{c}", .{nl});
+            return 2;
+        }
+        return cmd_partition(&env, args[2], w, args[4]);
+    }
+    if (std.mem.eql(u8, cmd, "check") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_check(&env, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "emit") and args.len >= 6) {
+        if (args.len >= 7) env.root = args[6];
+        return cmd_emit(&env, args[2], args[3], args[4], args[5]);
+    }
+    if (std.mem.eql(u8, cmd, "report") and args.len >= 3) {
+        return cmd_report(&env, args[2]);
+    }
+    if (std.mem.eql(u8, cmd, "classify") and args.len >= 4) {
+        return cmd_classify(&env, args[2], args[3]);
+    }
+    print("usage: build_census [selftest | list OUT [ROOT] |{c}", .{nl});
+    print("       targets OUT [ROOT] | rows TABLE OUT N [ROOT] |{c}", .{nl});
+    print("       libroot LIB PEN |{c}", .{nl});
+    print(
+        "       partition LIST W PREFIX | affected OUT CHANGED [ROOT] |{c}",
+        .{nl},
+    );
+    print("       check TABLE RESULTS [ROOT] | report TABLE |{c}", .{nl});
+    print("       emit TABLE STAMP COMMIT RESULTS [ROOT] |{c}", .{nl});
+    print("       classify CODE LOG]{c}", .{nl});
+    return 2;
+}

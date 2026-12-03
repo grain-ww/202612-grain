@@ -1,0 +1,525 @@
+//! modules/comlink/council_375.rye -- Dual `300/375` (80%) & `225/375` (60%)!
+//!
+//! Stamp: `20261202.133142` -- the council of the five-rank sky
+//! (`topology.sky_375`, slug `d15-5-5-5-5-9375`). The seats are the 375 planets
+//! of the sky, and a seat decodes through the shared geometry (the galaxy is
+//! the lowest digit, then the star, then the planet), so one layout stands for
+//! the whole sky:
+//!   - `15` galaxies x `5` stars x `5` planets = `375` seats,
+//!   - **Constitutional / Budget Tier (`300 / 375`):** exact `4/5 = 80.000%`
+//!     (`300 * 5 == 375 * 4 == 1500`, zero rounding),
+//!   - **Operational / Routine Tier (`225 / 375`):** exact `3/5 = 60.000%`
+//!     (`225 * 5 == 375 * 3 == 1125`, zero rounding),
+//!   - the ballot box holds one bit for each seat in `6` words of 64 bits (384
+//!     bits), and the `9` spare bits stay zero: a box with a spare bit set is
+//!     refused by name (`SpareBitSet`) before it casts, seals, or joins,
+//!   - a second set of `6` words holds the seats that voted yes, so each
+//!     ballot keeps its direction, and two piers that collected ballots apart
+//!     join by `OR` (`join`): the counts are folded again from the bits, a
+//!     second join leaves the box as it was, a no ballot stays on the no side,
+//!     and a seat that voted both ways in the two piers is refused by name
+//!     (`ConflictingBallotFromSeat`).
+//! The program stands beside its elder council file, keeps the names of
+//! its errors and tiers, and answers the same questions; `council_parity.rye`
+//! casts the same ratio of votes in both councils and reads that both give one
+//! verdict.
+//!
+//!   rye build comlink/council_375.rye -femit-bin=comlink/bin/council_375
+//!
+//! TAME bounds: 375 seats, 6 ballot words, 2 tiers, and no allocation.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const topology = @import("topology.rye");
+
+pub const version = "20261202.133142";
+/// The sky whose planets are the seats.
+pub const sky = topology.sky_375;
+pub const council_seats: u32 = sky.planet_count();
+pub const ballot_words: usize = 6;
+pub const ballot_bits: u32 = 64 * ballot_words;
+pub const spare_bits: u32 = ballot_bits - council_seats;
+pub const operational_60pct: u32 = 225; // 225/375 = 3/5 (60.0%)
+pub const constitutional_80pct: u32 = 300; // 300/375 = 4/5 (80.0%)
+const nl: u8 = 10;
+
+pub const ConsensusTier = enum(u8) {
+    operational_60 = 0,
+    constitutional_80 = 1,
+
+    pub fn required_yes(self: ConsensusTier) u32 {
+        return switch (self) {
+            .operational_60 => operational_60pct,
+            .constitutional_80 => constitutional_80pct,
+        };
+    }
+};
+
+pub const CouncilError = error{
+    SeatOutOfRange,
+    DuplicateBallotFromSeat,
+    SupermajorityNotReached,
+    SpareBitSet,
+    TierMismatch,
+    ProposalHashMismatch,
+    ConflictingBallotFromSeat,
+    YesWithoutVote,
+};
+
+/// The place of a seat in the sky: its sign (galaxy), its orbit (star), and its
+/// quest (planet), each a digit from 0 to 14 or from 0 to 4.
+pub const SeatPlace = struct {
+    galaxy: u8,
+    star: u8,
+    planet: u8,
+};
+
+pub fn decode_seat(seat_id: u32) CouncilError!SeatPlace {
+    if (seat_id >= council_seats) return error.SeatOutOfRange;
+    const a = sky.decode(seat_id) orelse return error.SeatOutOfRange;
+    // invariant: a seat is a planet of the sky, so its moon and satellite
+    // digits stand at zero.
+    assert(a.moon == 0 and a.satellite == 0);
+    // invariant: the place reconstructs the seat (the layout is bijective), and
+    // the galaxy is the lowest digit.
+    assert(sky.encode(a) == seat_id);
+    assert(a.galaxy == seat_id % sky.galaxies);
+    return .{ .galaxy = a.galaxy, .star = a.star, .planet = a.planet };
+}
+
+/// The mask of the spare bits of the last word: bits 55 to 63 (seats 320 to
+/// 374 hold bits 0 to 54).
+const spare_mask: u64 = ~@as(u64, 0) << @intCast(64 - spare_bits);
+
+pub const ColloquiumBallotBox = struct {
+    tier: ConsensusTier,
+    proposal_sha3: [32]u8,
+    voted_words: [ballot_words]u64,
+    /// The seats that voted yes: a subset of the seats that voted.
+    yes_words: [ballot_words]u64,
+    yes_count: u32,
+    no_count: u32,
+
+    pub fn open(
+        tier: ConsensusTier,
+        proposal_text: []const u8,
+    ) ColloquiumBallotBox {
+        // invariant: both 225/375 (3/5) and 300/375 (4/5) are exact integers.
+        assert(operational_60pct * 5 == council_seats * 3);
+        assert(constitutional_80pct * 5 == council_seats * 4);
+        var box = std.mem.zeroes(ColloquiumBallotBox);
+        box.tier = tier;
+        Sha3_256.hash(proposal_text, &box.proposal_sha3, .{});
+        return box;
+    }
+
+    /// True when the nine spare bits of both sets of words are zero.
+    pub fn spare_clean(self: *const ColloquiumBallotBox) bool {
+        // invariant: the spare bits sit in the last word, above the seats.
+        assert(ballot_bits - council_seats == 9);
+        const last = ballot_words - 1;
+        const both = self.voted_words[last] | self.yes_words[last];
+        return (both & spare_mask) == 0;
+    }
+
+    pub fn cast_ballot(
+        self: *ColloquiumBallotBox,
+        seat_id: u32,
+        approve: bool,
+    ) CouncilError!void {
+        if (!self.spare_clean()) return error.SpareBitSet;
+        _ = try decode_seat(seat_id);
+        const word_idx: usize = seat_id / 64;
+        const bit_idx: u6 = @intCast(seat_id % 64);
+        const mask: u64 = @as(u64, 1) << bit_idx;
+        if ((self.voted_words[word_idx] & mask) != 0) {
+            return error.DuplicateBallotFromSeat;
+        }
+        self.voted_words[word_idx] |= mask;
+        if (approve) {
+            self.yes_words[word_idx] |= mask;
+            self.yes_count += 1;
+        } else {
+            self.no_count += 1;
+        }
+        assert(self.yes_count + self.no_count <= council_seats);
+        assert(self.spare_clean());
+    }
+
+    /// The join of two piers: the seats that voted and the seats that voted
+    /// yes each join by OR, and the counts are folded again from the bits, so
+    /// a no ballot stays on the no side. A refused join leaves the box as it
+    /// was.
+    pub fn join(
+        self: *ColloquiumBallotBox,
+        peer: *const ColloquiumBallotBox,
+    ) CouncilError!u32 {
+        if (!self.spare_clean() or !peer.spare_clean()) {
+            return error.SpareBitSet;
+        }
+        if (self.tier != peer.tier) return error.TierMismatch;
+        if (!std.mem.eql(u8, &self.proposal_sha3, &peer.proposal_sha3)) {
+            return error.ProposalHashMismatch;
+        }
+        var w: usize = 0;
+        while (w < ballot_words) : (w += 1) {
+            // a yes bit needs its vote bit, in each of the two boxes
+            if ((self.yes_words[w] & ~self.voted_words[w]) != 0) {
+                return error.YesWithoutVote;
+            }
+            if ((peer.yes_words[w] & ~peer.voted_words[w]) != 0) {
+                return error.YesWithoutVote;
+            }
+            // a seat that voted in both boxes voted the same way in both
+            const both = self.voted_words[w] & peer.voted_words[w];
+            if (((self.yes_words[w] ^ peer.yes_words[w]) & both) != 0) {
+                return error.ConflictingBallotFromSeat;
+            }
+        }
+        var voted: u32 = 0;
+        var yes: u32 = 0;
+        w = 0;
+        while (w < ballot_words) : (w += 1) {
+            self.voted_words[w] |= peer.voted_words[w];
+            self.yes_words[w] |= peer.yes_words[w];
+            voted += @popCount(self.voted_words[w]);
+            yes += @popCount(self.yes_words[w]);
+        }
+        self.yes_count = yes;
+        self.no_count = voted - yes;
+        // invariant: no seat counts twice, and the box stays whole.
+        assert(self.yes_count + self.no_count <= council_seats);
+        assert(self.spare_clean());
+        return self.yes_count;
+    }
+
+    pub fn seal_blaze_enactment(
+        self: *const ColloquiumBallotBox,
+    ) CouncilError![32]u8 {
+        if (!self.spare_clean()) return error.SpareBitSet;
+        const threshold = self.tier.required_yes();
+        if (self.yes_count < threshold) return error.SupermajorityNotReached;
+        var h = Sha3_256.init(.{});
+        h.update("blaze-council-375-enacted:");
+        h.update(&self.proposal_sha3);
+        var b5: [5]u8 = undefined;
+        b5[0] = @intFromEnum(self.tier);
+        std.mem.writeInt(u32, b5[1..5], self.yes_count, .little);
+        h.update(&b5);
+        var cert: [32]u8 = undefined;
+        h.final(&cert);
+        assert(self.yes_count >= threshold);
+        return cert;
+    }
+};
+
+fn expect_refusal(result: anytype, want: CouncilError) !void {
+    // invariant: a refusal is the named error and no other.
+    // invariant: a result that succeeded is a wrong call of this check.
+    if (result) |_| return error.RefusalExpected else |err| {
+        if (err != want) return error.WrongRefusal;
+    }
+}
+
+fn selftest_geometry() !void {
+    // invariant: the seats are the planets of the sky, and the tiers are exact.
+    // invariant: every seat decodes to its place through the geometry, and the
+    // place encodes back (the galaxy is the lowest digit).
+    if (council_seats != 375) return error.SeatCount;
+    if (sky.galaxies != 15 or sky.stars != 5 or sky.planets != 5) {
+        return error.SkyShape;
+    }
+    if (operational_60pct * 5 != council_seats * 3) return error.TierSixty;
+    if (constitutional_80pct * 5 != council_seats * 4) return error.TierEighty;
+    if (ballot_bits != 384 or spare_bits != 9) return error.BoxShape;
+    var s: u32 = 0;
+    while (s < council_seats) : (s += 1) {
+        const p = try decode_seat(s);
+        const back = @as(u32, p.galaxy) + 15 * @as(u32, p.star) +
+            75 * @as(u32, p.planet);
+        if (back != s) return error.SeatLayout;
+    }
+    const first = try decode_seat(0);
+    if (first.galaxy != 0 or first.star != 0 or first.planet != 0) {
+        return error.FirstSeat;
+    }
+    const orbit = try decode_seat(15);
+    if (orbit.galaxy != 0 or orbit.star != 1 or orbit.planet != 0) {
+        return error.StarDigit;
+    }
+    const quest = try decode_seat(75);
+    if (quest.galaxy != 0 or quest.star != 0 or quest.planet != 1) {
+        return error.PlanetDigit;
+    }
+    const last = try decode_seat(374);
+    if (last.galaxy != 14 or last.star != 4 or last.planet != 4) {
+        return error.LastSeat;
+    }
+    // a seat past the council is refused by name, even inside the sky
+    try expect_refusal(decode_seat(375), error.SeatOutOfRange);
+    try expect_refusal(decode_seat(9374), error.SeatOutOfRange);
+    try expect_refusal(decode_seat(std.math.maxInt(u32)), error.SeatOutOfRange);
+}
+
+fn selftest_tiers() !void {
+    // invariant: 224 of 375 refuses and 225 enacts in the routine tier; 299
+    // refuses and 300 enacts in the constitutional tier.
+    // invariant: the tier is read from the count and never from the seats.
+    var op = ColloquiumBallotBox.open(.operational_60, "Routine schedule");
+    var i: u32 = 0;
+    while (i < 224) : (i += 1) try op.cast_ballot(i, true);
+    try expect_refusal(
+        op.seal_blaze_enactment(),
+        error.SupermajorityNotReached,
+    );
+    try op.cast_ballot(224, true);
+    _ = try op.seal_blaze_enactment();
+
+    var co = ColloquiumBallotBox.open(.constitutional_80, "Molt active-husk");
+    var v: u32 = 0;
+    while (v < 299) : (v += 1) try co.cast_ballot(v, true);
+    try expect_refusal(
+        co.seal_blaze_enactment(),
+        error.SupermajorityNotReached,
+    );
+    try co.cast_ballot(299, true);
+    const cert = try co.seal_blaze_enactment();
+    if (cert[0] == 0 and cert[1] == 0) return error.EmptyCert;
+
+    // a vote against counts for the no side and never for the yes side
+    var mixed = ColloquiumBallotBox.open(.operational_60, "Mixed");
+    var m: u32 = 0;
+    while (m < 150) : (m += 1) try mixed.cast_ballot(m, m < 100);
+    if (mixed.yes_count != 100 or mixed.no_count != 50) return error.NoSide;
+    try expect_refusal(
+        mixed.seal_blaze_enactment(),
+        error.SupermajorityNotReached,
+    );
+
+    // the whole council can vote: 375 seats, 375 ballots, then no seat remains
+    var full = ColloquiumBallotBox.open(.constitutional_80, "Whole council");
+    var f: u32 = 0;
+    while (f < council_seats) : (f += 1) try full.cast_ballot(f, true);
+    _ = try full.seal_blaze_enactment();
+    if (!full.spare_clean()) return error.FullBoxSpare;
+    try expect_refusal(
+        full.cast_ballot(0, true),
+        error.DuplicateBallotFromSeat,
+    );
+    try expect_refusal(full.cast_ballot(375, true), error.SeatOutOfRange);
+}
+
+fn selftest_refusals() !void {
+    // invariant: each refusal comes by its own name and leaves the box as it
+    // was.
+    // invariant: a spare bit in any of the nine places refuses a cast and a
+    // seal.
+    var box = ColloquiumBallotBox.open(.operational_60, "Refusals");
+    try box.cast_ballot(7, true);
+    const before = box;
+    try expect_refusal(box.cast_ballot(7, true), error.DuplicateBallotFromSeat);
+    try expect_refusal(
+        box.cast_ballot(7, false),
+        error.DuplicateBallotFromSeat,
+    );
+    try expect_refusal(box.cast_ballot(375, true), error.SeatOutOfRange);
+    try expect_refusal(box.cast_ballot(384, true), error.SeatOutOfRange);
+    if (!std.meta.eql(before, box)) return error.RefusalChangedBox;
+
+    // seat 374 is the last bit of the seats (bit 54 of the last word) and it
+    // casts; the nine bits above it are spare
+    var edge = ColloquiumBallotBox.open(.operational_60, "Edge");
+    try edge.cast_ballot(374, true);
+    if (!edge.spare_clean()) return error.EdgeTouchedSpare;
+    var bit: u32 = 55;
+    while (bit < 64) : (bit += 1) {
+        var tampered = ColloquiumBallotBox.open(.operational_60, "Spare");
+        tampered.voted_words[ballot_words - 1] |= @as(u64, 1) << @intCast(bit);
+        if (tampered.spare_clean()) return error.SpareUnseen;
+        try expect_refusal(tampered.cast_ballot(0, true), error.SpareBitSet);
+        try expect_refusal(tampered.seal_blaze_enactment(), error.SpareBitSet);
+    }
+    // the bit just below the spare bits belongs to seat 374, so it is no spare
+    var seat_bit = ColloquiumBallotBox.open(.operational_60, "Seat bit");
+    seat_bit.voted_words[ballot_words - 1] |= @as(u64, 1) << 54;
+    if (!seat_bit.spare_clean()) return error.SeatBitReadSpare;
+    try expect_refusal(
+        seat_bit.cast_ballot(374, true),
+        error.DuplicateBallotFromSeat,
+    );
+}
+
+/// A pier that collected one ballot from each seat from `first` up to `end`.
+fn pier(
+    tier: ConsensusTier,
+    text: []const u8,
+    first: u32,
+    end: u32,
+    approve: bool,
+) !ColloquiumBallotBox {
+    // invariant: the range lies inside the council, so each ballot casts.
+    // invariant: the pier holds one ballot for each seat of the range.
+    assert(first <= end and end <= council_seats);
+    var box = ColloquiumBallotBox.open(tier, text);
+    var s: u32 = first;
+    while (s < end) : (s += 1) try box.cast_ballot(s, approve);
+    assert(box.yes_count + box.no_count == end - first);
+    return box;
+}
+
+fn selftest_join_sums() !void {
+    // invariant: piers of 200 and 180 yes ballots that share 80 seats join to
+    // the exact union of 300 seats, and a union of 299 refuses.
+    // invariant: the count folds from the bits, so a no ballot never turns
+    // into a yes, and two piers that split the council join to every seat.
+    const text = "Join the piers";
+    var east = try pier(.constitutional_80, text, 0, 200, true);
+    const west = try pier(.constitutional_80, text, 120, 300, true);
+    if (east.yes_count != 200 or west.yes_count != 180) return error.PreJoin;
+    try expect_refusal(
+        east.seal_blaze_enactment(),
+        error.SupermajorityNotReached,
+    );
+    const joined = try east.join(&west);
+    if (joined != 300 or east.yes_count != 300) return error.UnionWrong;
+    if (east.no_count != 0 or !east.spare_clean()) return error.UnionWrong;
+    _ = try east.seal_blaze_enactment();
+
+    // a union one seat short refuses
+    var short = try pier(.constitutional_80, text, 0, 200, true);
+    const tail = try pier(.constitutional_80, text, 120, 299, true);
+    if ((try short.join(&tail)) != 299) return error.UnionWrong;
+    try expect_refusal(
+        short.seal_blaze_enactment(),
+        error.SupermajorityNotReached,
+    );
+
+    // a no ballot stays on the no side, also in a join into an empty pier
+    var side = try pier(.operational_60, text, 0, 100, true);
+    const against = try pier(.operational_60, text, 100, 150, false);
+    _ = try side.join(&against);
+    if (side.yes_count != 100 or side.no_count != 50) return error.NoSide;
+    var empty = ColloquiumBallotBox.open(.operational_60, text);
+    _ = try empty.join(&side);
+    if (!std.meta.eql(empty, side)) return error.NoSide;
+
+    // two piers that split the whole council join to every seat
+    var low = try pier(.constitutional_80, text, 0, 188, true);
+    const high = try pier(.constitutional_80, text, 188, council_seats, true);
+    if ((try low.join(&high)) != council_seats) return error.WholeJoin;
+    if (!low.spare_clean()) return error.WholeJoin;
+    _ = try low.seal_blaze_enactment();
+    try expect_refusal(
+        low.cast_ballot(374, true),
+        error.DuplicateBallotFromSeat,
+    );
+}
+
+fn selftest_join_laws() !void {
+    // invariant: a join is idempotent, commutative, and associative: the
+    // boxes that result are equal word for word.
+    // invariant: the order of the piers never changes the counts.
+    const text = "Join the piers";
+    const a = try pier(.operational_60, text, 0, 100, true);
+    const b = try pier(.operational_60, text, 50, 150, true);
+    const c = try pier(.operational_60, text, 150, 200, false);
+
+    var twice = a;
+    _ = try twice.join(&b);
+    const once = twice;
+    _ = try twice.join(&b);
+    if (!std.meta.eql(once, twice)) return error.NotIdempotent;
+    var itself = a;
+    _ = try itself.join(&a);
+    if (!std.meta.eql(itself, a)) return error.NotIdempotent;
+
+    var ab = a;
+    _ = try ab.join(&b);
+    var ba = b;
+    _ = try ba.join(&a);
+    if (!std.meta.eql(ab, ba)) return error.NotCommutative;
+
+    var left = ab;
+    _ = try left.join(&c);
+    var bc = b;
+    _ = try bc.join(&c);
+    var right = a;
+    _ = try right.join(&bc);
+    if (!std.meta.eql(left, right)) return error.NotAssociative;
+    if (left.yes_count != 150 or left.no_count != 50) return error.NoSide;
+}
+
+fn selftest_join_refusals() !void {
+    // invariant: each refusal comes by its own name and leaves the box as it
+    // was.
+    // invariant: a spare bit in any of the nine places of either set of words
+    // and a yes bit without its vote refuse a join, in both directions.
+    const text = "Join the piers";
+    var base = try pier(.operational_60, text, 0, 10, true);
+    const before = base;
+    const other_tier = try pier(.constitutional_80, text, 20, 30, true);
+    try expect_refusal(base.join(&other_tier), error.TierMismatch);
+    const other_text = try pier(.operational_60, "Other text", 20, 30, true);
+    try expect_refusal(base.join(&other_text), error.ProposalHashMismatch);
+    // seat 7 voted yes in the base and no in the peer
+    var split = try pier(.operational_60, text, 7, 8, false);
+    try expect_refusal(base.join(&split), error.ConflictingBallotFromSeat);
+    try expect_refusal(split.join(&base), error.ConflictingBallotFromSeat);
+    if (!std.meta.eql(before, base)) return error.RefusalChangedBox;
+
+    var bit: u32 = 55;
+    while (bit < 64) : (bit += 1) {
+        const one = @as(u64, 1) << @intCast(bit);
+        var tv = try pier(.operational_60, text, 20, 30, true);
+        tv.voted_words[ballot_words - 1] |= one;
+        try expect_refusal(base.join(&tv), error.SpareBitSet);
+        try expect_refusal(tv.join(&base), error.SpareBitSet);
+        var ty = try pier(.operational_60, text, 20, 30, true);
+        ty.yes_words[ballot_words - 1] |= one;
+        try expect_refusal(base.join(&ty), error.SpareBitSet);
+        try expect_refusal(ty.join(&base), error.SpareBitSet);
+    }
+    // seat 40 never voted, so its yes bit has no vote bit
+    var ghost = try pier(.operational_60, text, 20, 30, true);
+    ghost.yes_words[0] |= @as(u64, 1) << 40;
+    try expect_refusal(base.join(&ghost), error.YesWithoutVote);
+    try expect_refusal(ghost.join(&base), error.YesWithoutVote);
+    if (!std.meta.eql(before, base)) return error.RefusalChangedBox;
+}
+
+fn run_selftest() !u8 {
+    try selftest_geometry();
+    try selftest_refusals();
+    try selftest_tiers();
+    try selftest_join_sums();
+    try selftest_join_laws();
+    try selftest_join_refusals();
+    print("council_375: 375 seats are the planets of the sky, 15 x 5 x 5, " ++
+        "galaxy lowest{c}", .{nl});
+    print("council_375: the box holds 375 bits in 6 words, and 9 spare bits " ++
+        "stand at zero{c}", .{nl});
+    print("council_375: routine 224 refused and 225 enacted (225 * 5 == " ++
+        "375 * 3){c}", .{nl});
+    print("council_375: constitutional 299 refused and 300 enacted (300 * 5 " ++
+        "== 375 * 4){c}", .{nl});
+    print("council_375: refused by name: SeatOutOfRange, " ++
+        "DuplicateBallotFromSeat, SpareBitSet, " ++
+        "SupermajorityNotReached{c}", .{nl});
+    print("council_375: piers of 200 and 180 yes ballots join to 300 and " ++
+        "enact, and 299 refuses{c}", .{nl});
+    print("council_375: a join is idempotent, commutative, and associative, " ++
+        "and a no ballot stays no{c}", .{nl});
+    print("council_375: a join is refused by name: TierMismatch, " ++
+        "ProposalHashMismatch, ConflictingBallotFromSeat, SpareBitSet, " ++
+        "YesWithoutVote{c}", .{nl});
+    print("GREEN: council_375 -- dual 225/375 (60%) & 300/375 (80%).{c}", .{
+        nl,
+    });
+    return 0;
+}
+
+pub fn main() !u8 {
+    return run_selftest();
+}

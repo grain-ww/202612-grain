@@ -1,0 +1,735 @@
+//! convolve.rye -- RGBA image filtered by a
+//! GENERAL signed 3x3 convolution kernel.
+//!
+//! A kernel is 9 signed weights over the 3x3
+//! window, a divisor that normalizes the sum,
+//! and a bias added after. Per pixel per channel:
+//!   clamp((sum(weight[k]*window[k])/div) + bias)
+//!
+//! THE GENERAL-CONTAINS-SPECIAL CRUX: the IDENTITY
+//! reproduces the source byte-for-byte; the BOX
+//! MEAN normalizes brightness; the LAPLACIAN lights
+//! a boundary; the EMBOSS gives stamped relief;
+//! the SHARPEN crispens in one pass. Color channels
+//! independent, alpha CARRIED, edges CLAMP,
+//! integer-only (i32, truncated toward zero).
+//!
+//! Owns ONE operation: the general signed
+//! weighted-window sum, normalized and biased.
+//! Leans only on qoi for the grid. Refusals:
+//! EmptySource, ZeroDivisor, DivisorTooLarge,
+//! WeightTooLarge, BiasTooLarge.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/convolve.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+
+pub const convolve_version =
+    "20260818.100000";
+
+/// Widest absolute tap weight.
+pub const convolve_max_weight: i32 = 255;
+
+/// Widest absolute divisor.
+pub const convolve_max_divisor: i32 = 4096;
+
+/// Widest absolute bias.
+pub const convolve_max_bias: i32 = 4096;
+
+/// General 3x3 convolution kernel: 9 signed
+/// weights (row-major), divisor, bias.
+pub const Kernel3 = struct {
+    weights: [9]i32,
+    divisor: i32,
+    bias: i32,
+};
+
+/// IDENTITY: single 1 at center.
+pub const identity_kernel = Kernel3{
+    .weights = [9]i32{
+        0, 0, 0, 0, 1, 0, 0, 0, 0,
+    },
+    .divisor = 1,
+    .bias = 0,
+};
+
+/// BOX MEAN: nine 1s over divisor 9.
+pub const box_kernel = Kernel3{
+    .weights = [9]i32{
+        1, 1, 1, 1, 1, 1, 1, 1, 1,
+    },
+    .divisor = 9,
+    .bias = 0,
+};
+
+/// LAPLACIAN: zero-sum edge finder.
+pub const laplacian_kernel = Kernel3{
+    .weights = [9]i32{
+        0, -1, 0, -1, 4, -1, 0, -1, 0,
+    },
+    .divisor = 1,
+    .bias = 0,
+};
+
+/// EMBOSS: zero-sum diagonal relief, bias 128.
+pub const emboss_kernel = Kernel3{
+    .weights = [9]i32{
+        -2, -1, 0, -1, 0, 1, 0, 1, 2,
+    },
+    .divisor = 1,
+    .bias = 128,
+};
+
+/// SHARPEN: single-kernel Laplacian sharpen.
+pub const sharpen_kernel = Kernel3{
+    .weights = [9]i32{
+        0, -1, 0, -1, 5, -1, 0, -1, 0,
+    },
+    .divisor = 1,
+    .bias = 0,
+};
+
+pub const ConvolveError = error{
+    EmptySource,
+    ZeroDivisor,
+    DivisorTooLarge,
+    WeightTooLarge,
+    BiasTooLarge,
+};
+
+/// Clamp signed pos onto [0, extent-1].
+fn clamp_axis(pos: i64, extent: u32) u32 {
+    // invariant: real axis.
+    assert(extent >= 1);
+    if (pos <= 0) return 0;
+    const hi: i64 = @as(i64, extent) - 1;
+    // invariant: far clamp on last pixel.
+    if (pos >= hi) return @intCast(hi);
+    return @intCast(pos);
+}
+
+/// Clamp signed value to byte 0..255.
+fn clamp_byte(v: i32) u8 {
+    // invariant: below floor pins to 0.
+    if (v < 0) return 0;
+    // invariant: above ceil pins to 255.
+    if (v > 255) return 255;
+    assert(v >= 0);
+    assert(v <= 255);
+    return @intCast(v);
+}
+
+/// Convolve one channel at (x, y).
+fn convolve_channel(
+    src: []const u8,
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    ch: u32,
+    kernel: Kernel3,
+) i32 {
+    // invariant: RGBA lane.
+    assert(ch < 4);
+    // invariant: inside image.
+    assert(x < w);
+    assert(y < h);
+    // invariant: non-zero divisor.
+    assert(kernel.divisor != 0);
+    var sum: i32 = 0;
+    var k: u32 = 0;
+    while (k < 9) : (k += 1) {
+        const dx: i64 =
+            @as(i64, k % 3) - 1;
+        const dy: i64 =
+            @as(i64, k / 3) - 1;
+        const sx = clamp_axis(
+            @as(i64, x) + dx, w,
+        );
+        const sy = clamp_axis(
+            @as(i64, y) + dy, h,
+        );
+        const si =
+            (@as(usize, sy) *
+            @as(usize, w) +
+            @as(usize, sx)) * 4 +
+            @as(usize, ch);
+        sum += kernel.weights[k] *
+            @as(i32, src[si]);
+    }
+    return @divTrunc(
+        sum, kernel.divisor,
+    ) + kernel.bias;
+}
+
+/// Write convolution into out buffer.
+fn apply_convolve(
+    out: []u8,
+    src: []const u8,
+    w: u32,
+    h: u32,
+    kernel: Kernel3,
+) void {
+    // invariant: same size RGBA.
+    assert(out.len == src.len);
+    assert(out.len ==
+        @as(usize, w) *
+        @as(usize, h) * 4);
+    // invariant: non-zero divisor.
+    assert(kernel.divisor != 0);
+
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const base =
+                (@as(usize, y) *
+                @as(usize, w) +
+                @as(usize, x)) * 4;
+            var ch: u32 = 0;
+            while (ch < 3) : (ch += 1) {
+                out[base + ch] =
+                    clamp_byte(
+                    convolve_channel(
+                        src, w, h,
+                        x, y, ch, kernel,
+                    ),
+                );
+            }
+            out[base + 3] =
+                src[base + 3];
+        }
+    }
+}
+
+/// Guard source and kernel. Returns pixel
+/// buffer length.
+fn guard(
+    src: *const qoi.Pixmap,
+    kernel: Kernel3,
+) ConvolveError!usize {
+    if (src.width == 0 or
+        src.height == 0)
+        return error.EmptySource;
+    if (kernel.divisor == 0)
+        return error.ZeroDivisor;
+    const abs_div: i32 =
+        if (kernel.divisor < 0)
+            -kernel.divisor
+        else
+            kernel.divisor;
+    if (abs_div > convolve_max_divisor)
+        return error.DivisorTooLarge;
+    const abs_bias: i32 =
+        if (kernel.bias < 0)
+            -kernel.bias
+        else
+            kernel.bias;
+    if (abs_bias > convolve_max_bias)
+        return error.BiasTooLarge;
+    var k: u32 = 0;
+    while (k < 9) : (k += 1) {
+        const wv = kernel.weights[k];
+        const abs_w: i32 =
+            if (wv < 0) -wv else wv;
+        if (abs_w > convolve_max_weight)
+            return error.WeightTooLarge;
+    }
+    return @as(usize, src.width) *
+        @as(usize, src.height) * 4;
+}
+
+/// Convolve src by kernel into fresh Pixmap.
+pub fn convolve(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    kernel: Kernel3,
+) !qoi.Pixmap {
+    const n = try guard(src, kernel);
+    // invariant: real extent.
+    assert(n >= 4);
+    const out =
+        try allocator.alloc(u8, n);
+    apply_convolve(
+        out, src.pixels,
+        src.width, src.height, kernel,
+    );
+    return qoi.Pixmap{
+        .width = src.width,
+        .height = src.height,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = out,
+    };
+}
+
+/// Emboss src -- convolve with emboss_kernel.
+pub fn emboss(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    return convolve(
+        allocator, src, emboss_kernel,
+    );
+}
+
+/// Laplacian edges -- convolve with
+/// laplacian_kernel.
+pub fn laplacian(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    return convolve(
+        allocator, src, laplacian_kernel,
+    );
+}
+
+// --- selftest: identity, box, laplacian,
+// emboss, clamp, 1x1, alpha, QOI, refusals ---
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: real extent.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 =
+        @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const sz = @as(usize, @intCast(total));
+    const pixels =
+        try garden.alloc(u8, sz * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Read one pixel RGBA at (x, y).
+fn pixel_at(
+    img: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) color.Rgba {
+    // invariant: in bounds.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+/// Set one pixel RGBA at (x, y).
+fn set_pixel(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    c: color.Rgba,
+) void {
+    // invariant: in bounds.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = c.r;
+    img.pixels[di + 1] = c.g;
+    img.pixels[di + 2] = c.b;
+    img.pixels[di + 3] = c.a;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    const black = color.Rgba{
+        .r = 0, .g = 0,
+        .b = 0, .a = 255,
+    };
+    const white = color.Rgba{
+        .r = 255, .g = 255,
+        .b = 255, .a = 255,
+    };
+
+    // multicolor checker
+    var checker = try make_canvas(
+        garden, 5, 5, black,
+    );
+    var ky: u32 = 0;
+    while (ky < 5) : (ky += 1) {
+        var kx: u32 = 0;
+        while (kx < 5) : (kx += 1) {
+            if ((kx + ky) % 2 == 0)
+                set_pixel(
+                    &checker, kx, ky,
+                    white,
+                );
+        }
+    }
+
+    // IDENTITY reproduces source
+    const same = try convolve(
+        garden, &checker, identity_kernel,
+    );
+    if (!same.same_bytes(&checker))
+        return error
+            .IdentityDidNotReproduceSource;
+
+    // BOX MEAN normalizes
+    const gray100 = color.Rgba{
+        .r = 100, .g = 100,
+        .b = 100, .a = 255,
+    };
+    var flat = try make_canvas(
+        garden, 4, 4, gray100,
+    );
+    _ = &flat;
+    const boxed = try convolve(
+        garden, &flat, box_kernel,
+    );
+    if (pixel_at(&boxed, 1, 1).r != 100)
+        return error.BoxDidNotNormalize;
+    if (pixel_at(&boxed, 1, 1).a != 255)
+        return error.BoxAlphaNotCarried;
+
+    // LAPLACIAN lights boundary
+    var point = try make_canvas(
+        garden, 3, 3, black,
+    );
+    set_pixel(&point, 1, 1, white);
+    const lap = try laplacian(
+        garden, &point,
+    );
+    if (pixel_at(&lap, 1, 1).r != 255)
+        return error.LaplacianCenterNotLit;
+    if (pixel_at(&lap, 0, 1).r != 0)
+        return error
+            .LaplacianNeighborNotDark;
+    const lap_flat = try laplacian(
+        garden, &flat,
+    );
+    if (pixel_at(&lap_flat, 1, 1).r != 0)
+        return error
+            .LaplacianFlatNotBlack;
+
+    // EMBOSS centers on bias
+    const emb_flat = try emboss(
+        garden, &flat,
+    );
+    var ey: u32 = 0;
+    while (ey < 4) : (ey += 1) {
+        var ex: u32 = 0;
+        while (ex < 4) : (ex += 1) {
+            if (pixel_at(
+                &emb_flat, ex, ey,
+            ).r != 128)
+                return error
+                    .EmbossFlatNotMidGray;
+        }
+    }
+    var diag = try make_canvas(
+        garden, 3, 3, black,
+    );
+    set_pixel(&diag, 2, 2, white);
+    const emb_edge = try emboss(
+        garden, &diag,
+    );
+    if (pixel_at(
+        &emb_edge, 1, 1,
+    ).r <= 128)
+        return error
+            .EmbossEdgeNotRaised;
+
+    // bias shifts zero-sum result
+    const emboss_no_bias = Kernel3{
+        .weights = emboss_kernel.weights,
+        .divisor = 1,
+        .bias = 0,
+    };
+    const emb_dark = try convolve(
+        garden, &flat, emboss_no_bias,
+    );
+    if (pixel_at(
+        &emb_dark, 1, 1,
+    ).r != 0)
+        return error.ZeroBiasNotBlack;
+
+    // clamp negative/over
+    const negate = Kernel3{
+        .weights = [9]i32{
+            -1, -1, -1,
+            -1, -1, -1,
+            -1, -1, -1,
+        },
+        .divisor = 1,
+        .bias = 0,
+    };
+    var flat_white = try make_canvas(
+        garden, 3, 3, white,
+    );
+    _ = &flat_white;
+    const negated = try convolve(
+        garden, &flat_white, negate,
+    );
+    if (pixel_at(
+        &negated, 1, 1,
+    ).r != 0)
+        return error
+            .NegativeDidNotClampToZero;
+    const amplify = Kernel3{
+        .weights = [9]i32{
+            1, 1, 1, 1, 1, 1, 1, 1, 1,
+        },
+        .divisor = 1,
+        .bias = 0,
+    };
+    const amped = try convolve(
+        garden, &flat_white, amplify,
+    );
+    if (pixel_at(
+        &amped, 1, 1,
+    ).r != 255)
+        return error
+            .OverDidNotClampTo255;
+
+    // 1x1 image
+    var one = try make_canvas(
+        garden, 1, 1, white,
+    );
+    _ = &one;
+    const one_id = try convolve(
+        garden, &one, identity_kernel,
+    );
+    if (pixel_at(&one_id, 0, 0).r != 255)
+        return error
+            .SinglePixelIdentityLost;
+    const one_lap = try laplacian(
+        garden, &one,
+    );
+    if (pixel_at(&one_lap, 0, 0).r != 0)
+        return error
+            .SinglePixelLaplacianNotBlack;
+    if (pixel_at(&one_lap, 0, 0).a != 255)
+        return error
+            .SinglePixelAlphaLost;
+
+    // alpha carried
+    const translucent = color.Rgba{
+        .r = 40, .g = 80,
+        .b = 120, .a = 90,
+    };
+    var trans = try make_canvas(
+        garden, 4, 4, translucent,
+    );
+    _ = &trans;
+    const trans_emb = try emboss(
+        garden, &trans,
+    );
+    if (pixel_at(
+        &trans_emb, 1, 1,
+    ).a != 90)
+        return error.AlphaNotCarried;
+
+    // QOI round-trip
+    const shown = try emboss(
+        garden, &checker,
+    );
+    const cap = qoi.encoded_bound(
+        shown.pixel_count(),
+    );
+    const dst =
+        try garden.alloc(u8, cap);
+    const enc = try qoi.encode(
+        &shown, dst,
+    );
+    const back = try qoi.decode(
+        garden, dst[0..enc.len],
+    );
+    if (!back.same_bytes(&shown))
+        return error
+            .ConvolveDidNotRoundTrip;
+
+    // refusals
+    const zero_div = Kernel3{
+        .weights =
+            identity_kernel.weights,
+        .divisor = 0,
+        .bias = 0,
+    };
+    if (convolve(
+        garden, &checker, zero_div,
+    )) |_|
+        return error
+            .ZeroDivisorNotRefused
+    else |err| {
+        if (err != error.ZeroDivisor)
+            return error
+                .WrongDivisorError;
+    }
+    const big_div = Kernel3{
+        .weights =
+            identity_kernel.weights,
+        .divisor =
+            convolve_max_divisor + 1,
+        .bias = 0,
+    };
+    if (convolve(
+        garden, &checker, big_div,
+    )) |_|
+        return error
+            .BigDivisorNotRefused
+    else |err| {
+        if (err !=
+            error.DivisorTooLarge)
+            return error
+                .WrongBigDivisorError;
+    }
+    const big_bias = Kernel3{
+        .weights =
+            identity_kernel.weights,
+        .divisor = 1,
+        .bias = convolve_max_bias + 1,
+    };
+    if (convolve(
+        garden, &checker, big_bias,
+    )) |_|
+        return error
+            .BigBiasNotRefused
+    else |err| {
+        if (err != error.BiasTooLarge)
+            return error
+                .WrongBiasError;
+    }
+    const big_weight = Kernel3{
+        .weights = [9]i32{
+            0, 0, 0, 0,
+            convolve_max_weight + 1,
+            0, 0, 0, 0,
+        },
+        .divisor = 1,
+        .bias = 0,
+    };
+    if (convolve(
+        garden, &checker, big_weight,
+    )) |_|
+        return error
+            .BigWeightNotRefused
+    else |err| {
+        if (err !=
+            error.WeightTooLarge)
+            return error
+                .WrongWeightError;
+    }
+    var empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (convolve(
+        garden, &empty,
+        identity_kernel,
+    )) |_|
+        return error
+            .EmptySourceNotRefused
+    else |err| {
+        if (err != error.EmptySource)
+            return error
+                .WrongEmptyError;
+    }
+
+    // convenience verbs
+    const emb_by_verb = try emboss(
+        garden, &checker,
+    );
+    const emb_by_gen = try convolve(
+        garden, &checker, emboss_kernel,
+    );
+    if (!emb_by_verb.same_bytes(
+        &emb_by_gen,
+    ))
+        return error
+            .EmbossVerbIsNotGeneral;
+    const lap_by_verb = try laplacian(
+        garden, &checker,
+    );
+    const lap_by_gen = try convolve(
+        garden, &checker,
+        laplacian_kernel,
+    );
+    if (!lap_by_verb.same_bytes(
+        &lap_by_gen,
+    ))
+        return error
+            .LaplacianVerbIsNotGeneral;
+
+    // determinism
+    const map_a = try emboss(
+        garden, &checker,
+    );
+    const map_b = try emboss(
+        garden, &checker,
+    );
+    if (!map_a.same_bytes(&map_b))
+        return error
+            .ConvolveNotDeterministic;
+
+    print("GREEN image-convolve:" ++
+        " general signed 3x3 kernel" ++
+        " -- identity reproduces," ++
+        " box normalizes," ++
+        " Laplacian lights boundary," ++
+        " emboss centers on bias," ++
+        " clamp neg/over, 1x1 kept," ++
+        " alpha carried, QOI" ++
+        " round-trip, refusals," ++
+        " convenience verbs," ++
+        " deterministic\n", .{});
+    return 0;
+}
+
+pub fn main(
+    init: std.process.Init,
+) !u8 {
+    const garden = init.arena.allocator();
+    const args =
+        try init.minimal.args.toSlice(
+            garden,
+        );
+    if (args.len >= 2 and
+        std.mem.eql(
+            u8, args[1], "selftest",
+        ))
+    {
+        return run_selftest(garden);
+    }
+    print("usage:" ++
+        " convolve selftest\n", .{});
+    return 1;
+}

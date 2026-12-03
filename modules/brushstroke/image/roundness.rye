@@ -1,0 +1,771 @@
+//! image/roundness.rye -- reconcile a
+//! shape's INNER inscribed bound and OUTER
+//! enclosing bound in ONE shared convention,
+//! so the honest fact "the largest disk
+//! INSIDE the shape is no larger than the
+//! smallest disk AROUND it" holds EXACTLY
+//! and NEVER flips -- the roundness read
+//! image/inscribed_disk.rye and
+//! image/min_enclosing_circle.rye each
+//! half-named yet could not compare, because
+//! each measured in its own coordinate
+//! convention.
+//!
+//! Chapter G (Open Media Primitives) --
+//! inscribed_disk reads the INNER bound:
+//! the biggest round peg the shape holds.
+//! min_enclosing_circle reads the OUTER
+//! bound: the smallest disk covering the
+//! shape. Read naively, the two reported
+//! floats FLIP on a compact shape: a solid
+//! 5x5 block reports inscribed radius 3.0
+//! yet enclosing radius only ~2.828 -- the
+//! flip is an ARTIFACT of two conventions.
+//!
+//! This rung fixes ONE convention: DOUBLED
+//! integer coordinates -- pixel (x,y) is
+//! the square with corners (2x,2y) and
+//! (2x+2,2y+2), so centers land on ODD
+//! coords and corners on EVEN ones.
+//!
+//!   OUTER: MEC of region CORNERS, exact
+//!     rational in doubled^2 units.
+//!   INNER: chamfer bound in same units,
+//!     (2d-3)^2/9 doubled^2.
+//!
+//! inner_within_outer decides r_in^2 <=
+//! r_out^2 by EXACT i128 cross-multiply.
+//! roundness_ratio reports inradius /
+//! circumradius in (0,1].
+//!
+//! Compose not braid: inscribed_disk owns
+//! the inner disk, min_enclosing_circle
+//! owns Welzl and outer support,
+//! convex_hull owns the hull, qoi owns
+//! the RGBA buffer. Bounded by
+//! roundness_max_corners; EmptySource and
+//! NoForeground refused before any corner
+//! is read.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/roundness.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const inscribed_disk =
+    @import("inscribed_disk.rye");
+const min_enclosing_circle =
+    @import("min_enclosing_circle.rye");
+const convex_hull =
+    @import("convex_hull.rye");
+const contour = @import("contour.rye");
+const branch = @import("branch.rye");
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+
+pub const roundness_version =
+    "20260818.221250";
+
+/// Max doubled pixel-square corners for
+/// the region gather -- only boundary
+/// pixels contribute (4 corners each).
+pub const roundness_max_corners: u32 =
+    convex_hull.convex_hull_max_points;
+
+pub const RoundnessError = error{
+    RegionTooLarge,
+};
+
+/// Non-negative squared radius as an EXACT
+/// rational num/den in doubled^2 units.
+pub const SquaredRadius = struct {
+    num: i128,
+    den: i128,
+};
+
+/// Reconciled INNER and OUTER disk bounds
+/// in the shared doubled pixel-square
+/// convention. inner and outer are exact
+/// squared radii; inradius and circumradius
+/// are reported pixel radii (f64).
+pub const DiskBounds = struct {
+    inner: SquaredRadius,
+    outer: SquaredRadius,
+    inradius: f64,
+    circumradius: f64,
+    chamfer: u32,
+    cx: u32,
+    cy: u32,
+};
+
+/// Signed cross product o->a x o->b in
+/// doubled coords, exact i128.
+fn cross_i128(
+    o: contour.Point,
+    a: contour.Point,
+    b: contour.Point,
+) i128 {
+    const ax: i128 =
+        @as(i128, a.x) - @as(i128, o.x);
+    const ay: i128 =
+        @as(i128, a.y) - @as(i128, o.y);
+    const bx: i128 =
+        @as(i128, b.x) - @as(i128, o.x);
+    const by: i128 =
+        @as(i128, b.y) - @as(i128, o.y);
+    const c: i128 = ax * by - ay * bx;
+    // invariant: cross under i128 ceiling.
+    assert(c < (@as(i128, 1) << 60));
+    assert(c > -(@as(i128, 1) << 60));
+    return c;
+}
+
+/// Exact squared distance between two
+/// doubled-coordinate points.
+fn dist_sq_i128(
+    a: contour.Point,
+    b: contour.Point,
+) i128 {
+    const dx: i128 =
+        @as(i128, a.x) - @as(i128, b.x);
+    const dy: i128 =
+        @as(i128, a.y) - @as(i128, b.y);
+    const d2: i128 = dx * dx + dy * dy;
+    // invariant: non-negative, under ceiling.
+    assert(d2 >= 0);
+    assert(d2 < (@as(i128, 1) << 40));
+    return d2;
+}
+
+/// Exact squared radius of MEC support
+/// set (1-3 doubled-coord points) as a
+/// rational in doubled^2.
+fn support_radius_sq(
+    support: []const contour.Point,
+    slen: u32,
+) SquaredRadius {
+    // invariant: 1-3 support points.
+    assert(slen >= 1);
+    assert(slen <= 3);
+    if (slen == 1)
+        return SquaredRadius{
+        .num = 0,
+        .den = 1,
+    };
+    if (slen == 2)
+        return SquaredRadius{
+        .num = dist_sq_i128(
+            support[0],
+            support[1],
+        ),
+        .den = 4,
+    };
+    const sab = dist_sq_i128(
+        support[0],
+        support[1],
+    );
+    const sbc = dist_sq_i128(
+        support[1],
+        support[2],
+    );
+    const sca = dist_sq_i128(
+        support[2],
+        support[0],
+    );
+    const cr: i128 = cross_i128(
+        support[0],
+        support[1],
+        support[2],
+    );
+    // invariant: not collinear.
+    assert(cr != 0);
+    const den: i128 = 4 * cr * cr;
+    // invariant: denominator under ceiling.
+    assert(den > 0);
+    assert(den < (@as(i128, 1) << 90));
+    return SquaredRadius{
+        .num = sab * sbc * sca,
+        .den = den,
+    };
+}
+
+/// TRUE when (x,y) is a BOUNDARY
+/// foreground pixel -- touching the image
+/// edge or an off-pixel neighbor.
+fn is_boundary(
+    src: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) bool {
+    // invariant: within buffer.
+    assert(x < src.width);
+    assert(y < src.height);
+    const here: usize =
+        (@as(usize, y) *
+        @as(usize, src.width) +
+        @as(usize, x)) * 4;
+    if (!branch.is_on(src.pixels, here))
+        return false;
+    if (x == 0 or y == 0 or
+        x + 1 == src.width or
+        y + 1 == src.height)
+        return true;
+    if (!branch.is_on(
+        src.pixels,
+        here - 4,
+    ))
+        return true;
+    if (!branch.is_on(
+        src.pixels,
+        here + 4,
+    ))
+        return true;
+    const row: usize =
+        @as(usize, src.width) * 4;
+    if (!branch.is_on(
+        src.pixels,
+        here - row,
+    ))
+        return true;
+    if (!branch.is_on(
+        src.pixels,
+        here + row,
+    ))
+        return true;
+    return false;
+}
+
+/// Reconciled INNER and OUTER disk bounds
+/// in shared doubled pixel-square coords.
+pub fn disk_bounds(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !DiskBounds {
+    // the INNER bound.
+    const disk =
+        try inscribed_disk
+            .largest_inscribed_disk(
+        allocator,
+        src,
+    );
+    // invariant: real inscribed depth.
+    assert(
+        disk.chamfer >=
+            inscribed_disk_ortho(),
+    );
+    const two_d_minus_three: i128 =
+        2 * @as(i128, disk.chamfer) - 3;
+    // invariant: non-negative inner radius.
+    assert(two_d_minus_three >= 0);
+    const inner = SquaredRadius{
+        .num = two_d_minus_three *
+            two_d_minus_three,
+        .den = 9,
+    };
+
+    // the OUTER bound: gather doubled
+    // pixel-square corners of boundary
+    // foreground pixels (4 each).
+    const cap: usize =
+        @as(usize, roundness_max_corners);
+    const corners = try allocator.alloc(
+        contour.Point,
+        cap,
+    );
+    var n: usize = 0;
+    var y: u32 = 0;
+    while (y < src.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < src.width) : (x += 1) {
+            if (!is_boundary(src, x, y))
+                continue;
+            // invariant: 4 corners fit.
+            if (n + 4 > cap)
+                return error.RegionTooLarge;
+            const x0: u32 = 2 * x;
+            const y0: u32 = 2 * y;
+            corners[n] = .{
+                .x = x0,
+                .y = y0,
+            };
+            corners[n + 1] = .{
+                .x = x0 + 2,
+                .y = y0,
+            };
+            corners[n + 2] = .{
+                .x = x0,
+                .y = y0 + 2,
+            };
+            corners[n + 3] = .{
+                .x = x0 + 2,
+                .y = y0 + 2,
+            };
+            n += 4;
+        }
+    }
+    // invariant: at least one boundary pixel.
+    assert(n >= 4);
+
+    const hull =
+        try convex_hull.convex_hull(
+        allocator,
+        corners[0..n],
+    );
+    const circle =
+        try min_enclosing_circle
+            .min_enclosing_circle(hull);
+    const outer = support_radius_sq(
+        circle.support[0..],
+        circle.support_len,
+    );
+    // invariant: proper non-negative.
+    assert(outer.den > 0);
+    assert(outer.num >= 0);
+
+    // reported pixel radii (f64 display).
+    const inradius: f64 =
+        @as(
+        f64,
+        @floatFromInt(two_d_minus_three),
+    ) / 6.0;
+    const outer_ratio: f64 =
+        @as(
+        f64,
+        @floatFromInt(outer.num),
+    ) / @as(
+        f64,
+        @floatFromInt(outer.den),
+    );
+    const circumradius: f64 =
+        @sqrt(outer_ratio) / 2.0;
+
+    return DiskBounds{
+        .inner = inner,
+        .outer = outer,
+        .inradius = inradius,
+        .circumradius = circumradius,
+        .chamfer = disk.chamfer,
+        .cx = disk.cx,
+        .cy = disk.cy,
+    };
+}
+
+/// Orthogonal chamfer weight.
+fn inscribed_disk_ortho() u32 {
+    return 3;
+}
+
+/// TRUE when inner inscribed disk lies
+/// within outer enclosing disk -- exact
+/// i128 cross-multiply, no tolerance.
+pub fn inner_within_outer(
+    bounds: DiskBounds,
+) bool {
+    // invariant: positive denominators.
+    assert(bounds.inner.den > 0);
+    assert(bounds.outer.den > 0);
+    const lhs: i128 =
+        bounds.inner.num * bounds.outer.den;
+    const rhs: i128 =
+        bounds.outer.num * bounds.inner.den;
+    // invariant: under i128 ceiling.
+    assert(lhs < (@as(i128, 1) << 120));
+    assert(rhs < (@as(i128, 1) << 120));
+    return lhs <= rhs;
+}
+
+/// Roundness ratio inradius / circumradius
+/// in (0,1] -- near 1 for compact round
+/// shapes, small for thin ones.
+pub fn roundness_ratio(
+    bounds: DiskBounds,
+) f64 {
+    // invariant: non-negative radii.
+    assert(bounds.inradius >= 0.0);
+    assert(bounds.circumradius >= 0.0);
+    if (bounds.circumradius == 0.0)
+        return 0.0;
+    return bounds.inradius /
+        bounds.circumradius;
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: real extent within ceiling.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 =
+        @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+) void {
+    // invariant: within buffer.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di =
+        (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Set one pixel back to background.
+fn clear_dot(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+) void {
+    // invariant: within buffer.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di =
+        (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 0;
+    img.pixels[di + 1] = 0;
+    img.pixels[di + 2] = 0;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid block at (x, y).
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: block within buffer.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1)
+            set_dot(img, xx, yy);
+    }
+}
+
+fn approx(
+    a: f64,
+    b: f64,
+    tol: f64,
+) bool {
+    const d =
+        if (a >= b) a - b else b - a;
+    return d <= tol;
+}
+
+/// Naive enclosing radius over foreground
+/// pixel CENTERS -- test-only, proves the
+/// flip the reconciliation resolves.
+fn naive_center_circumradius(
+    garden: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !f64 {
+    const map =
+        try label.label_components(
+        garden,
+        src,
+    );
+    const ring = try contour.trace_contour(
+        garden,
+        &map,
+        1,
+    );
+    const hull =
+        try convex_hull.convex_hull(
+        garden,
+        ring.points,
+    );
+    const circle =
+        try min_enclosing_circle
+            .min_enclosing_circle(hull);
+    return circle.radius;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    // --- DECISIVE FLIP CRUX: 5x5 block.
+    // Naive: inradius 3.0 > enclosing 2.828.
+    // Reconciled: 25 <= 50 in doubled^2.
+    var block = try make_canvas(
+        garden,
+        7,
+        7,
+        0,
+    );
+    set_block(&block, 1, 1, 5, 5);
+    const block_bounds =
+        try disk_bounds(garden, &block);
+
+    // the NAIVE reported reading FLIPS
+    const block_disk =
+        try inscribed_disk
+            .largest_inscribed_disk(
+        garden,
+        &block,
+    );
+    const block_naive_outer =
+        try naive_center_circumradius(
+        garden,
+        &block,
+    );
+    if (!approx(
+        block_disk.radius,
+        3.0,
+        1e-9,
+    ))
+        return error
+            .BlockNaiveInradiusNotThree;
+    if (!approx(
+        block_naive_outer,
+        @sqrt(8.0),
+        1e-6,
+    ))
+        return error
+            .BlockNaiveOuterNotHalfDiagonal;
+    // 3.0 > 2.828 -- the artifact flip
+    if (!(block_disk.radius >
+        block_naive_outer))
+        return error.BlockNaiveDoesNotFlip;
+
+    // the RECONCILED reading does NOT flip
+    if (!(block_bounds.inner.num == 225 and
+        block_bounds.inner.den == 9))
+        return error.BlockInnerNot25;
+    // outer: 200/4 = 50 doubled^2
+    if (!(block_bounds.outer.num == 200 and
+        block_bounds.outer.den == 4))
+        return error.BlockOuterNot50;
+    if (!inner_within_outer(block_bounds))
+        return error
+            .BlockReconciledStillFlips;
+    // reported pixel radii
+    if (!approx(
+        block_bounds.inradius,
+        2.5,
+        1e-9,
+    ))
+        return error
+            .BlockReconciledInradiusNotTwoAndHalf;
+    if (!approx(
+        block_bounds.circumradius,
+        @sqrt(50.0) / 2.0,
+        1e-9,
+    ))
+        return error
+            .BlockReconciledCircumWrong;
+    if (block_bounds.inradius >
+        block_bounds.circumradius)
+        return error.BlockReportedStillFlips;
+
+    // --- INNER-SEES-THE-HOLE: carve the
+    // block's inner 3x3 into a hollow ring.
+    var ring = try make_canvas(
+        garden,
+        7,
+        7,
+        0,
+    );
+    set_block(&ring, 1, 1, 5, 5);
+    var hy: u32 = 2;
+    while (hy <= 4) : (hy += 1) {
+        var hx: u32 = 2;
+        while (hx <= 4) : (hx += 1)
+            clear_dot(&ring, hx, hy);
+    }
+    const ring_bounds =
+        try disk_bounds(garden, &ring);
+    // ring inner: 9/9 = 1 doubled^2
+    if (!(ring_bounds.inner.num == 9 and
+        ring_bounds.inner.den == 9))
+        return error.RingInnerNotOne;
+    // outer identical to block
+    if (!(ring_bounds.outer.num ==
+        block_bounds.outer.num and
+        ring_bounds.outer.den ==
+        block_bounds.outer.den))
+        return error
+            .RingOuterDiffersFromBlock;
+    if (!inner_within_outer(ring_bounds))
+        return error.RingFlips;
+    // inner separates the two shapes
+    const block_inner_over_ring: bool =
+        block_bounds.inner.num *
+        ring_bounds.inner.den >
+        ring_bounds.inner.num *
+        block_bounds.inner.den;
+    if (!block_inner_over_ring)
+        return error.InnerDoesNotSeparate;
+
+    // --- A BAR: 2x8, tiny inner, long
+    // outer; roundness ratio far below
+    // the block's.
+    var bar = try make_canvas(
+        garden,
+        4,
+        10,
+        0,
+    );
+    set_block(&bar, 1, 1, 2, 8);
+    const bar_bounds =
+        try disk_bounds(garden, &bar);
+    // depth 3 -> (2*3-3)^2/9 = 1
+    if (!(bar_bounds.inner.num == 9 and
+        bar_bounds.inner.den == 9))
+        return error.BarInnerNotOne;
+    if (!inner_within_outer(bar_bounds))
+        return error.BarFlips;
+    // roundness ordering
+    const block_round =
+        roundness_ratio(block_bounds);
+    const bar_round =
+        roundness_ratio(bar_bounds);
+    if (!(block_round > bar_round))
+        return error
+            .BlockNotRounderThanBar;
+    if (!(block_round > 0.0 and
+        block_round <= 1.0))
+        return error
+            .BlockRoundnessOutOfRange;
+    if (!(bar_round > 0.0 and
+        bar_round < block_round))
+        return error
+            .BarRoundnessOutOfRange;
+
+    // --- REFUSALS ---
+    var blank = try make_canvas(
+        garden,
+        4,
+        4,
+        0,
+    );
+    if (disk_bounds(garden, &blank)) |_|
+        return error.BlankNotRefused
+    else |err| {
+        if (err != error.NoForeground)
+            return error.WrongBlankError;
+    }
+    var empty_src = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (disk_bounds(
+        garden,
+        &empty_src,
+    )) |_|
+        return error.EmptyNotRefused
+    else |err| {
+        if (err != error.EmptySource)
+            return error.WrongEmptyError;
+    }
+
+    // --- DETERMINISM ---
+    const b1 = try disk_bounds(
+        garden,
+        &block,
+    );
+    const b2 = try disk_bounds(
+        garden,
+        &block,
+    );
+    if (b1.inner.num != b2.inner.num or
+        b1.outer.num != b2.outer.num or
+        b1.outer.den != b2.outer.den)
+        return error
+            .BoundsNotDeterministic;
+
+    print(
+        "GREEN" ++
+            " image-roundness:" ++
+            " reconcile INNER" ++
+            " inscribed bound and" ++
+            " OUTER enclosing bound" ++
+            " in ONE shared doubled" ++
+            " pixel-square convention" ++
+            " so the inequality" ++
+            " holds EXACTLY and" ++
+            " NEVER flips." ++
+            " DECISIVE CRUX: 5x5" ++
+            " block NAIVE inradius" ++
+            " 3.0 > enclosing 2.828" ++
+            " -- RECONCILED:" ++
+            " inner 225/9 = 25 <=" ++
+            " outer 200/4 = 50" ++
+            " doubled^2, exact i128." ++
+            " INNER-SEES-THE-HOLE:" ++
+            " ring same outer 50" ++
+            " yet inner shrinks to 1." ++
+            " BAR: tiny inner," ++
+            " long outer, roundness" ++
+            " ratio far below block." ++
+            " NoForeground and" ++
+            " EmptySource refused;" ++
+            " deterministic\n",
+        .{},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args =
+        try init.minimal.args.toSlice(
+        garden,
+    );
+    if (args.len >= 2 and
+        std.mem.eql(
+        u8,
+        args[1],
+        "selftest",
+    )) {
+        return run_selftest(garden);
+    }
+    print(
+        "usage: roundness selftest\n",
+        .{},
+    );
+    return 1;
+}

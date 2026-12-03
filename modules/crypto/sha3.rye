@@ -1,0 +1,630 @@
+//! crypto/sha3.rye -- Chapter G (Cryptography):
+//! SHA3-256 and SHA3-512 authored in pure Rye over
+//! the Keccak-f[1600] permutation. This is the hash
+//! Aurora, Grain's content-addressed store, already
+//! names content with -- seed/aurora/src/posted.rye
+//! hashes each ciphertext to a SHA3-512
+//! content-name, and seed/aurora/src/deciding.rye
+//! carries a SHA3-256 digest of the next verified
+//! boot image. Today both call
+//! std.crypto.hash.sha3; this primitive lets that
+//! content-addressing stand on our own Rye-native,
+//! parity-checked crypto instead, the same way the
+//! rest of Chapter G stands on its own arithmetic.
+//! FIPS 202 is a bounded loop of 64-bit lane
+//! operations, so it is genuinely buildable in
+//! authored Rye and provable against a neutral
+//! public reference.
+//!
+//! Chapter: the Six-Chapter double-seat, Chapter G
+//! thread (Cryptography - Rye-native,
+//! Monocypher-parity, audit-ready).
+//! Design read: active-designing/date/202608/
+//! 20260815-175524_rye-first-crypto-parity-and-the-
+//! decision-wave.md (Chapter G - the crypto parity
+//! wave).
+//! Kin: crypto/sha512.rye and crypto/blake2b.rye
+//! (the other two hashes, GREEN on metal).
+//! Monocypher (vendor/monocypher, CC0/BSD-dual) is
+//! the parity discipline's TARGET, never a copied
+//! line -- our own arithmetic, studied clean-room
+//! from the public standard FIPS 202 and the
+//! well-known Keccak reference structure
+//! (.claude/rules/gratitude-licenses.md).
+//!
+//! THE CRUX -- Keccak-f[1600] holds a 5x5 array of
+//! twenty-five 64-bit lanes and folds it through
+//! twenty-four rounds of the five step mappings
+//! theta, rho, pi, chi, iota -- each a fixed
+//! pattern of XOR, lane rotation, and one round
+//! constant. The sponge absorbs the message rate
+//! bytes at a time (136 bytes for SHA3-256, 72 for
+//! SHA3-512), XORing each little-endian 64-bit word
+//! into a lane and permuting; the final block
+//! carries SHA3's 0x06 domain-separation byte and a
+//! 0x80 high-bit pad, then one squeeze reads the
+//! digest out of the leading lanes. Every operation
+//! is a fixed rotation or XOR anyone can replay
+//! against FIPS 202 -- no claim about a device.
+//!
+//! HONEST SCOPE -- software only, purely LOCAL, no
+//! key, no network, no funds, no real device. The
+//! primitive calls no std.crypto; it is authored
+//! from the standard. Parity is proven at selftest
+//! against two references runnable now -- the
+//! FIPS 202 known-answers for the empty message and
+//! "abc" (both digest sizes), and Zig's own
+//! std.crypto SHA3-256 and SHA3-512 as independent
+//! implementations, byte-for-byte across the
+//! padding edges (the rate-1 length where the 0x06
+//! marker and the 0x80 pad collide into one 0x86
+//! byte, the exact-rate length that forces a whole
+//! extra padding block, and multi-block inputs).
+//! Monocypher's Keccak passes the same standard
+//! vectors -- its vendored source is a held network
+//! fetch -- so Monocypher-source parity is an
+//! honest HORIZON rung, added later without changing
+//! a byte. Constant-time timing-safety is a
+//! separate named horizon.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run crypto/sha3.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const sha3_version = "20260815.225820";
+
+/// SHA3's fixed shapes. The two digest sizes Grain
+/// uses, and the sponge rate (block) each absorbs
+/// at -- rate + capacity = 200 bytes (1600 bits)
+/// for every SHA3 instance, so a larger digest
+/// means a smaller rate. Named so every bound cites
+/// one rather than a bare number.
+pub const digest_256: u32 = 32;
+pub const digest_512: u32 = 64;
+// 1600 bits - 2*256 bits of capacity, in bytes
+pub const rate_256: u32 = 136;
+// 1600 bits - 2*512 bits of capacity, in bytes
+pub const rate_512: u32 = 72;
+// 1600 bits - 2*128 bits -- SHAKE128 rate
+pub const rate_shake128: u32 = 168;
+// 1600 bits - 2*256 bits -- SHAKE256 rate
+pub const rate_shake256: u32 = rate_256;
+// the whole Keccak state, 25 lanes x 8 bytes
+pub const state_bytes: u32 = 200;
+const lanes: u32 = 25;
+const rounds: u32 = 24;
+
+/// SHA3's domain-separation marker: the two bits
+/// `01` that distinguish SHA3 from raw Keccak and
+/// SHAKE, sitting in the low bits of the first
+/// padding byte before the pad10*1 rule fills the
+/// block.
+const sha3_delim: u8 = 0x06;
+
+/// The original Keccak submission's
+/// domain-separation marker -- the single `1` bit
+/// before pad10*1. Ethereum kept this pre-FIPS
+/// delimiter, so Keccak-256 (the hash an Ethereum
+/// address and an EVM function selector are derived
+/// with) differs from SHA3-256 in exactly this
+/// byte. Named here so the shared sponge reads its
+/// delimiter from one source, and
+/// crypto/keccak256.rye names the same constant.
+pub const keccak_delim: u8 = 0x01;
+
+/// SHAKE's domain-separation marker: the four bits
+/// `1111` before pad10*1 (FIPS 202 S6.2). SHAKE is
+/// SHA3's extendable-output sibling -- the same
+/// Keccak-f[1600] permutation and pad, one
+/// differing delimiter and an output squeezed to
+/// any length rather than a fixed digest. Named
+/// here so crypto/shake.rye reads its delimiter
+/// from one source, exactly as keccak256.rye reads
+/// keccak_delim.
+pub const shake_delim: u8 = 0x1f;
+
+/// The largest message this primitive hashes in one
+/// call. Generous for the test vectors and any
+/// in-process artifact (an Aurora blob, a boot
+/// image), yet named so the block loop cites a
+/// maximum -- the TAME reflex.
+pub const max_message_bytes: u32 = 1 << 20;
+
+/// The one fault this primitive can raise: a
+/// message longer than max_message_bytes, refused
+/// before a single byte is absorbed.
+pub const Sha3Error = error{
+    /// A message whose length exceeds
+    /// max_message_bytes -- refused at the edge,
+    /// before absorption begins.
+    MessageTooLong,
+};
+
+/// The twenty-four Keccak-f round constants
+/// (FIPS 202 S3.2.5, Algorithm 6) -- each the
+/// iota lane-0 XOR for one round. A single wrong
+/// entry breaks parity against the standard at
+/// once, which the selftest proves it does not.
+const rc = [rounds]u64{
+    0x0000000000000001, 0x0000000000008082,
+    0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001,
+    0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088,
+    0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b,
+    0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080,
+    0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080,
+    0x0000000080000001, 0x8000000080008008,
+};
+
+/// The rho rotation offsets in the order the
+/// rho/pi lane walk applies them (FIPS 202
+/// S3.2.2-3.2.3, the standard 24-step schedule).
+/// Each offset is the left-rotation, mod 64,
+/// applied to the lane the walk currently holds.
+const rho = [rounds]u6{
+    1,  3,  6,  10, 15, 21, 28, 36,
+    45, 55, 2,  14, 27, 41, 56, 8,
+    25, 43, 62, 18, 39, 61, 20, 44,
+};
+
+/// The pi lane-permutation destinations paired
+/// with rho above -- step i moves the walked lane
+/// to index piln[i]. Together rho and piln are the
+/// fixed FIPS 202 schedule for the combined
+/// rho-pi mapping.
+const piln = [rounds]u32{
+    10, 7,  11, 17, 18, 3, 5,  16,
+    8,  21, 24, 4,  15, 23, 19, 13,
+    12, 2,  20, 14, 22, 9,  6,  1,
+};
+
+/// The Keccak-f[1600] permutation, in place over
+/// twenty-five 64-bit lanes. Each of the
+/// twenty-four rounds folds the state through
+/// theta (column parity XOR), rho-pi (lane
+/// rotation and permutation), chi (row non-linear
+/// mix), and iota (one round constant into lane
+/// zero) -- the fixed pattern FIPS 202 defines.
+fn keccak_f(st: *[lanes]u64) void {
+    // invariant: 24 rounds over 25 lanes.
+    comptime assert(rounds == 24 and lanes == 25);
+
+    var round: u32 = 0;
+    while (round < rounds) : (round += 1) {
+        // Theta: five-lane column parity XOR.
+        var c: [5]u64 = undefined;
+        var i: u32 = 0;
+        while (i < 5) : (i += 1) {
+            c[i] = st[i] ^ st[i + 5] ^
+                st[i + 10] ^ st[i + 15] ^
+                st[i + 20];
+        }
+        i = 0;
+        while (i < 5) : (i += 1) {
+            const d = c[(i + 4) % 5] ^
+                std.math.rotl(
+                    u64, c[(i + 1) % 5],
+                    @as(u6, 1),
+                );
+            var j: u32 = 0;
+            while (j < lanes) : (j += 5) {
+                st[j + i] ^= d;
+            }
+        }
+
+        // Rho and Pi: carry one lane along the
+        // fixed 24-step walk, rotating it by
+        // rho[i] and dropping it at piln[i].
+        var t = st[1];
+        i = 0;
+        while (i < rounds) : (i += 1) {
+            const dst = piln[i];
+            const held = st[dst];
+            st[dst] = std.math.rotl(
+                u64, t, rho[i],
+            );
+            t = held;
+        }
+
+        // Chi: in each of the five rows, mix
+        // each lane with (~next & next-next).
+        var row: u32 = 0;
+        while (row < lanes) : (row += 5) {
+            var r: [5]u64 = undefined;
+            i = 0;
+            while (i < 5) : (i += 1) {
+                r[i] = st[row + i];
+            }
+            i = 0;
+            while (i < 5) : (i += 1) {
+                st[row + i] ^=
+                    (~r[(i + 1) % 5]) &
+                    r[(i + 2) % 5];
+            }
+        }
+
+        // Iota: one round constant into lane 0.
+        st[0] ^= rc[round];
+    }
+}
+
+/// Absorb one rate-sized block (a whole number of
+/// 64-bit lanes) into the state by XORing each
+/// little-endian word into its lane.
+fn absorb_block(
+    st: *[lanes]u64,
+    block: []const u8,
+) void {
+    // invariant: rate is a whole number of lanes.
+    assert(
+        block.len % 8 == 0 and
+            block.len <= state_bytes,
+    );
+    const words: u32 = @intCast(block.len / 8);
+    var i: u32 = 0;
+    while (i < words) : (i += 1) {
+        st[i] ^= std.mem.readInt(
+            u64, block[i * 8 ..][0..8], .little,
+        );
+    }
+}
+
+/// The sponge: absorb the message rate bytes at a
+/// time, apply the pad10*1 padding to the final
+/// block, then squeeze out.len bytes out -- one
+/// rate-sized block at a time, permuting again
+/// whenever a fixed digest fits in one read yet an
+/// extendable output wants more. This one function
+/// serves SHA3-256, SHA3-512, legacy Keccak-256,
+/// AND the SHAKE128/SHAKE256 extendable-output
+/// functions -- only the rate, the output length,
+/// and the domain-separation delimiter differ. The
+/// delimiter is 0x06 for FIPS 202 SHA3, 0x01 for
+/// the original Keccak submission (the form
+/// Ethereum hashes an address and an EVM selector
+/// with), and 0x1f for SHAKE; everything else in
+/// the sponge is identical, so exposing it here
+/// lets each rung compose the proven permutation
+/// rather than re-author one byte of it. Pub so
+/// crypto/keccak256.rye and crypto/shake.rye both
+/// stand on this exact machinery.
+pub fn keccak_sponge(
+    rate: u32,
+    delim: u8,
+    msg: []const u8,
+    out: []u8,
+) void {
+    // invariant: rate is one the standards define.
+    assert(
+        rate == rate_256 or
+            rate == rate_512 or
+            rate == rate_shake128,
+    );
+    assert(rate % 8 == 0 and rate <= state_bytes);
+    assert(out.len > 0);
+    // invariant: delimiter is SHA3/Keccak/SHAKE.
+    assert(
+        delim == sha3_delim or
+            delim == keccak_delim or
+            delim == shake_delim,
+    );
+
+    var st: [lanes]u64 = @splat(0);
+    const total: u32 = @intCast(msg.len);
+
+    // Absorb every full rate-byte block.
+    var offset: u32 = 0;
+    while (total - offset >= rate) : (
+        offset += rate
+    ) {
+        absorb_block(
+            &st, msg[offset..][0..rate],
+        );
+        keccak_f(&st);
+    }
+
+    // The tail is 0..rate-1 leftover bytes. Build
+    // the single padded final block: the tail, the
+    // 0x06 SHA3 marker, zeros, and the 0x80
+    // high-bit pad in the last byte.
+    const rem = total - offset;
+    // invariant: leftover < a whole rate.
+    assert(rem < rate);
+
+    var block: [state_bytes]u8 = @splat(0);
+    var j: u32 = 0;
+    while (j < rem) : (j += 1) {
+        block[j] = msg[offset + j];
+    }
+    block[rem] = delim;
+    block[rate - 1] |= 0x80;
+    absorb_block(&st, block[0..rate]);
+    keccak_f(&st);
+
+    // Squeeze: emit rate bytes from leading lanes
+    // (little-endian within each lane), and
+    // whenever the caller wants more than one
+    // block holds, permute again.
+    const out_len: u32 = @intCast(out.len);
+    var produced: u32 = 0;
+    while (produced < out_len) {
+        var b: u32 = 0;
+        while (b < rate and
+            produced < out_len) : (b += 1)
+        {
+            // invariant: b/8 indexes a real lane.
+            const lane = st[b / 8];
+            const shift: u6 =
+                @intCast((b % 8) * 8);
+            out[produced] =
+                @truncate(lane >> shift);
+            produced += 1;
+        }
+        if (produced < out_len) keccak_f(&st);
+    }
+}
+
+/// Hash a message to its 32-byte SHA3-256 digest
+/// (FIPS 202) -- the digest Aurora's boot chain
+/// carries for the next verified image.
+pub fn hash256(
+    msg: []const u8,
+) Sha3Error![digest_256]u8 {
+    // invariant: SHA3-256 shapes are standard's.
+    comptime assert(
+        digest_256 == 32 and
+            rate_256 == state_bytes -
+            2 * digest_256,
+    );
+    if (msg.len > max_message_bytes)
+        return error.MessageTooLong;
+    var out: [digest_256]u8 = undefined;
+    keccak_sponge(
+        rate_256, sha3_delim, msg, &out,
+    );
+    return out;
+}
+
+/// Hash a message to its 64-byte SHA3-512 digest
+/// (FIPS 202) -- the digest Aurora names content
+/// with.
+pub fn hash512(
+    msg: []const u8,
+) Sha3Error![digest_512]u8 {
+    // invariant: SHA3-512 shapes are standard's.
+    comptime assert(
+        digest_512 == 64 and
+            rate_512 == state_bytes -
+            2 * digest_512,
+    );
+    if (msg.len > max_message_bytes)
+        return error.MessageTooLong;
+    var out: [digest_512]u8 = undefined;
+    keccak_sponge(
+        rate_512, sha3_delim, msg, &out,
+    );
+    return out;
+}
+
+/// Render a digest as lowercase hex, for
+/// comparison against the standard's own hex form.
+/// Bounded to the 64-byte digest, so it serves
+/// both sizes through a slice.
+pub fn to_hex(
+    digest: []const u8,
+    out: []u8,
+) void {
+    const alphabet = "0123456789abcdef";
+    // invariant: each byte renders to two hex chars
+    assert(out.len == digest.len * 2);
+    var i: u32 = 0;
+    const n: u32 = @intCast(digest.len);
+    while (i < n) : (i += 1) {
+        out[i * 2] = alphabet[digest[i] >> 4];
+        out[i * 2 + 1] =
+            alphabet[digest[i] & 0x0f];
+    }
+}
+
+// The FIPS 202 known-answers -- the neutral
+// public references our Rye must reproduce.
+const kat_256_empty =
+    "a7ffc6f8bf1ed76651c14756a061d662"
+    ++ "f580ff4de43b49fa82d80a4b80f8434a";
+const kat_256_abc =
+    "3a985da74fe225b2045c172d6bd390bd"
+    ++ "855f086e3e9d525b46bfe24511431532";
+const kat_512_empty =
+    "a69f73cca23a9ac5c8b567dc185a756e"
+    ++ "97c982164fe25859e0d1dcc1475c80a6"
+    ++ "15b2123af1f5f94c11e3e9402c3ac558"
+    ++ "f500199d95b6d3e301758586281dcd26";
+const kat_512_abc =
+    "b751850b1a57168a5693cd924b6b096e"
+    ++ "08f621827444f70d884f5d0240d2712e"
+    ++ "10e116e9192af3c91a7ec57647e39340"
+    ++ "57340b4cf408d5a56592f8274eec53f0";
+
+/// Independent reference: Zig's own std.crypto
+/// SHA3, used ONLY inside the selftest as a
+/// second implementation to prove our authored
+/// primitive matches byte-for-byte.
+fn ref_256(msg: []const u8) [digest_256]u8 {
+    var out: [digest_256]u8 = undefined;
+    std.crypto.hash.sha3.Sha3_256.hash(
+        msg, &out, .{},
+    );
+    return out;
+}
+
+fn ref_512(msg: []const u8) [digest_512]u8 {
+    var out: [digest_512]u8 = undefined;
+    std.crypto.hash.sha3.Sha3_512.hash(
+        msg, &out, .{},
+    );
+    return out;
+}
+
+fn hex_eq(
+    got: []const u8,
+    want: []const u8,
+) bool {
+    if (got.len != want.len) return false;
+    var i: u32 = 0;
+    const n: u32 = @intCast(got.len);
+    while (i < n) : (i += 1) {
+        if (got[i] != want[i]) return false;
+    }
+    return true;
+}
+
+fn bytes_eq(
+    a: []const u8,
+    b: []const u8,
+) bool {
+    if (a.len != b.len) return false;
+    var i: u32 = 0;
+    const n: u32 = @intCast(a.len);
+    while (i < n) : (i += 1) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+fn parity_256(msg: []const u8) !void {
+    const ours = try hash256(msg);
+    if (!bytes_eq(&ours, &ref_256(msg)))
+        return error.Ref256Mismatch;
+}
+
+fn parity_512(msg: []const u8) !void {
+    const ours = try hash512(msg);
+    if (!bytes_eq(&ours, &ref_512(msg)))
+        return error.Ref512Mismatch;
+}
+
+fn run_selftest() !u8 {
+    // 1. The FIPS 202 known-answers: SHA3-256 and
+    // SHA3-512 of the empty message and "abc" equal
+    // the published digests, hex for hex.
+    {
+        const a = try hash256("");
+        var ah: [digest_256 * 2]u8 = undefined;
+        to_hex(&a, &ah);
+        if (!hex_eq(&ah, kat_256_empty))
+            return error.Kat256EmptyMismatch;
+
+        const b = try hash256("abc");
+        to_hex(&b, &ah);
+        if (!hex_eq(&ah, kat_256_abc))
+            return error.Kat256AbcMismatch;
+
+        const c = try hash512("");
+        var ch: [digest_512 * 2]u8 = undefined;
+        to_hex(&c, &ch);
+        if (!hex_eq(&ch, kat_512_empty))
+            return error.Kat512EmptyMismatch;
+
+        const d = try hash512("abc");
+        to_hex(&d, &ch);
+        if (!hex_eq(&ch, kat_512_abc))
+            return error.Kat512AbcMismatch;
+    }
+
+    // 2. Independent-implementation parity across
+    // the padding edges. For SHA3-256 (rate 136):
+    // empty message, "abc", 135 bytes (rate-1
+    // edge where 0x06 and 0x80 collide into one
+    // 0x86 byte), 136 bytes (full block forcing
+    // extra padding block), 137 bytes, and a
+    // 400-byte multi-block input. For SHA3-512
+    // (rate 72): the same edges at 71, 72, 73,
+    // and 300.
+    {
+        try parity_256("");
+        try parity_256("abc");
+
+        const lengths_256 = [_]u32{
+            135, 136, 137, 400,
+        };
+        for (lengths_256) |len| {
+            var buf: [400]u8 = undefined;
+            var i: u32 = 0;
+            while (i < len) : (i += 1) {
+                buf[i] = @truncate(
+                    i *% 7 +% 1,
+                );
+            }
+            try parity_256(buf[0..len]);
+        }
+
+        try parity_512("");
+        try parity_512("abc");
+
+        const lengths_512 = [_]u32{
+            71, 72, 73, 300,
+        };
+        for (lengths_512) |len| {
+            var buf: [300]u8 = undefined;
+            var i: u32 = 0;
+            while (i < len) : (i += 1) {
+                buf[i] = @truncate(
+                    i *% 5 +% 3,
+                );
+            }
+            try parity_512(buf[0..len]);
+        }
+    }
+
+    // 3. The bound refuses an over-long message
+    // before any byte is absorbed.
+    {
+        const oversize: []const u8 =
+            @as([*]const u8, @ptrFromInt(
+                0x1000,
+            ))[0 .. max_message_bytes + 1];
+        if (hash256(oversize)) |_| {
+            return error.OversizeSlipped;
+        } else |err| {
+            if (err != error.MessageTooLong)
+                return error.WrongOversize;
+        }
+    }
+
+    print(
+        "GREEN crypto-sha3: SHA3-256 and"
+        ++ " SHA3-512 authored in pure Rye over"
+        ++ " Keccak-f[1600] -- the FIPS 202"
+        ++ " hash Aurora names content with,"
+        ++ " now standing on our own arithmetic."
+        ++ " Twenty-four rounds of"
+        ++ " theta-rho-pi-chi-iota fold a"
+        ++ " 25-lane 1600-bit state; sponge"
+        ++ " absorbs 136 bytes (SHA3-256) or"
+        ++ " 72 bytes (SHA3-512) per block."
+        ++ " Parity holds against FIPS 202"
+        ++ " known-answers and Zig's std.crypto"
+        ++ " byte-for-byte across padding edges."
+        ++ " Over-long message refuses"
+        ++ " MessageTooLong. Purely local"
+        ++ " arithmetic -- no std.crypto, no"
+        ++ " key, no network, no funds, no real"
+        ++ " device. The three-hash foundation"
+        ++ " stands whole: SHA-512, BLAKE2b,"
+        ++ " and SHA3.\n",
+        .{},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    _ = init;
+    return run_selftest();
+}

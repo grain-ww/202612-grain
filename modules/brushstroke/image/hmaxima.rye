@@ -1,0 +1,531 @@
+//! image/hmaxima.rye -- SUPPRESS THE SHALLOW PEAKS
+//! of a distance field so a lumpy single object stops
+//! OVER-SEGMENTING: the h-maxima transform by grayscale
+//! geodesic reconstruction, the named horizon
+//! image/segment.rye composes toward (Chapter G, the
+//! Lila remedy the auto-watershed capstone named for
+//! its one honest weakness).
+//!
+//! Chapter G (Open Media Primitives) --
+//! image/segment.rye segments a bare mask by seeding a
+//! watershed from the REGIONAL MAXIMA of the distance
+//! field: one marker per distance peak. That is exactly
+//! right when every peak is a real object, and its own
+//! doc names the one place it over-reaches -- a SINGLE
+//! object with several distance peaks (a star, an L, a
+//! lumpy boundary) seeds one marker per peak and comes
+//! back cut into pieces it should not be. This rung is
+//! the textbook remedy: keep only the SIGNIFICANT peaks
+//! and merge the shallow ones, so segment seeds one
+//! marker per real object rather than one per bump.
+//!
+//! The tool is the H-MAXIMA TRANSFORM (Soille,
+//! Morphological Image Analysis). A peak's PROMINENCE
+//! (its dynamic) is how far it rises above the highest
+//! saddle that connects it to a taller peak -- a bump
+//! on the shoulder of a mountain has small prominence,
+//! the mountain's own summit has large prominence.
+//! HMAX_h suppresses every maximum whose prominence is
+//! below the threshold `h`: it lowers the marker field
+//! to `distance - h` (clamped at 0), then reconstructs
+//! it back up UNDER the original field by GEODESIC
+//! DILATION -- grow the marker by a 3x3 flat dilation,
+//! capped pixelwise at the original field, repeated
+//! until it stops changing. A shallow peak
+//! (prominence < h) is absorbed by the reconstruction
+//! and vanishes as a separate maximum; a tall peak
+//! survives, lowered by h yet still a distinct crest.
+//! The extended maxima of HMAX_h are then exactly the
+//! peaks worth seeding.
+//!
+//! Compose not braid. This rung OWNS only the h-maxima
+//! transform itself -- the marker subtraction and the
+//! geodesic reconstruction by dilation (the 3x3 max
+//! gather, the pixelwise cap at the mask, the
+//! iterate-to-stability). image/distance.rye owns the
+//! terrain type and its ceiling;
+//! image/medial_axis.rye reads the regional maxima;
+//! image/label.rye labels the marker components and
+//! owns the marker/output type;
+//! image/segment.rye's `markers_of_field` seeds from a
+//! field; image/watershed.rye owns the flood.
+//! `markers_hmax` and `segment_hmax` are the same
+//! pipelines segment already runs, with this
+//! suppression spliced in before the seeding. No new
+//! flood, no new codec, no new color, no new labeler.
+//! No network, no key, no funds -- the day a surface
+//! hands a bumpy blob and asks how many real objects,
+//! answered on our own open geometry.
+//!
+//! The honest bound, named plainly: `h` is a knob the
+//! caller sets to the smallest prominence that counts
+//! as a real object. Too small and a bumpy object still
+//! over-segments; too large and two genuine objects
+//! merge. There is no single right `h` for every
+//! image -- it is the parameter that turns raw
+//! regional-maxima seeding into object-aware seeding,
+//! and the caller owns the choice.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/hmaxima.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const branch = @import("branch.rye");
+const distance = @import("distance.rye");
+const medial_axis = @import("medial_axis.rye");
+const label = @import("label.rye");
+const segment = @import("segment.rye");
+const watershed = @import("watershed.rye");
+
+pub const hmaxima_version = "20260818.151415";
+
+// invariant: pixel ceiling shared with every rung.
+pub const hmaxima_max_pixels: u32 =
+    qoi.qoi_max_pixels;
+
+// invariant: causal/anticausal halves cover all 8.
+const causal_dx = [4]i32{ -1, -1, 0, 1 };
+const causal_dy = [4]i32{ 0, -1, -1, -1 };
+const anti_dx = [4]i32{ 1, 1, 0, -1 };
+const anti_dy = [4]i32{ 0, 1, 1, 1 };
+
+pub const HmaximaError = error{
+    EmptySource,
+};
+
+/// Subtract `h` from `d`, clamped at 0.
+fn sub_clamp(d: u32, h: u32) u32 {
+    // invariant: result never rises above input.
+    const out: u32 = if (d > h) d - h else 0;
+    // invariant: reconstruction stays at or below mask.
+    assert(out <= d);
+    return out;
+}
+
+/// Relax one pixel by geodesic dilation under mask.
+fn relax_dilate(
+    j: []const u32,
+    mask_val: u32,
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    dxs: [4]i32,
+    dys: [4]i32,
+) u32 {
+    // invariant: marker never exceeds its mask.
+    const self_i: usize =
+        @as(usize, y) * @as(usize, w) + @as(usize, x);
+    // invariant: reconstruction bounded by mask.
+    assert(j[self_i] <= mask_val);
+    var m: u32 = j[self_i];
+    var k: usize = 0;
+    while (k < 4) : (k += 1) {
+        const nx: i64 =
+            @as(i64, x) + @as(i64, dxs[k]);
+        const ny: i64 =
+            @as(i64, y) + @as(i64, dys[k]);
+        if (nx < 0 or ny < 0) continue;
+        if (nx >= @as(i64, w) or
+            ny >= @as(i64, h)) continue;
+        const ni: usize =
+            @as(usize, @intCast(ny)) *
+            @as(usize, w) +
+            @as(usize, @intCast(nx));
+        if (j[ni] > m) m = j[ni];
+    }
+    // invariant: grown marker capped at mask.
+    return if (m > mask_val) mask_val else m;
+}
+
+/// One full geodesic dilation pass (fwd + bwd).
+fn dilate_pass(
+    j: []u32,
+    mask: []const u32,
+    w: u32,
+    h: u32,
+) bool {
+    // invariant: buffers cover the same grid.
+    assert(j.len == mask.len);
+    assert(j.len == @as(usize, w) * @as(usize, h));
+    var changed: bool = false;
+
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const pi: usize =
+                @as(usize, y) * @as(usize, w) +
+                @as(usize, x);
+            const grown = relax_dilate(
+                j, mask[pi], w, h,
+                x, y, causal_dx, causal_dy,
+            );
+            if (grown != j[pi]) {
+                j[pi] = grown;
+                changed = true;
+            }
+        }
+    }
+
+    y = h;
+    while (y > 0) {
+        y -= 1;
+        var x: u32 = w;
+        while (x > 0) {
+            x -= 1;
+            const pi: usize =
+                @as(usize, y) * @as(usize, w) +
+                @as(usize, x);
+            const grown = relax_dilate(
+                j, mask[pi], w, h,
+                x, y, anti_dx, anti_dy,
+            );
+            if (grown != j[pi]) {
+                j[pi] = grown;
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+/// Largest finite depth in a field buffer.
+fn max_finite(buf: []const u32) u32 {
+    var m: u32 = 0;
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        const v = buf[i];
+        if (v != distance.dist_far and v > m) m = v;
+    }
+    return m;
+}
+
+/// The H-MAXIMA transform of `dm`: lower to
+/// `distance - h` (clamped at 0), reconstruct under
+/// the original by geodesic dilation. Returns a fresh
+/// DistanceMap the caller owns.
+pub fn hmaxima(
+    allocator: std.mem.Allocator,
+    dm: *const distance.DistanceMap,
+    h: u32,
+) !distance.DistanceMap {
+    // invariant: real field has extent on both axes.
+    if (dm.width == 0 or dm.height == 0)
+        return error.EmptySource;
+
+    const w: u32 = dm.width;
+    const ht: u32 = dm.height;
+    const npix: u64 = @as(u64, w) * @as(u64, ht);
+    // invariant: field within pixel ceiling.
+    assert(npix <= hmaxima_max_pixels);
+    const count_pixels: u32 = @intCast(npix);
+    // invariant: one measure per pixel.
+    assert(dm.dist.len == @as(usize, count_pixels));
+
+    const j = try allocator.alloc(
+        u32,
+        @as(usize, count_pixels),
+    );
+
+    // --- marker: each peak starts h below depth ---
+    var i: usize = 0;
+    while (i < @as(usize, count_pixels)) : (i += 1)
+        j[i] = sub_clamp(dm.dist[i], h);
+
+    // --- reconstruct by dilation to stability ---
+    const pass_cap: u32 = count_pixels + 2;
+    var passes: u32 = 0;
+    var changed: bool = true;
+    while (changed and passes < pass_cap) : (passes += 1) {
+        changed = dilate_pass(j, dm.dist, w, ht);
+    }
+    // invariant: fixpoint before ceiling.
+    assert(!changed);
+
+    return distance.DistanceMap{
+        .width = w,
+        .height = ht,
+        .max_distance = max_finite(j),
+        .dist = j,
+    };
+}
+
+/// Seed markers from significant peaks only.
+pub fn markers_hmax(
+    allocator: std.mem.Allocator,
+    dm: *const distance.DistanceMap,
+    h: u32,
+) !label.LabelMap {
+    // invariant: one distance per pixel.
+    assert(dm.dist.len ==
+        @as(usize, dm.width) * @as(usize, dm.height));
+    const suppressed = try hmaxima(allocator, dm, h);
+    // invariant: suppression keeps the grid.
+    assert(suppressed.width == dm.width);
+    assert(suppressed.height == dm.height);
+    return segment.markers_of_field(
+        allocator,
+        &suppressed,
+    );
+}
+
+/// Segment a bare mask end to end with h-maxima
+/// suppression spliced in before seeding.
+pub fn segment_hmax(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    h: u32,
+) !label.LabelMap {
+    // invariant: one RGBA pixel per pixel.
+    assert(src.pixels.len ==
+        @as(usize, src.width) *
+        @as(usize, src.height) * 4);
+
+    const dm = try distance.distance_chamfer(
+        allocator, src,
+    );
+    const markers = try markers_hmax(
+        allocator, &dm, h,
+    );
+    // invariant: markers and terrain share grid.
+    assert(markers.width == dm.width);
+    assert(markers.height == dm.height);
+    return watershed.watershed(
+        allocator, &dm, &markers,
+    );
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas for the selftest.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: canvas has real extent.
+    assert(w >= 1);
+    // invariant: within pixel ceiling.
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one pixel's RGBA at (x, y).
+fn set_pixel(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    c: color.Rgba,
+) void {
+    // invariant: write stays inside buffer.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di =
+        (@as(usize, y) * @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = c.r;
+    img.pixels[di + 1] = c.g;
+    img.pixels[di + 2] = c.b;
+    img.pixels[di + 3] = c.a;
+}
+
+/// Paint a filled block at (x0, y0).
+fn paint_block(
+    img: *qoi.Pixmap,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    c: color.Rgba,
+) void {
+    var dy: u32 = 0;
+    while (dy < h) : (dy += 1) {
+        var dx: u32 = 0;
+        while (dx < w) : (dx += 1)
+            set_pixel(img, x0 + dx, y0 + dy, c);
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const black = color.Rgba{
+        .r = 0, .g = 0, .b = 0, .a = 255,
+    };
+    const white = color.Rgba{
+        .r = 255, .g = 255, .b = 255, .a = 255,
+    };
+
+    // --- OVER-SEGMENTATION crux: one object with
+    //     two unequal distance peaks. 5x5 block
+    //     fused by one-pixel neck to 3x3 block.
+    var lumpy = try make_canvas(
+        garden, 12, 8, black,
+    );
+    paint_block(&lumpy, 1, 1, 5, 5, white);
+    paint_block(&lumpy, 7, 2, 3, 3, white);
+    set_pixel(&lumpy, 6, 3, white);
+
+    const comp = try label.label_components(
+        garden, &lumpy,
+    );
+    if (comp.count != 1)
+        return error.LumpyNotOneComponent;
+
+    const dm = try distance.distance_chamfer(
+        garden, &lumpy,
+    );
+    const raw = try segment.markers_of_field(
+        garden, &dm,
+    );
+    if (raw.count != 2)
+        return error.RawNotTwoPeaks;
+
+    // h=7 sits above shallow lobe's prominence
+    const suppressed = try hmaxima(garden, &dm, 7);
+    const merged = try segment.markers_of_field(
+        garden, &suppressed,
+    );
+    if (merged.count != 1)
+        return error.SuppressedNotOnePeak;
+    if (merged.count >= raw.count)
+        return error.SuppressionDidNotMerge;
+    if (merged.at(3, 3) == 0)
+        return error.DeepPeakNotKept;
+
+    const mh = try markers_hmax(garden, &dm, 7);
+    if (mh.count != 1)
+        return error.MarkersHmaxNotOne;
+    const seg_h = try segment_hmax(
+        garden, &lumpy, 7,
+    );
+    if (seg_h.count != 1)
+        return error.SegmentHmaxNotWhole;
+    const seg_raw = try segment.segment(
+        garden, &lumpy,
+    );
+    if (seg_raw.count != 2)
+        return error.RawSegmentNotTwo;
+    var barpi: usize = 0;
+    while (barpi < seg_h.labels.len) : (barpi += 1) {
+        if (watershed.is_watershed(
+            seg_h.labels[barpi],
+        )) return error.SuppressedStillCut;
+    }
+
+    // --- h=0 IDENTITY: no peak removed ---
+    const identity = try hmaxima(garden, &dm, 0);
+    if (identity.dist.len != dm.dist.len)
+        return error.IdentityWrongSize;
+    var ii: usize = 0;
+    while (ii < dm.dist.len) : (ii += 1) {
+        if (identity.dist[ii] != dm.dist[ii])
+            return error.IdentityChangedField;
+    }
+    const id_marks = try segment.markers_of_field(
+        garden, &identity,
+    );
+    if (id_marks.count != raw.count)
+        return error.IdentityMarkersDiffer;
+
+    // --- FIELD-CAP: never rises above original ---
+    var ci: usize = 0;
+    while (ci < dm.dist.len) : (ci += 1) {
+        if (suppressed.dist[ci] > dm.dist[ci])
+            return error.SuppressionRoseAboveMask;
+        if (dm.dist[ci] == 0 and
+            suppressed.dist[ci] != 0)
+            return error.BackgroundLit;
+    }
+
+    // --- COLORIZE and round-trip ---
+    const painted = try distance.colorize(
+        garden, &suppressed,
+    );
+    const bg = color.Rgba{
+        .r = painted.pixels[0],
+        .g = painted.pixels[1],
+        .b = painted.pixels[2],
+        .a = painted.pixels[3],
+    };
+    if (!bg.eql(black))
+        return error.PaintedBackgroundNotBlack;
+    const cap = qoi.encoded_bound(
+        painted.pixel_count(),
+    );
+    const dst = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&painted, dst);
+    const backimg = try qoi.decode(
+        garden, dst[0..enc.len],
+    );
+    if (!backimg.same_bytes(&painted))
+        return error.ColorizeDidNotRoundTrip;
+
+    // --- refusal by name ---
+    var empty_map = distance.DistanceMap{
+        .width = 0,
+        .height = 0,
+        .max_distance = 0,
+        .dist = &[_]u32{},
+    };
+    if (hmaxima(garden, &empty_map, 3)) |_|
+        return error.EmptySourceNotRefused
+    else |err| {
+        if (err != error.EmptySource)
+            return error.WrongEmptyError;
+    }
+
+    // --- determinism ---
+    const a = try hmaxima(garden, &dm, 7);
+    const b = try hmaxima(garden, &dm, 7);
+    if (a.max_distance != b.max_distance)
+        return error.MaxNotDeterministic;
+    var di: usize = 0;
+    while (di < a.dist.len) : (di += 1) {
+        if (a.dist[di] != b.dist[di])
+            return error.FieldNotDeterministic;
+    }
+
+    print("GREEN image-hmaxima: h-maxima" ++
+        " transform suppresses shallow" ++
+        " peaks by geodesic" ++
+        " reconstruction.\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(
+        garden,
+    );
+    if (args.len >= 2 and
+        std.mem.eql(u8, args[1], "selftest"))
+    {
+        return run_selftest(garden);
+    }
+    print("usage: hmaxima selftest\n", .{});
+    return 1;
+}
