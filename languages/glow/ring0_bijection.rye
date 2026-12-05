@@ -1,0 +1,830 @@
+//! languages/glow/ring0_bijection.rye -- the four Ring-0 gate desks held to
+//! their Rye twins, in both directions, on a grid of vectors.
+//!
+//! Stamp: `20261201.043500` -- the grid `languages/glow/ring0-gates.kyri`
+//! holds one record for each gate:
+//!
+//!   gate ARM            the arm of the desk
+//!   short NAME          the module of the gate (names its silicon images)
+//!   desk PATH           the desk, read by `gate_eval.rye`
+//!   twin FN             the Rye twin, held by `ring0_twins.rye`
+//!   names N1 N2 ...     the names of the sample, in order
+//!   refuse R1 R2 ...    the reasons of the refusals, in assertion order
+//!   mill P K            what the elder Mill lowering keeps: P parameters in
+//!                       the lowered function, K of the reasons
+//!   image rv64 HEX      the 16 bytes of the RV64GC image of the gate
+//!   image arm64 HEX     the 16 bytes of the AArch64 image of the gate
+//!   vector X.. ok V     a welcome vector, with the product it must give
+//!   vector X.. refuse R a refusal vector, with the reason it must name
+//!
+//! The witness holds four things:
+//!   1. surface    the desk and the twin carry the arm, the names, and the
+//!                 reasons that the grid declares, and the twin table carries
+//!                 no gate that the grid leaves out,
+//!   2. behavior   on every vector the desk (read by `gate_eval.rye`) and the
+//!                 twin give the same product or the same refusal, and both
+//!                 give the one that the grid records; each reason has a
+//!                 refusing vector, and each gate has a welcome vector,
+//!   3. mill       the elder emitter `mill/glow_to_rye_emitter.rye` lowers the
+//!                 desk to a function with P parameters that names K of its
+//!                 reasons; the grid records the reading, so a lowering that
+//!                 grows to keep the law shows as a changed record,
+//!   4. images     the silicon images that `ring0_dual_silicon` writes carry
+//!                 the bytes that the grid records.
+//!
+//!   ring0_bijection selftest
+//!   ring0_bijection show | measure | check [GRID [IMAGE-DIR]]
+//!
+//! TAME bounds: at most 8 gates, 64 vectors, 8 names, and 8 reasons for each
+//! gate, a 16 KiB grid, and 32 KiB for each desk, all static.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const eval_mod = @import("gate_eval.rye");
+const twins_mod = @import("ring0_twins.rye");
+const emitter = @import("mill/glow_to_rye_emitter.rye");
+
+pub const version = "20261201.043500";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_gates: usize = 8;
+const max_vectors: usize = 64;
+const max_names: usize = 8;
+const max_reasons: usize = 8;
+const grid_cap: usize = 16384;
+const desk_cap: usize = 32768;
+const max_line: usize = 80;
+const format_name = "ring0-gates-v1";
+const default_grid = "languages/glow/ring0-gates.kyri";
+const default_images = "tools/.build/ring0_bin";
+
+pub const BijectionError = error{
+    MissingFormat,
+    BadFormat,
+    BadKey,
+    BadRow,
+    BadNumber,
+    LineTooLong,
+    NonAscii,
+    TooManyGates,
+    TooManyVectors,
+    TooManyNames,
+    TooManyReasons,
+    NoGates,
+    ArmDrift,
+    NamesDrift,
+    ReasonsDrift,
+    TwinMissing,
+    TwinSurfaceDrift,
+    ExtraTwin,
+    VectorMismatch,
+    ExpectationBroken,
+    ReasonUncovered,
+    NoWelcomeVector,
+    MillDrift,
+    ImageMissing,
+    ImageDrift,
+    DeskUnreadable,
+};
+
+const Vector = struct {
+    args: [max_names]u64,
+    expect_ok: bool,
+    value: u64,
+    reason: []const u8,
+};
+
+pub const Row = struct {
+    arm: []const u8,
+    short: []const u8,
+    desk: []const u8,
+    twin: []const u8,
+    names: [max_names][]const u8,
+    nnames: u8,
+    reasons: [max_reasons][]const u8,
+    nreasons: u8,
+    mill_params: u32,
+    mill_kept: u32,
+    have_mill: bool,
+    rv64: [32]u8,
+    arm64: [32]u8,
+    have_images: bool,
+    vectors: [max_vectors]Vector,
+    nvec: u8,
+};
+
+// The gate, the vector, and the line of the last refusal, for the red report.
+var bad_gate: []const u8 = "";
+var bad_vec: u32 = 0;
+var bad_line: u32 = 0;
+var bad_note: [160]u8 = undefined;
+var bad_note_len: usize = 0;
+
+fn note(comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.bufPrint(&bad_note, fmt, args) catch {
+        bad_note_len = 0;
+        return;
+    };
+    bad_note_len = s.len;
+}
+
+fn line_shape(line: []const u8) BijectionError!void {
+    // invariant: the width bound is the tree's 80 columns of plain ASCII.
+    assert(max_line == 80);
+    if (line.len > max_line) return error.LineTooLong;
+    for (line) |c| if (c > 126 or (c < 32 and c != 9)) return error.NonAscii;
+}
+
+fn number(tok: []const u8) BijectionError!u64 {
+    // invariant: a number of the grid is a plain u64 in decimal.
+    assert(tok.len <= 64);
+    return std.fmt.parseInt(u64, tok, 10) catch error.BadNumber;
+}
+
+fn is_hex32(s: []const u8) bool {
+    if (s.len != 32) return false;
+    for (s) |c| {
+        if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn parse_vector(
+    row: *Row,
+    toks: *std.mem.TokenIterator(u8,
+    .any),
+) BijectionError!void {
+    if (row.nnames == 0) return error.BadRow;
+    if (row.nvec >= max_vectors) return error.TooManyVectors;
+    var v: Vector = undefined;
+    v.reason = "";
+    v.value = 0;
+    var i: usize = 0;
+    // invariant: one number for each name of the sample, then the verdict.
+    assert(row.nnames <= max_names);
+    while (i < row.nnames) : (i += 1) {
+        v.args[i] = try number(toks.next() orelse return error.BadRow);
+    }
+    const verdict = toks.next() orelse return error.BadRow;
+    const tail = toks.next() orelse return error.BadRow;
+    if (toks.next() != null) return error.BadRow;
+    if (std.mem.eql(u8, verdict, "ok")) {
+        v.expect_ok = true;
+        v.value = try number(tail);
+    } else if (std.mem.eql(u8, verdict, "refuse")) {
+        v.expect_ok = false;
+        v.reason = tail;
+    } else return error.BadRow;
+    row.vectors[row.nvec] = v;
+    row.nvec += 1;
+}
+
+fn fresh_row(arm: []const u8) Row {
+    var r: Row = undefined;
+    r.arm = arm;
+    r.short = "";
+    r.desk = "";
+    r.twin = "";
+    r.nnames = 0;
+    r.nreasons = 0;
+    r.mill_params = 0;
+    r.mill_kept = 0;
+    r.have_mill = false;
+    r.have_images = false;
+    r.nvec = 0;
+    return r;
+}
+
+/// Reads the grid into rows and returns how many it holds.
+pub fn parse_grid(text: []const u8, rows: []Row) BijectionError!usize {
+    var n: usize = 0;
+    var have_format = false;
+    var line_no: u32 = 0;
+    var have_rv = false;
+    var have_aa = false;
+    // invariant: the row table is the static one, and the grid is bounded.
+    assert(rows.len <= max_gates and text.len <= grid_cap);
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        line_no += 1;
+        bad_line = line_no;
+        const line = std.mem.trimEnd(u8, raw, &ws);
+        try line_shape(line);
+        if (line.len == 0 or line[0] == '#') continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const key = toks.next().?;
+        if (std.mem.eql(u8, key, "format")) {
+            const v = toks.next() orelse return error.BadFormat;
+            if (!std.mem.eql(u8, v, format_name)) return error.BadFormat;
+            have_format = true;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "stamp") or std.mem.eql(u8, key, "voice")) {
+            continue;
+        }
+        if (!have_format) return error.MissingFormat;
+        if (std.mem.eql(u8, key, "gate")) {
+            if (n >= rows.len) return error.TooManyGates;
+            rows[n] = fresh_row(toks.next() orelse return error.BadRow);
+            n += 1;
+            have_rv = false;
+            have_aa = false;
+            continue;
+        }
+        if (n == 0) return error.BadRow;
+        const row = &rows[n - 1];
+        if (std.mem.eql(u8, key, "short")) {
+            row.short = toks.next() orelse return error.BadRow;
+        } else if (std.mem.eql(u8, key, "desk")) {
+            row.desk = toks.next() orelse return error.BadRow;
+        } else if (std.mem.eql(u8, key, "twin")) {
+            row.twin = toks.next() orelse return error.BadRow;
+        } else if (std.mem.eql(u8, key, "names")) {
+            while (toks.next()) |t| {
+                if (row.nnames >= max_names) return error.TooManyNames;
+                row.names[row.nnames] = t;
+                row.nnames += 1;
+            }
+        } else if (std.mem.eql(u8, key, "refuse")) {
+            while (toks.next()) |t| {
+                if (row.nreasons >= max_reasons) return error.TooManyReasons;
+                row.reasons[row.nreasons] = t;
+                row.nreasons += 1;
+            }
+        } else if (std.mem.eql(u8, key, "mill")) {
+            row.mill_params = @intCast(
+                try number(toks.next() orelse return error.BadRow),
+            );
+            row.mill_kept = @intCast(
+                try number(toks.next() orelse return error.BadRow),
+            );
+            row.have_mill = true;
+        } else if (std.mem.eql(u8, key, "image")) {
+            const kind = toks.next() orelse return error.BadRow;
+            const hex = toks.next() orelse return error.BadRow;
+            if (!is_hex32(hex)) return error.BadRow;
+            if (std.mem.eql(u8, kind, "rv64")) {
+                @memcpy(&row.rv64, hex);
+                have_rv = true;
+            } else if (std.mem.eql(u8, kind, "arm64")) {
+                @memcpy(&row.arm64, hex);
+                have_aa = true;
+            } else return error.BadRow;
+            row.have_images = have_rv and have_aa;
+        } else if (std.mem.eql(u8, key, "vector")) {
+            try parse_vector(row, &toks);
+        } else return error.BadKey;
+    }
+    bad_line = 0;
+    if (!have_format) return error.MissingFormat;
+    if (n == 0) return error.NoGates;
+    return n;
+}
+
+fn same_list(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+/// The surface of one gate: the desk and the twin carry what the grid says.
+fn check_surface(
+    row: *const Row,
+    g: *const eval_mod.Gate,
+) BijectionError!*const twins_mod.Twin {
+    bad_gate = row.arm;
+    // invariant: the row names its sample and its twin before it is read.
+    assert(row.nnames <= max_names and row.nreasons <= max_reasons);
+    if (!std.mem.eql(u8, g.arm, row.arm)) {
+        note("desk arm {s}", .{g.arm});
+        return error.ArmDrift;
+    }
+    if (g.nparams != row.nnames) {
+        note("desk takes {d} names, grid {d}", .{ g.nparams, row.nnames });
+        return error.NamesDrift;
+    }
+    var i: usize = 0;
+    while (i < g.nparams) : (i += 1) {
+        if (!std.mem.eql(u8, g.params[i], row.names[i])) {
+            note("desk name {s}, grid {s}", .{ g.params[i], row.names[i] });
+            return error.NamesDrift;
+        }
+    }
+    if (g.nsteps != row.nreasons) {
+        note("desk holds {d} reasons, grid {d}", .{ g.nsteps, row.nreasons });
+        return error.ReasonsDrift;
+    }
+    i = 0;
+    while (i < g.nsteps) : (i += 1) {
+        if (!std.mem.eql(u8, eval_mod.reason_at(g, i), row.reasons[i])) {
+            note(
+                "desk reason {s}, grid {s}",
+                .{ eval_mod.reason_at(g, i), row.reasons[i] },
+            );
+            return error.ReasonsDrift;
+        }
+    }
+    const t = twins_mod.twin_named(row.twin) orelse {
+        note("no twin named {s}", .{row.twin});
+        return error.TwinMissing;
+    };
+    if (!std.mem.eql(u8, t.arm, row.arm) or
+        !same_list(t.names, row.names[0..row.nnames]) or
+        !same_list(t.reasons, row.reasons[0..row.nreasons]))
+    {
+        note("twin {s} carries another surface", .{t.fn_name});
+        return error.TwinSurfaceDrift;
+    }
+    return t;
+}
+
+fn print_outcome(o: eval_mod.Outcome) void {
+    switch (o) {
+        .ok => |v| print("ok {d}", .{v}),
+        .refused => |r| print("refused {s}", .{r}),
+        .crash => |r| print("crash {s}", .{r}),
+    }
+}
+
+fn lift_twin(r: twins_mod.Result) eval_mod.Outcome {
+    return switch (r) {
+        .ok => |v| .{ .ok = v },
+        .refused => |why| .{ .refused = why },
+    };
+}
+
+fn same_outcome(a: eval_mod.Outcome, b: eval_mod.Outcome) bool {
+    return switch (a) {
+        .ok => |x| b == .ok and b.ok == x,
+        .refused => |x| b == .refused and std.mem.eql(u8, b.refused, x),
+        .crash => |x| b == .crash and std.mem.eql(u8, b.crash, x),
+    };
+}
+
+fn expected_of(v: Vector) eval_mod.Outcome {
+    return if (v.expect_ok) .{ .ok = v.value } else .{ .refused = v.reason };
+}
+
+fn show_vector(
+    row: *const Row,
+    v: Vector,
+    d: eval_mod.Outcome,
+    t: eval_mod.Outcome,
+) void {
+    print("  {s} [", .{row.arm});
+    var i: usize = 0;
+    while (i < row.nnames) : (i += 1) {
+        print("{s}{d}", .{ if (i == 0) "" else " ", v.args[i] });
+    }
+    print("] desk: ", .{});
+    print_outcome(d);
+    print(" | twin: ", .{});
+    print_outcome(t);
+    print("{c}", .{nl});
+}
+
+/// The behavior of one gate: desk and twin agree on every vector, and both
+/// give what the grid records; each reason is refused by a vector.
+fn check_vectors(
+    row: *const Row,
+    g: *const eval_mod.Gate,
+    t: *const twins_mod.Twin,
+    verbose: bool,
+) BijectionError!void {
+    var covered: [max_reasons]bool = @splat(false);
+    var welcome = false;
+    var k: usize = 0;
+    // invariant: every vector holds one value for each name of the sample.
+    assert(row.nvec <= max_vectors and row.nnames == g.nparams);
+    while (k < row.nvec) : (k += 1) {
+        const v = row.vectors[k];
+        const args = v.args[0..row.nnames];
+        const d = eval_mod.eval(g, args);
+        const tw = lift_twin(t.call(args));
+        bad_gate = row.arm;
+        bad_vec = @intCast(k + 1);
+        if (verbose) show_vector(row, v, d, tw);
+        if (!same_outcome(d, tw)) {
+            show_vector(row, v, d, tw);
+            return error.VectorMismatch;
+        }
+        if (!same_outcome(d, expected_of(v))) {
+            show_vector(row, v, d, tw);
+            return error.ExpectationBroken;
+        }
+        switch (d) {
+            .ok => welcome = true,
+            .refused => |why| {
+                var r: usize = 0;
+                while (r < row.nreasons) : (r += 1) {
+                    if (std.mem.eql(u8, why, row.reasons[r])) covered[r] = true;
+                }
+            },
+            .crash => return error.ExpectationBroken,
+        }
+    }
+    bad_vec = 0;
+    if (!welcome) return error.NoWelcomeVector;
+    var r: usize = 0;
+    while (r < row.nreasons) : (r += 1) {
+        if (!covered[r]) {
+            note("no vector refuses with {s}", .{row.reasons[r]});
+            return error.ReasonUncovered;
+        }
+    }
+}
+
+fn contains_reason(text: []const u8, reason: []const u8) bool {
+    // invariant: a reason is a short kebab cord, read in three spellings.
+    assert(reason.len > 0 and reason.len <= 64);
+    if (std.mem.indexOf(u8, text, reason) != null) return true;
+    var snake: [64]u8 = undefined;
+    var pascal: [64]u8 = undefined;
+    var up = true;
+    var p: usize = 0;
+    for (reason, 0..) |c, i| {
+        snake[i] = if (c == '-') '_' else c;
+        if (c == '-') {
+            up = true;
+            continue;
+        }
+        pascal[p] = if (up) std.ascii.toUpper(c) else c;
+        p += 1;
+        up = false;
+    }
+    if (std.mem.indexOf(u8, text, snake[0..reason.len]) != null) return true;
+    return std.mem.indexOf(u8, text, pascal[0..p]) != null;
+}
+
+pub const MillReading = struct {
+    params: u32,
+    kept: u32,
+};
+
+/// What the elder emitter keeps of a desk: the parameters of the lowered
+/// function, and how many of the reasons the lowered text names.
+pub fn measure_mill(
+    desk: []const u8,
+    row: *const Row,
+) BijectionError!MillReading {
+    var buf: [4096]u8 = undefined;
+    const text = emitter.emit_compilable_rye_module(desk, &buf) catch {
+        return error.DeskUnreadable;
+    };
+    // invariant: the emitter writes one gate function before its main.
+    const at = std.mem.indexOf(u8, text, "pub fn ") orelse
+        return error.DeskUnreadable;
+    const close = std.mem.indexOfScalarPos(u8, text, at, ')') orelse {
+        return error.DeskUnreadable;
+    };
+    var params: u32 = 0;
+    var from = at;
+    while (std.mem.indexOfPos(u8, text[0..close], from, ": u64")) |hit| {
+        params += 1;
+        from = hit + 5;
+    }
+    var kept: u32 = 0;
+    var r: usize = 0;
+    assert(row.nreasons <= max_reasons);
+    while (r < row.nreasons) : (r += 1) {
+        if (contains_reason(text, row.reasons[r])) kept += 1;
+    }
+    return .{ .params = params, .kept = kept };
+}
+
+fn check_mill(row: *const Row, desk: []const u8) BijectionError!void {
+    bad_gate = row.arm;
+    const m = try measure_mill(desk, row);
+    const same = row.have_mill and m.params == row.mill_params and
+        m.kept == row.mill_kept;
+    if (!same) {
+        note("mill keeps {d} parameters and {d} reasons, grid {d} and {d}", .{
+            m.params, m.kept, row.mill_params, row.mill_kept,
+        });
+        return error.MillDrift;
+    }
+}
+
+fn hex_of(bytes: []const u8, out: *[32]u8) void {
+    const digits = "0123456789abcdef";
+    assert(bytes.len == 16);
+    for (bytes, 0..) |b, i| {
+        out[2 * i] = digits[b >> 4];
+        out[2 * i + 1] = digits[b & 15];
+    }
+}
+
+/// The silicon images of a gate carry the bytes that the grid records.
+fn check_images(
+    io: std.Io,
+    a: std.mem.Allocator,
+    dir: []const u8,
+    row: *const Row,
+) BijectionError!void {
+    bad_gate = row.arm;
+    const cwd = std.Io.Dir.cwd();
+    if (!row.have_images or row.short.len == 0) return error.ImageMissing;
+    const kinds = [_][]const u8{ "rv64", "arm64" };
+    for (kinds) |kind| {
+        const path = std.fmt.allocPrint(
+            a,
+            "{s}/{s}.{s}.bin",
+            .{ dir, row.short, kind },
+        ) catch {
+            return error.ImageMissing;
+        };
+        const body = cwd.readFileAlloc(io, path, a, .limited(64)) catch {
+            note("no image at {s}", .{path});
+            return error.ImageMissing;
+        };
+        if (body.len != 16) return error.ImageDrift;
+        var got: [32]u8 = undefined;
+        hex_of(body, &got);
+        const want = if (std.mem.eql(u8, kind, "rv64")) row.rv64 else row.arm64;
+        if (!std.mem.eql(u8, &got, &want)) {
+            note("{s} image holds {s}", .{ kind, &got });
+            return error.ImageDrift;
+        }
+    }
+}
+
+/// Every twin of the table stands in the grid, so no gate hides on one side.
+fn check_twin_cover(rows: []const Row) BijectionError!void {
+    for (&twins_mod.twins) |*t| {
+        var named = false;
+        for (rows) |r| {
+            if (std.mem.eql(u8, r.twin, t.fn_name)) named = true;
+        }
+        if (!named) {
+            bad_gate = t.arm;
+            note("twin {s} has no row in the grid", .{t.fn_name});
+            return error.ExtraTwin;
+        }
+    }
+}
+
+pub const Tally = struct {
+    gates: u32,
+    vectors: u32,
+    refusals: u32,
+};
+
+/// Holds one gate to its desk text: surface, behavior, and the mill reading.
+pub fn check_row(
+    row: *const Row,
+    desk: []const u8,
+    verbose: bool,
+) BijectionError!void {
+    const g = eval_mod.parse(desk) catch |err| {
+        bad_gate = row.arm;
+        note("the desk does not read: {s}", .{@errorName(err)});
+        return error.DeskUnreadable;
+    };
+    const t = try check_surface(row, &g);
+    try check_vectors(row, &g, t, verbose);
+    try check_mill(row, desk);
+}
+
+fn tally_of(rows: []const Row) Tally {
+    var t = Tally{ .gates = @intCast(rows.len), .vectors = 0, .refusals = 0 };
+    for (rows) |r| {
+        t.vectors += r.nvec;
+        for (r.vectors[0..r.nvec]) |v| {
+            if (!v.expect_ok) t.refusals += 1;
+        }
+    }
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// The comparator proves itself on embedded text, welcome and refusal together.
+// ---------------------------------------------------------------------------
+
+const desk_tally =
+    \\::  modules/tally/glow/gate-tally-garden-bump.glow -- Bounded Garden Bump!
+    \\/!  16384
+    \\|%
+    \\++  gate-tally-garden-bump
+    \\  |=  [cap-bytes=@ud used-bytes=@ud]        ::  Tally garden cap
+    \\  ^-  @ud                                   ::  free headroom
+    \\  ~|  'tally-garden-capacity-exceeded'      ::  zero heap churn
+    \\  ?>  (gte cap-bytes used-bytes)            ::  strictly bounded
+    \\  (sub cap-bytes used-bytes)
+    \\--
+    \\
+;
+
+const grid_head =
+    \\format ring0-gates-v1
+    \\gate gate-tally-garden-bump
+    \\short tally
+    \\desk modules/tally/glow/gate-tally-garden-bump.glow
+    \\twin tally_garden_bump
+    \\names cap-bytes used-bytes
+    \\refuse tally-garden-capacity-exceeded
+    \\mill 2 0
+    \\
+;
+const grid_vectors =
+    \\vector 100 40 ok 60
+    \\vector 100 100 ok 0
+    \\vector 40 100 refuse tally-garden-capacity-exceeded
+    \\
+;
+
+const gte_call = "(gte cap-bytes used-bytes)";
+const gth_call = "(gth cap-bytes used-bytes)";
+const why_full = "tally-garden-capacity-exceeded";
+const twin_line = "twin tally_garden_bump";
+const refuse_vec =
+    "vector 40 100 refuse tally-garden-capacity-exceeded\n";
+
+fn swapped(
+    text: []const u8,
+    from: []const u8,
+    to: []const u8,
+) BijectionError![]const u8 {
+    const a = std.heap.page_allocator;
+    // invariant: a swap names a real piece of the text it changes.
+    assert(from.len > 0 and text.len > 0);
+    assert(std.mem.indexOf(u8, text, from) != null);
+    return std.mem.replaceOwned(u8, a, text, from, to) catch {
+        return error.DeskUnreadable;
+    };
+}
+
+fn expect_row(
+    want: BijectionError,
+    grid: []const u8,
+    desk: []const u8,
+) BijectionError!void {
+    var rows: [max_gates]Row = undefined;
+    const n = parse_grid(grid, &rows) catch |err| {
+        if (err == want) return;
+        print("RED: wanted {s}, got {s} while reading the grid{c}", .{
+            @errorName(want), @errorName(err), nl,
+        });
+        return err;
+    };
+    assert(n == 1);
+    if (check_row(&rows[0], desk, false)) |_| {
+        print(
+            "RED: a planted drift was accepted ({s}){c}",
+            .{ @errorName(want), nl },
+        );
+        return error.ExpectationBroken;
+    } else |err| {
+        if (err != want) {
+            print(
+                "RED: wanted {s}, got {s}{c}",
+                .{ @errorName(want), @errorName(err), nl },
+            );
+            return err;
+        }
+    }
+}
+
+fn run_selftest() BijectionError!u8 {
+    var rows: [max_gates]Row = undefined;
+    const good = grid_head ++ grid_vectors;
+    // welcome: the embedded gate agrees on both sides and the mill reading
+    // holds
+    const n = try parse_grid(good, &rows);
+    assert(n == 1 and rows[0].nvec == 3);
+    try check_row(&rows[0], desk_tally, false);
+    const t = tally_of(rows[0..n]);
+    assert(t.gates == 1 and t.vectors == 3 and t.refusals == 1);
+    // the mill reading: two parameters, none of the reasons kept
+    const m = try measure_mill(desk_tally, &rows[0]);
+    assert(m.params == 2 and m.kept == 0);
+    // refusal: a constant that moves in the desk
+    const moved = try swapped(desk_tally, gte_call, gth_call);
+    try expect_row(error.VectorMismatch, good, moved);
+    // refusal: an arm that is renamed
+    const arm_old = "++  gate-tally-garden-bump";
+    const arm_new = "++  gate-tally-garden-bumb";
+    const renamed = try swapped(desk_tally, arm_old, arm_new);
+    try expect_row(error.ArmDrift, good, renamed);
+    // refusal: a name of the sample that is renamed
+    const spent = try swapped(desk_tally, "used-bytes", "spent-bytes");
+    try expect_row(error.NamesDrift, good, spent);
+    // refusal: a reason that is reworded
+    const reworded = try swapped(desk_tally, why_full, "tally-garden-is-full");
+    try expect_row(error.ReasonsDrift, good, reworded);
+    // refusal: a grid that records a product the gate does not give
+    const wrong = grid_head ++ "vector 100 40 ok 61\n" ++ refuse_vec;
+    try expect_row(error.ExpectationBroken, wrong, desk_tally);
+    // refusal: a twin that the table does not hold
+    const ghost = try swapped(good, twin_line, "twin tally_garden_bumb");
+    try expect_row(error.TwinMissing, ghost, desk_tally);
+    // refusal: a reason that no vector refuses with
+    const unmet = grid_head ++ "vector 100 40 ok 60\n";
+    try expect_row(error.ReasonUncovered, unmet, desk_tally);
+    // refusal: a gate with no welcome vector
+    const grim = grid_head ++ refuse_vec;
+    try expect_row(error.NoWelcomeVector, grim, desk_tally);
+    // refusal: a mill reading that moved without a record
+    const millmoved = try swapped(good, "mill 2 0", "mill 3 1");
+    try expect_row(error.MillDrift, millmoved, desk_tally);
+    // refusal: a grid of another format, and a line past 80 columns
+    try expect_row(error.BadFormat, "format ring0-gates-v9\n", desk_tally);
+    const pad: [81]u8 = @splat('x');
+    try expect_row(error.LineTooLong, good ++ "# " ++ pad ++ "\n", desk_tally);
+    // refusal: a grid that leaves three twins out
+    if (check_twin_cover(rows[0..n])) |_| {
+        return error.ExtraTwin;
+    } else |err| {
+        if (err != error.ExtraTwin) return err;
+    }
+    print(
+        "GREEN: ring0_bijection -- comparator proven on embedded text.{c}",
+        .{nl},
+    );
+    return 0;
+}
+
+fn read_grid(
+    io: std.Io,
+    a: std.mem.Allocator,
+    path: []const u8,
+    rows: []Row,
+) !usize {
+    const cwd = std.Io.Dir.cwd();
+    const text = try cwd.readFileAlloc(io, path, a, .limited(grid_cap));
+    return try parse_grid(text, rows);
+}
+
+fn report(err: BijectionError) void {
+    print("RED: {s} in {s}", .{ @errorName(err), bad_gate });
+    if (bad_vec > 0) print(" at vector {d}", .{bad_vec});
+    if (bad_line > 0) print(" at grid line {d}", .{bad_line});
+    if (bad_note_len > 0) print(" ({s})", .{bad_note[0..bad_note_len]});
+    print("{c}", .{nl});
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+    const cmd = if (args.len >= 2) args[1] else "check";
+    if (std.mem.eql(u8, cmd, "selftest")) return run_selftest();
+    const grid = if (args.len >= 3) args[2] else default_grid;
+    const images = if (args.len >= 4) args[3] else default_images;
+    var rows: [max_gates]Row = undefined;
+    const n = read_grid(io, garden, grid, &rows) catch |err| {
+        print("RED: {s} reading {s} at line {d}{c}", .{
+            @errorName(err), grid, bad_line, nl,
+        });
+        return err;
+    };
+    const verbose = std.mem.eql(u8, cmd, "show");
+    const measure = std.mem.eql(u8, cmd, "measure");
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const row = &rows[i];
+        const desk = cwd.readFileAlloc(
+            io,
+            row.desk,
+            garden,
+            .limited(desk_cap),
+        ) catch {
+            bad_gate = row.arm;
+            note("no desk at {s}", .{row.desk});
+            report(error.DeskUnreadable);
+            return error.DeskUnreadable;
+        };
+        if (measure) {
+            const m = try measure_mill(desk, row);
+            print(
+                "gate {s}{c}mill {d} {d}{c}",
+                .{ row.arm, nl, m.params, m.kept, nl },
+            );
+            continue;
+        }
+        check_row(row, desk, verbose) catch |err| {
+            report(err);
+            return err;
+        };
+        if (!verbose) {
+            check_images(io, garden, images, row) catch |err| {
+                report(err);
+                return err;
+            };
+        }
+    }
+    if (measure) return 0;
+    check_twin_cover(rows[0..n]) catch |err| {
+        report(err);
+        return err;
+    };
+    const t = tally_of(rows[0..n]);
+    print(
+        "GREEN: ring0_bijection -- {d} gates, {d} vectors agree on both " ++
+            "sides ({d} refusals named), mill and images recorded.{c}",
+        .{ t.gates, t.vectors, t.refusals, nl },
+    );
+    return 0;
+}

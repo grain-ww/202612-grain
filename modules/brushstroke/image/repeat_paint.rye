@@ -1,0 +1,470 @@
+//! image/repeat_paint.rye -- a REPEATING positioned
+//! gradient SEEN on an image (Chapter G, the ramp
+//! that tiles).
+//!
+//! Chapter G (Open Media Primitives) -- the fourth
+//! shape of the CSS gradient family, the sibling of
+//! gradient_paint (LINEAR), radial_paint (RADIAL),
+//! and conic_paint (CONIC sweep). Where a linear
+//! gradient runs its ramp ONCE edge to edge, a
+//! REPEATING gradient runs the ramp over a fixed
+//! PERIOD of cells and TILES it across the strip --
+//! the CSS `repeating-linear-gradient` shape. One
+//! tile of `period` cells carries the full ramp
+//! (first control at tile start, last at its end),
+//! and the next tile starts over, so the pattern
+//! reads first..last, first..last, a hard seam at
+//! each tile boundary just as CSS draws unless the
+//! first and last controls match.
+//!
+//! Compose, not braid: color_ramp_stops decides each
+//! cell's color at its computed position, image/qoi
+//! owns the RGBA target, and image/color composites
+//! paint over destination (Porter-Duff src-over,
+//! straight alpha). This module only ROUTES each
+//! cell to its position WITHIN its tile and writes
+//! it -- no new color math, no new codec. The
+//! routing is one integer modulo: cell `c` sits at
+//! tile position `c % period`, mapping to the global
+//! ramp position `(c % period) * pos_max /
+//! (period - 1)`, so the tile's first cell is the
+//! first control exactly, its last cell the last
+//! control exactly, and the following cell wraps
+//! back to the first control -- the seam.
+//! `paint_gradient_repeat_h` tiles along the columns
+//! (left to right and repeats);
+//! `paint_gradient_repeat_v` is the vertical twin,
+//! tiling down the rows. The PERIOD carries the
+//! direction, not the width, so a strip may be any
+//! size >= one cell: a strip narrower than one
+//! period shows the ramp's opening, a wider strip
+//! shows several tiles.
+//!
+//! The whole rectangle's box is bound-checked ONCE
+//! up front (in u64 so a far edge can never wrap
+//! before the bound refuses), the period is checked
+//! against a named ceiling, and the ramp is
+//! validated ONCE before any pixel is written, so a
+//! malformed strip refuses by name having painted
+//! nothing -- all-or-nothing, never a half-painted
+//! tile. No network, no key, no funds.
+//!
+//! Teacher, thanked clean-room: the CSS repeating-
+//! linear-gradient concept (W3C CSS Color / Images
+//! -- public standard only). The idea enters siloed
+//! (context/SILO_TECHNIQUE.md): the shape is ours,
+//! named plainly; the thanks live in the witness
+//! header.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/repeat_paint.rye \
+//!     selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const ramp_stops = @import("color_ramp_stops.rye");
+
+pub const repeat_paint_version = "20260817.152500";
+
+/// Composite one paint color over the destination
+/// pixel at (x, y), src-over, so a translucent tile
+/// reads through to the picture beneath.
+fn blend_pixel(target: *qoi.Pixmap, x: u32, y: u32, paint: color.Rgba) void {
+    // invariant: pixel inside target on x axis.
+    assert(x < target.width);
+    // invariant: pixel inside target on y axis.
+    assert(y < target.height);
+    const di = (@as(usize, y) * @as(usize, target.width) + @as(usize, x)) * 4;
+    const dst = color.Rgba{
+        .r = target.pixels[di],
+        .g = target.pixels[di + 1],
+        .b = target.pixels[di + 2],
+        .a = target.pixels[di + 3],
+    };
+    const res = color.over(paint, dst);
+    target.pixels[di] = res.r;
+    target.pixels[di + 1] = res.g;
+    target.pixels[di + 2] = res.b;
+    target.pixels[di + 3] = res.a;
+}
+
+/// Global ramp position (0..pos_max) of cell `c`
+/// WITHIN its tile of `period` cells -- an even
+/// integer lerp from 0 (first control) to pos_max
+/// (last control), wrapping back at the next tile.
+fn repeat_pos(c: u32, period: u32) u8 {
+    // invariant: period >= 2 (tile needs direction).
+    assert(period >= 2);
+    // Tile wraps every `period` cells; cycle = place.
+    const cycle: u32 = c % period;
+    // invariant: the cycle index names a real cell of the tile.
+    assert(cycle < period);
+    const den: u32 = period - 1;
+    // cycle * 255 <= ~2.09M in u32; lerp safe.
+    // Floor div: first cell->0, last->pos_max.
+    const pos_m = @as(u32, ramp_stops.pos_max);
+    const p: u32 = cycle * pos_m / den;
+    // invariant: position inside ramp domain.
+    assert(p <= ramp_stops.pos_max);
+    return @intCast(p);
+}
+
+/// Refuse a malformed repeating strip by name,
+/// having painted nothing. Shared by both painters.
+fn check_repeat(
+    target: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    period: u32,
+    control: []const color.Rgba,
+    positions: []const u8,
+) !void {
+    // invariant: a repeating gradient box has real extent on both axes.
+    if (w == 0 or h == 0) return error.BadStripDims;
+    // invariant: period >= 2 and within ceiling.
+    if (period < 2) return error.PeriodTooSmall;
+    if (period > qoi.qoi_max_dim) return error.PeriodTooLarge;
+    // Ramp validated ONCE up front.
+    try ramp_stops.check(control, positions);
+    // Far edges in u64 to prevent wrap.
+    const right: u64 = @as(u64, x) + @as(u64, w);
+    const bottom: u64 = @as(u64, y) + @as(u64, h);
+    if (right > @as(u64, target.width) or
+        bottom > @as(u64, target.height))
+        return error.RepeatOutOfBounds;
+    // invariant: box fits inside target buffer.
+    assert(right <= @as(u64, target.width));
+    assert(bottom <= @as(u64, target.height));
+}
+
+/// Paint a REPEATING HORIZONTAL gradient into the
+/// rectangle at (x,y) of size w x h on target. The
+/// ramp tiles left to right over `period` columns.
+/// Refuses by name having painted nothing.
+pub fn paint_gradient_repeat_h(
+    target: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    period: u32,
+    control: []const color.Rgba,
+    positions: []const u8,
+) !void {
+    try check_repeat(
+        target, x, y, w, h,
+        period, control, positions,
+    );
+
+    var cy: u32 = 0;
+    while (cy < h) : (cy += 1) {
+        var cx: u32 = 0;
+        while (cx < w) : (cx += 1) {
+            const col = ramp_stops.sample_checked(
+                control,
+                positions,
+                repeat_pos(cx, period),
+            );
+            blend_pixel(
+                target, x + cx, y + cy, col,
+            );
+        }
+    }
+}
+
+/// Paint a REPEATING VERTICAL gradient into the
+/// rectangle at (x,y) of size w x h on target --
+/// the twin of `paint_gradient_repeat_h`, tiling
+/// down `period` rows. Refuses by name.
+pub fn paint_gradient_repeat_v(
+    target: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    period: u32,
+    control: []const color.Rgba,
+    positions: []const u8,
+) !void {
+    try check_repeat(
+        target, x, y, w, h,
+        period, control, positions,
+    );
+
+    var cy: u32 = 0;
+    while (cy < h) : (cy += 1) {
+        const col = ramp_stops.sample_checked(
+            control,
+            positions,
+            repeat_pos(cy, period),
+        );
+        var cx: u32 = 0;
+        while (cx < w) : (cx += 1) {
+            blend_pixel(target, x + cx, y + cy, col);
+        }
+    }
+}
+
+// --- selftest: repeating strip tiling/seam ---
+
+/// Mint a one-color RGBA canvas for the selftest.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: canvas has real extent.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Read one pixel's RGBA at (x, y) -- a small reader the checks below share.
+fn pixel_at(img: *const qoi.Pixmap, x: u32, y: u32) color.Rgba {
+    // invariant: the read stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const uy = @as(usize, y);
+    const ux = @as(usize, x);
+    const di = (uy * @as(usize, img.width) + ux) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const red = color.Rgba{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const green = color.Rgba{ .r = 0, .g = 255, .b = 0, .a = 255 };
+    const blue = color.Rgba{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const black = color.Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    const white = color.Rgba{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+    const bw = [_]color.Rgba{ black, white };
+    const at_ends = [_]u8{ 0, 255 };
+    // period 4: ramp reads 0,85,170,255 per tile.
+    const period: u32 = 4;
+
+    // Black->white horizontal repeat over 8x3
+    // strip. Period 4: two full tiles, columns
+    // read 0,85,170,255, 0,85,170,255.
+    const wide: u32 = 8;
+    const tall: u32 = 3;
+    var img_h = try make_canvas(garden, wide, tall, red);
+    try paint_gradient_repeat_h(
+        &img_h, 0, 0, wide, tall,
+        period, bw[0..], at_ends[0..],
+    );
+    const want_h = [_]u8{ 0, 85, 170, 255, 0, 85, 170, 255 };
+    var hc: u32 = 0;
+    while (hc < wide) : (hc += 1) {
+        if (pixel_at(&img_h, hc, 0).r != want_h[hc]) return error.HTileNotTiled;
+    }
+
+    // Tile repeats: col 0 == col period; each tile
+    // ascends 0<85<170<255 then seams hard (255->0).
+    const p0 = pixel_at(&img_h, 0, 0).r;
+    const pp = pixel_at(&img_h, period, 0).r;
+    if (p0 != pp) return error.HTileDidNotRepeat;
+    const r0 = pixel_at(&img_h, 0, 0).r;
+    const r1 = pixel_at(&img_h, 1, 0).r;
+    const r2 = pixel_at(&img_h, 2, 0).r;
+    const r3 = pixel_at(&img_h, 3, 0).r;
+    if (!(r0 < r1 and r1 < r2 and r2 < r3))
+        return error.HTileNotAscending;
+    const r4 = pixel_at(&img_h, 4, 0).r;
+    if (!(r3 == 255 and r4 == 0))
+        return error.HSeamNotHard;
+
+    // Horizontal: every row of a column is constant.
+    var hrow: u32 = 0;
+    while (hrow < tall) : (hrow += 1) {
+        var hcol: u32 = 0;
+        while (hcol < wide) : (hcol += 1) {
+            const px = pixel_at(&img_h, hcol, hrow);
+            if (px.r != want_h[hcol])
+                return error.HColumnNotConstant;
+        }
+    }
+
+    // Vertical twin tiles ramp down the rows: 3x8
+    // every column of a row shares one color.
+    var img_v = try make_canvas(garden, tall, wide, red);
+    try paint_gradient_repeat_v(
+        &img_v, 0, 0, tall, wide,
+        period, bw[0..], at_ends[0..],
+    );
+    var vr: u32 = 0;
+    while (vr < wide) : (vr += 1) {
+        if (pixel_at(&img_v, 0, vr).r != want_h[vr]) return error.VTileNotTiled;
+        var vcol: u32 = 0;
+        while (vcol < tall) : (vcol += 1) {
+            const vp = pixel_at(&img_v, vcol, vr);
+            if (vp.r != want_h[vr])
+                return error.VRowNotConstant;
+        }
+    }
+    const v0 = pixel_at(&img_v, 0, 0).r;
+    const vp2 = pixel_at(&img_v, 0, period).r;
+    if (v0 != vp2)
+        return error.VTileDidNotRepeat;
+
+    // RGB strip round-trips through QOI codec.
+    const rgb = [_]color.Rgba{ red, green, blue };
+    const at_even = [_]u8{ 0, 128, 255 };
+    var img_rgb = try make_canvas(garden, wide, tall, white);
+    try paint_gradient_repeat_h(
+        &img_rgb, 0, 0, wide, tall,
+        period, rgb[0..], at_even[0..],
+    );
+    const cap = qoi.encoded_bound(img_rgb.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&img_rgb, dst);
+    const back = try qoi.decode(garden, dst[0..enc.len]);
+    if (!back.same_bytes(&img_rgb)) return error.StripDidNotRoundTrip;
+
+    // Wider period: period 8 across 8-wide = ONE
+    // tile, so col 4 reads mid, not wrap to 0.
+    var img_wide_p = try make_canvas(garden, wide, tall, white);
+    try paint_gradient_repeat_h(
+        &img_wide_p, 0, 0, wide, tall,
+        wide, bw[0..], at_ends[0..],
+    );
+    if (pixel_at(&img_wide_p, 4, 0).r == 0) return error.PeriodDidNotSpread;
+
+    // Sub-rect paints only its own box: 4x2 at (1,1)
+    // stays the untouched white (the box is honored, nothing bleeds).
+    var img_sub = try make_canvas(garden, 8, 6, white);
+    try paint_gradient_repeat_h(
+        &img_sub, 1, 1, 4, 2,
+        period, rgb[0..], at_even[0..],
+    );
+    if (!pixel_at(&img_sub, 0, 0).eql(white)) return error.GutterPainted;
+    if (!pixel_at(&img_sub, 7, 5).eql(white)) return error.FarGutterPainted;
+    if (pixel_at(&img_sub, 1, 1).eql(white)) return error.TileTopNotPainted;
+
+    // Refusals: zero dim, small period, large
+    // period, out-of-bounds, bad ramp.
+    var tiny = try make_canvas(garden, 8, 8, white);
+    if (paint_gradient_repeat_h(
+        &tiny, 0, 0, 8, 0,
+        period, rgb[0..], at_even[0..],
+    )) |_|
+        return error.ZeroDimNotRefused
+    else |err| {
+        if (err != error.BadStripDims)
+            return error.WrongDimsError;
+    }
+    if (paint_gradient_repeat_h(
+        &tiny, 0, 0, 8, 8,
+        1, rgb[0..], at_even[0..],
+    )) |_|
+        return error.SmallPeriodNotRefused
+    else |err| {
+        if (err != error.PeriodTooSmall)
+            return error.WrongPeriodError;
+    }
+    const big_p = qoi.qoi_max_dim + 1;
+    if (paint_gradient_repeat_h(
+        &tiny, 0, 0, 8, 8,
+        big_p, rgb[0..], at_even[0..],
+    )) |_|
+        return error.LargePeriodNotRefused
+    else |err| {
+        if (err != error.PeriodTooLarge)
+            return error.WrongLargePeriodError;
+    }
+    if (paint_gradient_repeat_h(
+        &tiny, 2, 0, 8, 8,
+        period, rgb[0..], at_even[0..],
+    )) |_|
+        return error.OverrunNotRefused
+    else |err| {
+        if (err != error.RepeatOutOfBounds)
+            return error.WrongOverrunError;
+    }
+    const not_asc = [_]u8{ 0, 0, 255 };
+    if (paint_gradient_repeat_h(
+        &tiny, 0, 0, 8, 8,
+        period, rgb[0..], not_asc[0..],
+    )) |_|
+        return error.BadRampNotRefused
+    else |err| {
+        if (err != error.StopsNotAscending)
+            return error.WrongRampError;
+    }
+    // The refused calls painted nothing -- the tiny canvas is still all white.
+    var wy: u32 = 0;
+    while (wy < tiny.height) : (wy += 1) {
+        var wx: u32 = 0;
+        while (wx < tiny.width) : (wx += 1) {
+            const tp = pixel_at(&tiny, wx, wy);
+            if (!tp.eql(white))
+                return error.RefusedButPainted;
+        }
+    }
+
+    // Determinism: same ramp twice = same bytes.
+    var img_a = try make_canvas(garden, wide, tall, white);
+    var img_b = try make_canvas(garden, wide, tall, white);
+    try paint_gradient_repeat_h(
+        &img_a, 0, 0, wide, tall,
+        period, rgb[0..], at_even[0..],
+    );
+    try paint_gradient_repeat_h(
+        &img_b, 0, 0, wide, tall,
+        period, rgb[0..], at_even[0..],
+    );
+    if (!img_a.same_bytes(&img_b)) return error.StripNotDeterministic;
+
+    print("GREEN image-repeat-paint: " ++
+        "repeating gradient paints onto " ++
+        "real image -- bw ramp period 4 " ++
+        "tiles 0,85,170,255 twice, tile " ++
+        "repeats (col 0 == col period)," ++
+        " ascends then seams hard " ++
+        "(255->0); h-repeat constant " ++
+        "down columns, v-twin constant" ++
+        " across rows; RGB round-trips" ++
+        " QOI byte-for-byte; wider " ++
+        "period spreads ramp; sub-rect" ++
+        " paints only its box; zero " ++
+        "dim, small/large period, OOB," ++
+        " bad ramp refuse by name; " ++
+        "deterministic\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: repeat_paint selftest\n", .{});
+    return 1;
+}

@@ -1,0 +1,987 @@
+//! modules/fusion/link_census.rye -- the broken relative links of the living
+//! pages, counted by room, and the ceiling that only falls.
+//!
+//! Stamp: `@STAMP@` -- one fact lives on one home page, and every other page
+//! links to that home, so a link that reaches nothing is a door painted on a
+//! wall. This program walks the markdown pages of a tree and counts the
+//! relative links whose target is absent, the same way the doc gate
+//! (`check-docs`) reads a page: every `](target)` of a line, the part after a
+//! `#` set aside, and a target that opens with `http:`, `https:`, `mailto:`, or
+//! `#` left to other tools. A link counts once for each page that holds it.
+//!
+//! The living pages are the ones that a person may still edit. The walk leaves
+//! out the cold archive (`yonder`), the elder design room (`active-designing`),
+//! the caches and builds (`.git`, `.cache`, `.build`), and every file or folder
+//! whose name opens with a stamp (`YYYYMMDD-HHMMSS`), because dated testimony
+//! keeps every word and path it wrote. A page that declares `**Status:**
+//! Fixture` in its first 20 lines is a planted red for a witness, so the walk
+//! leaves it out too. A page that a husk template lowers (`README.md` beside
+//! `README.husk`) is read through its husk, because the template is the source
+//! of truth and the lowered page is rewritten at every run.
+//!
+//!   link_census selftest              prove the readers on embedded text
+//!   link_census census [ROOT]         print the count of each room
+//!   link_census list [ROOT]           print each broken link, page then target
+//!   link_census check TABLE [ROOT]    hold the count to the recorded ceiling
+//!   link_census report TABLE [ROOT]   print each room, first reading and now
+//!   link_census emit TABLE STAMP [ROOT]   record the count that stands now
+//!
+//! The recorded table keeps one row for each room: the first reading of this
+//! tool, and the ceiling that the count may not pass. `check` reads green only
+//! when each room reads as recorded: a room with more broken links reads
+//! `LinksRotted`, a room with fewer reads `LinksMended` until `emit` records
+//! the gain, a room that the table lacks reads `RoomUnrecorded`, and a total at
+//! or above the first reading of the tool reads `AboveFirstScan`.
+//!
+//! TAME bounds: at most 64 rooms, 4,096 pending folders, 512 distinct targets
+//! for one page, and 64 findings, all static, with at most 1 MiB read per page.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "@STAMP@";
+const nl: u8 = 10;
+
+const max_rooms: usize = 64;
+const max_pending: usize = 4096;
+const max_targets: usize = 512;
+const max_findings: usize = 64;
+const read_cap: usize = 1 << 20;
+const format_name = "link-census-v1";
+const default_root = ".";
+
+const Kind = enum {
+    BadTable,
+    LinksRotted,
+    LinksMended,
+    RoomUnrecorded,
+    AboveFirstScan,
+};
+
+const Room = struct {
+    name: []const u8,
+    broken: u32,
+    pages: u32,
+    first: u32 = 0,
+};
+
+const Census = struct {
+    rooms: [max_rooms]Room,
+    n_rooms: usize,
+    read: u32,
+    broken: u32,
+    pages: u32,
+};
+
+fn census_new() Census {
+    // invariant: a new census holds no room and counts nothing.
+    var c: Census = undefined;
+    c.n_rooms = 0;
+    c.read = 0;
+    c.broken = 0;
+    c.pages = 0;
+    assert(max_rooms >= 1);
+    assert(c.n_rooms == 0);
+    return c;
+}
+
+fn room_slot(c: *Census, name: []const u8) !usize {
+    // invariant: a room is found by name, or opened at the end of the table.
+    assert(name.len > 0);
+    assert(c.n_rooms <= max_rooms);
+    var i: usize = 0;
+    while (i < c.n_rooms) : (i += 1) {
+        if (std.mem.eql(u8, c.rooms[i].name, name)) return i;
+    }
+    if (c.n_rooms >= max_rooms) return error.TooManyRooms;
+    c.rooms[c.n_rooms] = .{ .name = name, .broken = 0, .pages = 0 };
+    c.n_rooms += 1;
+    return c.n_rooms - 1;
+}
+
+/// A component that opens with a stamp: eight digits, a hyphen, six digits.
+fn dated(name: []const u8) bool {
+    // invariant: only the opening of a name is read.
+    assert(name.len <= 4096);
+    assert(nl == 10);
+    if (name.len < 15) return false;
+    for (name[0..15], 0..) |ch, i| {
+        if (i == 8) {
+            if (ch != '-') return false;
+        } else if (ch < '0' or ch > '9') return false;
+    }
+    return true;
+}
+
+/// A folder that the walk leaves alone.
+fn pruned(name: []const u8) bool {
+    // invariant: the cold archive, the elder room, and the caches stay out.
+    assert(name.len > 0);
+    assert(name.len <= 4096);
+    if (dated(name)) return true;
+    const out = [_][]const u8{
+        ".git",
+        ".cache",
+        ".build",
+        "node_modules",
+        "yonder",
+        "active-designing",
+    };
+    for (out) |o| {
+        if (std.mem.eql(u8, name, o)) return true;
+    }
+    return false;
+}
+
+/// One relative target of a line, or null when no further link opens.
+fn next_target(line: []const u8, from: *usize) ?[]const u8 {
+    // invariant: the cursor only moves forward.
+    assert(from.* <= line.len);
+    assert(line.len <= read_cap);
+    while (std.mem.indexOfPos(u8, line, from.*, "](")) |open| {
+        const start = open + 2;
+        const close = std.mem.indexOfScalarPos(u8, line, start, ')') orelse {
+            from.* = line.len;
+            return null;
+        };
+        from.* = close + 1;
+        var t = line[start..close];
+        if (std.mem.indexOfScalar(u8, t, '#')) |h| t = t[0..h];
+        if (t.len == 0) continue;
+        if (std.mem.startsWith(u8, line[start..close], "http:")) continue;
+        if (std.mem.startsWith(u8, line[start..close], "https:")) continue;
+        if (std.mem.startsWith(u8, line[start..close], "mailto:")) continue;
+        return t;
+    }
+    from.* = line.len;
+    return null;
+}
+
+const Env = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+};
+
+fn target_exists(env: *const Env, dir_rel: []const u8, t: []const u8) bool {
+    // invariant: a target is read from the folder of the page that holds it.
+    assert(t.len > 0);
+    assert(env.root.len > 0);
+    var buf: [2048]u8 = undefined;
+    const full = if (dir_rel.len == 0)
+        std.fmt.bufPrint(&buf, "{s}/{s}", .{ env.root, t }) catch return true
+    else
+        std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ env.root, dir_rel, t }) catch {
+            return true;
+        };
+    std.Io.Dir.cwd().access(env.io, full, .{}) catch return false;
+    return true;
+}
+
+/// A page that declares itself a planted red for a witness.
+fn planted(text: []const u8) bool {
+    // invariant: only the first 20 lines are read.
+    assert(text.len <= read_cap);
+    assert(nl == 10);
+    const mark = "**Status:** Fixture";
+    var lines = std.mem.splitScalar(u8, text, nl);
+    var n: usize = 0;
+    while (lines.next()) |line| : (n += 1) {
+        if (n >= 20) break;
+        if (std.mem.startsWith(u8, line, mark)) return true;
+    }
+    return false;
+}
+
+/// Reads one page: counts its distinct broken targets, and lists them.
+fn scan_page(
+    env: *const Env,
+    c: *Census,
+    room: usize,
+    dir_rel: []const u8,
+    page_rel: []const u8,
+    text: []const u8,
+    list: bool,
+) void {
+    // invariant: a page counts once in its room, and each target once.
+    assert(room < c.n_rooms);
+    assert(page_rel.len > 0);
+    var seen: [max_targets][]const u8 = undefined;
+    var n_seen: usize = 0;
+    var bad: u32 = 0;
+    c.read += 1;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |line| {
+        var at: usize = 0;
+        while (next_target(line, &at)) |t| {
+            var dup = false;
+            for (seen[0..n_seen]) |s| {
+                if (std.mem.eql(u8, s, t)) dup = true;
+            }
+            if (dup) continue;
+            if (n_seen < max_targets) {
+                seen[n_seen] = t;
+                n_seen += 1;
+            }
+            if (target_exists(env, dir_rel, t)) continue;
+            bad += 1;
+            if (list) print("BROKEN {s} -> {s}{c}", .{ page_rel, t, nl });
+        }
+    }
+    if (bad > 0) {
+        c.rooms[room].broken += bad;
+        c.rooms[room].pages += 1;
+        c.broken += bad;
+        c.pages += 1;
+    }
+}
+
+fn join(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+    // invariant: a path below the root has no leading slash.
+    assert(name.len > 0);
+    assert(dir.len <= 4096);
+    if (dir.len == 0) return try a.dupe(u8, name);
+    return try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
+}
+
+/// True when a file of the same stem and the wanted extension stands beside.
+fn has_twin(
+    env: *const Env,
+    dir: std.Io.Dir,
+    name: []const u8,
+    want: []const u8,
+) bool {
+    // invariant: the twin differs from the page only in its extension.
+    // invariant: a name without an extension has no twin.
+    assert(name.len > 0);
+    assert(want.len > 0);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    var buf: [512]u8 = undefined;
+    const stem = name[0..dot];
+    const twin = std.fmt.bufPrint(&buf, "{s}{s}", .{ stem, want }) catch {
+        return false;
+    };
+    dir.access(env.io, twin, .{}) catch return false;
+    return true;
+}
+
+/// Walks the living pages of a tree with an explicit stack of folders.
+fn walk(env: *const Env, c: *Census, list: bool) !void {
+    // invariant: the walk never recurses, and the stack has a ceiling.
+    assert(env.root.len > 0);
+    assert(max_pending > 16);
+    var stack: [max_pending][]const u8 = undefined;
+    var sp: usize = 1;
+    stack[0] = "";
+    const cwd = std.Io.Dir.cwd();
+    while (sp > 0) {
+        sp -= 1;
+        const rel = stack[sp];
+        const path = if (rel.len == 0)
+            env.root
+        else
+            try std.fmt.allocPrint(env.a, "{s}/{s}", .{ env.root, rel });
+        var dir = cwd.openDir(
+            env.io,
+            path,
+            .{ .iterate = true },
+        ) catch continue;
+        defer dir.close(env.io);
+        var it = dir.iterate();
+        while (try it.next(env.io)) |e| {
+            if (e.kind == .directory) {
+                if (pruned(e.name)) continue;
+                if (sp >= max_pending) return error.TooManyFolders;
+                stack[sp] = try join(env.a, rel, e.name);
+                sp += 1;
+            } else if (e.kind == .file) {
+                const md = std.mem.endsWith(u8, e.name, ".md");
+                const husk = std.mem.endsWith(u8, e.name, ".husk");
+                if (!md and !husk) continue;
+                if (dated(e.name)) continue;
+                if (md and has_twin(env, dir, e.name, ".husk")) continue;
+                if (husk and !has_twin(env, dir, e.name, ".md")) continue;
+                const page = try join(env.a, rel, e.name);
+                const text = dir.readFileAlloc(
+                    env.io,
+                    e.name,
+                    env.a,
+                    .limited(read_cap),
+                ) catch continue;
+                const top = if (std.mem.indexOfScalar(u8, rel, '/')) |s|
+                    rel[0..s]
+                else if (rel.len > 0) rel else ".";
+                if (planted(text)) continue;
+                const slot = try room_slot(c, try env.a.dupe(u8, top));
+                scan_page(env, c, slot, rel, page, text, list);
+            }
+        }
+    }
+}
+
+fn sort_rooms(c: *Census) void {
+    // invariant: rooms end in name order, so a table never depends on the walk.
+    assert(c.n_rooms <= max_rooms);
+    assert(max_rooms == 64);
+    var i: usize = 1;
+    while (i < c.n_rooms) : (i += 1) {
+        const x = c.rooms[i];
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            if (!std.mem.lessThan(u8, x.name, c.rooms[j - 1].name)) break;
+            c.rooms[j] = c.rooms[j - 1];
+        }
+        c.rooms[j] = x;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The recorded table.
+// ---------------------------------------------------------------------------
+
+const Table = struct {
+    rooms: [max_rooms]Room,
+    n_rooms: usize,
+    first_links: u32,
+    first_pages: u32,
+    tool_links: u32,
+    tool_pages: u32,
+};
+
+const TableError = error{
+    MissingFormat,
+    BadFormat,
+    BadRow,
+    TooManyRows,
+    NoFirstScan,
+};
+
+fn parse_table(text: []const u8, t: *Table) TableError!void {
+    // invariant: a table opens with its format, then holds rows in any order.
+    t.n_rooms = 0;
+    t.first_links = 0;
+    t.first_pages = 0;
+    t.tool_links = 0;
+    t.tool_pages = 0;
+    assert(max_rooms >= 1);
+    assert(text.len <= read_cap);
+    var saw_format = false;
+    var saw_first = false;
+    var saw_tool = false;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        if (raw.len == 0 or raw[0] == '#') continue;
+        var tok = std.mem.tokenizeScalar(u8, raw, ' ');
+        const key = tok.next() orelse continue;
+        if (std.mem.eql(u8, key, "format")) {
+            const v = tok.next() orelse return error.BadFormat;
+            if (!std.mem.eql(u8, v, format_name)) return error.BadFormat;
+            saw_format = true;
+        } else if (std.mem.eql(u8, key, "stamp") or
+            std.mem.eql(u8, key, "voice"))
+        {
+            continue;
+        } else if (std.mem.eql(u8, key, "first-scan")) {
+            const l = tok.next() orelse return error.BadRow;
+            const p = tok.next() orelse return error.BadRow;
+            t.first_links = std.fmt.parseInt(
+                u32,
+                l,
+                10,
+            ) catch return error.BadRow;
+            t.first_pages = std.fmt.parseInt(
+                u32,
+                p,
+                10,
+            ) catch return error.BadRow;
+            saw_first = true;
+        } else if (std.mem.eql(u8, key, "tool-first")) {
+            const l = tok.next() orelse return error.BadRow;
+            const p = tok.next() orelse return error.BadRow;
+            t.tool_links = std.fmt.parseInt(
+                u32,
+                l,
+                10,
+            ) catch return error.BadRow;
+            t.tool_pages = std.fmt.parseInt(
+                u32,
+                p,
+                10,
+            ) catch return error.BadRow;
+            saw_tool = true;
+        } else if (std.mem.eql(u8, key, "room")) {
+            if (t.n_rooms >= max_rooms) return error.TooManyRows;
+            const name = tok.next() orelse return error.BadRow;
+            const k0 = tok.next() orelse return error.BadRow;
+            const f = tok.next() orelse return error.BadRow;
+            const k1 = tok.next() orelse return error.BadRow;
+            const b = tok.next() orelse return error.BadRow;
+            const k2 = tok.next() orelse return error.BadRow;
+            const p = tok.next() orelse return error.BadRow;
+            if (!std.mem.eql(u8, k0, "first")) return error.BadRow;
+            if (!std.mem.eql(u8, k1, "broken")) return error.BadRow;
+            if (!std.mem.eql(u8, k2, "pages")) return error.BadRow;
+            t.rooms[t.n_rooms] = .{
+                .name = name,
+                .broken = std.fmt.parseInt(
+                    u32,
+                    b,
+                    10,
+                ) catch return error.BadRow,
+                .pages = std.fmt.parseInt(u32, p, 10) catch return error.BadRow,
+                .first = std.fmt.parseInt(u32, f, 10) catch return error.BadRow,
+            };
+            t.n_rooms += 1;
+        } else return error.BadRow;
+    }
+    if (!saw_format) return error.MissingFormat;
+    if (!saw_first or !saw_tool) return error.NoFirstScan;
+}
+
+const Finding = struct {
+    kind: Kind,
+    room: [48]u8,
+    room_len: usize,
+    detail: [96]u8,
+    detail_len: usize,
+};
+
+const Sink = struct {
+    items: [max_findings]Finding,
+    n: usize,
+
+    fn reset(self: *Sink) void {
+        // invariant: a fresh sink holds nothing.
+        self.n = 0;
+        assert(self.n == 0);
+        assert(max_findings > 0);
+    }
+
+    fn add(
+        self: *Sink,
+        kind: Kind,
+        room: []const u8,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) void {
+        // invariant: the table is static; an overflow drops the finding.
+        assert(self.n <= max_findings);
+        assert(room.len > 0);
+        if (self.n >= max_findings) return;
+        const f = &self.items[self.n];
+        f.kind = kind;
+        const k = @min(room.len, f.room.len);
+        @memcpy(f.room[0..k], room[0..k]);
+        f.room_len = k;
+        const text = std.fmt.bufPrint(
+            &f.detail,
+            fmt,
+            args,
+        ) catch f.detail[0..0];
+        f.detail_len = text.len;
+        self.n += 1;
+    }
+
+    fn has(self: *const Sink, kind: Kind) bool {
+        // invariant: only the filled part of the table is read.
+        assert(self.n <= max_findings);
+        assert(max_findings > 0);
+        for (self.items[0..self.n]) |f| {
+            if (f.kind == kind) return true;
+        }
+        return false;
+    }
+};
+
+fn recorded(t: *const Table, name: []const u8) ?usize {
+    // invariant: a recorded room is found by name.
+    assert(name.len > 0);
+    assert(t.n_rooms <= max_rooms);
+    var i: usize = 0;
+    while (i < t.n_rooms) : (i += 1) {
+        if (std.mem.eql(u8, t.rooms[i].name, name)) return i;
+    }
+    return null;
+}
+
+/// Holds the census to the table, room by room, and to the first scan.
+fn compare(c: *const Census, t: *const Table, sink: *Sink) void {
+    // invariant: each live room is compared once, and each recorded room too.
+    assert(c.n_rooms <= max_rooms);
+    assert(t.n_rooms <= max_rooms);
+    for (c.rooms[0..c.n_rooms]) |r| {
+        if (r.broken == 0) continue;
+        const at = recorded(t, r.name) orelse {
+            sink.add(.RoomUnrecorded, r.name, "{d} broken links stand in a " ++
+                "room that the table lacks", .{r.broken});
+            continue;
+        };
+        const was = t.rooms[at].broken;
+        if (r.broken > was) {
+            sink.add(.LinksRotted, r.name, "the table records {d}, the walk " ++
+                "reads {d}", .{ was, r.broken });
+        } else if (r.broken < was) {
+            sink.add(.LinksMended, r.name, "the table records {d}, the walk " ++
+                "reads {d}; emit records the gain", .{ was, r.broken });
+        }
+    }
+    for (t.rooms[0..t.n_rooms]) |r| {
+        if (r.broken == 0) continue;
+        var live: u32 = 0;
+        for (c.rooms[0..c.n_rooms]) |l| {
+            if (std.mem.eql(u8, l.name, r.name)) live = l.broken;
+        }
+        if (live == 0) {
+            sink.add(.LinksMended, r.name, "the table records {d}, the walk " ++
+                "reads 0; emit records the gain", .{r.broken});
+        }
+    }
+    if (c.broken >= t.tool_links) {
+        sink.add(.AboveFirstScan, ".", "{d} broken links stand, and the " ++
+            "first reading of the tool was {d}", .{ c.broken, t.tool_links });
+    }
+}
+
+fn print_findings(sink: *const Sink) void {
+    // invariant: only the filled part of the table is printed.
+    assert(sink.n <= max_findings);
+    assert(sink.n >= 1);
+    for (sink.items[0..sink.n]) |f| {
+        print("REFUSED {s} room={s} {s}{c}", .{
+            @tagName(f.kind),
+            f.room[0..f.room_len],
+            f.detail[0..f.detail_len],
+            nl,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The proof on embedded text.
+// ---------------------------------------------------------------------------
+
+fn expect_target(line: []const u8, want: []const []const u8) !void {
+    // invariant: the targets of a line read in order, and no other.
+    assert(want.len <= 8);
+    assert(line.len < 4096);
+    var at: usize = 0;
+    var i: usize = 0;
+    while (next_target(line, &at)) |t| : (i += 1) {
+        if (i >= want.len or !std.mem.eql(u8, want[i], t)) {
+            print(
+                "SELFTEST: target {d} of '{s}' reads '{s}'{c}",
+                .{ i, line, t, nl },
+            );
+            return error.WrongTarget;
+        }
+    }
+    if (i != want.len) {
+        print(
+            "SELFTEST: '{s}' reads {d} targets, {d} due{c}",
+            .{ line, i, want.len, nl },
+        );
+        return error.WrongCount;
+    }
+}
+
+fn expect_table(want: TableError, text: []const u8) !void {
+    // invariant: each malformed table is refused with its own name.
+    assert(text.len < 4096);
+    assert(max_rooms > 0);
+    var t: Table = undefined;
+    if (parse_table(text, &t)) |_| {
+        print("SELFTEST: {s} was accepted{c}", .{ @errorName(want), nl });
+        return error.ExpectedRefusal;
+    } else |err| {
+        if (err != want) {
+            print("SELFTEST: wanted {s}, read {s}{c}", .{
+                @errorName(want),
+                @errorName(err),
+                nl,
+            });
+            return error.WrongRefusal;
+        }
+    }
+}
+
+fn expect_kind(sink: *const Sink, kind: Kind) !void {
+    // invariant: a refusal test names the kind it expects.
+    assert(sink.n <= max_findings);
+    assert(@intFromEnum(kind) < 5);
+    if (!sink.has(kind)) {
+        print("SELFTEST: {s} was not read{c}", .{ @tagName(kind), nl });
+        return error.ExpectedRefusal;
+    }
+}
+
+const sample_head = "format link-census-v1\nstamp 1\nvoice Kyri\n";
+const sample_table = sample_head ++ "first-scan 100 10\ntool-first 90 9\n" ++
+    "room a first 6 broken 5 pages 2\nroom b first 4 broken 3 pages 1\n";
+
+fn selftest_readers() !void {
+    // invariant: each reader gives the targets of a line, in order.
+    // invariant: a stamp opens a name only as eight digits, a hyphen, six.
+    try expect_target("plain text", &.{});
+    try expect_target("[a](b.md) and [c](d/e.md)", &.{ "b.md", "d/e.md" });
+    try expect_target("[a](b.md#part)", &.{"b.md"});
+    try expect_target("[a](#top) [w](https://x.org/y) [m](mailto:z@x)", &.{});
+    try expect_target("[a](http://x) [b](../up.md)", &.{"../up.md"});
+    try expect_target("[a]() and [b](c.md", &.{});
+    try expect_target("[a](x.md \"title\")", &.{"x.md \"title\""});
+    if (!dated("20261201-063000_note.md")) return error.DatedMissed;
+    if (!dated("20261201-063000-est_x")) return error.DatedMissed;
+    if (dated("20261201_note.md") or dated("README.md")) {
+        return error.DatedTooWide;
+    }
+    if (dated("2026-12-01")) return error.DatedTooWide;
+    if (!pruned("yonder") or !pruned(".git")) return error.PruneMissed;
+    if (!pruned("20261130-074528-est_x")) return error.PruneMissed;
+    if (pruned("modules") or pruned("docs-geode")) return error.PruneTooWide;
+    if (pruned(".claude")) return error.PruneTooWide;
+    const near = "# T\n\n**Status:** Fixture -- planted\n";
+    if (!planted(near)) return error.PlantedMissed;
+    if (planted("# T\n\n**Status:** Living\n")) return error.PlantedTooWide;
+    const far = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n" ++
+        "17\n18\n19\n20\n**Status:** Fixture\n";
+    if (planted(far)) return error.PlantedTooWide;
+}
+
+fn selftest_table() !void {
+    // invariant: a well-formed table parses to its rooms and first readings.
+    // invariant: each malformed table is refused with its own name.
+    var t: Table = undefined;
+    try parse_table(sample_table, &t);
+    assert(t.n_rooms == 2 and t.first_links == 100 and t.tool_links == 90);
+    assert(t.rooms[0].first == 6 and t.rooms[1].broken == 3);
+    try expect_table(error.MissingFormat, "first-scan 1 1\n");
+    try expect_table(error.BadFormat, "format wrong\n");
+    try expect_table(error.BadRow, sample_head ++ "room a first 1 broken 5\n");
+    try expect_table(error.BadRow, sample_head ++ "room a broken 5 pages 2\n");
+    try expect_table(error.BadRow, sample_head ++ "frob 1\n");
+    try expect_table(error.NoFirstScan, sample_head ++ "first-scan 1 1\n");
+    try expect_table(error.NoFirstScan, sample_head ++ "tool-first 1 1\n");
+}
+
+fn selftest_compare() !void {
+    // invariant: a census that reads as recorded raises no finding.
+    // invariant: each drift from the table names its own kind.
+    var t: Table = undefined;
+    try parse_table(sample_table, &t);
+    var c = census_new();
+    c.rooms[0] = .{ .name = "a", .broken = 5, .pages = 2 };
+    c.rooms[1] = .{ .name = "b", .broken = 3, .pages = 1 };
+    c.n_rooms = 2;
+    c.broken = 8;
+    var sink: Sink = undefined;
+    sink.reset();
+    compare(&c, &t, &sink);
+    if (sink.n != 0) {
+        print_findings(&sink);
+        return error.ExpectedWelcome;
+    }
+    c.rooms[0].broken = 6;
+    sink.reset();
+    compare(&c, &t, &sink);
+    try expect_kind(&sink, .LinksRotted);
+    c.rooms[0].broken = 4;
+    sink.reset();
+    compare(&c, &t, &sink);
+    try expect_kind(&sink, .LinksMended);
+    c.rooms[0].broken = 5;
+    c.rooms[1].broken = 0;
+    sink.reset();
+    compare(&c, &t, &sink);
+    try expect_kind(&sink, .LinksMended);
+    c.rooms[1].broken = 3;
+    c.rooms[2] = .{ .name = "c", .broken = 1, .pages = 1 };
+    c.n_rooms = 3;
+    sink.reset();
+    compare(&c, &t, &sink);
+    try expect_kind(&sink, .RoomUnrecorded);
+    c.n_rooms = 2;
+    c.broken = 90;
+    sink.reset();
+    compare(&c, &t, &sink);
+    try expect_kind(&sink, .AboveFirstScan);
+}
+
+fn run_selftest() !u8 {
+    // invariant: the readers, the table, and the comparison are proven in turn.
+    // invariant: a refusal test names the kind it expects.
+    try selftest_readers();
+    try selftest_table();
+    try selftest_compare();
+    print("GREEN: link_census -- readers and table proven on embedded " ++
+        "text.{c}", .{nl});
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The tree.
+// ---------------------------------------------------------------------------
+
+fn take(env: *const Env, c: *Census, list: bool) !void {
+    // invariant: one walk fills the census, and the rooms end sorted.
+    assert(env.root.len > 0);
+    try walk(env, c, list);
+    sort_rooms(c);
+    assert(c.n_rooms <= max_rooms);
+}
+
+fn print_census(c: *const Census) void {
+    // invariant: one row for each room that holds a broken link.
+    // invariant: broken links are at least as many as the pages that hold them.
+    assert(c.n_rooms <= max_rooms);
+    assert(c.broken >= c.pages);
+    for (c.rooms[0..c.n_rooms]) |r| {
+        if (r.broken == 0) continue;
+        print("  {s:<24} {d:>5} broken in {d:>4} pages{c}", .{
+            r.name,
+            r.broken,
+            r.pages,
+            nl,
+        });
+    }
+    print("{d} pages read, {d} broken links in {d} pages{c}", .{
+        c.read,
+        c.broken,
+        c.pages,
+        nl,
+    });
+}
+
+fn live_broken(c: *const Census, name: []const u8) u32 {
+    // invariant: a room that the walk did not meet reads zero.
+    assert(name.len > 0);
+    assert(c.n_rooms <= max_rooms);
+    for (c.rooms[0..c.n_rooms]) |r| {
+        if (std.mem.eql(u8, r.name, name)) return r.broken;
+    }
+    return 0;
+}
+
+fn print_report(c: *const Census, t: *const Table) void {
+    // invariant: one row for each room that the table records.
+    // invariant: a gain is the first reading minus the count that stands now.
+    assert(c.n_rooms <= max_rooms);
+    assert(t.n_rooms <= max_rooms);
+    print(
+        "  {s:<24} {s:>6} {s:>6} {s:>6}{c}",
+        .{ "room", "first", "now", "gain", nl },
+    );
+    for (t.rooms[0..t.n_rooms]) |r| {
+        const now = live_broken(c, r.name);
+        const gain = @as(i64, r.first) - @as(i64, now);
+        print(
+            "  {s:<24} {d:>6} {d:>6} {d:>6}{c}",
+            .{ r.name, r.first, now, gain, nl },
+        );
+    }
+    const all = @as(i64, t.tool_links) - @as(i64, c.broken);
+    print("  {s:<24} {d:>6} {d:>6} {d:>6}{c}", .{
+        "total",
+        t.tool_links,
+        c.broken,
+        all,
+        nl,
+    });
+}
+
+fn first_of(prev: ?*const Table, name: []const u8, now: u32) u32 {
+    // invariant: a first reading is kept once it is recorded.
+    // invariant: a room that the table lacks starts at the count of now.
+    assert(name.len > 0);
+    assert(now < 1 << 20);
+    if (prev) |p| {
+        for (p.rooms[0..p.n_rooms]) |r| {
+            if (std.mem.eql(u8, r.name, name)) return r.first;
+        }
+    }
+    return now;
+}
+
+fn room_seen(c: *const Census, name: []const u8) bool {
+    // invariant: a room is seen when the walk met any page of it.
+    // invariant: the census holds at most max_rooms rooms.
+    assert(name.len > 0);
+    assert(c.n_rooms <= max_rooms);
+    for (c.rooms[0..c.n_rooms]) |r| {
+        if (std.mem.eql(u8, r.name, name)) return true;
+    }
+    return false;
+}
+
+fn write_table(
+    env: *const Env,
+    path: []const u8,
+    stamp: []const u8,
+    prev: ?*const Table,
+    c: *const Census,
+) !void {
+    // invariant: the table lists the rooms in name order.
+    // invariant: the first readings carry over from the table that stood.
+    assert(path.len > 0);
+    assert(stamp.len > 0);
+    const a = env.a;
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(
+        a,
+        "format {s}\nstamp {s}\nvoice Kyri\n",
+        .{ format_name, stamp },
+    );
+    try out.print(a, "# The broken relative links of the living pages, " ++
+        "by room.\n", .{});
+    try out.print(a, "# Read the count with link_census census, hold it " ++
+        "with link_census\n", .{});
+    try out.print(
+        a,
+        "# check, and record a gain with link_census emit.\n",
+        .{},
+    );
+    const fl = if (prev) |p| p.first_links else c.broken;
+    const fp = if (prev) |p| p.first_pages else c.pages;
+    const tl = if (prev) |p| p.tool_links else c.broken;
+    const tp = if (prev) |p| p.tool_pages else c.pages;
+    try out.print(a, "first-scan {d} {d}\n", .{ fl, fp });
+    try out.print(a, "tool-first {d} {d}\n", .{ tl, tp });
+    for (c.rooms[0..c.n_rooms]) |r| {
+        const first = first_of(prev, r.name, r.broken);
+        if (r.broken == 0 and first == 0) continue;
+        try out.print(a, "room {s} first {d} broken {d} pages {d}\n", .{
+            r.name,
+            first,
+            r.broken,
+            r.pages,
+        });
+    }
+    if (prev) |p| {
+        for (p.rooms[0..p.n_rooms]) |r| {
+            if (r.first == 0 or room_seen(c, r.name)) continue;
+            try out.print(a, "room {s} first {d} broken 0 pages 0\n", .{
+                r.name,
+                r.first,
+            });
+        }
+    }
+    try std.Io.Dir.cwd().writeFile(env.io, .{
+        .sub_path = path,
+        .data = out.items,
+    });
+}
+
+fn load_table(env: *const Env, path: []const u8, t: *Table) bool {
+    // invariant: a table that cannot be read or parsed prints RED by name.
+    // invariant: a table that parses fills its rooms and both first readings.
+    assert(path.len > 0);
+    assert(env.root.len > 0);
+    const cwd = std.Io.Dir.cwd();
+    const text = cwd.readFileAlloc(
+        env.io,
+        path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: link_census -- table {s} cannot be read{c}", .{ path, nl });
+        return false;
+    };
+    parse_table(text, t) catch |err| {
+        print("RED: link_census -- table: {s}{c}", .{ @errorName(err), nl });
+        return false;
+    };
+    return true;
+}
+
+fn cmd_census(env: *const Env, list: bool) !u8 {
+    // invariant: the census reads the tree and prints; it writes nothing.
+    // invariant: a list prints each broken link before the room rows.
+    assert(env.root.len > 0);
+    assert(env.root.len < 4096);
+    var c = census_new();
+    try take(env, &c, list);
+    print_census(&c);
+    return 0;
+}
+
+fn cmd_check(env: *const Env, path: []const u8, report: bool) !u8 {
+    // invariant: a check is green only when no finding stands.
+    // invariant: a report prints the rooms whether or not a finding stands.
+    assert(path.len > 0);
+    assert(env.root.len > 0);
+    var t: Table = undefined;
+    if (!load_table(env, path, &t)) return 2;
+    var c = census_new();
+    try take(env, &c, false);
+    var sink: Sink = undefined;
+    sink.reset();
+    compare(&c, &t, &sink);
+    if (report) print_report(&c, &t);
+    if (sink.n > 0) {
+        print_findings(&sink);
+        print("RED: link_census -- {d} refusal(s){c}", .{ sink.n, nl });
+        return 1;
+    }
+    print("GREEN: link_census -- {d} broken links in {d} pages stand as " ++
+        "recorded, {d} below the first reading of {d} in {d} pages ({d} " ++
+        "pages read).{c}", .{
+        c.broken,
+        c.pages,
+        t.tool_links - c.broken,
+        t.tool_links,
+        t.tool_pages,
+        c.read,
+        nl,
+    });
+    return 0;
+}
+
+fn cmd_emit(env: *const Env, path: []const u8, stamp: []const u8) !u8 {
+    // invariant: an emit keeps the first readings of the table that stood.
+    // invariant: an emit records only what the walk reads now.
+    assert(path.len > 0);
+    assert(stamp.len > 0);
+    var t: Table = undefined;
+    const cwd = std.Io.Dir.cwd();
+    var have = false;
+    if (cwd.readFileAlloc(env.io, path, env.a, .limited(read_cap))) |old| {
+        have = if (parse_table(old, &t)) |_| true else |_| false;
+    } else |_| {}
+    var c = census_new();
+    try take(env, &c, false);
+    try write_table(env, path, stamp, if (have) &t else null, &c);
+    print("GREEN: link_census emit -- {d} broken links in {d} pages " ++
+        "recorded in {s}.{c}", .{ c.broken, c.pages, path, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    var env = Env{ .io = init.io, .a = garden, .root = default_root };
+    const cmd = args[1];
+    const want_list = std.mem.eql(u8, cmd, "list");
+    if (std.mem.eql(u8, cmd, "census") or want_list) {
+        if (args.len >= 3) env.root = args[2];
+        return cmd_census(&env, want_list);
+    }
+    const reads = std.mem.eql(u8, cmd, "check");
+    const shows = std.mem.eql(u8, cmd, "report");
+    if ((reads or shows) and args.len >= 3) {
+        if (args.len >= 4) env.root = args[3];
+        return cmd_check(&env, args[2], shows);
+    }
+    if (std.mem.eql(u8, cmd, "emit") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_emit(&env, args[2], args[3]);
+    }
+    print(
+        "usage: link_census [selftest | census [ROOT] | list [ROOT] |{c}",
+        .{nl},
+    );
+    print("       check TABLE [ROOT] | report TABLE [ROOT] |{c}", .{nl});
+    print("       emit TABLE STAMP [ROOT]]{c}", .{nl});
+    return 2;
+}

@@ -1,0 +1,198 @@
+<p align="center">
+  <img src="assets/art/grain-wordmark-wheat.png"
+       width="280"
+       alt="Grain" />
+</p>
+
+<p align="center">
+  <strong>A computer you can read all the way down --
+  from pure human intent to open RISC-V silicon.</strong>
+</p>
+
+<p align="center">
+  <a href="modules/apps/bloom/art-of-programming/00-your-mac-your-keys-and-the-lantern-dragon.md">Begin Here (Bloom)</a> &middot;
+  <a href="docs-geode/tutorials/the-first-hour.md">The First Hour</a> &middot;
+  <a href="docs-geode/README.md">Operator Geode</a> &middot;
+  <a href="languages/README.md">6 Languages</a> &middot;
+  <a href="modules/README.md">Modules</a> &middot;
+  <a href="libraries/README.md">Libraries</a> &middot;
+  <a href="blazepod/BOM_AND_ASSEMBLY.md">Blazepod</a>
+</p>
+
+---
+
+<p align="center">
+  <img src="assets/art/grain-conifer-canopy.png"
+       width="520"
+       alt="A conifer standing in a quilted canopy landscape -- the living connective tissue of Grain" />
+</p>
+
+---
+
+## What Grain Grows
+
+Every line of Grain is readable, bounded, and provable. Inspired
+by ecological agriculture
+([*The Return That Feeds Everyone*](foundations/20260823-034321_the-return-that-feeds-everyone.md),
+rooted in veganic closed-loop biocyclic soil stewardship, where a
+living field generates its own fertility) and
+high-assurance systems engineering
+([TAME Guidance](context/TAME_CORE.md)), Grain builds a complete,
+verifiable computing stack small enough to audit end to end.
+
+**Approachable on Day One.** Written in clear, welcoming prose
+([`docs-geode/`](docs-geode/README.md)) so a curious eighth-grader
+and a principal systems engineer can both build the compiler from
+source and run a hardware-verified proof inside one hour.
+
+**Enterprise-Grade Determinism.** Every loop, slice, network
+packet, and memory garden declares an explicit compile-time ceiling.
+Every allocation lives in a declared garden with a measured capacity
+(a *garden* is Grain's name for the arena allocator of Zig's standard
+library).
+Every module and release carries a monotonic chronological version
+stamp (`YYYYMMDD.HHMMSS`) --
+[`docs-geode/api/chronological-versioning.md`](docs-geode/api/chronological-versioning.md).
+
+**Agent-Native by Construction.** Visual surfaces in Brushstroke
+and Skate, versioned histories in Blaze and Flare, all expose pure
+callable functions
+([Realidream Agentic Weave](docs-geode/architecture/realidream-agentic-weave.md))
+so human builders and local Flare subagents collaborate over exact,
+deterministic state.
+
+**Sovereign Custody.** Keys stay in the citizen's hands. Devices
+forget secrets when power drops. The business model serves human
+flourishing --
+[Aparigraha](context/APARIGRAHA.md) and
+[Seva](context/CIVIC_STYLE.md).
+
+---
+
+## Live Health and Myofascia
+
+Every claim at this front door is backed by executable
+**witnesses** in [`tools/`](tools/) and measured by
+[`modules/sundial/sundial.rye`](modules/sundial/sundial.rye).
+
+**Myofascia** measures the living connective tissue of the tree --
+how cleanly every link, bound, and module seam connects. Like a
+forest canopy's mycorrhizal network binding roots to soil, the
+Myofascia reading advances `+0.001` with each completed movement
+from a `56.500` baseline toward `100.000`:
+
+<!-- metrics:begin -- lowered from README.husk bindings -->
+
+| Reading | Measured Now |
+|---|---|
+| **Myofascia** -- living connective integrity (`+0.001` / movement) | **57.232** / 100.000 |
+| **Commits** | **733** |
+| **Orbit** | **49** (13/15 Cardinal Sky) |
+| **Chronological spine** (`YYYYMMDD.HHMMSS`, zero semver) | **20261204.043746** |
+| **Scattered archive closets** outside `yonder/` | **0** |
+
+<!-- metrics:end -->
+
+**Vocabulary and Map:** Open [`LEXICON.md`](LEXICON.md) for every
+living term and [`MAP.md`](MAP.md) for the room-by-room guide.
+
+---
+
+## Six Small Languages, One Shared Value Model
+
+Instead of one sprawling language, Grain composes six focused
+languages that share one static byte layout
+([*Growing a Language*](foundations/20260618-184912_growing-a-language.md)):
+
+| Language | Path | Role |
+|---|---|---|
+| **Glow** `.glow` | [`languages/glow/`](languages/glow/README.md) | Pure citizen logic: total functions, wire validators, and replayable state folds lowering to Rye and RISC-V |
+| **Rye** `.rye` | [`languages/rye/`](languages/rye/README.md) | Bounded systems metal: explicit bit widths (`u32` / `u64`), static Tally memory gardens, SIMD/crypto |
+| **Rishi** `.rish` | [`languages/rishi/`](languages/rishi/README.md) | Structured shell and witness runner: typed pipelines and positive + negative metal proofs |
+| **Brix** `.brix` | [`languages/brix/`](languages/brix/README.md) | Declarative composition: flat key-value manifests and `infuse` overrides |
+| **Husk** `.husk` | [`languages/husk/`](languages/husk/README.md) | Living pages: Markdown with live double-brace bindings, lowered to plain Markdown, this page among them (it reads its own Myofascia, **57.232** of 100, from the descriptor) |
+| **Kyri** `.kyri` | [`languages/kyri/`](languages/kyri/scribe/README.md) | Immutable boundary records: human-legible receipts, profiles, and `scribe` validation |
+
+---
+
+## Core Faculties and Sovereign Hardware
+
+Every runtime faculty inside [`modules/`](modules/README.md)
+co-locates its pure citizen `.glow` gates right beside its
+`< 300`-line `.rye` metal steward:
+
+| Domain | Rooms | What Grows There |
+|---|---|---|
+| **Hardware and Memory** | [`blazepod/`](blazepod/README.md), [`terrarium/`](terrarium/), [`aurora/`](modules/aurora/README.md), [`tally/`](modules/tally/) | Bare-metal RISC-V boot, macOS/QEMU world under glass, 4 GiB+ RAM-Only Grain (`tally-ram`), NVMe + Wi-Fi + Cellular Airlock mode (`tally-vn`) |
+| **Isolation and Custody** | [`caravan/`](modules/caravan/), [`pond/`](modules/pond/README.md), [`crypto/`](modules/crypto/) | Fault-isolated capability supervision, auditable key retention/erasure, citizen sandboxes, SHA3 / ChaCha20-Poly1305 / Ed25519 |
+| **Storage, Wire and Market** | [`blaze/`](modules/blaze/src/main.rye), [`tablecloth/`](modules/tablecloth/README.md), [`amphora/`](modules/amphora/README.md), [`kumara/`](modules/kumara/README.md), [`comlink/`](modules/comlink/README.md), [`market/`](modules/market/README.md) | Content-addressed weaves, vector and named-bead search, sealed vessels, sovereign identity, encrypted P2P wire turns, balanced double-entry Dimeroll accounting |
+| **Data Structures** | [`canopy/`](modules/canopy/), [`chipring/`](modules/chipring/) | Bounded treap sorted-map (4096-node garden, SHA3-256 deterministic priorities), bounded ring/FIFO queue (lap-tagged, backpressure, secureZero wipe) |
+| **Surface, Studio and Apps** | [`brushstroke/`](modules/brushstroke/image/README.md), [`resonance/`](modules/resonance/README.md), [`flare/`](modules/flare/README.md), [`apps/`](modules/apps/README.md) | Immediate-mode FrameGrid UI, 48 kHz creative audio studio (Resonance), license-clean local AI, citizen apps (Linengrow, Bloom, Mycelium, Colloquium) |
+| **Truth, Plans and Vaults** | [`docs-geode/`](docs-geode/README.md), `active-husk/`, [`mitra-shed/`](mitra-shed/README.md), `yonder/` | Unified crystal documentation, prepend-to-front Husk project boards, accrete-and-shed fossil prep, single cold `yonder/` archive |
+
+---
+
+## Five Canonical Data Shapes
+
+Grain organizes all persistent and in-flight data across five
+complementary structures, each with a distinct invariant class:
+
+| Shape | Module | Invariant Class |
+|---|---|---|
+| **Tablecloth** | [`modules/tablecloth/`](modules/tablecloth/README.md) | Relational tables and KV records with schema-enforced column types |
+| **Amphora** | [`modules/amphora/`](modules/amphora/README.md) | Sealed content-addressed vessels -- immutable once sealed, integrity-checked on every open |
+| **Blaze** | [`modules/blaze/`](modules/blaze/src/main.rye) | Content-addressed DAG of facts -- append-only weaves where each fact names its parents |
+| **Canopy** | [`modules/canopy/`](modules/canopy/) | Bounded treap sorted-map -- deterministic shape from SHA3-256 priorities, 4096-node garden |
+| **Chipring** | [`modules/chipring/`](modules/chipring/) | Bounded ring/FIFO queue -- lap-tagged slots, backpressure (`error.RingFull`), secureZero wipe |
+
+---
+
+<p align="center">
+  <img src="assets/art/grain-moodboard-landscape.jpeg"
+       width="600"
+       alt="Visual identity: misty forest canopies, wireframe terrain, fern cyanotypes, geometric crystallography" />
+</p>
+
+---
+
+## Start in Five Minutes
+
+```sh
+git clone https://github.com/grain-ww/202612-grain.git grain
+cd grain
+sh tools/rye/fetch-toolchain.sh
+cd languages/rye && ./bootstrap.sh && cd ../..
+mkdir -p languages/rishi/bin
+languages/rye/bin/rye build \
+  languages/rishi/src/main.rye \
+  -femit-bin=languages/rishi/bin/rishi
+languages/rishi/bin/rishi run \
+  tools/rishi/bricks_exist_witness.rish
+```
+
+Follow the full guided walkthrough in
+**[The First Hour](docs-geode/tutorials/the-first-hour.md)**.
+
+---
+
+## Licensing and Clean-Room Gratitude
+
+Grain's original code is dual-licensed under
+**[MIT](LICENSE-MIT)** and **[Apache-2.0](LICENSE-APACHE)**,
+with prose and brand assets under
+**[CC-BY-4.0](LICENSE-CC-BY)**. Every external lineage we study
+and thank -- TigerBeetle, Urbit, Zig, seL4 Microkit, Monocypher,
+s6, and more -- is honored whole and unmodified in
+[`gratitude/`](gratitude/README.md) while all Grain code is
+authored clean-room under our own names
+([silo technique](context/SILO_TECHNIQUE.md)).
+
+Brand marks -- **Cavalhatriz** letterforms, Grain wheat wordmark,
+and conifer canopy art -- live in
+[`assets/`](assets/README.md).
+
+---
+
+*May every claim here be one a machine can check on your own
+desk. May what we build renew the ground beneath it, and give
+back more clarity, safety, and joy than it took.*

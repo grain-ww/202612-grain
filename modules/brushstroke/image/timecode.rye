@@ -1,0 +1,733 @@
+//! timecode.rye -- the burned-in timecode:
+//! a data-driven M:SS clock composited over
+//! the reel (Chapter G, open media).
+//!
+//! The crux this rung proves:
+//! format_timecode: a total-seconds count
+//! turned into "M:SS" (or "MM:SS") digit
+//! bytes by pure u32 integer division and
+//! remainder -- NO FLOAT ever enters, so
+//! the clock is exact at every second.
+//! Proven by KAT (0->0:00, 65->1:05,
+//! 5999->99:59), bound to pixels (badge
+//! byte-match), ticking with playback
+//! (badge steady within a second, changes
+//! at each boundary), overlay touches only
+//! the badge rectangle, elapsed seconds
+//! monotone, round-trips through both
+//! codecs byte for byte.
+//!
+//! Compose not braid. Renders the same
+//! mostly-still moving background, computes
+//! elapsed time by integer arithmetic,
+//! formats as digits, composites a fixed
+//! badge onto each frame. Pure composition
+//! over public APIs (background verbs,
+//! paint_text_panel, both codecs); no new
+//! storage, codec, palette, glyph, or font.
+//! Bounded: frame count <= 256.
+//! Refusals: BadMagic cross-codec.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/timecode.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const glyph = @import("glyph.rye");
+const font_ascii =
+    @import("font5x7_ascii.rye");
+const text_layout =
+    @import("text_layout.rye");
+const text_paint =
+    @import("text_paint.rye");
+const text_panel =
+    @import("text_panel.rye");
+const shape = @import("shape.rye");
+const frames = @import("frames.rye");
+const frames_delta =
+    @import("frames_delta.rye");
+
+pub const timecode_version =
+    "20260817.074500";
+
+/// Frame window for the badge.
+pub const timecode_frame_w: u32 = 96;
+pub const timecode_frame_h: u32 = 48;
+
+/// Playback rate: fps made visible.
+pub const timecode_fps: u8 = 12;
+
+/// Safe ceiling on reel frame count.
+pub const timecode_max_frames: u32 = 256;
+
+/// Two-digit-minute ceiling: 99:59.
+pub const tc_max_seconds: u32 =
+    99 * 60 + 59;
+/// Longest readout, "99:59" = five glyphs.
+pub const tc_max_len: u32 = 5;
+
+/// A formatted timecode -- fixed-width
+/// byte buffer and count of bytes written.
+/// Buffer holds "M:SS" or "MM:SS".
+pub const Timecode = struct {
+    buf: [tc_max_len]u8,
+    len: u32,
+
+    /// The written portion of the buffer.
+    pub fn slice(
+        self: *const Timecode,
+    ) []const u8 {
+        // invariant: bounded, real portion.
+        assert(self.len >= 4);
+        assert(self.len <= tc_max_len);
+        return self.buf[0..self.len];
+    }
+};
+
+/// Elapsed whole seconds at frame k.
+/// Monotone non-decreasing in k.
+pub fn timecode_seconds(
+    k: u32,
+    fps: u8,
+) u32 {
+    // invariant: real playback rate >= 1.
+    assert(fps >= 1);
+    return k / @as(u32, fps);
+}
+
+/// Turn total-seconds into "M:SS" digit
+/// bytes -- the crux. Pure u32 division
+/// and modulo, NO FLOAT ever enters.
+pub fn format_timecode(
+    total_seconds: u32,
+) Timecode {
+    // invariant: fits two-digit-minute.
+    assert(total_seconds <= tc_max_seconds);
+    const minutes: u32 =
+        total_seconds / 60;
+    const secs: u32 = total_seconds % 60;
+    // invariant: well-formed split.
+    assert(minutes <= 99);
+    assert(secs <= 59);
+    var out = Timecode{
+        .buf = undefined,
+        .len = 0,
+    };
+    if (minutes >= 10) {
+        out.buf[out.len] = '0' +
+            @as(u8, @intCast(
+                minutes / 10,
+            ));
+        out.len += 1;
+    }
+    out.buf[out.len] = '0' +
+        @as(u8, @intCast(minutes % 10));
+    out.len += 1;
+    out.buf[out.len] = ':';
+    out.len += 1;
+    out.buf[out.len] = '0' +
+        @as(u8, @intCast(secs / 10));
+    out.len += 1;
+    out.buf[out.len] = '0' +
+        @as(u8, @intCast(secs % 10));
+    out.len += 1;
+    // invariant: 4 or 5 chars written.
+    assert(out.len == 4 or out.len == 5);
+    return out;
+}
+
+/// The timecode badge: a small opaque
+/// panel pinned in the upper-left corner.
+pub const timecode_badge =
+    text_panel.Panel{
+        .x = 4,
+        .y = 4,
+        .w = 40,
+        .h = 13,
+        .thickness = 1,
+        .pad = 2,
+        .fill = color.Rgba{
+            .r = 20,
+            .g = 24,
+            .b = 32,
+            .a = 255,
+        },
+        .border = color.Rgba{
+            .r = 60,
+            .g = 120,
+            .b = 220,
+            .a = 255,
+        },
+    };
+
+/// Badge ink: bright opaque near-white.
+pub const timecode_ink = color.Rgba{
+    .r = 235,
+    .g = 238,
+    .b = 245,
+    .a = 255,
+};
+
+pub const default_frame_count: u32 = 24;
+
+/// Moving subject beneath the badge.
+const block_w: u32 = 12;
+const block_h: u32 = 12;
+const block_y: u32 = 20;
+const block_step: u32 = 2;
+const block_x0: u32 = 4;
+
+/// Still ground behind the moving block.
+const ground_color = color.Rgba{
+    .r = 30,
+    .g = 34,
+    .b = 44,
+    .a = 255,
+};
+/// Moving block's color.
+const block_color = color.Rgba{
+    .r = 90,
+    .g = 200,
+    .b = 160,
+    .a = 255,
+};
+
+/// Build one background frame: a still
+/// ground with the moving block at its
+/// left edge for frame k.
+pub fn background_frame(
+    garden: std.mem.Allocator,
+    k: u32,
+) !qoi.Pixmap {
+    const last_bx: u32 =
+        timecode_frame_w - block_w;
+    // invariant: block travel has room.
+    assert(block_x0 <= last_bx);
+    // invariant: block in frame vertically.
+    assert(
+        block_y + block_h <=
+            timecode_frame_h,
+    );
+    var bx: u32 = block_x0 + k * block_step;
+    if (bx > last_bx) bx = last_bx;
+    var frame = try text_paint.solid(
+        garden,
+        timecode_frame_w,
+        timecode_frame_h,
+        ground_color,
+    );
+    try shape.fill_rect(
+        &frame, bx, block_y,
+        block_w, block_h, block_color,
+    );
+    return frame;
+}
+
+/// Paint the timecode badge for frame k
+/// onto frame.
+pub fn paint_timecode(
+    atlas: *const glyph.GlyphAtlas,
+    frame: *qoi.Pixmap,
+    k: u32,
+    fps: u8,
+    lines_buf: []text_layout.WrapLine,
+    scratch: []text_layout.PlacedGlyph,
+) !void {
+    // invariant: frame is module's window.
+    assert(
+        frame.width == timecode_frame_w,
+    );
+    assert(
+        frame.height == timecode_frame_h,
+    );
+    const secs: u32 =
+        timecode_seconds(k, fps);
+    const tc = format_timecode(secs);
+    _ = try text_panel.paint_text_panel(
+        atlas, tc.slice(), 1,
+        .center, .middle,
+        timecode_badge,
+        lines_buf, scratch,
+        frame, timecode_ink,
+    );
+}
+
+/// Build the stamped reel: moving
+/// background on every frame with
+/// timecode badge composited.
+pub fn build_stamped_reel(
+    garden: std.mem.Allocator,
+    atlas: *const glyph.GlyphAtlas,
+    frame_count: u32,
+) !frames.Video {
+    // invariant: real reel within bounds.
+    assert(frame_count >= 2);
+    assert(
+        frame_count <=
+            timecode_max_frames,
+    );
+    assert(
+        frame_count <=
+            frames.gfv_max_frames,
+    );
+    // invariant: last frame fits badge.
+    assert(
+        timecode_seconds(
+            frame_count - 1,
+            timecode_fps,
+        ) <= tc_max_seconds,
+    );
+
+    const lines_buf =
+        try garden.alloc(
+            text_layout.WrapLine,
+            tc_max_len,
+        );
+    const scratch =
+        try garden.alloc(
+            text_layout.PlacedGlyph,
+            tc_max_len,
+        );
+
+    const pms =
+        try garden.alloc(
+            qoi.Pixmap, frame_count,
+        );
+    var k: u32 = 0;
+    while (k < frame_count) : (k += 1) {
+        var frame =
+            try background_frame(garden, k);
+        try paint_timecode(
+            atlas, &frame, k,
+            timecode_fps,
+            lines_buf, scratch,
+        );
+        pms[k] = frame;
+    }
+
+    return frames.Video{
+        .width = timecode_frame_w,
+        .height = timecode_frame_h,
+        .orientation =
+            frames.derive_orientation(
+                timecode_frame_w,
+                timecode_frame_h,
+            ),
+        .fps = timecode_fps,
+        .frames = pms,
+    };
+}
+
+/// True when two videos carry the same
+/// header and frames byte for byte.
+pub fn videos_equal(
+    a: *const frames.Video,
+    b: *const frames.Video,
+) bool {
+    if (a.width != b.width or
+        a.height != b.height)
+        return false;
+    if (a.orientation != b.orientation or
+        a.fps != b.fps)
+        return false;
+    if (a.frames.len != b.frames.len)
+        return false;
+    var f: usize = 0;
+    while (f < a.frames.len) : (f += 1) {
+        if (!a.frames[f].same_bytes(
+            &b.frames[f],
+        )) return false;
+    }
+    return true;
+}
+
+/// True when a w x h sub-rectangle at
+/// (x, y) is byte-identical between two
+/// same-sized frames.
+fn rect_bytes_equal(
+    a: *const qoi.Pixmap,
+    b: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) bool {
+    // invariant: same size, rect in bounds.
+    assert(a.width == b.width);
+    assert(a.height == b.height);
+    assert(x + w <= a.width);
+    assert(y + h <= a.height);
+    var ry: u32 = 0;
+    while (ry < h) : (ry += 1) {
+        const row =
+            (@as(usize, y + ry) *
+                @as(usize, a.width) +
+                @as(usize, x)) * 4;
+        const run = @as(usize, w) * 4;
+        if (!std.mem.eql(
+            u8,
+            a.pixels[row .. row + run],
+            b.pixels[row .. row + run],
+        )) return false;
+    }
+    return true;
+}
+
+/// Count pixels differing OUTSIDE the
+/// badge rectangle. Zero proves a stamped
+/// frame touches only the badge.
+fn diff_outside_badge(
+    a: *const qoi.Pixmap,
+    b: *const qoi.Pixmap,
+    badge: text_panel.Panel,
+) u32 {
+    // invariant: same-sized frames.
+    assert(a.pixels.len == b.pixels.len);
+    assert(a.width == b.width);
+    var count: u32 = 0;
+    var y: u32 = 0;
+    while (y < a.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < a.width) : (x += 1) {
+            const in_badge =
+                x >= badge.x and
+                x < badge.x + badge.w and
+                y >= badge.y and
+                y < badge.y + badge.h;
+            if (in_badge) continue;
+            const i =
+                (@as(usize, y) *
+                    @as(usize, a.width) +
+                    @as(usize, x)) * 4;
+            const same =
+                a.pixels[i] ==
+                    b.pixels[i] and
+                a.pixels[i + 1] ==
+                    b.pixels[i + 1] and
+                a.pixels[i + 2] ==
+                    b.pixels[i + 2] and
+                a.pixels[i + 3] ==
+                    b.pixels[i + 3];
+            if (!same) count += 1;
+        }
+    }
+    return count;
+}
+
+/// Read one pixel's RGBA at (x, y).
+fn pixel_at(
+    img: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) color.Rgba {
+    // invariant: in bounds on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+/// True when tc holds exactly want bytes.
+fn tc_is(
+    tc: *const Timecode,
+    want: []const u8,
+) bool {
+    return std.mem.eql(
+        u8, tc.slice(), want,
+    );
+}
+
+// --- selftest: format KAT, pixel bind,
+// tick/steady, overlay, round-trip ----------
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    // FORMAT KAT: exact at every second.
+    if (!tc_is(
+        &format_timecode(0), "0:00",
+    )) return error.FormatZeroWrong;
+    if (!tc_is(
+        &format_timecode(1), "0:01",
+    )) return error.FormatOneWrong;
+    if (!tc_is(
+        &format_timecode(9), "0:09",
+    )) return error.FormatNineWrong;
+    if (!tc_is(
+        &format_timecode(59), "0:59",
+    )) return error.FormatFiftyNineWrong;
+    if (!tc_is(
+        &format_timecode(60), "1:00",
+    )) return error.FormatMinuteWrong;
+    if (!tc_is(
+        &format_timecode(65), "1:05",
+    )) return error.FormatOneOhFiveWrong;
+    if (!tc_is(
+        &format_timecode(600), "10:00",
+    )) return error.FormatTenMinWrong;
+    if (!tc_is(
+        &format_timecode(tc_max_seconds),
+        "99:59",
+    )) return error.FormatCeilingWrong;
+
+    // timecode_seconds ticks once per fps
+    if (timecode_seconds(
+        0, timecode_fps,
+    ) != 0)
+        return error.SecondsZeroWrong;
+    if (timecode_seconds(
+        timecode_fps - 1, timecode_fps,
+    ) != 0)
+        return error.SecondsPreTickWrong;
+    if (timecode_seconds(
+        timecode_fps, timecode_fps,
+    ) != 1)
+        return error.SecondsTickWrong;
+    if (timecode_seconds(
+        2 * timecode_fps, timecode_fps,
+    ) != 2)
+        return error.SecondsTwoTickWrong;
+
+    const atlas =
+        try font_ascii.build_atlas(garden);
+    const frame_count: u32 =
+        default_frame_count;
+    const video = try build_stamped_reel(
+        garden, &atlas, frame_count,
+    );
+    // invariant: built reel has all frames.
+    assert(video.frames.len == frame_count);
+    const pixel_count =
+        video.frame_pixels();
+    const b = timecode_badge;
+
+    // PIXEL BIND: badge pixels match
+    // expected text byte for byte.
+    const lines_buf =
+        try garden.alloc(
+            text_layout.WrapLine,
+            tc_max_len,
+        );
+    const scratch =
+        try garden.alloc(
+            text_layout.PlacedGlyph,
+            tc_max_len,
+        );
+    {
+        var k: u32 = 0;
+        while (k < frame_count) :
+            (k += 1)
+        {
+            var expect =
+                try text_paint.solid(
+                    garden,
+                    timecode_frame_w,
+                    timecode_frame_h,
+                    block_color,
+                );
+            try paint_timecode(
+                &atlas, &expect, k,
+                timecode_fps,
+                lines_buf, scratch,
+            );
+            if (!rect_bytes_equal(
+                &video.frames[k],
+                &expect,
+                b.x, b.y, b.w, b.h,
+            ))
+                return error
+                    .BadgeTextOffModel;
+        }
+    }
+
+    // TICK/STEADY: badge steady within
+    // a second, changes at each boundary.
+    var ticks: u32 = 0;
+    var steadies: u32 = 0;
+    {
+        var k: u32 = 1;
+        while (k < frame_count) :
+            (k += 1)
+        {
+            const same_second =
+                timecode_seconds(
+                    k, timecode_fps,
+                ) == timecode_seconds(
+                    k - 1, timecode_fps,
+                );
+            const badge_same =
+                rect_bytes_equal(
+                    &video.frames[k - 1],
+                    &video.frames[k],
+                    b.x, b.y, b.w, b.h,
+                );
+            if (same_second) {
+                if (!badge_same)
+                    return error
+                        .BadgeChangedMidSecond;
+                steadies += 1;
+            } else {
+                if (badge_same)
+                    return error
+                        .BadgeDidNotTick;
+                ticks += 1;
+            }
+        }
+    }
+    // invariant: exercises both cases.
+    if (ticks == 0)
+        return error.NoTickEverSeen;
+    if (steadies == 0)
+        return error.NoSteadyEverSeen;
+
+    // OVERLAY: stamped frame differs from
+    // background only WITHIN badge rect.
+    // Elapsed seconds proven monotone.
+    var prev_secs: u32 = 0;
+    {
+        var k: u32 = 0;
+        while (k < frame_count) :
+            (k += 1)
+        {
+            const bg =
+                try background_frame(
+                    garden, k,
+                );
+            if (diff_outside_badge(
+                &video.frames[k], &bg, b,
+            ) != 0)
+                return error
+                    .BadgePaintedOutsideRect;
+            const s = timecode_seconds(
+                k, timecode_fps,
+            );
+            // invariant: clock not backward.
+            if (s < prev_secs)
+                return error
+                    .SecondsRanBackward;
+            prev_secs = s;
+        }
+    }
+
+    // Badge corner reads opaque border.
+    const corner = pixel_at(
+        &video.frames[frame_count - 1],
+        b.x, b.y,
+    );
+    if (!corner.eql(b.border))
+        return error.BadgeCornerNotBorder;
+
+    // gfv1 intra-frame round-trip
+    const gfv_cap =
+        frames.encoded_bound(
+            pixel_count, frame_count,
+        );
+    const gfv_dst =
+        try garden.alloc(u8, gfv_cap);
+    const gfv_res = try frames.encode(
+        garden, &video, gfv_dst,
+    );
+    // invariant: encoder wrote all frames.
+    assert(
+        gfv_res.frame_count == frame_count,
+    );
+    const gfv_back = try frames.decode(
+        garden,
+        gfv_dst[0..gfv_res.len],
+    );
+    if (!videos_equal(&gfv_back, &video))
+        return error.GfvRoundTripBroke;
+
+    // gfd1 inter-frame round-trip
+    const gfd_cap =
+        frames_delta.encoded_bound(
+            pixel_count, frame_count,
+        );
+    const gfd_dst =
+        try garden.alloc(u8, gfd_cap);
+    const gfd_res =
+        try frames_delta.encode(
+            garden, &video, gfd_dst,
+        );
+    assert(
+        gfd_res.frame_count == frame_count,
+    );
+    const gfd_back =
+        try frames_delta.decode(
+            garden,
+            gfd_dst[0..gfd_res.len],
+        );
+    if (!videos_equal(&gfd_back, &video))
+        return error.GfdRoundTripBroke;
+
+    // Cross-codec magic refusal.
+    if (frames_delta.decode(
+        garden,
+        gfv_dst[0..gfv_res.len],
+    )) |_| {
+        return error.MagicSlipped;
+    } else |e| {
+        if (e != error.BadMagic)
+            return error.WrongMagic;
+    }
+
+    const keyframes: u32 =
+        frame_count - gfd_res.delta_frames;
+    print("GREEN timecode:" ++
+        " M:SS clock over {d}" ++
+        " frames of {d}x{d}" ++
+        " moving video;" ++
+        " format exact by KAT;" ++
+        " badge bound byte for" ++
+        " byte; {d} ticks +" ++
+        " {d} steady pairs;" ++
+        " touches only {d}x{d}" ++
+        " badge; round-trip both" ++
+        " codecs; gfd1 {d}d+{d}k" ++
+        " ({d}B vs gfv1 {d}B);" ++
+        " BadMagic refusal\n", .{
+        frame_count,
+        timecode_frame_w,
+        timecode_frame_h,
+        ticks,
+        steadies,
+        b.w,
+        b.h,
+        gfd_res.delta_frames,
+        keyframes,
+        gfd_res.len,
+        gfv_res.len,
+    });
+    return 0;
+}
+
+pub fn main(
+    init: std.process.Init,
+) !u8 {
+    const garden = init.arena.allocator();
+    const args =
+        try init.minimal.args.toSlice(
+            garden,
+        );
+    if (args.len >= 2 and
+        std.mem.eql(
+            u8, args[1], "selftest",
+        ))
+    {
+        return run_selftest(garden);
+    }
+    print("usage:" ++
+        " timecode selftest\n", .{});
+    return 1;
+}

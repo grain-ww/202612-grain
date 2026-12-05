@@ -1,0 +1,1059 @@
+//! settlement/constellation.rye -- the Sui settlement constellation.
+//!
+//! A galaxy and its d60 -- five stars, sixty planets
+//! -- settle as a constellation. Where
+//! `../comlink/topology.rye` is the geometry (which
+//! number sits where) and `../kumara/tile.rye` is
+//! the deed (who holds a number, and how it moves),
+//! this file is the **ledger**: who has settled, in
+//! what order, under whose authority.
+//!
+//! It models Sui's own split between owned and shared, faithfully:
+//!
+//!   * A **Deed** is the owned object -- a point's
+//!     identity, keeper, networking key, and
+//!     counters. It rides the fast path in the
+//!     owner's own hand; the network never needs it
+//!     to agree, so it is never held on the shared
+//!     surface.
+//!   * A **Commitment** is the shared surface -- the
+//!     *only* thing the whole network reads together:
+//!     a member's point, tier, sponsor, version, and
+//!     a **digest** that binds its owned Deed. Small
+//!     by design; no key ever sits here.
+//!
+//! The Constellation holds Commitments alone. Any
+//! transition that needs a member's private facts (a
+//! parent's keeper to authorize a spawn, a sponsor's
+//! keeper to adopt) requires that member's **Deed**
+//! to be presented and verified against its
+//! commitment by digest -- so the shared surface
+//! stays minimal, and private facts are proven on
+//! demand rather than stored for all to read.
+//!
+//! It keeps the five commitments of the ledger shape, in our own words:
+//!
+//!   * A point is a single-keeper record -- the fast
+//!     path, no global ordering spent on one owner's
+//!     affairs.
+//!   * Powers are capability records -- a `sow` cap
+//!     spawns, a `hand` cap transfers, a `tend` cap
+//!     rotates keys; the elder's proxies, our own
+//!     tiles.
+//!   * Networking keys rotate on their own counters
+//!     -- a reset outranks a key bump, and the
+//!     keeper's key never moves while the wire heals.
+//!   * Sponsorship is a default, never a cage -- a
+//!     child settles under its real place in the
+//!     fractal, yet may escape one tier up, by its
+//!     word and the sponsor's.
+//!   * The ledger accretes -- a point settles once,
+//!     and its version only climbs.
+//!
+//! This is the Rye-side model of what a Sui contract
+//! would enforce; no Move, no wallet, no key, no
+//! chain touched. The example seeds are plainly not
+//! a real pilot's -- no identity is invented here.
+//!
+//!   rye build settlement/constellation.rye \
+//!     -femit-bin=settlement/bin/constellation
+//!   settlement/bin/constellation selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const kumara = @import("kumara.rye");
+const tile = @import("kumara_tile.rye");
+const topology = @import("topology.rye");
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const constellation_version = "20260810.004547";
+
+const pubkey_len: u32 = 32;
+const sig_len: u32 = 64;
+const digest_len: u32 = 32;
+
+/// The commitments a galaxy's whole circle needs under a given sky: the galaxy
+/// itself, its stars, and their planets (the sky's prosperity). The compass sky
+/// yields 66; a smaller sky (council_sky's 1 + 5 + 25)
+/// fits the same slots at 31.
+/// The bound follows the loaded geometry rather than a hand-copied number.
+pub fn max_for(sky: topology.Sky) u32 {
+    // invariant: a circle holds at least the galaxy that leads it.
+    assert(sky.stars >= 1);
+    return 1 + sky.stars + sky.prosperity();
+}
+
+// A galaxy crowns its own circle: itself, its five
+// stars, and their twenty-five planets -- the
+// sky's prosperity (council d25 of 25) plus the
+// star-and-galaxy that lead it.
+pub const constellation_max: u32 =
+    max_for(topology.council_sky); // 31
+
+// The unconfigured networking key: all zeros is
+// not a valid Ed25519 point, so it can never
+// collide with a real key, and marks a point
+// that has never rotated.
+const no_net_key: [pubkey_len]u8 = @splat(0);
+
+pub const SettleError = error{
+    Full,
+    AlreadySettled,
+    ParentNotSettled,
+    NotSettled,
+    StaleDeed,
+    WrongSponsor,
+    BadBind,
+    BadAuthority,
+    WrongPower,
+    BadTurn,
+    StaleTurn,
+    NumberOutOfUniverse,
+    NotGenesis,
+    CannotEscape,
+    NotAnEscape,
+    BadSponsor,
+};
+
+/// The owned object -- the fast path. A point's
+/// identity signs its turns; the keeper owns it
+/// and grants its powers; the networking key and
+/// counters heal the wire. All of this is the
+/// owner's own business; the network never needs
+/// it to agree, so it lives in the owner's hand,
+/// never on the shared surface. The version
+/// climbs by exactly one on every change.
+pub const Deed = struct {
+    point: u32,
+    tier: topology.Tier,
+    identity_key: [pubkey_len]u8, // signs turns — the bind's key side
+    keeper: [pubkey_len]u8, // owns point, grants caps
+    sponsor: u32, // the parent point in the fractal
+    net_key: [pubkey_len]u8, // networking key
+    key_counter: u64, // climbs on an ordinary rotation
+    reset_counter: u64, // climbs when continuity starts over
+    version: u64, // climbs by exactly one per change
+};
+
+// The Deed on the wire, a fixed 129 bytes, so its
+// digest is the same on every target. Point, tier,
+// both keys, sponsor, net key, counters, version.
+const deed_wire_len: u32 =
+    4 + 1 + pubkey_len + pubkey_len +
+    4 + pubkey_len + 8 + 8 + 8; // 129
+
+fn deed_to_bytes(deed: *const Deed) [deed_wire_len]u8 {
+    var out: [deed_wire_len]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], deed.point, .little);
+    out[4] = @intFromEnum(deed.tier);
+    for (deed.identity_key, 0..) |b, i| out[5 + i] = b;
+    for (deed.keeper, 0..) |b, i| out[37 + i] = b;
+    std.mem.writeInt(u32, out[69..73], deed.sponsor, .little);
+    for (deed.net_key, 0..) |b, i| out[73 + i] = b;
+    std.mem.writeInt(u64, out[105..113], deed.key_counter, .little);
+    std.mem.writeInt(u64, out[113..121], deed.reset_counter, .little);
+    std.mem.writeInt(u64, out[121..129], deed.version, .little);
+    return out;
+}
+
+/// The digest the shared surface commits to -- a
+/// hash of the whole owned Deed, so a presented
+/// Deed can be proven without holding a key.
+fn deed_digest(deed: *const Deed) [digest_len]u8 {
+    const bytes = deed_to_bytes(deed);
+    var out: [digest_len]u8 = undefined;
+    Sha256.hash(&bytes, &out, .{});
+    return out;
+}
+
+/// The shared surface -- the only record the whole
+/// network reads together. A member's place and
+/// freshness, and a digest binding its owned Deed.
+/// No key, no counter; those ride the Deed.
+pub const Commitment = struct {
+    point: u32,
+    tier: topology.Tier,
+    sponsor: u32,
+    version: u64,
+    digest: [digest_len]u8, // binds the full owned Deed at this version
+};
+
+comptime {
+    // invariant: shared surface < owned deed.
+    // invariant: the shrink is real, comptime.
+    assert(@sizeOf(Commitment) < @sizeOf(Deed));
+}
+
+/// Commit a Deed to its shared record. Structural
+/// facts copy for reading; the digest binds every
+/// field, including keys the Commitment omits.
+fn commit(deed: *const Deed) Commitment {
+    return .{
+        .point = deed.point,
+        .tier = deed.tier,
+        .sponsor = deed.sponsor,
+        .version = deed.version,
+        .digest = deed_digest(deed),
+    };
+}
+
+/// Whether a Deed is the one a Commitment binds
+/// -- same point, version, digest. A tampered
+/// key fails because the digest covers all.
+fn commitment_matches(c: *const Commitment, deed: *const Deed) bool {
+    if (c.point != deed.point) return false;
+    if (c.version != deed.version) return false;
+    return std.mem.eql(u8, &c.digest, &deed_digest(deed));
+}
+
+/// The whole settled circle of one galaxy -- a
+/// bounded array of commitments and how many are
+/// filled. The array never reallocates; the bound
+/// is `constellation_max`, enforced at mint.
+pub const Constellation = struct {
+    galaxy: u8,
+    slots: [constellation_max]Commitment,
+    filled: u32,
+
+    /// Find a member's commitment by point number.
+    pub fn member(self: *const Constellation, point: u32) ?*const Commitment {
+        // invariant: the fill count never runs past the bounded slots.
+        assert(self.filled <= constellation_max);
+        var i: u32 = 0;
+        while (i < self.filled) : (i += 1) {
+            if (self.slots[i].point == point) return &self.slots[i];
+        }
+        return null;
+    }
+
+    /// Whether a point has settled into this constellation.
+    pub fn is_settled(self: *const Constellation, point: u32) bool {
+        return self.member(point) != null;
+    }
+
+    // A mutable commitment, for the transitions that climb a member's version.
+    fn slot_of(self: *Constellation, point: u32) ?*Commitment {
+        // invariant: the fill count never runs past the bounded slots.
+        assert(self.filled <= constellation_max);
+        var i: u32 = 0;
+        while (i < self.filled) : (i += 1) {
+            if (self.slots[i].point == point) return &self.slots[i];
+        }
+        return null;
+    }
+};
+
+/// The shared surface proves a presented Deed is
+/// the current member: point is a member and its
+/// Deed matches by version and digest. Anyone can
+/// verify an owned Deed against the small shared
+/// record, no key leaving the owner's hand.
+pub fn verify(con: *const Constellation, deed: *const Deed) bool {
+    const c = con.member(deed.point) orelse return false;
+    return commitment_matches(c, deed);
+}
+
+// The authority message a power-holder signs to
+// exercise a capability over a point: the point
+// number (LE), then the 32-byte subject. 36 bytes,
+// same on every target -- the holder must sign.
+const authority_msg_len: u32 = 4 + pubkey_len; // 36
+
+fn authority_message(
+    out: *[authority_msg_len]u8,
+    number: u32,
+    subject: *const [pubkey_len]u8,
+) void {
+    std.mem.writeInt(u32, out[0..4], number, .little);
+    for (subject, 0..) |b, i| out[4 + i] = b;
+}
+
+/// Verify that `holder` signed this exact authority message. A valid capability
+/// record names its holder; this proves the holder
+/// actually authorized *this* act.
+fn verify_authority(
+    holder: [pubkey_len]u8,
+    number: u32,
+    subject: *const [pubkey_len]u8,
+    sig: *const [sig_len]u8,
+) bool {
+    const pub_key = kumara.PublicKey.fromBytes(holder) catch return false;
+    var msg: [authority_msg_len]u8 = undefined;
+    authority_message(&msg, number, subject);
+    kumara.verify_bytes(&msg, sig, pub_key) catch return false;
+    return true;
+}
+
+/// A turn is fresher when its reset counter climbs,
+/// or -- resets equal -- its key counter climbs.
+/// The first key (from `no_net_key`) is fresher
+/// than nothing. The wire's own `turn_route` rule.
+fn turn_is_fresher(t: *const tile.Turn, deed: *const Deed) bool {
+    // invariant: unconfigured point admits first turn.
+    if (std.mem.eql(u8, &deed.net_key, &no_net_key)) return true;
+    if (t.reset_counter != deed.reset_counter)
+        return t.reset_counter > deed.reset_counter;
+    return t.key_counter > deed.key_counter;
+}
+
+/// Open a constellation on a galaxy -- the genesis
+/// settlement. A galaxy is the root of its own
+/// tree, so no spawn cap authorizes it; its bind
+/// is the whole warrant. Returns the constellation
+/// and the galaxy's own Deed.
+pub const Opened = struct { con: Constellation, deed: Deed };
+
+pub fn open(
+    galaxy_number: u32,
+    galaxy_bind: *const tile.Bind,
+) SettleError!Opened {
+    const addr = topology.decode(galaxy_number)
+        orelse return error.NumberOutOfUniverse;
+    // invariant: crowned by a galaxy, not star/planet.
+    if (addr.tier != .galaxy) return error.NotGenesis;
+    // invariant: genesis bind must marry its keys.
+    if (!tile.verify_bind(galaxy_bind)) return error.BadBind;
+    const deed = Deed{
+        .point = galaxy_number,
+        .tier = .galaxy,
+        .identity_key = galaxy_bind.kumara_pubkey,
+        .keeper = galaxy_bind.keeper_pubkey,
+        .sponsor = galaxy_number, // self-sponsors
+        .net_key = no_net_key,
+        .key_counter = 0,
+        .reset_counter = 0,
+        .version = 1,
+    };
+    var con = Constellation{
+        .galaxy = addr.galaxy,
+        .slots = undefined,
+        .filled = 0,
+    };
+    con.slots[0] = commit(&deed);
+    con.filled = 1;
+    // invariant: genesis seats exactly the galaxy, at version one, and its deed
+    // verifies against the fresh commitment.
+    assert(con.filled == 1);
+    assert(con.slots[0].version == 1);
+    assert(verify(&con, &deed));
+    return .{ .con = con, .deed = deed };
+}
+
+/// Settle a child under a parent already in the
+/// constellation. The parent's Deed is presented
+/// and verified; its keeper's `sow` cap, signed
+/// for this child, authorizes the birth. The
+/// child's bind proves its keys; topology fixes
+/// its sponsor. Returns the child's Deed.
+pub fn mint(
+    con: *Constellation,
+    parent_deed: *const Deed,
+    child_number: u32,
+    child_bind: *const tile.Bind,
+    sow_cap: *const tile.Cap,
+    spawn_sig: *const [sig_len]u8,
+) SettleError!Deed {
+    // invariant: the bounded circle never overflows its slots.
+    if (con.filled >= constellation_max) return error.Full;
+    // invariant: presented parent matches its commitment.
+    if (!verify(con, parent_deed))
+        return error.ParentNotSettled;
+    // invariant: a point settles once.
+    if (con.is_settled(child_number))
+        return error.AlreadySettled;
+    const child_addr = topology.decode(child_number)
+        orelse return error.NumberOutOfUniverse;
+    // invariant: child's sponsor is the parent presented.
+    if (topology.encode(child_addr.parent()) !=
+        parent_deed.point) return error.WrongSponsor;
+    // invariant: child's bind must verify.
+    if (!tile.verify_bind(child_bind))
+        return error.BadBind;
+    // invariant: cap is a real `sow` grant over parent.
+    if (sow_cap.power != .sow) return error.WrongPower;
+    if (sow_cap.point_number != parent_deed.point)
+        return error.BadAuthority;
+    if (!tile.verify_cap(sow_cap, parent_deed.keeper))
+        return error.BadAuthority;
+    // invariant: holder must sign this specific child.
+    if (!verify_authority(
+        sow_cap.holder,
+        child_number,
+        &child_bind.kumara_pubkey,
+        spawn_sig,
+    )) return error.BadAuthority;
+
+    const deed = Deed{
+        .point = child_number,
+        .tier = child_addr.tier,
+        .identity_key = child_bind.kumara_pubkey,
+        .keeper = child_bind.keeper_pubkey,
+        .sponsor = parent_deed.point,
+        .net_key = no_net_key,
+        .key_counter = 0,
+        .reset_counter = 0,
+        .version = 1,
+    };
+    con.slots[con.filled] = commit(&deed);
+    con.filled += 1;
+    // invariant: fresh settlement at version one.
+    // invariant: deed verifies against shared surface.
+    assert(con.slots[con.filled - 1].version == 1);
+    assert(con.is_settled(child_number));
+    assert(verify(con, &deed));
+    return deed;
+}
+
+/// Hand a settled point to a new keeper. The Deed
+/// is presented and checked; its keeper's `hand`
+/// cap, signed for the new keeper, authorizes.
+/// Returns the new Deed.
+pub fn transfer(
+    con: *Constellation,
+    deed: *const Deed,
+    new_keeper: [pubkey_len]u8,
+    hand_cap: *const tile.Cap,
+    transfer_sig: *const [sig_len]u8,
+) SettleError!Deed {
+    const c = con.member(deed.point) orelse return error.NotSettled;
+    // invariant: presented deed is the current one.
+    if (!commitment_matches(c, deed))
+        return error.StaleDeed;
+    // invariant: a real `hand` grant, keeper-signed.
+    if (hand_cap.power != .hand) return error.WrongPower;
+    if (hand_cap.point_number != deed.point) return error.BadAuthority;
+    if (!tile.verify_cap(hand_cap, deed.keeper)) return error.BadAuthority;
+    // invariant: holder signs this exact new keeper.
+    if (!verify_authority(
+        hand_cap.holder,
+        deed.point,
+        &new_keeper,
+        transfer_sig,
+    )) return error.BadAuthority;
+    var next = deed.*;
+    next.keeper = new_keeper;
+    next.version = deed.version + 1;
+    con.slot_of(deed.point).?.* = commit(&next);
+    // invariant: transfer climbs version by one.
+    assert(next.version == deed.version + 1);
+    assert(verify(con, &next));
+    return next;
+}
+
+/// Rotate a settled point's networking key. The
+/// Deed is presented and checked; its keeper's
+/// `tend` cap authorizes, and the new key arrives
+/// as a signed turn the identity key vouches for.
+/// The keeper never moves. Returns the new Deed.
+pub fn rotate(
+    con: *Constellation,
+    deed: *const Deed,
+    new_turn: *const tile.Turn,
+    tend_cap: *const tile.Cap,
+) SettleError!Deed {
+    const c = con.member(deed.point) orelse return error.NotSettled;
+    // invariant: presented deed is the current one.
+    if (!commitment_matches(c, deed))
+        return error.StaleDeed;
+    // invariant: a real `tend` grant, keeper-signed.
+    if (tend_cap.power != .tend)
+        return error.WrongPower;
+    if (tend_cap.point_number != deed.point)
+        return error.BadAuthority;
+    if (!tile.verify_cap(tend_cap, deed.keeper))
+        return error.BadAuthority;
+    // invariant: turn verifies under identity key.
+    if (!tile.verify_turn(new_turn, deed.identity_key))
+        return error.BadTurn;
+    // invariant: turn is strictly fresher.
+    if (!turn_is_fresher(new_turn, deed)) return error.StaleTurn;
+    var next = deed.*;
+    next.net_key = new_turn.net_pubkey;
+    next.key_counter = new_turn.key_counter;
+    next.reset_counter = new_turn.reset_counter;
+    next.version = deed.version + 1;
+    con.slot_of(deed.point).?.* = commit(&next);
+    // invariant: rotation keeps the keeper, climbs version.
+    assert(std.mem.eql(u8, &next.keeper, &deed.keeper));
+    assert(next.version == deed.version + 1);
+    return next;
+}
+
+// The tier a child's sponsor must hold -- one step
+// up the fractal. A galaxy is a root; no escape.
+fn sponsor_tier(child: topology.Tier) ?topology.Tier {
+    return switch (child) {
+        .galaxy => null,
+        .star => .galaxy,
+        .planet => .star,
+        .moon => .planet,
+        .satellite => .moon,
+    };
+}
+
+/// Escape -- a child re-parents to a chosen
+/// sponsor. The child's identity signs the request
+/// (`sponsor` tile), and the new sponsor's keeper
+/// signs its adoption. The old sponsor keeps no
+/// veto; the number never moves. Returns new Deed.
+pub fn escape(
+    con: *Constellation,
+    deed: *const Deed,
+    new_sponsor_deed: *const Deed,
+    request: *const tile.Sponsor,
+    adopt_sig: *const [sig_len]u8,
+) SettleError!Deed {
+    const c = con.member(deed.point) orelse return error.NotSettled;
+    // invariant: the presented child deed must be the current one.
+    if (!commitment_matches(c, deed)) return error.StaleDeed;
+    const child_addr = topology.decode(deed.point)
+        orelse return error.NumberOutOfUniverse;
+    // invariant: a galaxy cannot escape.
+    const want_tier =
+        sponsor_tier(child_addr.tier)
+        orelse return error.CannotEscape;
+    // invariant: escape actually moves.
+    if (new_sponsor_deed.point == deed.sponsor)
+        return error.NotAnEscape;
+    // invariant: new sponsor is a real current member.
+    if (!verify(con, new_sponsor_deed))
+        return error.NotSettled;
+    // invariant: a child escapes to a sponsor exactly one tier up.
+    if (new_sponsor_deed.tier != want_tier) return error.WrongSponsor;
+    // invariant: request is the child's own word.
+    if (!tile.verify_sponsor(request,
+        deed.identity_key)) return error.BadSponsor;
+    if (request.point_number != deed.point or
+        request.chosen_parent !=
+        new_sponsor_deed.point)
+        return error.BadSponsor;
+    // invariant: new sponsor consents to adoption.
+    if (!verify_authority(
+        new_sponsor_deed.keeper,
+        deed.point,
+        &deed.identity_key,
+        adopt_sig,
+    )) return error.BadAuthority;
+    var next = deed.*;
+    next.sponsor = new_sponsor_deed.point;
+    next.version = deed.version + 1;
+    con.slot_of(deed.point).?.* = commit(&next);
+    // invariant: escape climbs version, sponsor moved.
+    assert(next.version == deed.version + 1);
+    assert(next.sponsor == new_sponsor_deed.point);
+    return next;
+}
+
+// --- selftest -----------------------------------------------------------
+
+// Example seeds -- plainly not a real pilot's key, so no identity is invented.
+const g_key: [kumara.seed_length]u8 = @splat(0x11);
+const g_keeper: [kumara.seed_length]u8 = @splat(0x22);
+const s_key: [kumara.seed_length]u8 = @splat(0x44);
+const s_keeper: [kumara.seed_length]u8 = @splat(0x55);
+const p_key: [kumara.seed_length]u8 = @splat(0x77);
+const p_keeper: [kumara.seed_length]u8 = @splat(0x88);
+const p_net: [kumara.seed_length]u8 = @splat(0x99);
+const p_net_reset: [kumara.seed_length]u8 = @splat(0xbb);
+const new_owner: [kumara.seed_length]u8 = @splat(0xaa);
+const s2_key: [kumara.seed_length]u8 = @splat(0xcc);
+const s2_keeper: [kumara.seed_length]u8 = @splat(0xdd);
+
+// A sibling star under galaxy 3, for escape.
+const star2_num: u32 =
+    topology.encode(topology.Address.of_star(3, 2));
+
+// Topology numbers in the inclusive fractal: galaxy 3, its star (3,1), and
+// the planet (3,1,1) beneath it, numbered by the geometry so that each
+// sponsor is the parent address in any sky.
+const galaxy_num: u32 = 3;
+const star_num: u32 =
+    topology.encode(topology.Address.of_star(3, 1));
+const planet_num: u32 =
+    topology.encode(topology.Address.of_planet(3, 1, 1));
+// A second planet beneath the same star, for the refusals.
+const sibling_num: u32 =
+    topology.encode(topology.Address.of_planet(3, 1, 2));
+
+// The binds and caps the selftest settles from, seated once.
+const Fixture = struct {
+    g_bind: tile.Bind,
+    s_bind: tile.Bind,
+    p_bind: tile.Bind,
+    g_sow: tile.Cap,
+    s_sow: tile.Cap,
+    p_hand: tile.Cap,
+    p_tend: tile.Cap,
+};
+
+fn seat_fixture() Fixture {
+    const g_bind = tile.make_bind(&g_key, &g_keeper);
+    const s_bind = tile.make_bind(&s_key, &s_keeper);
+    const p_bind = tile.make_bind(&p_key, &p_keeper);
+    return .{
+        .g_bind = g_bind,
+        .s_bind = s_bind,
+        .p_bind = p_bind,
+        // Parent keeper grants spawn cap.
+        .g_sow = tile.make_cap(
+            &g_keeper, galaxy_num,
+            .sow, g_bind.kumara_pubkey,
+        ),
+        .s_sow = tile.make_cap(
+            &s_keeper, star_num,
+            .sow, s_bind.kumara_pubkey,
+        ),
+        // Planet's keeper grants transfer and tend.
+        .p_hand = tile.make_cap(
+            &p_keeper, planet_num,
+            .hand, p_bind.kumara_pubkey,
+        ),
+        .p_tend = tile.make_cap(
+            &p_keeper, planet_num,
+            .tend, p_bind.kumara_pubkey,
+        ),
+    };
+}
+
+// Owner-held Deeds the selftest threads.
+const Deeds = struct {
+    galaxy: Deed,
+    star: Deed,
+    star2: Deed,
+    planet: Deed,
+};
+
+// Authority signature over (number, subject).
+fn make_authority(
+    signer_seed: *const [kumara.seed_length]u8,
+    number: u32,
+    subject: *const [pubkey_len]u8,
+) [sig_len]u8 {
+    const kp = kumara.keypair_from_seed(signer_seed);
+    var msg: [authority_msg_len]u8 = undefined;
+    authority_message(&msg, number, subject);
+    return kumara.sign(&msg, kp, null).toBytes();
+}
+
+// Unsettled deed for a non-member -- proves refusals.
+fn unsettled_deed(point: u32) Deed {
+    const addr = topology.decode(point).?;
+    return .{
+        .point = point,
+        .tier = addr.tier,
+        .identity_key = no_net_key,
+        .keeper = no_net_key,
+        .sponsor = topology.encode(addr.parent()),
+        .net_key = no_net_key,
+        .key_counter = 0,
+        .reset_counter = 0,
+        .version = 1,
+    };
+}
+
+// Grow: spawn a star beneath the galaxy, then a
+// planet beneath that.
+fn prove_grow(con: *Constellation, fx: *const Fixture, d: *Deeds) !void {
+    // invariant: the galaxy is settled, at version one, sponsoring itself.
+    if (!con.is_settled(galaxy_num)) return error.GalaxyNotSettled;
+    const g = con.member(galaxy_num).?;
+    if (g.version != 1 or
+        g.sponsor != galaxy_num or
+        g.tier != .galaxy)
+        return error.GenesisWrong;
+
+    // The galaxy's own deed, holding its sow cap, spawns the star.
+    const spawn_star = make_authority(
+        &g_key, star_num,
+        &fx.s_bind.kumara_pubkey,
+    );
+    d.star = try mint(
+        con, &d.galaxy, star_num,
+        &fx.s_bind, &fx.g_sow, &spawn_star,
+    );
+    const st = con.member(star_num).?;
+    if (st.sponsor != galaxy_num or
+        st.tier != .star or
+        st.version != 1)
+        return error.StarSettleWrong;
+
+    // The star's own deed, holding its sow cap, spawns the planet.
+    const spawn_planet = make_authority(
+        &s_key, planet_num,
+        &fx.p_bind.kumara_pubkey,
+    );
+    d.planet = try mint(
+        con, &d.star, planet_num,
+        &fx.p_bind, &fx.s_sow, &spawn_planet,
+    );
+    const pl = con.member(planet_num).?;
+    if (pl.sponsor != star_num or pl.tier != .planet)
+        return error.PlanetSettleWrong;
+    // invariant: three members now -- every one chains back to the galaxy.
+    if (con.filled != 3) return error.FillWrong;
+    var i: u32 = 0;
+    while (i < con.filled) : (i += 1) {
+        if (!con.is_settled(con.slots[i].sponsor))
+            return error.SponsorNotSettled;
+    }
+}
+
+// Rotate the planet's key while its keeper holds
+// it -- version climbs, a reset outranks.
+fn prove_rotate(con: *Constellation, fx: *const Fixture, d: *Deeds) !void {
+    const keeper_before = d.planet.keeper;
+    const turn1 = tile.make_turn(&p_key, &p_net, 1, 0);
+    d.planet = try rotate(con, &d.planet, &turn1, &fx.p_tend);
+    if (!std.mem.eql(
+        u8, &d.planet.net_key,
+        &turn1.net_pubkey,
+    )) return error.RotateDidNotSetKey;
+    if (!std.mem.eql(
+        u8, &d.planet.keeper,
+        &keeper_before,
+    )) return error.RotateMovedKeeper;
+    if (d.planet.version != 2 or
+        d.planet.key_counter != 1)
+        return error.RotateVersionWrong;
+    if (con.member(planet_num).?.version != 2)
+        return error.SurfaceVersionWrong;
+
+    // A reset outranks a key bump -- reset_counter 1 supersedes key_counter 1.
+    const turn_reset = tile.make_turn(&p_key, &p_net_reset, 0, 1);
+    d.planet = try rotate(con, &d.planet, &turn_reset, &fx.p_tend);
+    if (d.planet.reset_counter != 1 or
+        d.planet.version != 3)
+        return error.ResetWrong;
+}
+
+// Escape -- settle a sibling star, then let the
+// planet re-parent to it. The number never moves.
+fn prove_escape(con: *Constellation, fx: *const Fixture, d: *Deeds) !void {
+    const s2_bind = tile.make_bind(&s2_key, &s2_keeper);
+    const spawn_s2 = make_authority(
+        &g_key, star2_num,
+        &s2_bind.kumara_pubkey,
+    );
+    d.star2 = try mint(
+        con, &d.galaxy, star2_num,
+        &s2_bind, &fx.g_sow, &spawn_s2,
+    );
+
+    if (d.planet.sponsor != star_num) return error.EscapeStartWrong;
+    const request = tile.make_sponsor(&p_key, planet_num, star_num, star2_num);
+    const adopt = make_authority(
+        &s2_keeper, planet_num,
+        &fx.p_bind.kumara_pubkey,
+    );
+    d.planet = try escape(
+        con, &d.planet, &d.star2,
+        &request, &adopt,
+    );
+    if (d.planet.sponsor != star2_num or
+        d.planet.version != 4)
+        return error.EscapeWrong;
+    // invariant: arithmetic default is unmoved.
+    const default_parent = topology.encode(
+        topology.decode(planet_num).?.parent(),
+    );
+    if (default_parent != star_num) return error.DefaultMoved;
+    if (d.planet.sponsor == default_parent) return error.EscapeNotRecorded;
+}
+
+// Every escape refusal the ledger owes: galaxy
+// root, same sponsor, unsettled, wrong tier,
+// forged request, forged adoption.
+fn prove_escape_refusals(con: *Constellation, d: *Deeds) !void {
+    const zero_sig: [sig_len]u8 = @splat(0);
+
+    // A galaxy is the root of its own tree -- it cannot escape.
+    const g_req = tile.make_sponsor(&g_key, galaxy_num, galaxy_num, star_num);
+    if (escape(
+        con, &d.galaxy, &d.star,
+        &g_req, &zero_sig,
+    )) |_| return error.GalaxyEscaped else |e| {
+        if (e != error.CannotEscape)
+            return error.GalaxyEscapeWrongError;
+    }
+    // Already at escaped sponsor; re-parent is none.
+    const same = tile.make_sponsor(
+        &p_key, planet_num, star_num, star2_num,
+    );
+    if (escape(
+        con, &d.planet, &d.star2,
+        &same, &zero_sig,
+    )) |_| return error.NoOpEscaped else |e| {
+        if (e != error.NotAnEscape) return error.NoOpWrongError;
+    }
+    // A sponsor that never settled cannot adopt -- an unsettled star 39.
+    const absent_deed = unsettled_deed(39);
+    const absent = tile.make_sponsor(
+        &p_key, planet_num, star2_num, 39,
+    );
+    if (escape(
+        con, &d.planet, &absent_deed,
+        &absent, &zero_sig,
+    )) |_| return error.AbsentAdopted else |e| {
+        if (e != error.NotSettled)
+            return error.AbsentWrongError;
+    }
+    // Sponsor must be a star, never a galaxy.
+    const wrong_tier = tile.make_sponsor(
+        &p_key, planet_num,
+        star2_num, galaxy_num,
+    );
+    if (escape(
+        con, &d.planet, &d.galaxy,
+        &wrong_tier, &zero_sig,
+    )) |_| return error.WrongTierAdopted else |e| {
+        if (e != error.WrongSponsor)
+            return error.WrongTierWrongError;
+    }
+    // Forged request refuses before adoption.
+    var forged = tile.make_sponsor(
+        &p_key, planet_num,
+        star2_num, star_num,
+    );
+    forged.sig[0] ^= 0x01;
+    if (escape(
+        con, &d.planet, &d.star,
+        &forged, &zero_sig,
+    )) |_| return error.ForgedRequestAdopted else |e| {
+        if (e != error.BadSponsor) return error.ForgedRequestWrongError;
+    }
+    // Genuine request with forged adoption refuses.
+    const genuine = tile.make_sponsor(
+        &p_key, planet_num, star2_num, star_num,
+    );
+    if (escape(
+        con, &d.planet, &d.star,
+        &genuine, &zero_sig,
+    )) |_| return error.ForgedAdoptAccepted else |e| {
+        if (e != error.BadAuthority)
+            return error.ForgedAdoptWrongError;
+    }
+}
+
+// Every refusal the ledger owes: orphan parent,
+// wrong sponsor, forged cap, forged spawn, re-mint,
+// stale rotation, wrong-key turn.
+fn prove_refusals(con: *Constellation, fx: *const Fixture, d: *Deeds) !void {
+    const other_bind = tile.make_bind(&new_owner, &new_owner);
+    const zero_sig: [sig_len]u8 = @splat(0);
+
+    // Unsettled parent refuses.
+    const orphan_parent = unsettled_deed(39);
+    if (mint(
+        con, &orphan_parent, 99,
+        &other_bind, &fx.s_sow, &zero_sig,
+    )) |_| return error.OrphanAccepted else |e| {
+        if (e != error.ParentNotSettled)
+            return error.OrphanWrongError;
+    }
+    // Wrong sponsor refuses.
+    if (mint(
+        con, &d.galaxy, 64,
+        &other_bind, &fx.g_sow, &zero_sig,
+    )) |_| return error.WrongSponsorAccepted else |e| {
+        if (e != error.WrongSponsor)
+            return error.WrongSponsorWrongError;
+    }
+    // Forged spawn cap refuses.
+    var bad_sow = fx.s_sow;
+    bad_sow.sig[0] ^= 0x01;
+    const spawn108 = make_authority(
+        &s_key, sibling_num,
+        &other_bind.kumara_pubkey,
+    );
+    if (mint(
+        con, &d.star, sibling_num,
+        &other_bind, &bad_sow, &spawn108,
+    )) |_| return error.ForgedCapAccepted else |e| {
+        if (e != error.BadAuthority)
+            return error.ForgedCapWrongError;
+    }
+    // Forged holder signature refuses.
+    if (mint(
+        con, &d.star, sibling_num,
+        &other_bind, &fx.s_sow, &zero_sig,
+    )) |_| return error.ForgedSpawnAccepted else |e| {
+        if (e != error.BadAuthority)
+            return error.ForgedSpawnWrongError;
+    }
+    // Re-mint refuses.
+    const respawn = make_authority(
+        &s_key, planet_num,
+        &fx.p_bind.kumara_pubkey,
+    );
+    if (mint(
+        con, &d.star, planet_num,
+        &fx.p_bind, &fx.s_sow, &respawn,
+    )) |_| return error.RemintAccepted else |e| {
+        if (e != error.AlreadySettled)
+            return error.RemintWrongError;
+    }
+    // Stale rotation refuses.
+    const stale = tile.make_turn(
+        &p_key, &p_net, 1, 0,
+    );
+    if (rotate(
+        con, &d.planet, &stale, &fx.p_tend,
+    )) |_| return error.StaleAccepted else |e| {
+        if (e != error.StaleTurn)
+            return error.StaleWrongError;
+    }
+    // Wrong identity refuses.
+    const forged_turn = tile.make_turn(
+        &g_key, &p_net, 9, 9,
+    );
+    if (rotate(
+        con, &d.planet, &forged_turn, &fx.p_tend,
+    )) |_| return error.ForgedTurnAccepted else |e| {
+        if (e != error.BadTurn)
+            return error.ForgedTurnWrongError;
+    }
+    // Membership settled=true, absent=false.
+    if (!con.is_settled(galaxy_num) or
+        !con.is_settled(star_num) or
+        !con.is_settled(planet_num))
+        return error.MembershipWrong;
+    if (con.is_settled(500)) return error.PhantomMember;
+}
+
+// Hand the planet to a new keeper.
+fn prove_transfer(con: *Constellation, fx: *const Fixture, d: *Deeds) !void {
+    const new_keeper = tile.pubkey_of(&new_owner);
+    const xfer = make_authority(&p_key, planet_num, &new_keeper);
+    d.planet = try transfer(
+        con, &d.planet, new_keeper,
+        &fx.p_hand, &xfer,
+    );
+    if (!std.mem.eql(
+        u8, &d.planet.keeper, &new_keeper,
+    )) return error.TransferKeptOldKeeper;
+    // invariant: version climbed through all transitions.
+    if (d.planet.version != 5) return error.TransferVersionWrong;
+}
+
+// The shared surface: verifies a current deed and
+// refuses a stale, tampered, or ghost deed.
+fn prove_shared_surface(con: *Constellation, d: *Deeds) !void {
+    // The current deed verifies against its commitment.
+    if (!verify(con, &d.planet)) return error.CurrentDeedRejected;
+
+    // A stale deed -- older version -- is refused.
+    var stale = d.planet;
+    stale.version = d.planet.version - 1;
+    if (verify(con, &stale)) return error.StaleDeedAccepted;
+
+    // A tampered deed -- changed keeper -- is refused.
+    var tampered = d.planet;
+    tampered.keeper[0] ^= 0x01;
+    if (verify(con, &tampered)) return error.TamperedDeedAccepted;
+
+    // A deed for a point that never settled is refused.
+    const ghost = unsettled_deed(400);
+    if (verify(con, &ghost)) return error.GhostDeedAccepted;
+}
+
+fn run_selftest() !u8 {
+    const fx = seat_fixture();
+    const opened = try open(galaxy_num, &fx.g_bind);
+    var con = opened.con;
+    var d: Deeds = undefined;
+    d.galaxy = opened.deed;
+
+    try prove_grow(&con, &fx, &d);
+    try prove_rotate(&con, &fx, &d);
+    try prove_escape(&con, &fx, &d);
+    try prove_escape_refusals(&con, &d);
+    try prove_refusals(&con, &fx, &d);
+    try prove_transfer(&con, &fx, &d);
+    try prove_shared_surface(&con, &d);
+
+    // invariant: bound is council sky's circle.
+    // invariant: compass sky circle fits too.
+    assert(constellation_max ==
+        max_for(topology.council_sky));
+    assert(max_for(topology.council_sky) == 31);
+    assert(max_for(topology.compass_sky) == 66);
+    assert(max_for(topology.compass_sky) >
+        constellation_max);
+    print(
+        "settlement constellation: the circle's"
+        ++ " bound is sky-computed --"
+        ++ " constellation_max is the council"
+        ++ " sky's 1+5+25=31; the elder compass"
+        ++ " sky's 66 fits the same law.\n",
+        .{},
+    );
+
+    print(
+        "settlement constellation: a galaxy and"
+        ++ " its d60 settle across five"
+        ++ " transitions -- genesis, spawn by"
+        ++ " capability, transfer, rotation with"
+        ++ " a keeper that never moves, and a"
+        ++ " reset that outranks a key bump.\n",
+        .{},
+    );
+    print(
+        "settlement constellation: sponsorship"
+        ++ " is a default, never a cage -- a"
+        ++ " planet escapes to a sibling star by"
+        ++ " its own word and the new sponsor's"
+        ++ " adoption, its number unmoved.\n",
+        .{},
+    );
+    print(
+        "settlement constellation: the shared"
+        ++ " surface is a small commitment --"
+        ++ " point, tier, sponsor, version, and"
+        ++ " a digest binding the owned deed;"
+        ++ " the keys ride the fast path in the"
+        ++ " deed, never on the surface.\n",
+        .{},
+    );
+    print(
+        "settlement constellation: the surface"
+        ++ " verifies a current deed and refuses"
+        ++ " a stale one, a tampered one, and a"
+        ++ " ghost -- the digest binds the"
+        ++ " whole owned state.\n",
+        .{},
+    );
+    print(
+        "settlement constellation: every"
+        ++ " refusal holds -- orphan parent,"
+        ++ " wrong sponsor, forged cap, forged"
+        ++ " spawn signature, a re-mint, a stale"
+        ++ " rotation, a turn signed by the"
+        ++ " wrong key, a galaxy that cannot"
+        ++ " escape, a forged request, a"
+        ++ " forged adoption.\n",
+        .{},
+    );
+    print(
+        "settlement constellation: version"
+        ++ " {s}\n",
+        .{constellation_version},
+    );
+    print(
+        "GREEN: settlement constellation -- a"
+        ++ " small shared commitment binds each"
+        ++ " owned deed; a number settles once"
+        ++ " under its rightful sponsor, powers"
+        ++ " move by signed capability, keys"
+        ++ " rotate while the deed sits cold,"
+        ++ " and a child escapes without ever"
+        ++ " leaving its place.\n",
+        .{},
+    );
+    return 0;
+}
+
+pub fn main() !u8 {
+    return run_selftest();
+}

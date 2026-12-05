@@ -1,0 +1,726 @@
+//! languages/glow/driver/glow_pass_table.rye -- the six passes of the Glow
+//! Mill, measured one by one.
+//!
+//! Stamp: `20261201.035000` -- for each pass of the Glow Mill (Sheaf, Thresh,
+//! Trellis, Assay, Pith, Mill) the table `languages/glow/pass-table.kyri`
+//! records the Rye lines that carry the pass, the Glow desk lines that hold
+//! its law, and the two images that the self-host seal makes from those desks:
+//!
+//!   pass NAME RYE GLOW SHARE STAGE1 STAGE2 SAME MAKER
+//!   file PASS KIND PATH LINES
+//!   bundle DESKS STAGE1 STAGE2 SAME
+//!
+//! SHARE is the Glow part of the pass in whole percent. STAGE1 and STAGE2 are
+//! the first twelve hex digits of the images that `glow_self_host` builds with
+//! the seeds `stage0-rye` and `stage1-glow`. SAME reads `yes` when the images
+//! match. The seal reads the desk bytes, so a match shows that every desk
+//! passes the desk audit and that the seal is deterministic. MAKER names the
+//! program that makes the second image: `rye` today, and `glow` on the day a
+//! pass written in Glow makes it.
+//!
+//! `glow_pass_table census [DIR]` runs the desk audit over every `.glow` desk
+//! under `DIR` (`modules` by default) and tallies the refusals by name.
+//!
+//!   glow_pass_table selftest | census [DIR] | check [TABLE [ROOT]]
+//!   glow_pass_table emit TABLE STAMP [ROOT]
+//!
+//! TAME bounds: at most 8 passes, 64 file rows, 16 desks per pass, and a
+//! 16 KiB table, all static; each Rye file reads up to 256 KiB and each desk
+//! up to 64 KiB.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const self_host = @import("glow_self_host.rye");
+
+pub const version = "20261201.035000";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_passes: usize = 8;
+const max_rows: usize = 64;
+const max_desks: usize = 16;
+const max_line: usize = 80;
+const rye_cap: usize = 262144;
+const desk_cap: usize = 65536;
+const table_cap: usize = 16384;
+const format_name = "pass-table-v1";
+const default_table = "languages/glow/pass-table.kyri";
+const default_root = "languages/glow";
+const logical_root = "languages/glow";
+const seed_one = "stage0-rye";
+const seed_two = "stage1-glow";
+const maker_name = "rye";
+
+pub const PassError = error{
+    BadFormat,
+    MissingFormat,
+    LineTooLong,
+    NonAscii,
+    PassDrift,
+    FileDrift,
+    BundleDrift,
+    RowsDrift,
+    HeaderDrift,
+    StageMismatch,
+    TooManyRows,
+    TableOverflow,
+};
+
+const PassSpec = struct {
+    name: []const u8,
+    rye: []const []const u8,
+    glow: []const []const u8,
+};
+
+const passes = [_]PassSpec{
+    .{
+        .name = "sheaf",
+        .rye = &.{ "sheaf/sheaf_resolve.rye", "sheaf/sheaf_wire_doors.rye" },
+        .glow = &.{"compiler/sheaf_wire.glow"},
+    },
+    .{
+        .name = "thresh",
+        .rye = &.{ "tokens.rye", "thresh/thresh_parse.rye" },
+        .glow = &.{"compiler/front_passes.glow"},
+    },
+    .{
+        .name = "trellis",
+        .rye = &.{"trellis/trellis_ast.rye"},
+        .glow = &.{ "compiler/front_passes.glow", "compiler/shapes.glow" },
+    },
+    .{
+        .name = "assay",
+        .rye = &.{ "assay/assay_types.rye", "assay/assay_bounds.rye" },
+        .glow = &.{"compiler/middle_passes.glow"},
+    },
+    .{
+        .name = "pith",
+        .rye = &.{ "pith/pith_ir.rye", "rune_48_lower.rye" },
+        .glow = &.{
+            "compiler/middle_passes.glow",
+            "compiler/rune_48_dispatch.glow",
+        },
+    },
+    .{
+        .name = "mill",
+        .rye = &.{
+            "mill/mill_emit.rye",
+            "mill/glow_to_rye_emitter.rye",
+            "mill/ring0_glow_to_rye.rye",
+            "mill/ring0_dual_silicon.rye",
+        },
+        .glow = &.{
+            "compiler/millstones.glow",
+            "compiler/rye_emitter.glow",
+            "compiler/ring0_silicon.glow",
+        },
+    },
+};
+
+/// One measured pass: the line counts of its two sides and its two images.
+pub const Row = struct {
+    rye_lines: u32,
+    glow_lines: u32,
+    share: u32,
+    stage1: [32]u8,
+    stage2: [32]u8,
+};
+
+/// One measured file of a pass.
+pub const FileRow = struct {
+    pass: u8,
+    glow: bool,
+    path: []const u8,
+    lines: u32,
+};
+
+pub const Measured = struct {
+    rows: [max_passes]Row,
+    files: [max_rows]FileRow,
+    n_files: usize,
+    bundle_desks: u32,
+    bundle1: [32]u8,
+    bundle2: [32]u8,
+};
+
+/// Lines of `text`, counted as `wc -l` counts them, plus one for a last line
+/// that lacks its newline.
+pub fn count_lines(text: []const u8) u32 {
+    // invariant: a read file is bounded, so its line count fits a u32.
+    assert(text.len <= rye_cap);
+    var n: u32 = 0;
+    for (text) |c| {
+        if (c == nl) n += 1;
+    }
+    if (text.len > 0 and text[text.len - 1] != nl) n += 1;
+    assert(n <= text.len);
+    return n;
+}
+
+/// The Glow part of a pass, in whole percent.
+pub fn share_of(rye: u32, glow: u32) u32 {
+    // invariant: the sum is the denominator and a pass has at least one line.
+    assert(rye + glow > 0);
+    const total: u64 = @as(u64, rye) + @as(u64, glow);
+    const pct: u32 = @intCast(@as(u64, glow) * 100 / total);
+    assert(pct <= 100);
+    return pct;
+}
+
+fn hex12(digest: [32]u8) [12]u8 {
+    var out: [12]u8 = undefined;
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    // invariant: twelve hex digits read the first six bytes of the digest.
+    assert(out.len == 12 and digest.len == 32);
+    while (i < 6) : (i += 1) {
+        out[2 * i] = digits[digest[i] >> 4];
+        out[2 * i + 1] = digits[digest[i] & 15];
+    }
+    return out;
+}
+
+fn seal_pair(
+    paths: []const []const u8,
+    sources: []const []const u8,
+    one: *[32]u8,
+    two: *[32]u8,
+) self_host.SelfHostError!void {
+    // invariant: one source for each path, and at least one desk to seal.
+    assert(paths.len == sources.len);
+    assert(paths.len >= 1 and paths.len <= max_desks);
+    one.* = try self_host.compile_stage_image(seed_one, paths, sources);
+    two.* = try self_host.compile_stage_image(seed_two, paths, sources);
+    if (!std.mem.eql(u8, one, two)) return error.FixedPointMismatch;
+}
+
+fn read_text(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    rel: []const u8,
+    cap: usize,
+) ![]const u8 {
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, rel });
+    const cwd = std.Io.Dir.cwd();
+    return try cwd.readFileAlloc(io, path, a, .limited(cap));
+}
+
+fn push_file(
+    m: *Measured,
+    pass: usize,
+    glow: bool,
+    path: []const u8,
+    lines: u32,
+) !void {
+    // invariant: the file table is static and the count stays inside it.
+    assert(m.n_files <= max_rows);
+    if (m.n_files >= max_rows) return error.TooManyRows;
+    m.files[m.n_files] = .{
+        .pass = @intCast(pass),
+        .glow = glow,
+        .path = path,
+        .lines = lines,
+    };
+    m.n_files += 1;
+}
+
+fn measure_pass(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    idx: usize,
+    m: *Measured,
+) !void {
+    const spec = passes[idx];
+    var rye_lines: u32 = 0;
+    var glow_lines: u32 = 0;
+    var paths: [max_desks][]const u8 = undefined;
+    var sources: [max_desks][]const u8 = undefined;
+    // invariant: a pass lists at least one desk and at most the desk bound.
+    assert(spec.glow.len >= 1 and spec.glow.len <= max_desks);
+    for (spec.rye) |rel| {
+        const text = try read_text(io, a, root, rel, rye_cap);
+        const lines = count_lines(text);
+        rye_lines += lines;
+        try push_file(m, idx, false, rel, lines);
+    }
+    for (spec.glow, 0..) |rel, k| {
+        const text = try read_text(io, a, root, rel, desk_cap);
+        const lines = count_lines(text);
+        glow_lines += lines;
+        try push_file(m, idx, true, rel, lines);
+        paths[k] = try desk_path(a, rel);
+        sources[k] = text;
+    }
+    const n = spec.glow.len;
+    const row = &m.rows[idx];
+    try seal_pair(paths[0..n], sources[0..n], &row.stage1, &row.stage2);
+    row.rye_lines = rye_lines;
+    row.glow_lines = glow_lines;
+    row.share = share_of(rye_lines, glow_lines);
+}
+
+fn desk_path(a: std.mem.Allocator, rel: []const u8) ![]const u8 {
+    // invariant: the logical path stays the same under any pen root.
+    assert(rel.len > 0);
+    assert(logical_root.len > 0);
+    return try std.fmt.allocPrint(a, "{s}/{s}", .{ logical_root, rel });
+}
+
+fn desk_known(list: []const []const u8, rel: []const u8) bool {
+    for (list) |d| if (std.mem.eql(u8, d, rel)) return true;
+    return false;
+}
+
+fn measure_bundle(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    m: *Measured,
+) !void {
+    var rels: [max_desks][]const u8 = undefined;
+    var paths: [max_desks][]const u8 = undefined;
+    var sources: [max_desks][]const u8 = undefined;
+    var n: usize = 0;
+    // invariant: the distinct desks of all passes fit the desk bound.
+    assert(passes.len <= max_passes);
+    for (passes) |spec| {
+        for (spec.glow) |rel| {
+            if (desk_known(rels[0..n], rel)) continue;
+            if (n >= max_desks) return error.TooManyRows;
+            rels[n] = rel;
+            paths[n] = try desk_path(a, rel);
+            sources[n] = try read_text(io, a, root, rel, desk_cap);
+            n += 1;
+        }
+    }
+    try seal_pair(paths[0..n], sources[0..n], &m.bundle1, &m.bundle2);
+    m.bundle_desks = @intCast(n);
+}
+
+pub fn measure(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    m: *Measured,
+) !void {
+    m.n_files = 0;
+    var i: usize = 0;
+    // invariant: the pass list fits the static row table.
+    assert(passes.len <= max_passes);
+    while (i < passes.len) : (i += 1) try measure_pass(io, a, root, i, m);
+    try measure_bundle(io, a, root, m);
+}
+
+fn put(out: []u8, pos: *usize, s: []const u8) PassError!void {
+    // invariant: the cursor stays inside the table buffer.
+    assert(pos.* <= out.len);
+    if (pos.* + s.len > out.len) return error.TableOverflow;
+    @memcpy(out[pos.* .. pos.* + s.len], s);
+    pos.* += s.len;
+}
+
+fn put_line(out: []u8, pos: *usize, line: []const u8) PassError!void {
+    if (line.len > max_line) return error.LineTooLong;
+    try put(out, pos, line);
+    try put(out, pos, "\n");
+}
+
+const comment_lines = [_][]const u8{
+    "# Each pass reads its Rye lines, its Glow desk lines, and the share of",
+    "# the pass that Glow already holds. STAGE1 and STAGE2 are the images that",
+    "# the self-host seal makes from the desks with two seeds; SAME yes marks",
+    "# equal images. MAKER names the program that makes the second image.",
+    "# Regenerate with glow_pass_table emit.",
+    "#",
+    "# pass NAME RYE GLOW SHARE STAGE1 STAGE2 SAME MAKER",
+    "# file PASS KIND PATH LINES",
+    "# bundle DESKS STAGE1 STAGE2 SAME",
+};
+
+/// Writes the table of `m` into `out` and returns its length. The stamp line
+/// is the only line that the check skips.
+pub fn emit_table(
+    m: *const Measured,
+    stamp: []const u8,
+    out: []u8,
+) PassError!usize {
+    var pos: usize = 0;
+    var line: [96]u8 = undefined;
+    assert(stamp.len > 0);
+    assert(m.n_files <= max_rows);
+    try put_line(out, &pos, "format " ++ format_name);
+    const st = std.fmt.bufPrint(&line, "stamp {s}", .{stamp}) catch {
+        return error.LineTooLong;
+    };
+    try put_line(out, &pos, st);
+    try put_line(out, &pos, "voice Kyri");
+    for (comment_lines) |c| try put_line(out, &pos, c);
+    var i: usize = 0;
+    while (i < passes.len) : (i += 1) {
+        const r = m.rows[i];
+        const row = std.fmt.bufPrint(
+            &line,
+            "pass {s} {d} {d} {d} {s} {s} {s} {s}",
+            .{
+                passes[i].name,
+                r.rye_lines,
+                r.glow_lines,
+                r.share,
+                &hex12(r.stage1),
+                &hex12(r.stage2),
+                if (std.mem.eql(u8, &r.stage1, &r.stage2)) "yes" else "no",
+                maker_name,
+            },
+        ) catch return error.LineTooLong;
+        try put_line(out, &pos, row);
+    }
+    var f: usize = 0;
+    while (f < m.n_files) : (f += 1) {
+        const fr = m.files[f];
+        const row = std.fmt.bufPrint(
+            &line,
+            "file {s} {s} {s} {d}",
+            .{
+                passes[fr.pass].name,
+                if (fr.glow) "glow" else "rye",
+                fr.path,
+                fr.lines,
+            },
+        ) catch return error.LineTooLong;
+        try put_line(out, &pos, row);
+    }
+    const same = std.mem.eql(u8, &m.bundle1, &m.bundle2);
+    const b = std.fmt.bufPrint(
+        &line,
+        "bundle {d} {s} {s} {s}",
+        .{
+            m.bundle_desks,
+            &hex12(m.bundle1),
+            &hex12(m.bundle2),
+            if (same) "yes" else "no",
+        },
+    ) catch return error.LineTooLong;
+    try put_line(out, &pos, b);
+    return pos;
+}
+
+fn line_shape(line: []const u8) PassError!void {
+    // invariant: the width bound is the tree's 80 columns of plain ASCII.
+    assert(max_line == 80);
+    if (line.len > max_line) return error.LineTooLong;
+    for (line) |c| if (c > 126 or (c < 32 and c != 9)) return error.NonAscii;
+}
+
+fn first_word(line: []const u8) []const u8 {
+    const sp = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
+    return line[0..sp];
+}
+
+fn drift_for(word: []const u8) PassError {
+    if (std.mem.eql(u8, word, "pass")) return error.PassDrift;
+    if (std.mem.eql(u8, word, "file")) return error.FileDrift;
+    if (std.mem.eql(u8, word, "bundle")) return error.BundleDrift;
+    return error.HeaderDrift;
+}
+
+// The recorded and measured lines of the first difference, for the red line.
+var diff_recorded: []const u8 = "";
+var diff_measured: []const u8 = "";
+
+/// Holds the recorded table to the measured one, line by line. Comment, blank,
+/// and stamp lines stand outside the comparison.
+pub fn check_table(recorded: []const u8, measured: []const u8) PassError!void {
+    var a_it = std.mem.splitScalar(u8, recorded, nl);
+    var b_it = std.mem.splitScalar(u8, measured, nl);
+    var have_format = false;
+    diff_recorded = "";
+    diff_measured = "";
+    assert(measured.len <= table_cap);
+    // every line of the recorded table keeps the width and the alphabet
+    var width_it = std.mem.splitScalar(u8, recorded, nl);
+    while (width_it.next()) |raw| try line_shape(std.mem.trimEnd(u8, raw, &ws));
+    while (true) {
+        const ra = next_row(&a_it);
+        const rb = next_row(&b_it);
+        if (ra == null and rb == null) break;
+        if (ra == null or rb == null) {
+            diff_recorded = ra orelse "(no row)";
+            diff_measured = rb orelse "(no row)";
+            return error.RowsDrift;
+        }
+        const la = ra.?;
+        const lb = rb.?;
+        if (std.mem.startsWith(u8, la, "format ")) {
+            const v = std.mem.trim(u8, la[7..], &ws);
+            if (!std.mem.eql(u8, v, format_name)) return error.BadFormat;
+            have_format = true;
+        }
+        if (std.mem.eql(u8, la, lb)) continue;
+        diff_recorded = la;
+        diff_measured = lb;
+        // a row of another kind in this place means a row went missing or
+        // appeared, and the same kind with other words is a drift of its own
+        if (!std.mem.eql(u8, first_word(la), first_word(lb))) {
+            return error.RowsDrift;
+        }
+        return drift_for(first_word(la));
+    }
+    if (!have_format) return error.MissingFormat;
+}
+
+fn next_row(it: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "stamp ")) continue;
+        return line;
+    }
+    return null;
+}
+
+const Census = struct {
+    desks: u32,
+    pass: u32,
+    unread: u32,
+    refused: [6]u32,
+};
+
+const refusal_names = [_][]const u8{
+    "DeskExceeds32KiB",
+    "LineExceeds80Cols",
+    "MisalignedCol57Comment",
+    "HeaderBelowCodeRune",
+    "MissingFrameBudget",
+    "FixedPointMismatch",
+};
+
+fn refusal_slot(err: self_host.SelfHostError) usize {
+    return switch (err) {
+        error.DeskExceeds32KiB => 0,
+        error.LineExceeds80Cols => 1,
+        error.MisalignedCol57Comment => 2,
+        error.HeaderBelowCodeRune => 3,
+        error.MissingFrameBudget => 4,
+        error.FixedPointMismatch => 5,
+    };
+}
+
+fn run_census(
+    io: std.Io,
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+) !Census {
+    var c = Census{ .desks = 0, .pass = 0, .unread = 0, .refused = @splat(0) };
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    // invariant: every desk is one audit, so the tallies add up to the desks.
+    assert(refusal_names.len == c.refused.len);
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".glow")) continue;
+        c.desks += 1;
+        const body = entry.dir.readFileAlloc(
+            io,
+            entry.basename,
+            a,
+            .limited(desk_cap),
+        ) catch {
+            c.unread += 1;
+            continue;
+        };
+        const path = try std.fmt.allocPrint(
+            a,
+            "{s}/{s}",
+            .{ dir_path, entry.path },
+        );
+        if (self_host.audit_glow_desk(path, body)) |_| {
+            c.pass += 1;
+        } else |err| {
+            c.refused[refusal_slot(err)] += 1;
+        }
+    }
+    var sum: u32 = c.pass + c.unread;
+    for (c.refused) |n| sum += n;
+    assert(sum == c.desks);
+    return c;
+}
+
+fn print_census(c: Census) void {
+    print("CENSUS: {d} desks -- {d} pass the desk audit, {d} refused", .{
+        c.desks,
+        c.pass,
+        c.desks - c.pass,
+    });
+    var first = true;
+    var i: usize = 0;
+    while (i < refusal_names.len) : (i += 1) {
+        if (c.refused[i] == 0) continue;
+        const lead = if (first) " (" else ", ";
+        print("{s}{s} {d}", .{ lead, refusal_names[i], c.refused[i] });
+        first = false;
+    }
+    if (c.unread > 0) {
+        const lead = if (first) " (" else ", ";
+        print("{s}unread {d}", .{ lead, c.unread });
+    }
+    if (!first or c.unread > 0) print(")", .{});
+    print(".{c}", .{nl});
+}
+
+// ---------------------------------------------------------------------------
+// The verifier proves itself on embedded text, welcome and refusal together.
+// ---------------------------------------------------------------------------
+
+const desk_good =
+    \\::  a plain desk
+    \\/!  4096
+    \\|%
+    \\++  gate-plain
+    \\  |=  n=@ud
+    \\  n
+    \\--
+    \\
+;
+const desk_bare =
+    \\::  a desk that lacks its budget
+    \\|%
+    \\++  gate-plain
+    \\  |=  n=@ud
+    \\  n
+    \\--
+    \\
+;
+
+fn expect_drift(
+    want: PassError,
+    recorded: []const u8,
+    measured: []const u8,
+) !void {
+    if (check_table(recorded, measured)) |_| {
+        print("RED: a planted drift was accepted ({s}){c}", .{
+            @errorName(want),
+            nl,
+        });
+        return error.PassDrift;
+    } else |err| {
+        if (err != want) {
+            print("RED: wanted {s}, got {s}{c}", .{
+                @errorName(want),
+                @errorName(err),
+                nl,
+            });
+            return err;
+        }
+    }
+}
+
+fn run_selftest() !u8 {
+    // the counters
+    assert(count_lines("a\nb\n") == 2 and count_lines("a\nb") == 2);
+    assert(count_lines("") == 0);
+    assert(share_of(99, 1) == 1 and share_of(0, 5) == 100);
+    // the seal: one good desk seals twice to one image, a bare desk refuses
+    const paths = [_][]const u8{"languages/glow/compiler/plain.glow"};
+    const good = [_][]const u8{desk_good};
+    var one: [32]u8 = undefined;
+    var two: [32]u8 = undefined;
+    try seal_pair(&paths, &good, &one, &two);
+    assert(std.mem.eql(u8, &one, &two));
+    const bare = [_][]const u8{desk_bare};
+    if (seal_pair(&paths, &bare, &one, &two)) |_| {
+        return error.StageMismatch;
+    } else |err| {
+        if (err != error.MissingFrameBudget) return err;
+    }
+    // the table check: a table reads clean against itself
+    const head = "format pass-table-v1\n";
+    const row_pass = "pass sheaf 1 2 3 aa bb yes rye\n";
+    const row_file = "file sheaf rye a.rye 1\n";
+    const row_bundle = "bundle 1 aa bb yes\n";
+    const rows = row_pass ++ row_file ++ row_bundle;
+    const table = head ++ "stamp 1\n# note\n" ++ rows;
+    try check_table(table, table);
+    // a stamp or a comment may change, a row may not
+    const restamped = head ++ "stamp 2\n# other\n" ++ rows;
+    try check_table(restamped, table);
+    const pass_bent = head ++ "pass sheaf 9 2 3 aa bb yes rye\n" ++ row_file ++
+        row_bundle;
+    try expect_drift(error.PassDrift, pass_bent, table);
+    const file_bent = head ++ row_pass ++ "file sheaf rye a.rye 9\n" ++
+        row_bundle;
+    try expect_drift(error.FileDrift, file_bent, table);
+    const bundle_bent = head ++ row_pass ++ row_file ++ "bundle 1 aa cc yes\n";
+    try expect_drift(error.BundleDrift, bundle_bent, table);
+    try expect_drift(error.RowsDrift, head ++ row_pass, table);
+    try expect_drift(error.BadFormat, "format pass-table-v9\n", table);
+    const pad: [80]u8 = @splat('x');
+    try expect_drift(error.LineTooLong, "# " ++ pad ++ "\n", table);
+    print("GREEN: glow_pass_table -- verifier proven on embedded text.{c}", .{
+        nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+    const cmd = if (args.len >= 2) args[1] else "check";
+    if (std.mem.eql(u8, cmd, "selftest")) return run_selftest();
+    if (std.mem.eql(u8, cmd, "census")) {
+        const dir = if (args.len >= 3) args[2] else "modules";
+        const c = try run_census(io, garden, dir);
+        print_census(c);
+        return 0;
+    }
+    const m = try garden.create(Measured);
+    const buf = try garden.alloc(u8, table_cap);
+    if (std.mem.eql(u8, cmd, "emit")) {
+        if (args.len < 4) return error.BadFormat;
+        const root = if (args.len >= 5) args[4] else default_root;
+        try measure(io, garden, root, m);
+        const len = try emit_table(m, args[3], buf);
+        try cwd.writeFile(io, .{ .sub_path = args[2], .data = buf[0..len] });
+        print("WROTE: glow_pass_table -- {d} passes, {d} files.{c}", .{
+            passes.len,
+            m.n_files,
+            nl,
+        });
+        return 0;
+    }
+    const table = if (args.len >= 3) args[2] else default_table;
+    const root = if (args.len >= 4) args[3] else default_root;
+    try measure(io, garden, root, m);
+    const len = try emit_table(m, "0", buf);
+    const recorded = try cwd.readFileAlloc(
+        io,
+        table,
+        garden,
+        .limited(table_cap),
+    );
+    check_table(recorded, buf[0..len]) catch |err| {
+        print("RED: {s}{c}", .{ @errorName(err), nl });
+        print("  recorded: {s}{c}", .{ diff_recorded, nl });
+        print("  measured: {s}{c}", .{ diff_measured, nl });
+        return err;
+    };
+    var same_all = true;
+    var i: usize = 0;
+    while (i < passes.len) : (i += 1) {
+        const r = m.rows[i];
+        if (!std.mem.eql(u8, &r.stage1, &r.stage2)) same_all = false;
+    }
+    if (!same_all) return error.StageMismatch;
+    print("GREEN: glow_pass_table -- {d} passes, Stage1==Stage2 on each.{c}", .{
+        passes.len,
+        nl,
+    });
+    return 0;
+}

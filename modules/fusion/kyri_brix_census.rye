@@ -1,0 +1,1094 @@
+//! modules/fusion/kyri_brix_census.rye -- the Kyri and Brix files of each
+//! room, the files that hold a line past column 80, the files that hold a
+//! byte past ASCII, and two ceilings that only fall.
+//!
+//! Stamp: `20261203.022739`
+//! Kyri and Brix stand under two hard rules: every line stops at or before
+//! column 80, and every byte is plain 7-bit ASCII. The gate table holds a
+//! named file to both. This census holds the whole population, so a new
+//! table is held from the day it lands. It reads every tracked `.kyri` and
+//! `.brix` file (the root `.brix` too) with the two checks of the gate
+//! runner itself, and counts by room and by class.
+//!
+//! A room is the first two folders of a path (`modules/fusion`,
+//! `tools/fixtures`), the one folder of a file that stands directly inside
+//! it (`context`), or `.` for a file at the tree root. A class says how free
+//! the bytes of a file are:
+//!   dated     the basename opens with a `YYYYMMDD-HHMMSS` stamp, and
+//!             testimony keeps every byte
+//!   fixture   the path holds a folder named `fixtures`, where a witness may
+//!             pin the bytes
+//!   living    every other file, free to mend today
+//! The cold archive `yonder/`, `gratitude/`, and `libraries/books/` stay out,
+//! and so does a link (mode 120000): a file is counted once, where its real
+//! file lives.
+//!
+//!   kyri_brix_census selftest
+//!   kyri_brix_census census LIST [ROOT]         each room and class, counted
+//!   kyri_brix_census list LIST [ROOT]           each file past a rule
+//!   kyri_brix_census check TABLE LIST [ROOT]    hold each row to its ceilings
+//!   kyri_brix_census report TABLE LIST [ROOT]   each row, first and now
+//!   kyri_brix_census emit TABLE STAMP LIST [ROOT]    record what stands now
+//!
+//! LIST is the output of `git ls-files -s` (a mode, a hash, a stage, a tab,
+//! and a path), or one path to a line.
+//!
+//! `check` reads green only when each row reads as recorded:
+//!   ColumnsRotted    more files hold a line past column 80 than the ceiling
+//!   AsciiRotted      more files hold a byte past ASCII than the ceiling
+//!   ColumnsMended    fewer files hold a long line, until `emit` records it
+//!   AsciiMended      fewer files hold a byte past ASCII, until `emit`
+//!   RowStale         the count of files moved while both ceilings held
+//!   RoomUnrecorded   a room and class with files that the table lacks
+//!   RoomGhost        a row whose room and class hold zero files
+//!   BadTable         a table that the grammar refuses
+//! `emit` records a gain and refuses a loss: it stops while any row stands
+//! above a ceiling, so each count only falls.
+//!
+//! TAME bounds: 1,024 files, 128 rows, and 64 findings, all static, with at
+//! most 4 MiB read for one file.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const gate = @import("gate_runner.rye");
+
+pub const version = "20261203.022739";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_files: usize = 1024;
+const max_cells: usize = 128;
+const max_findings: usize = 64;
+const read_cap: usize = 4 << 20;
+const col_limit: u32 = 80;
+const format_name = "kyri-brix-census-v1";
+const default_root = ".";
+
+const Class = enum { dated, fixture, living };
+const FileKind = enum { kyri, brix };
+
+const Drift = enum {
+    BadTable,
+    ColumnsRotted,
+    AsciiRotted,
+    ColumnsMended,
+    AsciiMended,
+    RowStale,
+    RoomUnrecorded,
+    RoomGhost,
+};
+
+const Marks = struct { long: bool, past: bool };
+
+const Sum = struct {
+    files: u32 = 0,
+    long: u32 = 0,
+    past: u32 = 0,
+};
+
+const Cell = struct {
+    room: []const u8,
+    class: Class,
+    files: u32,
+    long: u32,
+    past: u32,
+};
+
+const Census = struct {
+    cells: [max_cells]Cell,
+    n_cells: usize,
+    kyri: Sum,
+    brix: Sum,
+};
+
+const Row = struct {
+    room: []const u8,
+    class: Class,
+    files: u32,
+    long: u32,
+    past: u32,
+    first_long: u32,
+    first_past: u32,
+};
+
+const Table = struct {
+    rows: [max_cells]Row,
+    n_rows: usize,
+    first_kyri: Sum,
+    first_brix: Sum,
+    stamp: []const u8,
+};
+
+const TableError = error{BadTable};
+
+const Finding = struct {
+    drift: Drift,
+    room: []const u8,
+    class: Class,
+    now: u32,
+    was: u32,
+};
+
+const Sink = struct {
+    items: [max_findings]Finding,
+    n: usize,
+
+    fn add(
+        self: *Sink,
+        drift: Drift,
+        room: []const u8,
+        class: Class,
+        now: u32,
+        was: u32,
+    ) void {
+        // invariant: the sink is bounded, and a full sink keeps its first rows.
+        assert(self.n <= max_findings);
+        if (self.n == max_findings) return;
+        self.items[self.n] = .{
+            .drift = drift,
+            .room = room,
+            .class = class,
+            .now = now,
+            .was = was,
+        };
+        self.n += 1;
+        // invariant: the count rose by one.
+        assert(self.n >= 1);
+    }
+};
+
+const Env = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+};
+
+// -- pure readers ---------------------------------------------------------
+
+fn kind_of(path: []const u8) ?FileKind {
+    if (std.mem.endsWith(u8, path, ".kyri")) return .kyri;
+    if (std.mem.endsWith(u8, path, ".brix")) return .brix;
+    return null;
+}
+
+/// True for a path inside the reading: the cold archive and the two rooms
+/// of saved third-party text stay out.
+fn in_scope(path: []const u8) bool {
+    const outside = [_][]const u8{
+        "yonder/",
+        "gratitude/",
+        "libraries/books/",
+    };
+    for (outside) |prefix| {
+        if (std.mem.startsWith(u8, path, prefix)) return false;
+    }
+    return true;
+}
+
+/// The room of a path: its first two folders, its one folder when the file
+/// stands directly inside it, or `.` for a file at the tree root.
+fn room_of(path: []const u8) []const u8 {
+    // invariant: a path holds at least one byte.
+    assert(path.len >= 1);
+    const first = std.mem.indexOfScalar(u8, path, '/') orelse return ".";
+    const rest = path[first + 1 ..];
+    const second = std.mem.indexOfScalar(u8, rest, '/') orelse
+        return path[0..first];
+    // invariant: the room is a proper prefix of the path.
+    assert(first + 1 + second < path.len);
+    return path[0 .. first + 1 + second];
+}
+
+fn is_digit(c: u8) bool {
+    return c >= '0' and c <= '9';
+}
+
+/// True when a basename opens with a `YYYYMMDD-HHMMSS` stamp of this century
+/// or the last.
+fn stamped(base: []const u8) bool {
+    if (base.len < 15) return false;
+    const century = std.mem.startsWith(u8, base, "19") or
+        std.mem.startsWith(u8, base, "20");
+    if (!century or base[8] != '-') return false;
+    var i: usize = 0;
+    while (i < 15) : (i += 1) {
+        if (i != 8 and !is_digit(base[i])) return false;
+    }
+    // invariant: all fifteen bytes of the stamp were read.
+    assert(i == 15);
+    return true;
+}
+
+fn class_of(path: []const u8) Class {
+    // invariant: a path holds at least one byte.
+    assert(path.len >= 1);
+    if (stamped(std.fs.path.basename(path))) return .dated;
+    const at_root = std.mem.startsWith(u8, path, "fixtures/");
+    const inside = std.mem.indexOf(u8, path, "/fixtures/") != null;
+    if (at_root or inside) return .fixture;
+    return .living;
+}
+
+fn parse_class(word: []const u8) ?Class {
+    if (std.mem.eql(u8, word, "dated")) return .dated;
+    if (std.mem.eql(u8, word, "fixture")) return .fixture;
+    if (std.mem.eql(u8, word, "living")) return .living;
+    return null;
+}
+
+/// Reads one file with the two checks of the gate runner, so the census and
+/// the gate table hold one meaning of each rule.
+fn measure(bytes: []const u8) Marks {
+    var m = Marks{ .long = false, .past = false };
+    gate.check_max_cols(bytes, col_limit) catch {
+        m.long = true;
+    };
+    gate.check_ascii_7bit(bytes) catch {
+        m.past = true;
+    };
+    return m;
+}
+
+fn less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn census_new() Census {
+    return .{ .cells = undefined, .n_cells = 0, .kyri = .{}, .brix = .{} };
+}
+
+fn cell_slot(c: *Census, room: []const u8, class: Class) !usize {
+    // invariant: the table of cells is bounded.
+    assert(c.n_cells <= max_cells);
+    var i: usize = 0;
+    while (i < c.n_cells) : (i += 1) {
+        const same = std.mem.eql(u8, c.cells[i].room, room);
+        if (same and c.cells[i].class == class) return i;
+    }
+    if (c.n_cells == max_cells) return error.TooManyRows;
+    c.cells[c.n_cells] = .{
+        .room = room,
+        .class = class,
+        .files = 0,
+        .long = 0,
+        .past = 0,
+    };
+    c.n_cells += 1;
+    // invariant: the new cell is the last one.
+    assert(c.n_cells >= 1);
+    return c.n_cells - 1;
+}
+
+fn count_file(c: *Census, path: []const u8, m: Marks) !void {
+    const kind = kind_of(path) orelse return;
+    const slot = try cell_slot(c, room_of(path), class_of(path));
+    const cell = &c.cells[slot];
+    const sum = if (kind == .kyri) &c.kyri else &c.brix;
+    cell.files += 1;
+    sum.files += 1;
+    if (m.long) {
+        cell.long += 1;
+        sum.long += 1;
+    }
+    if (m.past) {
+        cell.past += 1;
+        sum.past += 1;
+    }
+    // invariant: each count of a cell stays within its files.
+    assert(cell.long <= cell.files and cell.past <= cell.files);
+    // invariant: each count of a kind stays within its files.
+    assert(sum.long <= sum.files and sum.past <= sum.files);
+}
+
+fn cell_less(_: void, a: Cell, b: Cell) bool {
+    const order = std.mem.order(u8, a.room, b.room);
+    if (order != .eq) return order == .lt;
+    return @intFromEnum(a.class) < @intFromEnum(b.class);
+}
+
+fn total(c: *const Census) Sum {
+    return .{
+        .files = c.kyri.files + c.brix.files,
+        .long = c.kyri.long + c.brix.long,
+        .past = c.kyri.past + c.brix.past,
+    };
+}
+
+// -- the table ------------------------------------------------------------
+
+fn parse_u32(word: ?[]const u8) TableError!u32 {
+    const w = word orelse return error.BadTable;
+    return std.fmt.parseInt(u32, w, 10) catch return error.BadTable;
+}
+
+fn expect_word(word: ?[]const u8, want: []const u8) TableError!void {
+    const w = word orelse return error.BadTable;
+    if (!std.mem.eql(u8, w, want)) return error.BadTable;
+}
+
+fn parse_sum(
+    tok: *std.mem.TokenIterator(u8, .any),
+    name: []const u8,
+) TableError!Sum {
+    try expect_word(tok.next(), name);
+    const files = try parse_u32(tok.next());
+    const long = try parse_u32(tok.next());
+    const past = try parse_u32(tok.next());
+    if (long > files or past > files) return error.BadTable;
+    return .{ .files = files, .long = long, .past = past };
+}
+
+fn recorded(t: *const Table, room: []const u8, class: Class) ?usize {
+    var i: usize = 0;
+    while (i < t.n_rows) : (i += 1) {
+        const same = std.mem.eql(u8, t.rows[i].room, room);
+        if (same and t.rows[i].class == class) return i;
+    }
+    // invariant: the whole table was read.
+    assert(i == t.n_rows);
+    return null;
+}
+
+fn parse_row(
+    t: *Table,
+    tok: *std.mem.TokenIterator(u8, .any),
+) TableError!void {
+    if (t.n_rows == max_cells) return error.BadTable;
+    const room = tok.next() orelse return error.BadTable;
+    const class_word = tok.next() orelse return error.BadTable;
+    const class = parse_class(class_word) orelse return error.BadTable;
+    try expect_word(tok.next(), "files");
+    const files = try parse_u32(tok.next());
+    try expect_word(tok.next(), "long");
+    const long = try parse_u32(tok.next());
+    try expect_word(tok.next(), "past");
+    const past = try parse_u32(tok.next());
+    try expect_word(tok.next(), "first");
+    const first_long = try parse_u32(tok.next());
+    const first_past = try parse_u32(tok.next());
+    if (tok.next() != null) return error.BadTable;
+    if (long > files or past > files) return error.BadTable;
+    if (recorded(t, room, class) != null) return error.BadTable;
+    t.rows[t.n_rows] = .{
+        .room = room,
+        .class = class,
+        .files = files,
+        .long = long,
+        .past = past,
+        .first_long = first_long,
+        .first_past = first_past,
+    };
+    t.n_rows += 1;
+    // invariant: the rows stay inside the table.
+    assert(t.n_rows <= max_cells);
+}
+
+fn parse_table(text: []const u8, t: *Table) TableError!void {
+    t.n_rows = 0;
+    t.first_kyri = .{};
+    t.first_brix = .{};
+    t.stamp = "";
+    var seen_format = false;
+    var seen_first = false;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        if (std.mem.eql(u8, verb, "format")) {
+            try expect_word(tok.next(), format_name);
+            seen_format = true;
+        } else if (std.mem.eql(u8, verb, "stamp")) {
+            t.stamp = tok.next() orelse return error.BadTable;
+        } else if (std.mem.eql(u8, verb, "voice")) {
+            continue;
+        } else if (std.mem.eql(u8, verb, "first-reading")) {
+            t.first_kyri = try parse_sum(&tok, "kyri");
+            t.first_brix = try parse_sum(&tok, "brix");
+            if (tok.next() != null) return error.BadTable;
+            seen_first = true;
+        } else if (std.mem.eql(u8, verb, "room")) {
+            try parse_row(t, &tok);
+        } else {
+            return error.BadTable;
+        }
+    }
+    if (!seen_format or !seen_first) return error.BadTable;
+    // invariant: the rows stay inside the table.
+    assert(t.n_rows <= max_cells);
+}
+
+fn cell_seen(c: *const Census, room: []const u8, class: Class) bool {
+    var i: usize = 0;
+    while (i < c.n_cells) : (i += 1) {
+        const same = std.mem.eql(u8, c.cells[i].room, room);
+        if (same and c.cells[i].class == class) return true;
+    }
+    // invariant: the whole census was read.
+    assert(i == c.n_cells);
+    return false;
+}
+
+fn compare(c: *const Census, t: *const Table, sink: *Sink) void {
+    // invariant: both sides are bounded.
+    assert(c.n_cells <= max_cells and t.n_rows <= max_cells);
+    var i: usize = 0;
+    while (i < c.n_cells) : (i += 1) {
+        const cell = c.cells[i];
+        const room = cell.room;
+        const class = cell.class;
+        // A cell that the table lacks stands under two ceilings of zero.
+        var was_long: u32 = 0;
+        var was_past: u32 = 0;
+        var was_files: u32 = 0;
+        const at = recorded(t, room, class);
+        if (at) |k| {
+            was_long = t.rows[k].long;
+            was_past = t.rows[k].past;
+            was_files = t.rows[k].files;
+        } else {
+            sink.add(.RoomUnrecorded, room, class, cell.files, 0);
+        }
+        var moved = false;
+        if (cell.long > was_long) {
+            sink.add(.ColumnsRotted, room, class, cell.long, was_long);
+            moved = true;
+        } else if (cell.long < was_long) {
+            sink.add(.ColumnsMended, room, class, cell.long, was_long);
+            moved = true;
+        }
+        if (cell.past > was_past) {
+            sink.add(.AsciiRotted, room, class, cell.past, was_past);
+            moved = true;
+        } else if (cell.past < was_past) {
+            sink.add(.AsciiMended, room, class, cell.past, was_past);
+            moved = true;
+        }
+        if (at != null and !moved and cell.files != was_files) {
+            sink.add(.RowStale, room, class, cell.files, was_files);
+        }
+    }
+    var k: usize = 0;
+    while (k < t.n_rows) : (k += 1) {
+        const row = t.rows[k];
+        if (!cell_seen(c, row.room, row.class)) {
+            sink.add(.RoomGhost, row.room, row.class, 0, row.files);
+        }
+    }
+    // invariant: every cell and every row was read.
+    assert(i == c.n_cells and k == t.n_rows);
+}
+
+fn teach(drift: Drift) []const u8 {
+    return switch (drift) {
+        .BadTable => "the table is malformed",
+        .ColumnsRotted => "more files hold a line past column 80 than the " ++
+            "ceiling allows; rewrap the new table (list shows each one)",
+        .AsciiRotted => "more files hold a byte past ASCII than the ceiling " ++
+            "allows; write plain 7-bit ASCII (list shows each one)",
+        .ColumnsMended => "fewer files hold a line past column 80; record " ++
+            "the gain with emit",
+        .AsciiMended => "fewer files hold a byte past ASCII; record the " ++
+            "gain with emit",
+        .RowStale => "the count of files moved; record it with emit",
+        .RoomUnrecorded => "a room and class with files stands outside the " ++
+            "table; record it with emit",
+        .RoomGhost => "the table holds a row for a room and class with " ++
+            "zero files",
+    };
+}
+
+fn rises(drift: Drift) bool {
+    return drift == .ColumnsRotted or drift == .AsciiRotted;
+}
+
+fn print_finding(f: Finding) void {
+    print("REFUSED {s} room={s} class={s} now={d} recorded={d}: {s}{c}", .{
+        @tagName(f.drift), f.room,         @tagName(f.class), f.now,
+        f.was,             teach(f.drift), nl,
+    });
+}
+
+fn print_findings(sink: *const Sink) void {
+    // invariant: the sink is bounded.
+    assert(sink.n <= max_findings);
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) print_finding(sink.items[i]);
+    // invariant: every finding was printed.
+    assert(i == sink.n);
+}
+
+// -- the reading ----------------------------------------------------------
+
+const Reading = struct {
+    census: Census,
+    paths: []const []const u8,
+    marks: []const Marks,
+};
+
+fn read_file(env: *const Env, rel: []const u8) ?[]const u8 {
+    const full = std.fmt.allocPrint(env.a, "{s}/{s}", .{ env.root, rel }) catch
+        return null;
+    return std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        full,
+        env.a,
+        .limited(read_cap),
+    ) catch null;
+}
+
+/// The real Kyri and Brix files of the list that stand inside the reading,
+/// sorted.
+fn split_list(env: *const Env, list_text: []const u8) ![][]const u8 {
+    const buf = try env.a.alloc([]const u8, max_files);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, list_text, nl);
+    while (it.next()) |raw| {
+        if (raw.len == 0) continue;
+        var path = raw;
+        if (std.mem.indexOfScalar(u8, raw, tab)) |t| {
+            if (std.mem.startsWith(u8, raw, "120000 ")) continue;
+            path = raw[t + 1 ..];
+        }
+        if (path.len == 0) continue;
+        if (kind_of(path) == null or !in_scope(path)) continue;
+        if (n == max_files) return error.TooManyFiles;
+        buf[n] = path;
+        n += 1;
+    }
+    std.mem.sort([]const u8, buf[0..n], {}, less);
+    // invariant: the list stays inside its bound.
+    assert(n <= max_files);
+    return buf[0..n];
+}
+
+fn take(env: *const Env, list_path: []const u8) !?Reading {
+    const list_text = std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        list_path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: kyri_brix_census -- the list {s} is unreadable.{c}", .{
+            list_path, nl,
+        });
+        return null;
+    };
+    const paths = try split_list(env, list_text);
+    const marks = try env.a.alloc(Marks, paths.len);
+    var c = census_new();
+    var i: usize = 0;
+    while (i < paths.len) : (i += 1) {
+        const bytes = read_file(env, paths[i]) orelse {
+            print("RED: kyri_brix_census -- {s} is unreadable under {s}.{c}", .{
+                paths[i], env.root, nl,
+            });
+            return null;
+        };
+        marks[i] = measure(bytes);
+        try count_file(&c, paths[i], marks[i]);
+    }
+    std.mem.sort(Cell, c.cells[0..c.n_cells], {}, cell_less);
+    // invariant: every listed file was read and counted once.
+    assert(i == paths.len and total(&c).files == paths.len);
+    return .{ .census = c, .paths = paths, .marks = marks };
+}
+
+fn print_census(c: *const Census) void {
+    // invariant: the census is bounded.
+    assert(c.n_cells <= max_cells);
+    var i: usize = 0;
+    while (i < c.n_cells) : (i += 1) {
+        const cell = c.cells[i];
+        print("room {s} {s} files {d} long {d} past {d}{c}", .{
+            cell.room, @tagName(cell.class), cell.files, cell.long, cell.past,
+            nl,
+        });
+    }
+    const all = total(c);
+    print("kind kyri files {d} long {d} past {d}{c}", .{
+        c.kyri.files, c.kyri.long, c.kyri.past, nl,
+    });
+    print("kind brix files {d} long {d} past {d}{c}", .{
+        c.brix.files, c.brix.long, c.brix.past, nl,
+    });
+    print("total rows {d} files {d} long {d} past {d}{c}", .{
+        c.n_cells, all.files, all.long, all.past, nl,
+    });
+    // invariant: every cell was printed.
+    assert(i == c.n_cells);
+}
+
+fn load_table(env: *const Env, path: []const u8, t: *Table) bool {
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: kyri_brix_census -- the table {s} is unreadable.{c}", .{
+            path, nl,
+        });
+        return false;
+    };
+    parse_table(text, t) catch {
+        print("REFUSED BadTable {s}: {s}{c}", .{ path, teach(.BadTable), nl });
+        print("RED: kyri_brix_census -- 1 refusal(s){c}", .{nl});
+        return false;
+    };
+    return true;
+}
+
+fn cmd_census(env: *const Env, list_path: []const u8, list: bool) !u8 {
+    const r = (try take(env, list_path)) orelse return 2;
+    if (!list) {
+        print_census(&r.census);
+        return 0;
+    }
+    var n_long: u32 = 0;
+    var n_past: u32 = 0;
+    var i: usize = 0;
+    while (i < r.paths.len) : (i += 1) {
+        if (r.marks[i].long) {
+            print("long {s}{c}", .{ r.paths[i], nl });
+            n_long += 1;
+        }
+        if (r.marks[i].past) {
+            print("past {s}{c}", .{ r.paths[i], nl });
+            n_past += 1;
+        }
+    }
+    const all = total(&r.census);
+    // invariant: the list holds the files that the census counted.
+    assert(n_long == all.long and n_past == all.past);
+    return 0;
+}
+
+fn print_report(c: *const Census, t: *const Table) void {
+    // invariant: both sides are bounded.
+    assert(c.n_cells <= max_cells and t.n_rows <= max_cells);
+    var i: usize = 0;
+    while (i < c.n_cells) : (i += 1) {
+        const cell = c.cells[i];
+        var first_long: u32 = cell.long;
+        var first_past: u32 = cell.past;
+        if (recorded(t, cell.room, cell.class)) |at| {
+            first_long = t.rows[at].first_long;
+            first_past = t.rows[at].first_past;
+        }
+        print("room {s} {s} files {d} long {d} (first {d}) past {d} " ++
+            "(first {d}){c}", .{
+            cell.room, @tagName(cell.class), cell.files, cell.long,
+            first_long, cell.past,           first_past, nl,
+        });
+    }
+    print("first reading: kyri {d} files, {d} long, {d} past; brix {d} " ++
+        "files, {d} long, {d} past{c}", .{
+        t.first_kyri.files, t.first_kyri.long,  t.first_kyri.past,
+        t.first_brix.files, t.first_brix.long,  t.first_brix.past,
+        nl,
+    });
+    print("now: kyri {d} files, {d} long, {d} past; brix {d} files, {d} " ++
+        "long, {d} past{c}", .{
+        c.kyri.files, c.kyri.long, c.kyri.past, c.brix.files, c.brix.long,
+        c.brix.past,  nl,
+    });
+    // invariant: every cell was printed.
+    assert(i == c.n_cells);
+}
+
+fn fall(first: u32, now: u32) u32 {
+    return if (first >= now) first - now else 0;
+}
+
+fn cmd_check(
+    env: *const Env,
+    table_path: []const u8,
+    list_path: []const u8,
+    report: bool,
+) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    const r = (try take(env, list_path)) orelse return 2;
+    const c = r.census;
+    if (report) {
+        print_report(&c, t);
+        return 0;
+    }
+    const sink = try env.a.create(Sink);
+    sink.n = 0;
+    compare(&c, t, sink);
+    if (sink.n > 0) {
+        print_findings(sink);
+        print("RED: kyri_brix_census -- {d} refusal(s){c}", .{ sink.n, nl });
+        return 1;
+    }
+    const all = total(&c);
+    const first_long = t.first_kyri.long + t.first_brix.long;
+    const first_past = t.first_kyri.past + t.first_brix.past;
+    print("GREEN: kyri_brix_census -- {d} files in {d} rows ({d} Kyri and " ++
+        "{d} Brix): {d} hold a line past column 80 and {d} hold a byte past " ++
+        "ASCII, each row at its ceilings ({d} and {d} below the first " ++
+        "reading of {d} and {d}).{c}", .{
+        all.files,   c.n_cells,                  c.kyri.files,
+        c.brix.files, all.long,                  all.past,
+        fall(first_long, all.long), fall(first_past, all.past),
+        first_long,  first_past,                 nl,
+    });
+    return 0;
+}
+
+const head_fmt = "format {s}\nstamp {s}\nvoice Kyri\n" ++
+    "# The Kyri and Brix files of each room, by class (living, fixture,\n" ++
+    "# dated): how many hold a line past column 80 (long), and how many\n" ++
+    "# hold a byte past plain ASCII (past). Read the rows with the verb\n" ++
+    "# census of kyri_brix_census, hold them with check, list each file\n" ++
+    "# with list, and record a gain with emit. Each ceiling only falls.\n" ++
+    "# Row: room NAME CLASS files COUNT long CEILING past CEILING\n" ++
+    "#      first LONG PAST (the first reading of the row)\n" ++
+    "first-reading kyri {d} {d} {d} brix {d} {d} {d}\n";
+
+fn write_table(
+    env: *const Env,
+    c: *const Census,
+    prev: ?*const Table,
+    stamp: []const u8,
+) ![]const u8 {
+    // invariant: a stamp is given, and the census is bounded.
+    assert(stamp.len > 0 and c.n_cells <= max_cells);
+    var first_kyri = c.kyri;
+    var first_brix = c.brix;
+    if (prev) |p| {
+        first_kyri = p.first_kyri;
+        first_brix = p.first_brix;
+    }
+    var out = try std.fmt.allocPrint(env.a, head_fmt, .{
+        format_name,     stamp,           first_kyri.files, first_kyri.long,
+        first_kyri.past, first_brix.files, first_brix.long, first_brix.past,
+    });
+    var i: usize = 0;
+    while (i < c.n_cells) : (i += 1) {
+        const cell = c.cells[i];
+        var first_long = cell.long;
+        var first_past = cell.past;
+        if (prev) |p| {
+            if (recorded(p, cell.room, cell.class)) |at| {
+                first_long = p.rows[at].first_long;
+                first_past = p.rows[at].first_past;
+            }
+        }
+        const row = try std.fmt.allocPrint(
+            env.a,
+            "room {s} {s} files {d} long {d} past {d} first {d} {d}\n",
+            .{
+                cell.room, @tagName(cell.class), cell.files, cell.long,
+                cell.past, first_long,           first_past,
+            },
+        );
+        out = try std.mem.concat(env.a, u8, &.{ out, row });
+    }
+    // invariant: every cell wrote one row.
+    assert(i == c.n_cells);
+    return out;
+}
+
+fn cmd_emit(
+    env: *const Env,
+    table_path: []const u8,
+    stamp: []const u8,
+    list_path: []const u8,
+) !u8 {
+    const r = (try take(env, list_path)) orelse return 2;
+    const c = r.census;
+    const cwd = std.Io.Dir.cwd();
+    const prev_text = cwd.readFileAlloc(
+        env.io,
+        table_path,
+        env.a,
+        .limited(read_cap),
+    ) catch null;
+    var prev: ?*const Table = null;
+    if (prev_text) |text| {
+        const t = try env.a.create(Table);
+        parse_table(text, t) catch {
+            print("REFUSED BadTable {s}: {s}{c}", .{
+                table_path, teach(.BadTable), nl,
+            });
+            return 1;
+        };
+        // An emit records a gain and refuses a loss.
+        const sink = try env.a.create(Sink);
+        sink.n = 0;
+        compare(&c, t, sink);
+        var losses: u32 = 0;
+        var k: usize = 0;
+        while (k < sink.n) : (k += 1) {
+            if (!rises(sink.items[k].drift)) continue;
+            print_finding(sink.items[k]);
+            losses += 1;
+        }
+        if (losses > 0) {
+            print("RED: kyri_brix_census emit -- {d} count(s) would rise; " ++
+                "each ceiling only falls.{c}", .{ losses, nl });
+            return 1;
+        }
+        prev = t;
+    }
+    const out = try write_table(env, &c, prev, stamp);
+    try cwd.writeFile(env.io, .{ .sub_path = table_path, .data = out });
+    const all = total(&c);
+    print("GREEN: kyri_brix_census emit -- {d} rows, {d} files, {d} long " ++
+        "and {d} past recorded in {s}.{c}", .{
+        c.n_cells, all.files, all.long, all.past, table_path, nl,
+    });
+    return 0;
+}
+
+// -- selftest -------------------------------------------------------------
+
+fn expect_room(path: []const u8, want: []const u8) !void {
+    if (!std.mem.eql(u8, room_of(path), want)) return error.SelftestRoom;
+}
+
+fn expect_table(text: []const u8) !void {
+    var t: Table = undefined;
+    if (parse_table(text, &t)) |_| {
+        return error.SelftestTableAccepted;
+    } else |err| {
+        if (err != error.BadTable) return error.SelftestWrongError;
+    }
+}
+
+fn expect_drift(
+    sink: *const Sink,
+    drift: Drift,
+    room: []const u8,
+    class: Class,
+) !void {
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) {
+        const f = sink.items[i];
+        const same_room = std.mem.eql(u8, f.room, room);
+        if (f.drift == drift and same_room and f.class == class) return;
+    }
+    return error.SelftestFindingMissed;
+}
+
+const selftest_checks: u32 = 49;
+
+fn selftest_readers() !u32 {
+    var n: u32 = 0;
+    // Rooms: two folders, one folder, the tree root, and a deep path.
+    try expect_room("modules/fusion/gates.kyri", "modules/fusion");
+    try expect_room("context/SYSTEM_CATALOG.kyri", "context");
+    try expect_room(".brix", ".");
+    try expect_room("tools/fixtures/p/a/b.kyri", "tools/fixtures");
+    n += 4;
+    // Kinds and the scope of the reading.
+    if (kind_of("a/b.kyri") != .kyri or kind_of(".brix") != .brix)
+        return error.SelftestKind;
+    if (kind_of("a/b.kyri.md") != null or kind_of("a/kyri") != null)
+        return error.SelftestKind;
+    if (!in_scope("modules/a.kyri") or !in_scope("libraries/shastra/a.kyri"))
+        return error.SelftestScope;
+    if (in_scope("yonder/a.kyri") or in_scope("libraries/books/a.brix"))
+        return error.SelftestScope;
+    if (in_scope("gratitude/a.kyri")) return error.SelftestScope;
+    n += 5;
+    // Classes: a stamp wins over a fixtures folder, and a file that is
+    // merely named fixtures stays living.
+    if (class_of("modules/a/b.kyri") != .living) return error.SelftestClass;
+    if (class_of("modules/a/fixtures/b.kyri") != .fixture)
+        return error.SelftestClass;
+    if (class_of("fixtures/b.kyri") != .fixture) return error.SelftestClass;
+    if (class_of("modules/a/fixtures.kyri") != .living)
+        return error.SelftestClass;
+    if (class_of("modules/a/fixture/b.kyri") != .living)
+        return error.SelftestClass;
+    if (class_of("modules/a/20261203-010203-est_x.kyri") != .dated)
+        return error.SelftestClass;
+    if (class_of("tools/fixtures/s/20261203-010203_x.kyri") != .dated)
+        return error.SelftestClass;
+    if (class_of("modules/a/2026120-010203_x.kyri") != .living)
+        return error.SelftestClass;
+    if (class_of("modules/a/30261203-010203_x.kyri") != .living)
+        return error.SelftestClass;
+    n += 9;
+    // Marks: a line of 80 bytes holds and a line of 81 reads long; a return
+    // at the end of a line stays out of the count; a tab holds, and one
+    // byte past 127 reads past.
+    const eighty: [80]u8 = @splat('a');
+    const long_line: [81]u8 = @splat('a');
+    var with_return: [82]u8 = @splat('a');
+    with_return[80] = 13;
+    with_return[81] = nl;
+    const m0 = measure("row a b\n\tkey value\n");
+    if (m0.long or m0.past) return error.SelftestMarks;
+    const m1 = measure(&eighty);
+    if (m1.long or m1.past) return error.SelftestMarks;
+    const m2 = measure(&long_line);
+    if (!m2.long or m2.past) return error.SelftestMarks;
+    const m3 = measure(&with_return);
+    if (m3.long or m3.past) return error.SelftestMarks;
+    const m4 = measure(&[_]u8{ '#', ' ', 0xE2, 0x80, 0x94, nl });
+    if (m4.long or !m4.past) return error.SelftestMarks;
+    const m5 = measure("");
+    if (m5.long or m5.past) return error.SelftestMarks;
+    n += 6;
+    return n;
+}
+
+fn selftest_tables() !u32 {
+    var n: u32 = 0;
+    const first = "first-reading kyri 3 1 1 brix 1 0 0\n";
+    const head = "format kyri-brix-census-v1\n" ++ first;
+    const row = "room a living files 2 long 1 past 1 first 1 1\n";
+    const tail = " past 1 first 1 1\n";
+    var t: Table = undefined;
+    try parse_table(head ++ "# a comment\n\n" ++ row, &t);
+    if (t.n_rows != 1 or t.first_kyri.files != 3) return error.SelftestTable;
+    n += 1;
+    // Tables that the grammar refuses: a missing format, a missing first
+    // reading, a count above its files, an extra word, a twin row, an
+    // unknown verb, an unknown class, a first reading above its files, and
+    // a plus row.
+    try expect_table(first ++ row);
+    try expect_table("format kyri-brix-census-v1\n" ++ row);
+    try expect_table(head ++ "room a living files 2 long 3" ++ tail);
+    try expect_table(head ++ "room a living files 2 long 1 past 3 first 1 1\n");
+    try expect_table(head ++ "room a living files 2 long 1 past 1" ++
+        " first 1 1 x\n");
+    try expect_table(head ++ row ++ row);
+    try expect_table(head ++ "rooms a living files 2 long 1" ++ tail);
+    try expect_table(head ++ "room a lost files 2 long 1" ++ tail);
+    try expect_table("format kyri-brix-census-v1\n" ++
+        "first-reading kyri 3 4 1 brix 1 0 0\n" ++ row);
+    try expect_table(head ++ row ++ "+ x\n");
+    n += 10;
+    return n;
+}
+
+fn selftest_compare() !u32 {
+    var n: u32 = 0;
+    const head = "format kyri-brix-census-v1\n" ++
+        "first-reading kyri 9 3 3 brix 0 0 0\n";
+    var t: Table = undefined;
+    try parse_table(head ++
+        "room m/a living files 2 long 1 past 0 first 1 0\n" ++
+        "room m/b fixture files 2 long 0 past 2 first 0 2\n" ++
+        "room m/c living files 1 long 0 past 0 first 0 0\n" ++
+        "room m/gone living files 1 long 1 past 1 first 1 1\n", &t);
+    const clean = Marks{ .long = false, .past = false };
+    const long = Marks{ .long = true, .past = false };
+    const past = Marks{ .long = false, .past = true };
+    var c = census_new();
+    try count_file(&c, "m/a/x.kyri", long);
+    try count_file(&c, "m/a/y.kyri", clean);
+    try count_file(&c, "m/b/fixtures/x.kyri", past);
+    try count_file(&c, "m/b/fixtures/y.kyri", past);
+    try count_file(&c, "m/c/x.brix", clean);
+    var sink: Sink = undefined;
+    sink.n = 0;
+    compare(&c, &t, &sink);
+    // One ghost row, and every living cell at its ceilings.
+    if (sink.n != 1) return error.SelftestCompare;
+    try expect_drift(&sink, .RoomGhost, "m/gone", .living);
+    if (c.kyri.files != 4 or c.brix.files != 1) return error.SelftestCompare;
+    n += 3;
+    // A second long file, a new byte past ASCII, and a clean new file.
+    try count_file(&c, "m/a/z.kyri", long);
+    try count_file(&c, "m/c/y.kyri", past);
+    try count_file(&c, "m/d/x.kyri", clean);
+    try count_file(&c, "m/e/x.kyri", long);
+    sink.n = 0;
+    compare(&c, &t, &sink);
+    try expect_drift(&sink, .ColumnsRotted, "m/a", .living);
+    try expect_drift(&sink, .AsciiRotted, "m/c", .living);
+    try expect_drift(&sink, .RoomUnrecorded, "m/d", .living);
+    try expect_drift(&sink, .RoomUnrecorded, "m/e", .living);
+    try expect_drift(&sink, .ColumnsRotted, "m/e", .living);
+    n += 5;
+    // A mended file reads by name, and a file count that moved reads stale.
+    var d = census_new();
+    try count_file(&d, "m/a/x.kyri", clean);
+    try count_file(&d, "m/a/y.kyri", clean);
+    try count_file(&d, "m/b/fixtures/x.kyri", past);
+    try count_file(&d, "m/b/fixtures/y.kyri", clean);
+    try count_file(&d, "m/c/x.brix", clean);
+    try count_file(&d, "m/c/w.brix", clean);
+    try count_file(&d, "m/gone/x.kyri", long);
+    sink.n = 0;
+    compare(&d, &t, &sink);
+    try expect_drift(&sink, .ColumnsMended, "m/a", .living);
+    try expect_drift(&sink, .AsciiMended, "m/b", .fixture);
+    try expect_drift(&sink, .RowStale, "m/c", .living);
+    try expect_drift(&sink, .AsciiMended, "m/gone", .living);
+    if (sink.n != 4) return error.SelftestCompare;
+    n += 5;
+    // A fixture and a living file of one room stand in two cells.
+    var e = census_new();
+    try count_file(&e, "m/a/x.kyri", clean);
+    try count_file(&e, "m/a/fixtures/x.kyri", clean);
+    try count_file(&e, "m/a/20261203-010203_x.kyri", clean);
+    if (e.n_cells != 3) return error.SelftestCompare;
+    n += 1;
+    return n;
+}
+
+fn run_selftest() !u32 {
+    var n: u32 = 0;
+    n += try selftest_readers();
+    n += try selftest_tables();
+    n += try selftest_compare();
+    // invariant: the count in the closing line equals the checks run.
+    assert(n == selftest_checks);
+    return n;
+}
+
+fn usage() u8 {
+    print("usage: kyri_brix_census [selftest |{c}", .{nl});
+    print("       census LIST [ROOT] | list LIST [ROOT] |{c}", .{nl});
+    print("       check TABLE LIST [ROOT] |{c}", .{nl});
+    print("       report TABLE LIST [ROOT] |{c}", .{nl});
+    print("       emit TABLE STAMP LIST [ROOT]]{c}", .{nl});
+    return 2;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        const n = try run_selftest();
+        print("GREEN: kyri_brix_census selftest -- {d} checks: rooms, " ++
+            "kinds, classes, marks, tables, and each drift by name.{c}", .{
+            n, nl,
+        });
+        return 0;
+    }
+    var env = Env{ .io = init.io, .a = garden, .root = default_root };
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "census") and args.len >= 3) {
+        if (args.len >= 4) env.root = args[3];
+        return cmd_census(&env, args[2], false);
+    }
+    if (std.mem.eql(u8, cmd, "list") and args.len >= 3) {
+        if (args.len >= 4) env.root = args[3];
+        return cmd_census(&env, args[2], true);
+    }
+    if (std.mem.eql(u8, cmd, "check") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_check(&env, args[2], args[3], false);
+    }
+    if (std.mem.eql(u8, cmd, "report") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_check(&env, args[2], args[3], true);
+    }
+    if (std.mem.eql(u8, cmd, "emit") and args.len >= 5) {
+        if (args.len >= 6) env.root = args[5];
+        return cmd_emit(&env, args[2], args[3], args[4]);
+    }
+    return usage();
+}

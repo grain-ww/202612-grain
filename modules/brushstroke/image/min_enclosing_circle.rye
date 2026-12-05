@@ -1,0 +1,925 @@
+//! image/min_enclosing_circle.rye -- MINIMUM ENCLOSING
+//! CIRCLE: smallest disk covering every convex hull
+//! vertex via WELZL's incremental move-to-front with
+//! EXACT integer containment predicates, NO tolerance.
+//!
+//! Chapter G (Open Media Primitives) -- reads the
+//! smallest covering disk directly. An acute triangle's
+//! farthest pair (longest edge) does NOT cover the third
+//! vertex -- the MEC is the 3-point CIRCUMCIRCLE whose
+//! diameter strictly exceeds any single edge.
+//!
+//! WELZL (1991): grow a working disk over vertices one
+//! at a time; when a vertex falls outside, pin it on the
+//! boundary and re-admit earlier vertices. Support set
+//! of at most 3 hull vertices. Containment is an EXACT
+//! integer predicate -- never floating-point radius.
+//!
+//!   TWO-POINT disk: (a-p).(b-p) <= 0, exact i64 dot.
+//!   THREE-POINT disk: incircle determinant in i128.
+//!
+//! Reported geometry (center, radius) is f64; every
+//! DECISION is exact integer arithmetic. Containment
+//! radius and fits-through-round-hole reads ride on it.
+//!
+//! Compose not braid: owns only Welzl's sweep and the
+//! exact predicates. contour.rye owns Point;
+//! convex_hull.rye owns the hull. Bounded: at most
+//! `min_circle_max_points` vertices, coords under 2^14.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/min_enclosing_circle.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const contour = @import("contour.rye");
+const convex_hull = @import("convex_hull.rye");
+const convex_diameter = @import("convex_diameter.rye");
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+
+pub const min_enclosing_circle_version = "20260818.202005";
+
+/// Max vertices for Welzl's sweep -- same ceiling as
+/// convex_hull.rye. A longer hull refuses HullTooLong.
+pub const min_circle_max_points: u32 = convex_hull.convex_hull_max_points;
+
+/// Pi in f64 -- reported geometry only; every
+/// containment DECISION is exact integer arithmetic.
+const pi: f64 = 3.14159265358979323846;
+
+pub const MinCircleError = error{
+    EmptySource,
+    HullTooLong,
+    NotConvex,
+};
+
+/// The MINIMUM ENCLOSING CIRCLE: center (cx,cy) and
+/// radius in f64 (reported), plus 1-3 SUPPORT points.
+/// Containment decided from support with exact integer
+/// predicate, never from the reported radius.
+pub const Circle = struct {
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    support: [3]contour.Point,
+    support_len: u32,
+};
+
+/// Signed cross product o->a x o->b, exact i64.
+/// Twice signed area of triangle o-a-b; coords under
+/// 2^14 so products stay far under 2^28.
+fn cross(
+    o: contour.Point,
+    a: contour.Point,
+    b: contour.Point,
+) i64 {
+    const ax: i64 = @as(i64, a.x) - @as(i64, o.x);
+    const ay: i64 = @as(i64, a.y) - @as(i64, o.y);
+    const bx: i64 = @as(i64, b.x) - @as(i64, o.x);
+    const by: i64 = @as(i64, b.y) - @as(i64, o.y);
+    const c = ax * by - ay * bx;
+    // invariant: cross stays under i64 ceiling.
+    assert(c < (@as(i64, 1) << 40));
+    assert(c > -(@as(i64, 1) << 40));
+    return c;
+}
+
+/// TRUE when two points are the same pixel.
+fn same_point(
+    a: contour.Point,
+    b: contour.Point,
+) bool {
+    return a.x == b.x and a.y == b.y;
+}
+
+/// TRUE when p lies inside/on the TWO-POINT disk with
+/// diameter a-b. Exact i64: (a-p).(b-p) <= 0.
+fn in_disk_2(
+    a: contour.Point,
+    b: contour.Point,
+    p: contour.Point,
+) bool {
+    const apx: i64 = @as(i64, a.x) - @as(i64, p.x);
+    const apy: i64 = @as(i64, a.y) - @as(i64, p.y);
+    const bpx: i64 = @as(i64, b.x) - @as(i64, p.x);
+    const bpy: i64 = @as(i64, b.y) - @as(i64, p.y);
+    const dot: i64 = apx * bpx + apy * bpy;
+    // invariant: dot stays under i64 ceiling.
+    assert(dot < (@as(i64, 1) << 40));
+    assert(dot > -(@as(i64, 1) << 40));
+    return dot <= 0;
+}
+
+/// TRUE when p lies inside/on the THREE-POINT disk
+/// (circumcircle of a,b,c) via incircle determinant.
+/// Exact i128, tolerance free.
+fn in_disk_3(
+    a: contour.Point,
+    b: contour.Point,
+    c: contour.Point,
+    p: contour.Point,
+) bool {
+    const adx: i128 = @as(i128, a.x) - @as(i128, p.x);
+    const ady: i128 = @as(i128, a.y) - @as(i128, p.y);
+    const bdx: i128 = @as(i128, b.x) - @as(i128, p.x);
+    const bdy: i128 = @as(i128, b.y) - @as(i128, p.y);
+    const cdx: i128 = @as(i128, c.x) - @as(i128, p.x);
+    const cdy: i128 = @as(i128, c.y) - @as(i128, p.y);
+    const a2: i128 = adx * adx + ady * ady;
+    const b2: i128 = bdx * bdx + bdy * bdy;
+    const c2: i128 = cdx * cdx + cdy * cdy;
+    const det: i128 =
+        a2 * (bdx * cdy - cdx * bdy) -
+        b2 * (adx * cdy - cdx * ady) +
+        c2 * (adx * bdy - bdx * ady);
+    // invariant: det stays under i128 ceiling.
+    assert(det < (@as(i128, 1) << 100));
+    assert(det > -(@as(i128, 1) << 100));
+    // orientation decides which sign means "inside".
+    const orient: i64 = cross(a, b, c);
+    // invariant: support points never collinear.
+    assert(orient != 0);
+    if (orient > 0) return det >= 0;
+    return det <= 0;
+}
+
+/// TRUE when p lies inside/on the disk pinned by the
+/// current SUPPORT set (1-3 points).
+fn in_support_disk(
+    support: []const contour.Point,
+    slen: u32,
+    p: contour.Point,
+) bool {
+    // invariant: support has 1-3 points.
+    assert(slen >= 1);
+    assert(slen <= 3);
+    if (slen == 1) return same_point(support[0], p);
+    if (slen == 2) {
+        return in_disk_2(support[0], support[1], p);
+    }
+    return in_disk_3(
+        support[0],
+        support[1],
+        support[2],
+        p,
+    );
+}
+
+/// Reported f64 center and radius from support set.
+/// 1-pt: center at point, radius 0. 2-pt: midpoint.
+/// 3-pt: circumcenter. Collinear refuses NotConvex.
+fn circle_from_support(
+    support: []const contour.Point,
+    slen: u32,
+) !Circle {
+    // invariant: support has 1-3 points.
+    assert(slen >= 1);
+    assert(slen <= 3);
+    var out = Circle{
+        .cx = 0.0,
+        .cy = 0.0,
+        .radius = 0.0,
+        .support = undefined,
+        .support_len = slen,
+    };
+    var s: u32 = 0;
+    while (s < slen) : (s += 1) out.support[s] = support[s];
+    // fill unused slots with first point.
+    while (s < 3) : (s += 1) out.support[s] = support[0];
+
+    if (slen == 1) {
+        out.cx = @floatFromInt(support[0].x);
+        out.cy = @floatFromInt(support[0].y);
+        out.radius = 0.0;
+        return out;
+    }
+    if (slen == 2) {
+        const ax: f64 = @floatFromInt(support[0].x);
+        const ay: f64 = @floatFromInt(support[0].y);
+        const bx: f64 = @floatFromInt(support[1].x);
+        const by: f64 = @floatFromInt(support[1].y);
+        out.cx = (ax + bx) / 2.0;
+        out.cy = (ay + by) / 2.0;
+        const dx: f64 = ax - bx;
+        const dy: f64 = ay - by;
+        out.radius = @sqrt(dx * dx + dy * dy) / 2.0;
+        return out;
+    }
+
+    // three-point circumcenter in f64 for report.
+    // denominator is twice the signed area.
+    const a = support[0];
+    const b = support[1];
+    const c = support[2];
+    const orient: i64 = cross(a, b, c);
+    // invariant: 3-pt support never collinear.
+    if (orient == 0) return error.NotConvex;
+    const ax: f64 = @floatFromInt(a.x);
+    const ay: f64 = @floatFromInt(a.y);
+    const bx: f64 = @floatFromInt(b.x);
+    const by: f64 = @floatFromInt(b.y);
+    const cx: f64 = @floatFromInt(c.x);
+    const cy: f64 = @floatFromInt(c.y);
+    const d: f64 = 2.0 * (ax * (by - cy) +
+        bx * (cy - ay) + cx * (ay - by));
+    // invariant: denominator nonzero for non-collinear.
+    assert(d != 0.0);
+    const a_sq: f64 = ax * ax + ay * ay;
+    const b_sq: f64 = bx * bx + by * by;
+    const c_sq: f64 = cx * cx + cy * cy;
+    const ux: f64 = (a_sq * (by - cy) +
+        b_sq * (cy - ay) + c_sq * (ay - by)) / d;
+    const uy: f64 = (a_sq * (cx - bx) +
+        b_sq * (ax - cx) + c_sq * (bx - ax)) / d;
+    out.cx = ux;
+    out.cy = uy;
+    const rdx: f64 = ux - ax;
+    const rdy: f64 = uy - ay;
+    out.radius = @sqrt(rdx * rdx + rdy * rdy);
+    return out;
+}
+
+/// MINIMUM ENCLOSING CIRCLE of a convex hull by
+/// Welzl's move-to-front. Refuses EmptySource,
+/// HullTooLong, NotConvex.
+pub fn min_enclosing_circle(
+    hull: []const contour.Point,
+) !Circle {
+    // invariant: hull has at least one vertex.
+    if (hull.len == 0) return error.EmptySource;
+    // invariant: hull within hard ceiling.
+    if (hull.len > min_circle_max_points) return error.HullTooLong;
+    const n: usize = hull.len;
+
+    // support starts as the single vertex hull[0].
+    var support: [3]contour.Point = undefined;
+    support[0] = hull[0];
+    support[1] = hull[0];
+    support[2] = hull[0];
+    var slen: u32 = 1;
+
+    // Welzl's move-to-front: pin outside vertices
+    // on boundary and re-admit earlier ones.
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        if (!in_support_disk(
+            support[0..],
+            slen,
+            hull[i],
+        )) {
+            // hull[i] pins boundary; restart.
+            support[0] = hull[i];
+            slen = 1;
+            var j: usize = 0;
+            while (j < i) : (j += 1) {
+                if (!in_support_disk(
+                    support[0..],
+                    slen,
+                    hull[j],
+                )) {
+                    // hull[i],hull[j] pin boundary.
+                    support[0] = hull[i];
+                    support[1] = hull[j];
+                    slen = 2;
+                    var k: usize = 0;
+                    while (k < j) : (k += 1) {
+                        if (!in_support_disk(
+                            support[0..],
+                            slen,
+                            hull[k],
+                        )) {
+                            // 3 points pin boundary.
+                            support[0] = hull[i];
+                            support[1] = hull[j];
+                            support[2] = hull[k];
+                            slen = 3;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // invariant: sweep ends with 1-3 pinned vertices.
+    assert(slen >= 1);
+    assert(slen <= 3);
+    return circle_from_support(support[0..], slen);
+}
+
+/// TRUE when pixel (px,py) lies inside/on the circle,
+/// re-decided from SUPPORT with exact predicates.
+pub fn disk_contains(
+    circle: Circle,
+    px: u32,
+    py: u32,
+) bool {
+    const p = contour.Point{ .x = px, .y = py };
+    return in_support_disk(
+        circle.support[0..],
+        circle.support_len,
+        p,
+    );
+}
+
+/// CONTAINMENT RADIUS -- the radius of the MEC, the
+/// smallest disk the whole shape fits inside.
+pub fn containment_radius(
+    circle: Circle,
+) f64 {
+    // invariant: radius is non-negative.
+    assert(circle.radius >= 0.0);
+    return circle.radius;
+}
+
+/// TRUE when shape clears a round hole of given
+/// radius face-first (enclosing radius <= hole).
+pub fn fits_through_round_hole(
+    circle: Circle,
+    hole_radius: f64,
+) bool {
+    // invariant: hole_radius non-negative.
+    assert(hole_radius >= 0.0);
+    return circle.radius <= hole_radius;
+}
+
+// --- selftest: Welzl agrees with brute-force oracle;
+//     acute triangle needs circumcircle; right triangle
+//     MEC is hypotenuse-diameter disk; degenerate hulls;
+//     refusals; determinism. ---
+
+/// Rational (num/den), den > 0 -- exact squared
+/// radius for oracle comparison. Test-only.
+const Rational = struct {
+    num: i128,
+    den: i128,
+};
+
+/// TRUE when rational x < y by cross-multiplication.
+fn rat_lt(
+    x: Rational,
+    y: Rational,
+) bool {
+    // invariant: both denominators positive.
+    assert(x.den > 0);
+    assert(y.den > 0);
+    return x.num * y.den < y.num * x.den;
+}
+
+/// TRUE when rationals x == y by cross-multiplication.
+fn rat_eq(
+    x: Rational,
+    y: Rational,
+) bool {
+    // invariant: both denominators positive.
+    assert(x.den > 0);
+    assert(y.den > 0);
+    return x.num * y.den == y.num * x.den;
+}
+
+/// Exact squared distance between two pixels (i128).
+fn dist_sq_int(
+    a: contour.Point,
+    b: contour.Point,
+) i128 {
+    const dx: i128 = @as(i128, a.x) - @as(i128, b.x);
+    const dy: i128 = @as(i128, a.y) - @as(i128, b.y);
+    return dx * dx + dy * dy;
+}
+
+/// Exact squared radius of support disk as rational.
+/// 2-pt: |ab|^2/4. 3-pt: product/(4*cross^2).
+fn support_radius_sq(
+    support: []const contour.Point,
+    slen: u32,
+) Rational {
+    assert(slen >= 1);
+    assert(slen <= 3);
+    if (slen == 1) {
+        return Rational{ .num = 0, .den = 1 };
+    }
+    if (slen == 2) {
+        return Rational{
+            .num = dist_sq_int(
+                support[0],
+                support[1],
+            ),
+            .den = 4,
+        };
+    }
+    const sab = dist_sq_int(
+        support[0],
+        support[1],
+    );
+    const sbc = dist_sq_int(
+        support[1],
+        support[2],
+    );
+    const sca = dist_sq_int(
+        support[2],
+        support[0],
+    );
+    const cr: i128 = @intCast(cross(
+        support[0],
+        support[1],
+        support[2],
+    ));
+    // invariant: 3-pt support area nonzero.
+    assert(cr != 0);
+    return Rational{
+        .num = sab * sbc * sca,
+        .den = 4 * cr * cr,
+    };
+}
+
+/// TRUE when every point of pts is inside/on the
+/// support disk -- exact enclosure test.
+fn support_encloses_all(
+    support: []const contour.Point,
+    slen: u32,
+    pts: []const contour.Point,
+) bool {
+    var i: usize = 0;
+    while (i < pts.len) : (i += 1) {
+        if (!in_support_disk(
+            support,
+            slen,
+            pts[i],
+        )) return false;
+    }
+    return true;
+}
+
+/// Brute-force MEC squared radius over every 2- and
+/// 3-subset -- the oracle Welzl must agree with.
+fn brute_mec_radius_sq(
+    pts: []const contour.Point,
+) Rational {
+    // invariant: needs at least one point.
+    assert(pts.len >= 1);
+    var have = false;
+    var best = Rational{ .num = 0, .den = 1 };
+    // every unordered pair as a diameter disk.
+    var i: usize = 0;
+    while (i < pts.len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < pts.len) : (j += 1) {
+            var sup2 = [_]contour.Point{
+                pts[i],
+                pts[j],
+            };
+            if (support_encloses_all(
+                sup2[0..],
+                2,
+                pts,
+            )) {
+                const r = Rational{
+                    .num = dist_sq_int(
+                        pts[i],
+                        pts[j],
+                    ),
+                    .den = 4,
+                };
+                if (!have or rat_lt(r, best)) {
+                    best = r;
+                    have = true;
+                }
+            }
+        }
+    }
+    // every non-collinear triple as circumcircle.
+    i = 0;
+    while (i < pts.len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < pts.len) : (j += 1) {
+            var k: usize = j + 1;
+            while (k < pts.len) : (k += 1) {
+                if (cross(
+                    pts[i],
+                    pts[j],
+                    pts[k],
+                ) == 0) continue;
+                var sup3 = [_]contour.Point{
+                    pts[i],
+                    pts[j],
+                    pts[k],
+                };
+                if (support_encloses_all(
+                    sup3[0..],
+                    3,
+                    pts,
+                )) {
+                    const r = support_radius_sq(
+                        sup3[0..],
+                        3,
+                    );
+                    if (!have or rat_lt(r, best)) {
+                        best = r;
+                        have = true;
+                    }
+                }
+            }
+        }
+    }
+    // invariant: oracle found an enclosing disk.
+    assert(have);
+    return best;
+}
+
+/// Mint a one-color RGBA canvas (local, bounded).
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: canvas within pixel ceiling.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid bw x bh block at (x, y).
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) {
+            set_dot(img, xx, yy);
+        }
+    }
+}
+
+/// Count foreground pixels labeled `want`.
+fn region_area_of(
+    map: *const label.LabelMap,
+    want: u32,
+) u32 {
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < map.labels.len) : (i += 1) {
+        if (map.labels[i] == want) count += 1;
+    }
+    return count;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    // --- DECISIVE CRUX: MEC is NOT the diameter disk
+    //     for acute triangles. ---
+    var acute = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 10, .y = 0 },
+        .{ .x = 5, .y = 8 },
+    };
+    const acute_hull = convex_hull.convex_hull(
+        garden,
+        acute[0..],
+    ) catch return error.AcuteNotThreeSupport;
+    const acute_circle = try min_enclosing_circle(
+        acute_hull,
+    );
+    if (acute_circle.support_len != 3) {
+        return error.AcuteNotThreeSupport;
+    }
+    // farthest pair is base (0,0)-(10,0), span 100.
+    const acute_diam =
+        try convex_diameter.convex_diameter(
+        acute_hull,
+    );
+    if (acute_diam.dist_sq != 100) {
+        return error.AcuteDiameterNotBase;
+    }
+    const base_diam = [_]contour.Point{
+        acute_diam.a,
+        acute_diam.b,
+    };
+    // apex OUTSIDE the diameter disk.
+    const apex = contour.Point{
+        .x = 5,
+        .y = 8,
+    };
+    if (in_disk_2(
+        base_diam[0],
+        base_diam[1],
+        apex,
+    )) return error.ApexInsideDiameterDisk;
+    if (!disk_contains(acute_circle, 5, 8)) {
+        return error.ApexNotInMEC;
+    }
+    // MEC strictly larger than diameter disk.
+    const acute_mec_diam_sq: f64 =
+        4.0 * acute_circle.radius *
+        acute_circle.radius;
+    if (acute_mec_diam_sq <= 100.0) {
+        return error.MECDiameterNotAboveFarthestPair;
+    }
+    // Welzl agrees with brute-force oracle.
+    const acute_r = support_radius_sq(
+        acute_circle.support[0..],
+        acute_circle.support_len,
+    );
+    const acute_oracle = brute_mec_radius_sq(
+        acute_hull,
+    );
+    if (!rat_eq(acute_r, acute_oracle)) {
+        return error.AcuteWelzlDisagreesOracle;
+    }
+
+    // --- CONTRAST: right triangle MEC IS hypotenuse
+    //     diameter disk (2-point support). ---
+    var right = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 6, .y = 0 },
+        .{ .x = 0, .y = 8 },
+    };
+    const right_hull =
+        try convex_hull.convex_hull(
+        garden,
+        right[0..],
+    );
+    const right_circle = try min_enclosing_circle(
+        right_hull,
+    );
+    if (right_circle.support_len != 2) {
+        return error.RightNotTwoSupport;
+    }
+    const right_diam =
+        try convex_diameter.convex_diameter(
+        right_hull,
+    );
+    if (right_diam.dist_sq != 100) {
+        return error.RightHypotenuseWrong;
+    }
+    // MEC diameter squared == farthest-pair span.
+    const right_mec_diam_sq: f64 =
+        4.0 * right_circle.radius *
+        right_circle.radius;
+    if (right_mec_diam_sq < 99.99 or
+        right_mec_diam_sq > 100.01)
+    {
+        return error.RightMECDiameterNotHypotenuse;
+    }
+    if (right_circle.radius < 4.999 or
+        right_circle.radius > 5.001)
+    {
+        return error.RightRadiusNotFive;
+    }
+    const right_r = support_radius_sq(
+        right_circle.support[0..],
+        right_circle.support_len,
+    );
+    const right_oracle = brute_mec_radius_sq(
+        right_hull,
+    );
+    if (!rat_eq(right_r, right_oracle)) {
+        return error.RightWelzlDisagreesOracle;
+    }
+
+    // --- EVERY HULL VERTEX ENCLOSED ---
+    if (!support_encloses_all(
+        acute_circle.support[0..],
+        acute_circle.support_len,
+        acute_hull,
+    )) return error.AcuteHullNotEnclosed;
+
+    // --- INTEGRATION: 5x5 raster block through
+    //     label -> contour -> convex_hull. ---
+    var block = try make_canvas(garden, 7, 7, 0);
+    set_block(&block, 1, 1, 5, 5);
+    const bmap = try label.label_components(
+        garden,
+        &block,
+    );
+    const bring = try contour.trace_contour(
+        garden,
+        &bmap,
+        1,
+    );
+    const bhull = try convex_hull.convex_hull(
+        garden,
+        bring.points,
+    );
+    const bcircle = try min_enclosing_circle(bhull);
+    if (!support_encloses_all(
+        bcircle.support[0..],
+        bcircle.support_len,
+        bhull,
+    )) return error.BlockHullNotEnclosed;
+    // center (3,3), radius sqrt(8) ~ 2.828.
+    if (bcircle.cx < 2.999 or
+        bcircle.cx > 3.001)
+    {
+        return error.BlockCenterXWrong;
+    }
+    if (bcircle.cy < 2.999 or
+        bcircle.cy > 3.001)
+    {
+        return error.BlockCenterYWrong;
+    }
+    if (bcircle.radius < 2.827 or
+        bcircle.radius > 2.829)
+    {
+        return error.BlockRadiusNotHalfDiagonal;
+    }
+    // MEC diam^2 == farthest-pair diagonal (32).
+    const bdiam =
+        try convex_diameter.convex_diameter(bhull);
+    if (bdiam.dist_sq != 32) {
+        return error.BlockDiameterWrong;
+    }
+    const block_mec_diam_sq: f64 =
+        4.0 * bcircle.radius * bcircle.radius;
+    if (block_mec_diam_sq < 31.98 or
+        block_mec_diam_sq > 32.02)
+    {
+        return error.BlockMECDiameterNotDiagonal;
+    }
+    const block_r = support_radius_sq(
+        bcircle.support[0..],
+        bcircle.support_len,
+    );
+    const block_oracle = brute_mec_radius_sq(bhull);
+    if (!rat_eq(block_r, block_oracle)) {
+        return error.BlockWelzlDisagreesOracle;
+    }
+
+    // --- CONTAINMENT and FITS-THROUGH-HOLE reads ---
+    const rad = containment_radius(bcircle);
+    if (rad != bcircle.radius) {
+        return error.ContainmentRadiusWrong;
+    }
+    if (!fits_through_round_hole(bcircle, rad + 0.5))
+        return error.DoesNotFitWiderHole;
+    if (fits_through_round_hole(bcircle, rad - 0.5))
+        return error.FitsNarrowerHole;
+
+    // --- IRREGULAR HEXAGON: oracle agreement ---
+    var hex = [_]contour.Point{
+        .{ .x = 2, .y = 0 },
+        .{ .x = 8, .y = 1 },
+        .{ .x = 10, .y = 6 },
+        .{ .x = 7, .y = 10 },
+        .{ .x = 1, .y = 9 },
+        .{ .x = 0, .y = 3 },
+    };
+    const hex_hull = try convex_hull.convex_hull(
+        garden,
+        hex[0..],
+    );
+    const hex_circle = try min_enclosing_circle(
+        hex_hull,
+    );
+    if (!support_encloses_all(
+        hex_circle.support[0..],
+        hex_circle.support_len,
+        hex_hull,
+    )) return error.HexHullNotEnclosed;
+    const hex_r = support_radius_sq(
+        hex_circle.support[0..],
+        hex_circle.support_len,
+    );
+    const hex_oracle = brute_mec_radius_sq(hex_hull);
+    if (!rat_eq(hex_r, hex_oracle)) {
+        return error.HexWelzlDisagreesOracle;
+    }
+
+    // --- DEGENERATE hulls ---
+    var one = [_]contour.Point{
+        .{ .x = 4, .y = 7 },
+    };
+    const one_hull = try convex_hull.convex_hull(
+        garden,
+        one[0..],
+    );
+    const one_circle = try min_enclosing_circle(
+        one_hull,
+    );
+    if (one_circle.support_len != 1) {
+        return error.OnePointNotOneSupport;
+    }
+    if (one_circle.radius != 0.0) {
+        return error.OnePointRadiusNonZero;
+    }
+    if (one_circle.cx != 4.0 or
+        one_circle.cy != 7.0)
+    {
+        return error.OnePointCenterMoved;
+    }
+    var two = [_]contour.Point{
+        .{ .x = 2, .y = 2 },
+        .{ .x = 8, .y = 2 },
+    };
+    const two_hull = try convex_hull.convex_hull(
+        garden,
+        two[0..],
+    );
+    const two_circle = try min_enclosing_circle(
+        two_hull,
+    );
+    if (two_circle.support_len != 2) {
+        return error.TwoPointNotTwoSupport;
+    }
+    if (two_circle.cx < 4.999 or
+        two_circle.cx > 5.001)
+    {
+        return error.TwoPointCenterWrong;
+    }
+    if (two_circle.radius < 2.999 or
+        two_circle.radius > 3.001)
+    {
+        return error.TwoPointRadiusWrong;
+    }
+
+    // --- REFUSALS ---
+    const empty: []const contour.Point =
+        &[_]contour.Point{};
+    if (min_enclosing_circle(empty)) |_| {
+        return error.EmptyNotRefused;
+    } else |err| {
+        if (err != error.EmptySource) return error.WrongEmptyError;
+    }
+
+    // --- DETERMINISM ---
+    const c1 = try min_enclosing_circle(hex_hull);
+    const c2 = try min_enclosing_circle(hex_hull);
+    if (c1.support_len != c2.support_len) {
+        return error.CircleNotDeterministicSupport;
+    }
+    if (c1.radius != c2.radius) {
+        return error.CircleNotDeterministicRadius;
+    }
+    if (c1.cx != c2.cx or c1.cy != c2.cy) {
+        return error.CircleNotDeterministicCenter;
+    }
+
+    print("GREEN image-min-enclosing-circle:" ++
+        " MEC by Welzl move-to-front," ++
+        " exact integer predicates," ++
+        " acute crux + right contrast," ++
+        " oracle agreement," ++
+        " integration + containment" ++
+        " + degenerate + refusals" ++
+        " + determinism proven\n", .{});
+    return 0;
+}
+
+pub fn main(
+    init: std.process.Init,
+) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(
+        garden,
+    );
+    if (args.len >= 2 and
+        std.mem.eql(u8, args[1], "selftest"))
+    {
+        return run_selftest(garden);
+    }
+    print("usage: min_enclosing_circle" ++
+        " selftest\n", .{});
+    return 1;
+}

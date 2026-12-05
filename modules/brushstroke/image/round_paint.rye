@@ -1,0 +1,487 @@
+//! image/round_paint.rye -- source pattern ROUNDED to
+//! fill a box, whole copies SCALED to fit exactly
+//! (Chapter G, CSS background-repeat: round).
+//!
+//! Chapter G (Open Media Primitives) -- the fourth
+//! and last CSS `background-repeat` member, the one
+//! the resize floor unlocked. compose_tiled TILES and
+//! CLIPS (`repeat`), space_paint tiles WHOLE copies
+//! with ground GAPS (`space`), place_paint places ONE
+//! anchored copy (`no-repeat`), and this rung tiles
+//! whole copies SCALED so a whole number fit exactly
+//! -- NO gap and NO clip. It picks the nearest whole
+//! count, then resizes the pattern so those copies
+//! pave the box edge to edge (CSS `round`: a texture
+//! stretched a hair so tiles land flush, a motif that
+//! fills a panel with whole copies and no seam, an
+//! oversize badge SHRUNK to fit rather than cropped).
+//!
+//! Compose, not braid: scale.rye owns the resize,
+//! compose.rye owns the blit, qoi.rye owns buffers,
+//! and this module only ROUTES the box into a whole
+//! count of cells and paints each a resized copy --
+//! no new blend, codec, color, or resample. The count
+//! is a pure per-axis rule (round_count): nearest
+//! whole copies, at least one; the box is partitioned
+//! into contiguous cells differing by at most one
+//! pixel (a fair integer partition, as palette_paint
+//! splits a strip). Each distinct cell size is resized
+//! ONCE (at most four tiles across two axes). The
+//! oversize rule: a pattern larger than the box
+//! becomes ONE copy SHRUNK (count one), never clipped.
+//! The box is bound-checked ONCE up front (u64 so a
+//! far edge can never wrap), BEFORE any tile is
+//! resized -- a malformed fill refuses BY NAME having
+//! allocated nothing. No network, no key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/round_paint.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const compose = @import("compose.rye");
+const scale = @import("scale.rye");
+
+pub const round_paint_version = "20260817.203828";
+
+/// How whole copies of a `unit`-wide pattern round
+/// to fill a `box`-wide axis: `count` whole copies
+/// paving the box with no gap/clip, split into cells
+/// of `base` or `base + 1` (`rem` cells carry the
+/// extra pixel). `base >= 1` always.
+const RoundAxis = struct { count: u32, base: u32, rem: u32 };
+
+/// Nearest whole number of `unit`-wide copies that
+/// fit a `box`-wide axis, at least one --
+/// round(box/unit) = (2*box + unit) / (2*unit).
+/// Rather than clipping (repeat) or gapping (space),
+/// it picks the count closest to the box and the
+/// caller resizes copies to pave it exactly. Result
+/// never exceeds `box`, so every cell >= 1 pixel.
+fn round_count(box: u32, unit: u32) u32 {
+    // invariant: the axis has real extent, so a fill is meaningful.
+    assert(box >= 1);
+    // invariant: real pattern has extent (no /0).
+    assert(unit >= 1);
+    // box,unit <= 8192, so 2*box+unit <= 24576: u32.
+    const nearest = (2 * box + unit) / (2 * unit);
+    const count = if (nearest == 0) 1 else nearest;
+    // invariant: >= 1 copy always fits.
+    assert(count >= 1);
+    // invariant: count <= box, each cell >= 1 pixel.
+    assert(count <= box);
+    return count;
+}
+
+/// Plan one axis: given `box` and `unit`, return the
+/// whole `count` and the fair partition (base, rem)
+/// that paves the box with cells differing by at most
+/// one pixel. Caller has proven box >= 1, unit >= 1.
+fn plan_axis(box: u32, unit: u32) RoundAxis {
+    // invariant: the axis has real extent.
+    assert(box >= 1);
+    // invariant: a real pattern has extent.
+    assert(unit >= 1);
+    const count = round_count(box, unit);
+    const base = box / count;
+    const rem = box % count;
+    // invariant: base >= 1 (count <= box).
+    assert(base >= 1);
+    // invariant: partition sums to box exactly.
+    assert(count * base + rem == box);
+    // invariant: rem < count.
+    assert(rem < count);
+    return .{ .count = count, .base = base, .rem = rem };
+}
+
+/// Cell `i` extent: base+1 for first `rem` cells,
+/// base for the rest (differ by at most one pixel).
+fn cell_extent(plan: RoundAxis, i: u32) u32 {
+    // invariant: the index names a real cell in the plan.
+    assert(i < plan.count);
+    return plan.base + (if (i < plan.rem) @as(u32, 1) else 0);
+}
+
+/// Start offset of cell `i`: i*base + min(i, rem).
+/// Cell 0 at 0; cells contiguous and disjoint.
+fn cell_offset(plan: RoundAxis, i: u32) u32 {
+    // invariant: the index names a real cell in the plan.
+    assert(i < plan.count);
+    const carried = if (i < plan.rem) i else plan.rem;
+    const off = i * plan.base + carried;
+    // invariant: cell seats inside the box.
+    assert(
+        off + cell_extent(plan, i) <=
+            plan.count * plan.base + plan.rem,
+    );
+    return off;
+}
+
+/// Fill (x,y,w,h) on `target` with WHOLE copies of
+/// `pattern`, each RESIZED so a whole count paves the
+/// box exactly (CSS `background-repeat: round`).
+/// Nearest whole count per axis, fair partition into
+/// cells differing by at most one pixel, each painted
+/// a nearest-neighbor resized copy -- no clip, no
+/// gap. Composited src-over. Refuses BadRoundDims,
+/// EmptySource, RoundOutOfBounds BEFORE any work.
+pub fn paint_rounded(
+    allocator: std.mem.Allocator,
+    target: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    pattern: *const qoi.Pixmap,
+) !void {
+    // invariant: a fillable box has real extent on both axes.
+    if (w == 0 or h == 0) return error.BadRoundDims;
+    // invariant: real pattern has extent.
+    if (pattern.width == 0 or pattern.height == 0) return error.EmptySource;
+    // Far edges in u64 so sum can never wrap.
+    const right: u64 = @as(u64, x) + @as(u64, w);
+    const bottom: u64 = @as(u64, y) + @as(u64, h);
+    if (right > @as(u64, target.width) or
+        bottom > @as(u64, target.height))
+        return error.RoundOutOfBounds;
+    // invariant: w x h box lands inside target.
+    assert(right <= @as(u64, target.width));
+    assert(bottom <= @as(u64, target.height));
+
+    const px = plan_axis(w, pattern.width);
+    const py = plan_axis(h, pattern.height);
+
+    // Resize each distinct cell size ONCE -- at most
+    // four tiles (base or base+1 per axis). A +1
+    // variant is minted only when rem > 0.
+    const tile_bb = try scale.scale_nearest(
+        allocator, pattern, px.base, py.base,
+    );
+    const tile_wb = if (px.rem > 0)
+        try scale.scale_nearest(
+            allocator, pattern, px.base + 1, py.base,
+        )
+    else
+        tile_bb;
+    const tile_bh = if (py.rem > 0)
+        try scale.scale_nearest(
+            allocator, pattern, px.base, py.base + 1,
+        )
+    else
+        tile_bb;
+    const tile_wh = if (px.rem > 0 and py.rem > 0)
+        try scale.scale_nearest(
+            allocator,
+            pattern,
+            px.base + 1,
+            py.base + 1,
+        )
+    else
+        tile_bb;
+
+    var r: u32 = 0;
+    while (r < py.count) : (r += 1) {
+        const oy = cell_offset(py, r);
+        const ch = cell_extent(py, r);
+        const big_r = r < py.rem;
+        // invariant: row band inside box.
+        assert(oy + ch <= h);
+        var c: u32 = 0;
+        while (c < px.count) : (c += 1) {
+            const ox = cell_offset(px, c);
+            const cw = cell_extent(px, c);
+            const big_c = c < px.rem;
+            // invariant: the cell's column band stays inside the box.
+            assert(ox + cw <= w);
+            // Pick tile matching this cell size.
+            const tile = if (big_c and big_r)
+                &tile_wh
+            else if (big_c)
+                &tile_wb
+            else if (big_r)
+                &tile_bh
+            else
+                &tile_bb;
+            // invariant: tile == cell size.
+            assert(tile.width == cw);
+            assert(tile.height == ch);
+            // Blit resized tile at cell corner.
+            try compose.paint_over(target, x + ox, y + oy, tile);
+        }
+    }
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas for selftest.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: canvas has real extent.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Read one pixel's RGBA at (x, y) -- a small reader the checks below share.
+fn pixel_at(img: *const qoi.Pixmap, x: u32, y: u32) color.Rgba {
+    // invariant: the read stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+/// Set one pixel's RGBA at (x, y) -- a small writer the pattern builder shares.
+fn set_pixel(img: *qoi.Pixmap, x: u32, y: u32, c: color.Rgba) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = c.r;
+    img.pixels[di + 1] = c.g;
+    img.pixels[di + 2] = c.b;
+    img.pixels[di + 3] = c.a;
+}
+
+/// Count pixels whose RGBA differs from `bg`.
+fn changed_from(img: *const qoi.Pixmap, bg: color.Rgba) u32 {
+    // invariant: buffer is 4 bytes per pixel.
+    assert(img.pixels.len % 4 == 0);
+    var n: u32 = 0;
+    var i: usize = 0;
+    while (i < img.pixels.len) : (i += 4) {
+        const px = color.Rgba{
+            .r = img.pixels[i],
+            .g = img.pixels[i + 1],
+            .b = img.pixels[i + 2],
+            .a = img.pixels[i + 3],
+        };
+        if (!px.eql(bg)) n += 1;
+    }
+    // invariant: the changed count never exceeds the pixels walked.
+    assert(n <= @as(u32, @intCast(img.pixels.len / 4)));
+    return n;
+}
+
+/// Mint a 2x2 four-color pattern for selftest.
+fn make_pattern(garden: std.mem.Allocator) !qoi.Pixmap {
+    var p = try make_canvas(
+        garden, 2, 2,
+        color.Rgba{ .r = 255, .g = 0, .b = 0, .a = 255 },
+    );
+    const c_red = color.Rgba{
+        .r = 255, .g = 0, .b = 0, .a = 255,
+    };
+    const c_grn = color.Rgba{
+        .r = 0, .g = 255, .b = 0, .a = 255,
+    };
+    const c_blu = color.Rgba{
+        .r = 0, .g = 0, .b = 255, .a = 255,
+    };
+    const c_blk = color.Rgba{
+        .r = 0, .g = 0, .b = 0, .a = 255,
+    };
+    set_pixel(&p, 0, 0, c_red);
+    set_pixel(&p, 1, 0, c_grn);
+    set_pixel(&p, 0, 1, c_blu);
+    set_pixel(&p, 1, 1, c_blk);
+    return p;
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const white = color.Rgba{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const red = color.Rgba{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const green = color.Rgba{ .r = 0, .g = 255, .b = 0, .a = 255 };
+    const blue = color.Rgba{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const black = color.Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+
+    const pattern = try make_pattern(garden); // 2x2: red, green / blue, black
+
+    // --- EXACT fit: 2x2 in 4x4 -> 2x2 grid ---
+    // count 2, base 2, rem 0 -> identity tiles.
+    var img = try make_canvas(garden, 4, 4, white);
+    try paint_rounded(
+        garden, &img, 0, 0, 4, 4, &pattern,
+    );
+    var ty: u32 = 0;
+    while (ty < 4) : (ty += 1) {
+        var tx: u32 = 0;
+        while (tx < 4) : (tx += 1) {
+            const want = pixel_at(
+                &pattern, tx % 2, ty % 2,
+            );
+            if (!pixel_at(&img, tx, ty).eql(want)) return error.ExactColorWrong;
+        }
+    }
+    if (changed_from(&img, white) != 16)
+        return error.ExactFootprintWrong;
+
+    // --- NON-DIVIDING box SCALES copies ---
+    // 3x2 box, 2x2 pattern: cols count=2, base=1,
+    // rem=1 -> widths 2,1; rows count=1, height=2.
+    var img_r = try make_canvas(garden, 3, 2, white);
+    try paint_rounded(
+        garden, &img_r, 0, 0, 3, 2, &pattern,
+    );
+    if (!pixel_at(&img_r, 0, 0).eql(red))
+        return error.RoundCell0Wrong;
+    if (!pixel_at(&img_r, 1, 0).eql(green))
+        return error.RoundCell0Wrong;
+    if (!pixel_at(&img_r, 1, 1).eql(black))
+        return error.RoundCell0Wrong;
+    if (!pixel_at(&img_r, 2, 0).eql(red))
+        return error.RoundCell1Wrong;
+    if (!pixel_at(&img_r, 2, 1).eql(blue))
+        return error.RoundCell1Wrong;
+    if (changed_from(&img_r, white) != 6)
+        return error.RoundFootprintWrong;
+
+    // --- OVERSIZE pattern SHRINKS to one copy ---
+    // 2x2 box, 4x4 pattern: count=1, shrunk to 2x2.
+    var big = try make_canvas(garden, 4, 4, white);
+    set_pixel(&big, 0, 0, red); // sampled by dst (0,0): src_index(0,2,4)=0
+    set_pixel(&big, 2, 0, green); // sampled by dst (1,0): src_index(1,2,4)=2
+    set_pixel(&big, 0, 2, blue); // sampled by dst (0,1)
+    set_pixel(&big, 2, 2, black); // sampled by dst (1,1)
+    var img_big = try make_canvas(garden, 2, 2, white);
+    try paint_rounded(
+        garden, &img_big, 0, 0, 2, 2, &big,
+    );
+    if (!pixel_at(&img_big, 0, 0).eql(red))
+        return error.OversizeShrinkWrong;
+    if (!pixel_at(&img_big, 1, 0).eql(green))
+        return error.OversizeShrinkWrong;
+    if (!pixel_at(&img_big, 0, 1).eql(blue))
+        return error.OversizeShrinkWrong;
+    if (!pixel_at(&img_big, 1, 1).eql(black))
+        return error.OversizeShrinkWrong;
+
+    // --- translucent pattern blends src-over ---
+    const blue_half = color.Rgba{
+        .r = 0, .g = 0, .b = 255, .a = 128,
+    };
+    var p_trans = try make_canvas(
+        garden, 2, 2, blue_half,
+    );
+    var img_blend = try make_canvas(
+        garden, 4, 4, white,
+    );
+    try paint_rounded(
+        garden, &img_blend, 0, 0, 4, 4, &p_trans,
+    );
+    const blended = color.over(blue_half, white);
+    if (blended.eql(blue_half) or
+        blended.eql(white))
+        return error.BlendNotBetween;
+    if (!pixel_at(&img_blend, 0, 0).eql(blended))
+        return error.RoundBlendWrong;
+    if (!pixel_at(&img_blend, 3, 3).eql(blended))
+        return error.RoundBlendWrong;
+
+    // --- QOI round-trip ---
+    const cap = qoi.encoded_bound(img_r.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&img_r, dst);
+    const back = try qoi.decode(garden, dst[0..enc.len]);
+    if (!back.same_bytes(&img_r)) return error.RoundDidNotRoundTrip;
+
+    // --- sub-rectangle rounds only its own box ---
+    var img_sub = try make_canvas(garden, 5, 4, white);
+    try paint_rounded(
+        garden, &img_sub, 1, 1, 3, 2, &pattern,
+    );
+    if (!pixel_at(&img_sub, 0, 0).eql(white)) return error.CornerGutterRounded;
+    if (!pixel_at(&img_sub, 4, 3).eql(white)) return error.FarGutterRounded;
+    if (!pixel_at(&img_sub, 1, 1).eql(red))
+        return error.SubCell0Wrong;
+    if (!pixel_at(&img_sub, 3, 1).eql(red))
+        return error.SubCell1Wrong;
+
+    // --- refusals ---
+    var tgt = try make_canvas(garden, 4, 4, white);
+    if (paint_rounded(
+        garden, &tgt, 0, 0, 4, 0, &pattern,
+    )) |_| return error.ZeroDimsNotRefused else |err| {
+        if (err != error.BadRoundDims) return error.WrongDimsError;
+    }
+    var empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (paint_rounded(
+        garden, &tgt, 0, 0, 4, 4, &empty,
+    )) |_| return error.EmptySourceNotRefused else |err| {
+        if (err != error.EmptySource) return error.WrongEmptyError;
+    }
+    if (paint_rounded(
+        garden, &tgt, 2, 0, 4, 4, &pattern,
+    )) |_| return error.OverrunNotRefused else |err| {
+        if (err != error.RoundOutOfBounds)
+            return error.WrongOverrunError;
+    }
+    if (changed_from(&tgt, white) != 0)
+        return error.RefusedButPainted;
+
+    // --- determinism ---
+    var img_a = try make_canvas(garden, 3, 2, white);
+    var img_b = try make_canvas(garden, 3, 2, white);
+    try paint_rounded(
+        garden, &img_a, 0, 0, 3, 2, &pattern,
+    );
+    try paint_rounded(
+        garden, &img_b, 0, 0, 3, 2, &pattern,
+    );
+    if (!img_a.same_bytes(&img_b)) return error.RoundNotDeterministic;
+
+    print("GREEN image-round: " ++
+        "exact 2x2 in 4x4 -> identity grid; " ++
+        "3x2 box scales copies (no gap/clip); " ++
+        "oversize 4x4 shrinks to 2x2; " ++
+        "translucent blends src-over; " ++
+        "QOI round-trip; " ++
+        "sub-rect rounds only its box; " ++
+        "zero/empty/OOB refuse by name; " ++
+        "deterministic byte-for-byte\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: round_paint selftest\n", .{});
+    return 1;
+}
