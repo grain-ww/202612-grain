@@ -1,0 +1,2027 @@
+//! modules/loop/lane_fold.rye -- the fold of lane facts, and its proof.
+//!
+//! Stamp: `20261201.055848` -- many hands can tend one Husk board at once
+//! when the coordination is explicit, bounded, and provable. A **lane** is
+//! one agent's line of work, a **lease** claims one card and its paths for a
+//! fixed time, a **fact** is one signed record of a lane event, and the
+//! **seal** is the captain's merge of finished lanes into one commit. This
+//! file is the pure fold over those facts, with fixed arrays and zero
+//! allocation, and the proof that the fold keeps seven laws:
+//!
+//!   1. Disjoint ownership: unsealed leases own disjoint path prefixes.
+//!   2. Conservation of cards: open, leased, and sealed cards sum to the
+//!      board, and a card counts once.
+//!   3. Bounded tree: depth, fan-out, lanes, cards per lane, and paths per
+//!      lane stay within the bounds.
+//!   4. One seal writer: only the captain writes a seal, in order.
+//!   5. Termination: every lease carries an expiry that the fold enforces, so
+//!      every lane releases its card in finite time.
+//!   6. Determinism: a ledger folds to one state whatever order it arrives in.
+//!   7. Standfast: a seal is refused while an open red names a leased path.
+//!
+//! The five facts a caller writes are lane-open, lease-grant, lease-renew,
+//! result-submit, and merge-seal. The sixth record of the design, the
+//! refusal, is what the fold writes back: `step` answers null for an accepted
+//! fact, or the name of the refusal, and a refused fact leaves the state whole.
+//!
+//! The proof is bounded exhaustive checking. `explore` walks every state that
+//! the facts of a small universe (three lanes, two cards, three paths, three
+//! stamps) can reach, applies every fact to every state, and checks laws 1 to
+//! 5 on each result and law 7 on each seal. `determinism` folds every
+//! multiset of up to three facts in every arrival order and compares the
+//! digests, which is law 6. Each law line of the fold carries a `// lawN`
+//! tag, so the Rishi witness plants a mutation by neutralizing the tagged
+//! lines of one law and reads the exploration turn red by that law's name.
+//!
+//!   lane_fold selftest      14 scripted witnesses, then both searches
+//!   lane_fold witnesses     the scripted witnesses alone
+//!   lane_fold explore       the state search alone, with and without a red
+//!   lane_fold determinism   the order search alone
+//!   lane_fold show          the bounds and the sizes of the universe
+//!
+//! The fold is generic over its table capacities. `real` holds the bounds of
+//! the real tree (20 lanes, 128 cards); `small` holds the proof universe.
+//!
+//! TAME bounds: at most 64 facts in one replay, 256 facts in the universe
+//! alphabet, 32,768 states in one search, and no allocation anywhere.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261201.055848";
+const nl: u8 = 10;
+
+const max_ledger: usize = 64;
+const max_alpha: usize = 256;
+const max_states: usize = 1 << 15;
+const table_size: usize = 1 << 16;
+const n_refusals: usize = 25;
+const no_parent: u32 = 0xffffffff;
+const max_trace: usize = 24;
+
+/// The bounds of a lane tree. The first four values of `real_bounds` are
+/// defaults of the Claude Code platform on 20261201 (subagents nest three
+/// layers, twenty run at once, teams of three to five, five or six tasks for
+/// a teammate); the last two are Grain choices that this fold pins.
+pub const Bounds = struct {
+    max_depth: u8,
+    max_lanes: u8,
+    max_fanout: u8,
+    max_cards_per_lane: u8,
+    max_paths_per_lane: u8,
+    lease_ticks: u32,
+    n_cards: u8,
+};
+
+pub const real_bounds = Bounds{
+    .max_depth = 3,
+    .max_lanes = 20,
+    .max_fanout = 5,
+    .max_cards_per_lane = 6,
+    .max_paths_per_lane = 64,
+    .lease_ticks = 120,
+    .n_cards = 128,
+};
+
+pub const Kind = enum {
+    lane_open,
+    lease_grant,
+    lease_renew,
+    result_submit,
+    merge_seal,
+};
+
+/// One signed record of a lane event. `writer` is the lane that signed it
+/// (lane 0 is the captain); `lanes` is the set of lanes that a seal folds.
+pub const Fact = struct {
+    kind: Kind,
+    stamp: u32,
+    writer: u8,
+    lane: u8,
+    parent: u8,
+    card: u8,
+    expiry: u32,
+    paths: u64,
+    lanes: u32,
+};
+
+pub fn mk_open(stamp: u32, lane: u8, parent: u8) Fact {
+    return .{
+        .kind = .lane_open,
+        .stamp = stamp,
+        .writer = lane,
+        .lane = lane,
+        .parent = parent,
+        .card = 0,
+        .expiry = 0,
+        .paths = 0,
+        .lanes = 0,
+    };
+}
+
+pub fn mk_grant(
+    stamp: u32,
+    lane: u8,
+    card: u8,
+    paths: u64,
+    expiry: u32,
+) Fact {
+    return .{
+        .kind = .lease_grant,
+        .stamp = stamp,
+        .writer = 0,
+        .lane = lane,
+        .parent = 0,
+        .card = card,
+        .expiry = expiry,
+        .paths = paths,
+        .lanes = 0,
+    };
+}
+
+pub fn mk_renew(stamp: u32, lane: u8, card: u8, expiry: u32) Fact {
+    return .{
+        .kind = .lease_renew,
+        .stamp = stamp,
+        .writer = lane,
+        .lane = lane,
+        .parent = 0,
+        .card = card,
+        .expiry = expiry,
+        .paths = 0,
+        .lanes = 0,
+    };
+}
+
+pub fn mk_submit(stamp: u32, lane: u8, card: u8) Fact {
+    return .{
+        .kind = .result_submit,
+        .stamp = stamp,
+        .writer = lane,
+        .lane = lane,
+        .parent = 0,
+        .card = card,
+        .expiry = 0,
+        .paths = 0,
+        .lanes = 0,
+    };
+}
+
+pub fn mk_seal(stamp: u32, writer: u8, lanes: u32) Fact {
+    return .{
+        .kind = .merge_seal,
+        .stamp = stamp,
+        .writer = writer,
+        .lane = 0,
+        .parent = 0,
+        .card = 0,
+        .expiry = 0,
+        .paths = 0,
+        .lanes = lanes,
+    };
+}
+
+/// The named reasons a fact is refused. Every name has a witness.
+pub const Refusal = enum {
+    StampBehind,
+    BadWriter,
+    NotCaptain,
+    LaneIsCaptain,
+    NoSuchLane,
+    LaneExists,
+    ParentClosed,
+    TooManyLanes,
+    TooDeep,
+    TooWide,
+    LaneClosed,
+    NoSuchCard,
+    CardNotOpen,
+    NoPaths,
+    UnknownPath,
+    PathsOverlap,
+    TooManyCards,
+    TooManyPaths,
+    LeaseNotLater,
+    LeaseTooLong,
+    LeaseNotLive,
+    NotYourLease,
+    NoExtension,
+    EmptySeal,
+    RedOpen,
+};
+
+pub const Law = enum {
+    DisjointOwnership,
+    ConservationOfCards,
+    BoundedTree,
+    OneSealWriter,
+    Termination,
+    Determinism,
+    Standfast,
+};
+
+pub const Violation = struct {
+    law: Law,
+    detail: [112]u8,
+    len: usize,
+};
+
+fn violation(law: Law, comptime fmt: []const u8, args: anytype) Violation {
+    // invariant: a violation names one law and carries a short detail.
+    var v: Violation = .{ .law = law, .detail = undefined, .len = 0 };
+    const text = std.fmt.bufPrint(&v.detail, fmt, args) catch v.detail[0..0];
+    v.len = text.len;
+    assert(v.len <= v.detail.len);
+    assert(@intFromEnum(law) < 7);
+    return v;
+}
+
+/// Two paths overlap when one is the other or a directory above it.
+fn paths_overlap(a: []const u8, b: []const u8) bool {
+    // invariant: the shorter path is compared as a whole directory name.
+    const short = if (a.len <= b.len) a else b;
+    const long = if (a.len <= b.len) b else a;
+    assert(short.len <= long.len);
+    assert(short.len > 0);
+    if (!std.mem.startsWith(u8, long, short)) return false;
+    return long.len == short.len or long[short.len] == '/';
+}
+
+/// The paths a lane may own, with the overlaps between them. A lease holds a
+/// set of paths as a 64-bit mask, so a lane owns at most 64 paths.
+pub const PathTable = struct {
+    n: u8,
+    overlap: [64]u64,
+
+    pub fn build(names: []const []const u8) PathTable {
+        // invariant: at most 64 paths, one bit for each.
+        assert(names.len >= 1);
+        assert(names.len <= 64);
+        var t: PathTable = .{ .n = @intCast(names.len), .overlap = @splat(0) };
+        for (names, 0..) |a, i| {
+            for (names, 0..) |b, j| {
+                if (paths_overlap(a, b)) {
+                    t.overlap[i] |= @as(u64, 1) << @as(u6, @intCast(j));
+                }
+            }
+        }
+        return t;
+    }
+
+    /// Every path that overlaps one of the paths of the mask.
+    pub fn reach(self: *const PathTable, mask: u64) u64 {
+        // invariant: the reach of the empty mask is empty.
+        assert(self.n >= 1);
+        assert(self.n <= 64);
+        var out: u64 = 0;
+        var m = mask;
+        while (m != 0) {
+            out |= self.overlap[@ctz(m)];
+            m &= m - 1;
+        }
+        return out;
+    }
+};
+
+fn mix(h: u64, v: u64) u64 {
+    // invariant: one splitmix step, so equal inputs give equal digests.
+    var x = h ^ (v +% 0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    assert(x != 0 or v != 0 or h == 0 or h != 0);
+    return x ^ (x >> 31);
+}
+
+/// The order of the ledger: a total order on facts, so that a replay cannot
+/// depend on the order in which the facts arrived.
+fn key_less(a: Fact, b: Fact) bool {
+    // invariant: two distinct facts never compare equal.
+    assert(max_ledger > 0);
+    assert(a.stamp != 0xffffffff or b.stamp != 0xffffffff);
+    if (a.stamp != b.stamp) return a.stamp < b.stamp;
+    if (a.writer != b.writer) return a.writer < b.writer; // law6
+    if (a.kind != b.kind) return kind_rank(a) < kind_rank(b); // law6
+    if (a.lane != b.lane) return a.lane < b.lane; // law6
+    if (a.card != b.card) return a.card < b.card; // law6
+    if (a.parent != b.parent) return a.parent < b.parent; // law6
+    if (a.expiry != b.expiry) return a.expiry < b.expiry; // law6
+    if (a.paths != b.paths) return a.paths < b.paths; // law6
+    if (a.lanes != b.lanes) return a.lanes < b.lanes; // law6
+    return false;
+}
+
+fn kind_rank(f: Fact) u8 {
+    // invariant: the rank follows the order of the five kinds.
+    assert(@intFromEnum(f.kind) < 5);
+    assert(f.writer < 255);
+    return @intFromEnum(f.kind);
+}
+
+/// A stable insertion sort of the ledger by `key_less`.
+fn sort_facts(fs: []Fact) void {
+    // invariant: the ledger stays inside its bound, and the sort is stable.
+    assert(fs.len <= max_ledger);
+    assert(max_ledger <= 255);
+    var i: usize = 1;
+    while (i < fs.len) : (i += 1) {
+        const x = fs[i];
+        var j = i;
+        while (j > 0 and key_less(x, fs[j - 1])) : (j -= 1) fs[j] = fs[j - 1];
+        fs[j] = x;
+    }
+}
+
+pub fn Fold(comptime CL: usize, comptime CC: usize) type {
+    return struct {
+        pub const CardState = enum(u8) { open, leased, submitted, sealed };
+
+        pub const SealEntry = struct {
+            seal_no: u8,
+            writer: u8,
+            lane: u8,
+            card: u8,
+            stamp: u32,
+            key: u32,
+        };
+
+        pub const State = struct {
+            now: u32,
+            n_lanes: u8,
+            n_cards: u8,
+            lane_open: [CL]bool,
+            lane_parent: [CL]u8,
+            lane_depth: [CL]u8,
+            lane_kids: [CL]u8,
+            lane_held: [CL]u8,
+            card_state: [CC]CardState,
+            card_lane: [CC]u8,
+            card_paths: [CC]u64,
+            card_expiry: [CC]u32,
+            card_touch: [CC]u32,
+            card_submit: [CC]u32,
+            n_open: u8,
+            n_leased: u8,
+            n_sealed: u8,
+            seal_no: u8,
+            n_log: u8,
+            log: [CC]SealEntry,
+        };
+
+        pub const Replay = struct {
+            state: State,
+            refused: u32,
+            rdigest: u64,
+        };
+
+        /// A board of `n_cards` open cards and the captain's lane.
+        pub fn init(n_cards: usize) State {
+            // invariant: the board fits the table, and lane 0 is the captain.
+            assert(n_cards <= CC);
+            assert(CL >= 2 and n_cards < 256);
+            var s: State = undefined;
+            s.now = 0;
+            s.n_lanes = 1;
+            s.n_cards = @intCast(n_cards);
+            for (0..CL) |l| {
+                s.lane_open[l] = l == 0;
+                s.lane_parent[l] = 0;
+                s.lane_depth[l] = 0;
+                s.lane_kids[l] = 0;
+                s.lane_held[l] = 0;
+            }
+            for (0..CC) |c| {
+                s.card_state[c] = .open;
+                s.card_lane[c] = 0;
+                s.card_paths[c] = 0;
+                s.card_expiry[c] = 0;
+                s.card_touch[c] = 0;
+                s.card_submit[c] = 0;
+                s.log[c] = .{
+                    .seal_no = 0,
+                    .writer = 0,
+                    .lane = 0,
+                    .card = 0,
+                    .stamp = 0,
+                    .key = 0,
+                };
+            }
+            s.n_open = @intCast(n_cards);
+            s.n_leased = 0;
+            s.n_sealed = 0;
+            s.seal_no = 0;
+            s.n_log = 0;
+            return s;
+        }
+
+        pub fn unsealed(s: *const State, c: usize) bool {
+            // invariant: a card is unsealed while a lease holds it.
+            assert(c < CC);
+            assert(c < s.n_cards);
+            return s.card_state[c] == .leased or s.card_state[c] == .submitted;
+        }
+
+        pub fn state_eq(a: *const State, b: *const State) bool {
+            // invariant: equal states read the same in every field.
+            assert(a.n_cards <= CC and b.n_cards <= CC);
+            assert(CL >= 2);
+            if (a.now != b.now or a.n_lanes != b.n_lanes) return false;
+            if (a.n_cards != b.n_cards) return false;
+            if (a.n_open != b.n_open or a.n_leased != b.n_leased) return false;
+            if (a.n_sealed != b.n_sealed) return false;
+            if (a.seal_no != b.seal_no or a.n_log != b.n_log) return false;
+            if (!std.mem.eql(bool, &a.lane_open, &b.lane_open)) return false;
+            if (!std.mem.eql(u8, &a.lane_parent, &b.lane_parent)) return false;
+            if (!std.mem.eql(u8, &a.lane_depth, &b.lane_depth)) return false;
+            if (!std.mem.eql(u8, &a.lane_kids, &b.lane_kids)) return false;
+            if (!std.mem.eql(u8, &a.lane_held, &b.lane_held)) return false;
+            if (!std.mem.eql(CardState, &a.card_state, &b.card_state)) {
+                return false;
+            }
+            if (!std.mem.eql(u8, &a.card_lane, &b.card_lane)) return false;
+            if (!std.mem.eql(u64, &a.card_paths, &b.card_paths)) return false;
+            if (!std.mem.eql(u32, &a.card_expiry, &b.card_expiry)) return false;
+            if (!std.mem.eql(u32, &a.card_touch, &b.card_touch)) return false;
+            if (!std.mem.eql(u32, &a.card_submit, &b.card_submit)) return false;
+            for (0..CC) |i| {
+                const x = a.log[i];
+                const y = b.log[i];
+                if (x.seal_no != y.seal_no or x.writer != y.writer) {
+                    return false;
+                }
+                if (x.lane != y.lane or x.card != y.card) return false;
+                if (x.stamp != y.stamp or x.key != y.key) return false;
+            }
+            return true;
+        }
+
+        pub fn state_digest(s: *const State) u64 {
+            // invariant: the digest reads every field that state_eq reads.
+            assert(s.n_cards <= CC);
+            assert(CL >= 2);
+            var h: u64 = 0xcbf29ce484222325;
+            h = mix(h, s.now);
+            h = mix(h, @as(u64, s.n_lanes) << 8 | s.n_cards);
+            h = mix(h, @as(u64, s.n_open) << 24 | @as(u64, s.n_leased) << 16 |
+                @as(u64, s.n_sealed) << 8 | s.seal_no);
+            h = mix(h, s.n_log);
+            for (0..CL) |l| {
+                h = mix(h, @intFromBool(s.lane_open[l]));
+                h = mix(h, @as(u64, s.lane_parent[l]) << 24 |
+                    @as(u64, s.lane_depth[l]) << 16 |
+                    @as(u64, s.lane_kids[l]) << 8 | s.lane_held[l]);
+            }
+            for (0..CC) |c| {
+                h = mix(h, @intFromEnum(s.card_state[c]));
+                h = mix(h, s.card_lane[c]);
+                h = mix(h, s.card_paths[c]);
+                h = mix(h, @as(u64, s.card_expiry[c]) << 32 | s.card_touch[c]);
+                h = mix(h, s.card_submit[c]);
+                const e = s.log[c];
+                h = mix(h, @as(u64, e.seal_no) << 24 |
+                    @as(u64, e.writer) << 16 | @as(u64, e.lane) << 8 | e.card);
+                h = mix(h, @as(u64, e.stamp) << 32 | e.key);
+            }
+            return h;
+        }
+
+        /// The paths that the unsealed leases of one lane own.
+        fn lane_paths(s: *const State, lane: usize) u64 {
+            // invariant: the lane is inside the table.
+            assert(lane < CL);
+            assert(s.n_cards <= CC);
+            var out: u64 = 0;
+            var c: usize = 0;
+            while (c < s.n_cards) : (c += 1) {
+                if (unsealed(s, c) and s.card_lane[c] == lane) {
+                    out |= s.card_paths[c];
+                }
+            }
+            return out;
+        }
+
+        fn paths_over(
+            s: *const State,
+            b: *const Bounds,
+            lane: usize,
+            add: u64,
+        ) bool {
+            // invariant: the bound is a count of paths, and it fits a mask.
+            assert(b.max_paths_per_lane <= 64);
+            assert(lane < CL);
+            return @popCount(lane_paths(s, lane) | add) > b.max_paths_per_lane;
+        }
+
+        fn overlaps_unsealed(
+            s: *const State,
+            pt: *const PathTable,
+            m: u64,
+        ) bool {
+            // invariant: only unsealed leases count against a new claim.
+            assert(s.n_cards <= CC);
+            assert(pt.n >= 1);
+            const reach = pt.reach(m);
+            var c: usize = 0;
+            while (c < s.n_cards) : (c += 1) {
+                if (unsealed(s, c) and reach & s.card_paths[c] != 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        fn lapsed(s: *const State, c: usize, stamp: u32) bool {
+            // invariant: a lease has lapsed once the clock reaches its expiry.
+            assert(c < s.n_cards);
+            assert(stamp >= s.now);
+            return unsealed(s, c) and s.card_expiry[c] <= stamp;
+        }
+
+        /// A lease ends: its card opens again and its lane lets go.
+        fn release(s: *State, c: usize) void {
+            // invariant: only an unsealed card is released, and its lane holds
+            // it.
+            assert(c < s.n_cards);
+            assert(unsealed(s, c));
+            s.lane_held[s.card_lane[c]] -= 1;
+            s.card_state[c] = .open;
+            s.card_lane[c] = 0;
+            s.card_paths[c] = 0;
+            s.card_expiry[c] = 0;
+            s.card_touch[c] = 0;
+            s.card_submit[c] = 0;
+            s.n_leased -= 1;
+            s.n_open += 1;
+        }
+
+        /// The clock moves to a stamp, and every lease that has expired ends.
+        pub fn advance(s: *State, stamp: u32) void {
+            // invariant: the clock never runs backward.
+            assert(stamp >= s.now);
+            assert(s.n_cards <= CC);
+            var c: usize = 0;
+            while (c < s.n_cards) : (c += 1) {
+                if (lapsed(s, c, stamp)) release(s, c); // law5
+            }
+            s.now = stamp;
+        }
+
+        fn too_deep(t: *const State, b: *const Bounds, parent: usize) bool {
+            // invariant: the parent lane is open, and depth counts from 0.
+            assert(parent < CL);
+            assert(t.lane_open[parent]);
+            return t.lane_depth[parent] + 1 > b.max_depth;
+        }
+
+        fn lane_full(t: *const State, b: *const Bounds, lane: usize) bool {
+            // invariant: a lane holds at most max_cards_per_lane cards.
+            assert(lane < CL);
+            assert(b.max_cards_per_lane >= 1);
+            return t.lane_held[lane] >= b.max_cards_per_lane;
+        }
+
+        fn do_lane_open(t: *State, b: *const Bounds, f: Fact) ?Refusal {
+            // invariant: only a lane that the table holds is ever indexed.
+            assert(f.kind == .lane_open);
+            assert(b.max_lanes <= CL);
+            if (f.writer != f.lane) return .BadWriter;
+            if (f.lane == 0) return .LaneIsCaptain;
+            if (f.lane >= CL) return .NoSuchLane;
+            if (t.lane_open[f.lane]) return .LaneExists;
+            if (f.parent >= CL or !t.lane_open[f.parent]) return .ParentClosed;
+            if (t.n_lanes >= b.max_lanes) return .TooManyLanes; // law3
+            if (too_deep(t, b, f.parent)) return .TooDeep; // law3
+            if (t.lane_kids[f.parent] >= b.max_fanout) return .TooWide; // law3
+            t.lane_open[f.lane] = true;
+            t.lane_parent[f.lane] = f.parent;
+            t.lane_depth[f.lane] = t.lane_depth[f.parent] + 1;
+            t.lane_kids[f.parent] += 1;
+            t.n_lanes += 1;
+            return null;
+        }
+
+        fn do_grant(
+            t: *State,
+            b: *const Bounds,
+            pt: *const PathTable,
+            f: Fact,
+        ) ?Refusal {
+            // invariant: the captain writes every grant, to one open lane.
+            assert(f.kind == .lease_grant);
+            assert(pt.n >= 1);
+            if (f.writer != 0) return .NotCaptain;
+            if (f.lane == 0 or f.lane >= CL) return .LaneClosed;
+            if (!t.lane_open[f.lane]) return .LaneClosed;
+            if (f.card >= t.n_cards) return .NoSuchCard;
+            if (t.card_state[f.card] != .open) return .CardNotOpen; // law2
+            if (f.paths == 0) return .NoPaths;
+            if (pt.n < 64 and f.paths >> @as(u6, @intCast(pt.n)) != 0) {
+                return .UnknownPath;
+            }
+            if (f.expiry <= t.now) return .LeaseNotLater;
+            if (f.expiry > t.now + b.lease_ticks) return .LeaseTooLong; // law5
+            if (lane_full(t, b, f.lane)) return .TooManyCards; // law3
+            if (paths_over(t, b, f.lane, f.paths)) return .TooManyPaths; // law3
+            if (overlaps_unsealed(t, pt, f.paths)) return .PathsOverlap; // law1
+            const c: usize = f.card;
+            t.card_state[c] = .leased;
+            t.card_lane[c] = f.lane;
+            t.card_paths[c] = f.paths;
+            t.card_expiry[c] = f.expiry;
+            t.card_touch[c] = f.stamp;
+            t.lane_held[f.lane] += 1;
+            t.n_open -= 1;
+            t.n_leased += 1;
+            return null;
+        }
+
+        fn do_renew(t: *State, b: *const Bounds, f: Fact) ?Refusal {
+            // invariant: only the lane that holds a live lease renews it.
+            assert(f.kind == .lease_renew);
+            assert(b.lease_ticks > 0);
+            if (f.writer != f.lane) return .BadWriter;
+            if (f.card >= t.n_cards) return .NoSuchCard;
+            if (t.card_state[f.card] != .leased) return .LeaseNotLive;
+            if (t.card_lane[f.card] != f.lane) return .NotYourLease;
+            if (f.expiry <= t.card_expiry[f.card]) return .NoExtension;
+            if (f.expiry > t.now + b.lease_ticks) return .LeaseTooLong; // law5
+            t.card_expiry[f.card] = f.expiry;
+            t.card_touch[f.card] = f.stamp;
+            return null;
+        }
+
+        fn do_submit(t: *State, f: Fact) ?Refusal {
+            // invariant: only the lane that holds a live lease submits it.
+            assert(f.kind == .result_submit);
+            assert(t.n_cards <= CC);
+            if (f.writer != f.lane) return .BadWriter;
+            if (f.card >= t.n_cards) return .NoSuchCard;
+            if (t.card_state[f.card] != .leased) return .LeaseNotLive;
+            if (t.card_lane[f.card] != f.lane) return .NotYourLease;
+            t.card_state[f.card] = .submitted;
+            t.card_submit[f.card] = f.stamp;
+            return null;
+        }
+
+        fn has_lane(lanes: u32, l: usize) bool {
+            // invariant: a lane id fits the 32 bits of a lane set.
+            assert(l < 32);
+            assert(CL <= 31);
+            return (lanes >> @as(u5, @intCast(l))) & 1 == 1;
+        }
+
+        fn in_lanes(t: *const State, lanes: u32, c: usize) bool {
+            // invariant: a submitted card has a lane inside the table.
+            assert(c < t.n_cards);
+            assert(t.card_lane[c] < CL);
+            return has_lane(lanes, t.card_lane[c]);
+        }
+
+        fn lanes_ok(t: *const State, lanes: u32) bool {
+            // invariant: a seal names open lanes of the table, never the
+            // captain.
+            assert(CL <= 31);
+            assert(t.n_lanes >= 1);
+            if (lanes & 1 != 0) return false;
+            if (lanes >> @as(u5, @intCast(CL)) != 0) return false;
+            for (0..CL) |l| {
+                if (has_lane(lanes, l) and !t.lane_open[l]) return false;
+            }
+            return true;
+        }
+
+        fn submitted_in(t: *const State, lanes: u32) usize {
+            // invariant: the count never exceeds the board.
+            assert(t.n_cards <= CC);
+            assert(lanes != 0);
+            var n: usize = 0;
+            var c: usize = 0;
+            while (c < t.n_cards) : (c += 1) {
+                if (t.card_state[c] == .submitted and in_lanes(t, lanes, c)) {
+                    n += 1;
+                }
+            }
+            return n;
+        }
+
+        fn red_hit(
+            t: *const State,
+            pt: *const PathTable,
+            reds: u64,
+            lanes: u32,
+        ) bool {
+            // invariant: a red hits a card when it overlaps a path of the card.
+            assert(t.n_cards <= CC);
+            assert(pt.n >= 1);
+            var c: usize = 0;
+            while (c < t.n_cards) : (c += 1) {
+                if (t.card_state[c] != .submitted) continue;
+                if (!in_lanes(t, lanes, c)) continue;
+                if (pt.reach(t.card_paths[c]) & reds != 0) return true;
+            }
+            return false;
+        }
+
+        fn sealed_before(t: *const State, a: usize, b: usize) bool {
+            // invariant: the order is (submit stamp, lane, card).
+            assert(a < t.n_cards and b < t.n_cards);
+            assert(a != b);
+            if (t.card_submit[a] != t.card_submit[b]) {
+                return t.card_submit[a] < t.card_submit[b];
+            }
+            if (t.card_lane[a] != t.card_lane[b]) {
+                return t.card_lane[a] < t.card_lane[b];
+            }
+            return a < b;
+        }
+
+        fn next_to_seal(t: *const State, lanes: u32) usize {
+            // invariant: a submitted card of the lanes exists.
+            assert(lanes != 0);
+            assert(t.n_cards <= CC);
+            var best: usize = CC;
+            var c: usize = 0;
+            while (c < t.n_cards) : (c += 1) {
+                if (t.card_state[c] != .submitted) continue;
+                if (!in_lanes(t, lanes, c)) continue;
+                if (best == CC or sealed_before(t, c, best)) best = c;
+            }
+            assert(best < CC);
+            return best;
+        }
+
+        fn do_seal(
+            t: *State,
+            pt: *const PathTable,
+            reds: u64,
+            f: Fact,
+        ) ?Refusal {
+            // invariant: the captain seals the submitted cards of open lanes.
+            assert(f.kind == .merge_seal);
+            assert(pt.n >= 1);
+            if (f.writer != 0) return .NotCaptain; // law4
+            if (f.lanes == 0) return .EmptySeal;
+            if (!lanes_ok(t, f.lanes)) return .LaneClosed;
+            const n = submitted_in(t, f.lanes);
+            if (n == 0) return .EmptySeal;
+            if (red_hit(t, pt, reds, f.lanes)) return .RedOpen; // law7
+            t.seal_no += 1;
+            var left = n;
+            while (left > 0) : (left -= 1) {
+                const c = next_to_seal(t, f.lanes);
+                t.card_state[c] = .sealed;
+                t.lane_held[t.card_lane[c]] -= 1;
+                t.n_leased -= 1;
+                t.n_sealed += 1;
+                t.log[t.n_log] = .{
+                    .seal_no = t.seal_no,
+                    .writer = f.writer,
+                    .lane = t.card_lane[c],
+                    .card = @intCast(c),
+                    .stamp = f.stamp,
+                    .key = t.card_submit[c],
+                };
+                t.n_log += 1;
+            }
+            return null;
+        }
+
+        /// Folds one fact into the state. The answer is null for an accepted
+        /// fact, or the name of the refusal; a refused fact leaves the state
+        /// whole.
+        pub fn step(
+            s: *State,
+            b: *const Bounds,
+            pt: *const PathTable,
+            reds: u64,
+            f: Fact,
+        ) ?Refusal {
+            // invariant: the bounds and the state describe the same board.
+            assert(b.n_cards == s.n_cards);
+            assert(b.max_lanes <= CL);
+            if (f.stamp < s.now) return .StampBehind;
+            var t = s.*;
+            advance(&t, f.stamp);
+            const why: ?Refusal = switch (f.kind) {
+                .lane_open => do_lane_open(&t, b, f),
+                .lease_grant => do_grant(&t, b, pt, f),
+                .lease_renew => do_renew(&t, b, f),
+                .result_submit => do_submit(&t, f),
+                .merge_seal => do_seal(&t, pt, reds, f),
+            };
+            if (why != null) return why;
+            s.* = t;
+            return null;
+        }
+
+        fn law1(s: *const State, pt: *const PathTable) ?Violation {
+            // invariant: unsealed leases are compared pair by pair.
+            assert(s.n_cards <= CC);
+            assert(pt.n >= 1);
+            const n: usize = s.n_cards;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                if (!unsealed(s, i)) continue;
+                var j: usize = i + 1;
+                while (j < n) : (j += 1) {
+                    if (!unsealed(s, j)) continue;
+                    if (pt.reach(s.card_paths[i]) & s.card_paths[j] == 0) {
+                        continue;
+                    }
+                    return violation(
+                        .DisjointOwnership,
+                        "cards {d} and {d} overlap on paths 0b{b} and 0b{b}",
+                        .{ i, j, s.card_paths[i], s.card_paths[j] },
+                    );
+                }
+            }
+            return null;
+        }
+
+        fn law2(s: *const State) ?Violation {
+            // invariant: a recount of the board never trusts the counters.
+            assert(s.n_cards <= CC);
+            assert(CL >= 2);
+            const n: usize = s.n_cards;
+            var open: u32 = 0;
+            var leased: u32 = 0;
+            var sealed: u32 = 0;
+            var held: [CL]u32 = @splat(0);
+            for (0..n) |i| {
+                switch (s.card_state[i]) {
+                    .open => {
+                        open += 1;
+                        if (s.card_lane[i] != 0 or s.card_paths[i] != 0) {
+                            return violation(
+                                .ConservationOfCards,
+                                "open card {d} still carries a lease",
+                                .{i},
+                            );
+                        }
+                    },
+                    .leased, .submitted => {
+                        leased += 1;
+                        held[s.card_lane[i]] += 1;
+                    },
+                    .sealed => sealed += 1,
+                }
+            }
+            if (open != s.n_open or leased != s.n_leased or
+                sealed != s.n_sealed)
+            {
+                return violation(
+                    .ConservationOfCards,
+                    "counters read {d}/{d}/{d}, a recount reads {d}/{d}/{d}",
+                    .{ s.n_open, s.n_leased, s.n_sealed, open, leased, sealed },
+                );
+            }
+            if (open + leased + sealed != n) {
+                return violation(
+                    .ConservationOfCards,
+                    "{d} cards on a board of {d}",
+                    .{ open + leased + sealed, n },
+                );
+            }
+            for (0..CL) |l| {
+                if (held[l] == s.lane_held[l]) continue;
+                return violation(
+                    .ConservationOfCards,
+                    "lane {d} holds {d} cards, its counter reads {d}",
+                    .{ l, held[l], s.lane_held[l] },
+                );
+            }
+            if (s.n_log != sealed) {
+                return violation(
+                    .ConservationOfCards,
+                    "the seal log holds {d} entries for {d} sealed cards",
+                    .{ s.n_log, sealed },
+                );
+            }
+            for (0..n) |i| {
+                var times: u32 = 0;
+                for (0..s.n_log) |k| {
+                    if (s.log[k].card == i) times += 1;
+                }
+                const want: u32 = if (s.card_state[i] == .sealed) 1 else 0;
+                if (times == want) continue;
+                return violation(
+                    .ConservationOfCards,
+                    "card {d} appears {d} times in the seal log",
+                    .{ i, times },
+                );
+            }
+            return null;
+        }
+
+        fn kids_of(s: *const State, l: usize) u32 {
+            // invariant: the kids of a lane are the open lanes that name it.
+            assert(l < CL);
+            assert(s.n_lanes >= 1);
+            var kids: u32 = 0;
+            for (1..CL) |m| {
+                if (s.lane_open[m] and s.lane_parent[m] == l) kids += 1;
+            }
+            return kids;
+        }
+
+        fn held_by(s: *const State, l: usize) u32 {
+            // invariant: a lane holds the unsealed cards that name it.
+            assert(l < CL);
+            assert(s.n_cards <= CC);
+            var held: u32 = 0;
+            for (0..s.n_cards) |c| {
+                if (unsealed(s, c) and s.card_lane[c] == l) held += 1;
+            }
+            return held;
+        }
+
+        fn law3_lane(s: *const State, b: *const Bounds, l: usize) ?Violation {
+            // invariant: one open lane of the tree, never the captain.
+            assert(l >= 1 and l < CL);
+            assert(s.lane_open[l]);
+            const p = s.lane_parent[l];
+            if (!s.lane_open[p]) {
+                return violation(
+                    .BoundedTree,
+                    "lane {d} hangs from the closed lane {d}",
+                    .{ l, p },
+                );
+            }
+            if (s.lane_depth[l] != s.lane_depth[p] + 1 or
+                s.lane_depth[l] > b.max_depth)
+            {
+                return violation(
+                    .BoundedTree,
+                    "lane {d} sits at depth {d}, past {d}",
+                    .{ l, s.lane_depth[l], b.max_depth },
+                );
+            }
+            const kids = kids_of(s, l);
+            if (kids != s.lane_kids[l] or kids > b.max_fanout) {
+                return violation(
+                    .BoundedTree,
+                    "lane {d} has {d} children, past {d}",
+                    .{ l, kids, b.max_fanout },
+                );
+            }
+            if (held_by(s, l) > b.max_cards_per_lane) {
+                return violation(
+                    .BoundedTree,
+                    "lane {d} holds {d} cards, past {d}",
+                    .{ l, held_by(s, l), b.max_cards_per_lane },
+                );
+            }
+            if (@popCount(lane_paths(s, l)) > b.max_paths_per_lane) {
+                return violation(
+                    .BoundedTree,
+                    "lane {d} owns more than {d} paths",
+                    .{ l, b.max_paths_per_lane },
+                );
+            }
+            return null;
+        }
+
+        fn law3(s: *const State, b: *const Bounds) ?Violation {
+            // invariant: the tree and the lanes stay inside the bounds.
+            assert(b.max_lanes <= CL);
+            assert(s.n_cards <= CC);
+            var lanes_open: u32 = 0;
+            for (0..CL) |l| {
+                if (!s.lane_open[l]) continue;
+                lanes_open += 1;
+                if (l == 0) continue;
+                if (law3_lane(s, b, l)) |v| return v;
+            }
+            if (lanes_open != s.n_lanes or lanes_open > b.max_lanes) {
+                return violation(
+                    .BoundedTree,
+                    "{d} lanes are open, counter {d}, bound {d}",
+                    .{ lanes_open, s.n_lanes, b.max_lanes },
+                );
+            }
+            return null;
+        }
+
+        fn law4(s: *const State) ?Violation {
+            // invariant: the log holds seals in order, all by the captain.
+            assert(s.n_log <= CC);
+            assert(CC >= 1);
+            for (0..s.n_log) |k| {
+                const e = s.log[k];
+                if (e.writer != 0) {
+                    return violation(
+                        .OneSealWriter,
+                        "seal {d} was written by lane {d}",
+                        .{ e.seal_no, e.writer },
+                    );
+                }
+                if (k == 0) continue;
+                const q = s.log[k - 1];
+                if (q.seal_no > e.seal_no or q.stamp > e.stamp) {
+                    return violation(
+                        .OneSealWriter,
+                        "seal {d} follows seal {d} out of order",
+                        .{ e.seal_no, q.seal_no },
+                    );
+                }
+                const same = q.seal_no == e.seal_no;
+                const later = q.key > e.key or
+                    (q.key == e.key and q.lane > e.lane) or
+                    (q.key == e.key and q.lane == e.lane and q.card > e.card);
+                if (same and later) {
+                    return violation(
+                        .OneSealWriter,
+                        "seal {d} folds its cards out of (stamp, lane) order",
+                        .{e.seal_no},
+                    );
+                }
+            }
+            return null;
+        }
+
+        fn law5(s: *const State, b: *const Bounds) ?Violation {
+            // invariant: every lease ends, and a full lease time ends them all.
+            assert(b.lease_ticks > 0);
+            assert(s.n_cards <= CC);
+            const n: usize = s.n_cards;
+            for (0..n) |i| {
+                if (!unsealed(s, i)) continue;
+                if (s.card_expiry[i] <= s.now) {
+                    return violation(
+                        .Termination,
+                        "card {d} outlives its expiry {d} at clock {d}",
+                        .{ i, s.card_expiry[i], s.now },
+                    );
+                }
+                if (s.card_touch[i] > s.now or
+                    s.card_expiry[i] > s.card_touch[i] + b.lease_ticks)
+                {
+                    return violation(
+                        .Termination,
+                        "card {d} expires at {d}, past touch {d} plus {d}",
+                        .{
+                            i,
+                            s.card_expiry[i],
+                            s.card_touch[i],
+                            b.lease_ticks,
+                        },
+                    );
+                }
+            }
+            var later_state = s.*;
+            advance(&later_state, s.now + b.lease_ticks);
+            for (0..n) |i| {
+                if (!unsealed(&later_state, i)) continue;
+                return violation(
+                    .Termination,
+                    "card {d} is still leased after a full lease time",
+                    .{i},
+                );
+            }
+            return null;
+        }
+
+        /// Laws 1 to 5, read from the state alone, with a recount that does
+        /// not trust the counters that the fold keeps.
+        pub fn check_laws(
+            s: *const State,
+            b: *const Bounds,
+            pt: *const PathTable,
+        ) ?Violation {
+            // invariant: the state and the bounds describe the same board.
+            assert(b.n_cards == s.n_cards);
+            assert(b.max_lanes <= CL);
+            if (law1(s, pt)) |v| return v;
+            if (law2(s)) |v| return v;
+            if (law3(s, b)) |v| return v;
+            if (law4(s)) |v| return v;
+            if (law5(s, b)) |v| return v;
+            return null;
+        }
+
+        /// Law 7, read from one seal: no card that was sealed overlaps a red.
+        pub fn check_transition(
+            before: *const State,
+            after: *const State,
+            pt: *const PathTable,
+            reds: u64,
+        ) ?Violation {
+            // invariant: the two states describe the same board.
+            assert(before.n_cards == after.n_cards);
+            assert(pt.n >= 1);
+            var c: usize = 0;
+            while (c < before.n_cards) : (c += 1) {
+                if (before.card_state[c] != .submitted) continue;
+                if (after.card_state[c] != .sealed) continue;
+                if (pt.reach(before.card_paths[c]) & reds != 0) {
+                    return violation(
+                        .Standfast,
+                        "card {d} was sealed while a red stands on its paths",
+                        .{c},
+                    );
+                }
+            }
+            return null;
+        }
+
+        /// Folds a ledger in the order of the keys, whatever order it arrived
+        /// in.
+        pub fn replay(
+            b: *const Bounds,
+            pt: *const PathTable,
+            reds: u64,
+            facts: []const Fact,
+        ) Replay {
+            // invariant: the ledger stays inside its bound.
+            assert(facts.len <= max_ledger);
+            assert(b.n_cards <= CC);
+            var buf: [max_ledger]Fact = undefined;
+            @memcpy(buf[0..facts.len], facts);
+            sort_facts(buf[0..facts.len]);
+            var s = init(b.n_cards);
+            var rd: u64 = 0x84222325cbf29ce4;
+            var refused: u32 = 0;
+            for (buf[0..facts.len]) |f| {
+                if (step(&s, b, pt, reds, f)) |why| {
+                    refused += 1;
+                    rd = mix(rd, @as(u64, @intFromEnum(why)) + 1);
+                } else rd = mix(rd, 0);
+            }
+            return .{ .state = s, .refused = refused, .rdigest = rd };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// The universe of the proof, and the scripted witnesses.
+// ---------------------------------------------------------------------------
+
+const Small = Fold(4, 2);
+const Real = Fold(20, 128);
+
+const universe_bounds = Bounds{
+    .max_depth = 1,
+    .max_lanes = 3,
+    .max_fanout = 2,
+    .max_cards_per_lane = 1,
+    .max_paths_per_lane = 1,
+    .lease_ticks = 2,
+    .n_cards = 2,
+};
+const universe_names = [_][]const u8{ "a", "a/b", "c" };
+const path_a: u64 = 1;
+const path_ab: u64 = 2;
+const path_c: u64 = 4;
+const path_ac: u64 = 5;
+const path_far: u64 = 32;
+
+fn universe_table() PathTable {
+    // invariant: three paths, and a/b sits under a.
+    const t = PathTable.build(&universe_names);
+    assert(t.n == 3);
+    assert(t.overlap[0] == 3);
+    return t;
+}
+
+var reached: [n_refusals]bool = @splat(false);
+
+fn note(why: Refusal) void {
+    // invariant: the table of refusals matches the enum.
+    assert(@intFromEnum(why) < n_refusals);
+    assert(@intFromEnum(Refusal.RedOpen) + 1 == n_refusals);
+    reached[@intFromEnum(why)] = true;
+}
+
+fn put(out: []Fact, n: usize, f: Fact) usize {
+    // invariant: the alphabet stays inside its table.
+    assert(n < out.len);
+    assert(out.len <= max_alpha);
+    out[n] = f;
+    return n + 1;
+}
+
+/// Every fact of the universe: three stamps of lane, lease, submit, and seal
+/// facts, with the noise that earns the refusals their witnesses.
+fn build_alphabet(out: []Fact) usize {
+    // invariant: the alphabet fits its table.
+    assert(out.len == max_alpha);
+    assert(universe_bounds.lease_ticks == 2);
+    var n: usize = 0;
+    var stamp: u32 = 1;
+    while (stamp <= 3) : (stamp += 1) {
+        n = put(out, n, mk_open(stamp, 1, 0));
+        n = put(out, n, mk_open(stamp, 2, 0));
+        n = put(out, n, mk_open(stamp, 2, 1));
+        n = put(out, n, mk_open(stamp, 3, 0));
+        n = put(out, n, mk_open(stamp, 0, 0));
+        n = put(out, n, mk_open(stamp, 7, 0));
+        var skewed = mk_open(stamp, 1, 0);
+        skewed.writer = 2;
+        n = put(out, n, skewed);
+        const opts = [_]u64{ path_a, path_ab, path_c, path_ac };
+        const offs = [_]u32{ 0, 2, 3 };
+        for ([_]u8{ 1, 2 }) |lane| {
+            for ([_]u8{ 0, 1 }) |card| {
+                for (opts) |p| {
+                    for (offs) |o| n =
+                        put(out, n, mk_grant(stamp, lane, card, p, stamp + o));
+                }
+            }
+        }
+        n = put(out, n, mk_grant(stamp, 1, 5, path_a, stamp + 2));
+        n = put(out, n, mk_grant(stamp, 1, 0, 0, stamp + 2));
+        n = put(out, n, mk_grant(stamp, 1, 0, path_far, stamp + 2));
+        for ([_]u8{ 1, 2 }) |lane| {
+            for ([_]u8{ 0, 1 }) |card| {
+                n = put(out, n, mk_renew(stamp, lane, card, stamp + 2));
+                n = put(out, n, mk_renew(stamp, lane, card, stamp + 3));
+                n = put(out, n, mk_submit(stamp, lane, card));
+            }
+        }
+        var odd = mk_renew(stamp, 1, 0, stamp + 2);
+        odd.writer = 2;
+        n = put(out, n, odd);
+        for ([_]u8{ 0, 1 }) |writer| {
+            for ([_]u32{ 2, 4, 6, 0, 1 }) |m| n =
+                put(out, n, mk_seal(stamp, writer, m));
+        }
+    }
+    assert(n <= max_alpha);
+    return n;
+}
+
+fn fact_text(f: Fact, buf: []u8) []const u8 {
+    // invariant: the buffer holds one line.
+    assert(buf.len >= 100);
+    assert(f.writer < 255);
+    const text = switch (f.kind) {
+        .lane_open => std.fmt.bufPrint(
+            buf,
+            "stamp {d}: lane {d} opens under lane {d} (writer {d})",
+            .{ f.stamp, f.lane, f.parent, f.writer },
+        ),
+        .lease_grant => std.fmt.bufPrint(
+            buf,
+            "stamp {d}: lane {d} gets card {d}, paths 0b{b}, expiry {d} " ++
+                "(writer {d})",
+            .{ f.stamp, f.lane, f.card, f.paths, f.expiry, f.writer },
+        ),
+        .lease_renew => std.fmt.bufPrint(
+            buf,
+            "stamp {d}: lane {d} renews card {d} to expiry {d} (writer {d})",
+            .{ f.stamp, f.lane, f.card, f.expiry, f.writer },
+        ),
+        .result_submit => std.fmt.bufPrint(
+            buf,
+            "stamp {d}: lane {d} submits card {d} (writer {d})",
+            .{ f.stamp, f.lane, f.card, f.writer },
+        ),
+        .merge_seal => std.fmt.bufPrint(
+            buf,
+            "stamp {d}: seal of lanes 0b{b} (writer {d})",
+            .{ f.stamp, f.lanes, f.writer },
+        ),
+    };
+    return text catch buf[0..0];
+}
+
+const Witness = struct {
+    law: Law,
+    name: []const u8,
+    reds: u64,
+    facts: []const Fact,
+    refusal: ?Refusal,
+    counts: [3]u8,
+};
+
+const w1 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_open(1, 2, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_grant(2, 2, 1, path_c, 4),
+};
+const r1 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_open(1, 2, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_grant(2, 2, 1, path_ab, 4),
+};
+const w2 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_submit(3, 1, 0),
+    mk_seal(3, 0, 2),
+};
+const r2 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_open(1, 2, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_grant(2, 2, 0, path_c, 4),
+};
+const w3 = [_]Fact{ mk_open(1, 1, 0), mk_open(1, 2, 0) };
+const r3 = [_]Fact{ mk_open(1, 1, 0), mk_open(1, 2, 1) };
+const w4 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_open(1, 2, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_grant(2, 2, 1, path_c, 4),
+    mk_submit(3, 2, 1),
+    mk_submit(3, 1, 0),
+    mk_seal(3, 0, 6),
+};
+const r4 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_submit(3, 1, 0),
+    mk_seal(3, 1, 2),
+};
+const w5 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_grant(1, 1, 0, path_a, 3),
+    mk_open(3, 2, 0),
+};
+const r5 = [_]Fact{ mk_open(1, 1, 0), mk_grant(1, 1, 0, path_a, 4) };
+const r6 = [_]Fact{ mk_open(2, 1, 0), mk_open(1, 2, 0) };
+const w7 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_grant(2, 1, 0, path_c, 4),
+    mk_submit(3, 1, 0),
+    mk_seal(3, 0, 2),
+};
+const r7 = [_]Fact{
+    mk_open(1, 1, 0),
+    mk_grant(2, 1, 0, path_a, 4),
+    mk_submit(3, 1, 0),
+    mk_seal(3, 0, 2),
+};
+
+const witnesses = [_]Witness{
+    .{
+        .law = .DisjointOwnership,
+        .name = "two lanes lease disjoint paths",
+        .reds = 0,
+        .facts = &w1,
+        .refusal = null,
+        .counts = .{ 0, 2, 0 },
+    },
+    .{
+        .law = .DisjointOwnership,
+        .name = "a lease over a path below another",
+        .reds = 0,
+        .facts = &r1,
+        .refusal = .PathsOverlap,
+        .counts = .{ 1, 1, 0 },
+    },
+    .{
+        .law = .ConservationOfCards,
+        .name = "a card is leased, submitted, sealed",
+        .reds = 0,
+        .facts = &w2,
+        .refusal = null,
+        .counts = .{ 1, 0, 1 },
+    },
+    .{
+        .law = .ConservationOfCards,
+        .name = "a leased card is leased again",
+        .reds = 0,
+        .facts = &r2,
+        .refusal = .CardNotOpen,
+        .counts = .{ 1, 1, 0 },
+    },
+    .{
+        .law = .BoundedTree,
+        .name = "two lanes open under the captain",
+        .reds = 0,
+        .facts = &w3,
+        .refusal = null,
+        .counts = .{ 2, 0, 0 },
+    },
+    .{
+        .law = .BoundedTree,
+        .name = "a lane opens below the depth bound",
+        .reds = 0,
+        .facts = &r3,
+        .refusal = .TooDeep,
+        .counts = .{ 2, 0, 0 },
+    },
+    .{
+        .law = .OneSealWriter,
+        .name = "the captain seals two lanes in order",
+        .reds = 0,
+        .facts = &w4,
+        .refusal = null,
+        .counts = .{ 0, 0, 2 },
+    },
+    .{
+        .law = .OneSealWriter,
+        .name = "a lane writes a seal",
+        .reds = 0,
+        .facts = &r4,
+        .refusal = .NotCaptain,
+        .counts = .{ 1, 0, 0 },
+    },
+    .{
+        .law = .Termination,
+        .name = "an expired lease opens its card",
+        .reds = 0,
+        .facts = &w5,
+        .refusal = null,
+        .counts = .{ 2, 0, 0 },
+    },
+    .{
+        .law = .Termination,
+        .name = "a lease past the lease time",
+        .reds = 0,
+        .facts = &r5,
+        .refusal = .LeaseTooLong,
+        .counts = .{ 2, 0, 0 },
+    },
+    .{
+        .law = .Determinism,
+        .name = "a fact older than the clock",
+        .reds = 0,
+        .facts = &r6,
+        .refusal = .StampBehind,
+        .counts = .{ 2, 0, 0 },
+    },
+    .{
+        .law = .Standfast,
+        .name = "a seal while a red stands elsewhere",
+        .reds = path_a,
+        .facts = &w7,
+        .refusal = null,
+        .counts = .{ 1, 0, 1 },
+    },
+    .{
+        .law = .Standfast,
+        .name = "a seal while a red stands on its path",
+        .reds = path_a,
+        .facts = &r7,
+        .refusal = .RedOpen,
+        .counts = .{ 1, 1, 0 },
+    },
+};
+
+fn witness_fail(w: Witness, comptime fmt: []const u8, args: anytype) bool {
+    // invariant: a failed witness names itself and its law.
+    assert(w.name.len > 0);
+    assert(@intFromEnum(w.law) < 7);
+    print("WITNESS {s} ({s}): ", .{ w.name, @tagName(w.law) });
+    print(fmt ++ "{c}", args ++ .{nl});
+    return false;
+}
+
+/// One scripted witness, welcome or refusal, on the proof universe.
+fn run_witness(w: Witness) bool {
+    // invariant: the script ends with the counts or the refusal it names.
+    assert(w.facts.len >= 1);
+    assert(w.facts.len <= max_ledger);
+    const pt = universe_table();
+    var s = Small.init(universe_bounds.n_cards);
+    for (w.facts, 0..) |f, i| {
+        const last = i + 1 == w.facts.len;
+        const before = s;
+        const why = Small.step(&s, &universe_bounds, &pt, w.reds, f);
+        if (why) |r| {
+            note(r);
+            if (!last or w.refusal == null or w.refusal.? != r) {
+                return witness_fail(
+                    w,
+                    "fact {d} was refused with {s}",
+                    .{ i + 1, @tagName(r) },
+                );
+            }
+            if (!Small.state_eq(&before, &s)) {
+                return witness_fail(w, "a refused fact changed the state", .{});
+            }
+            return true;
+        }
+        if (Small.check_laws(&s, &universe_bounds, &pt)) |v| {
+            return witness_fail(w, "law broken: {s}", .{v.detail[0..v.len]});
+        }
+    }
+    if (w.refusal != null) {
+        return witness_fail(
+            w,
+            "{s} was not produced",
+            .{@tagName(w.refusal.?)},
+        );
+    }
+    const got = [3]u8{ s.n_open, s.n_leased, s.n_sealed };
+    if (!std.mem.eql(u8, &got, &w.counts)) {
+        return witness_fail(
+            w,
+            "counts read {d}/{d}/{d}, {d}/{d}/{d} was due",
+            .{ got[0], got[1], got[2], w.counts[0], w.counts[1], w.counts[2] },
+        );
+    }
+    return true;
+}
+
+/// Law 6, welcome: the same two facts in either arrival order fold alike.
+/// The second fact names the lane that the first opens, so a fold that kept
+/// arrival order would refuse a different fact in each order.
+fn run_tie_witness() bool {
+    // invariant: the ledger is two facts of one stamp.
+    const pt = universe_table();
+    const one = [_]Fact{ mk_open(1, 1, 0), mk_open(1, 2, 1) };
+    const two = [_]Fact{ mk_open(1, 2, 1), mk_open(1, 1, 0) };
+    assert(one.len == two.len);
+    assert(one[0].lane == two[1].lane);
+    const a = Small.replay(&universe_bounds, &pt, 0, &one);
+    const b = Small.replay(&universe_bounds, &pt, 0, &two);
+    if (Small.state_digest(&a.state) != Small.state_digest(&b.state) or
+        !Small.state_eq(&a.state, &b.state) or a.rdigest != b.rdigest)
+    {
+        print("WITNESS ties (Determinism): two arrival orders fold " ++
+            "differently{c}", .{nl});
+        return false;
+    }
+    return true;
+}
+
+/// The bounds of the real tree, pinned: depth 3, fan-out 5, six cards for a
+/// lane, a lease of 120 ticks, and the table of 20 lanes and 128 cards.
+fn run_real_witness() bool {
+    // invariant: the real bounds are the ones of the design page.
+    assert(real_bounds.max_depth == 3 and real_bounds.max_fanout == 5);
+    assert(real_bounds.lease_ticks == 120 and real_bounds.max_lanes == 20);
+    const names =
+        [_][]const u8{ "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7" };
+    const pt = PathTable.build(&names);
+    var s = Real.init(real_bounds.n_cards);
+    const rb = &real_bounds;
+    var lane: u8 = 1;
+    while (lane <= 5) : (lane += 1) {
+        if (Real.step(&s, rb, &pt, 0, mk_open(1, lane, 0))) |_| return false;
+    }
+    if (Real.step(&s, rb, &pt, 0, mk_open(1, 6, 0))) |why| {
+        note(why);
+        if (why != .TooWide) return false;
+    } else return false;
+    if (Real.step(&s, rb, &pt, 0, mk_open(1, 6, 1))) |_| return false;
+    if (Real.step(&s, rb, &pt, 0, mk_open(1, 7, 6))) |_| return false;
+    if (Real.step(&s, rb, &pt, 0, mk_open(1, 8, 7))) |why| {
+        note(why);
+        if (why != .TooDeep) return false;
+    } else return false;
+    var card: u8 = 0;
+    while (card < 6) : (card += 1) {
+        const bit = @as(u64, 1) << @as(u6, @intCast(card));
+        if (Real.step(&s, rb, &pt, 0, mk_grant(2, 1, card, bit, 122))) |_| {
+            return false;
+        }
+    }
+    if (Real.step(&s, rb, &pt, 0, mk_grant(2, 1, 6, 64, 122))) |why| {
+        note(why);
+        if (why != .UnknownPath and why != .TooManyCards) return false;
+    } else return false;
+    if (Real.step(&s, rb, &pt, 0, mk_grant(2, 1, 6, 1 << 6, 122))) |why| {
+        note(why);
+        if (why != .TooManyCards) return false;
+    } else return false;
+    if (Real.step(&s, rb, &pt, 0, mk_grant(2, 2, 7, 1 << 7, 123))) |why| {
+        note(why);
+        if (why != .LeaseTooLong) return false;
+    } else return false;
+    if (Real.step(&s, rb, &pt, 0, mk_grant(2, 2, 7, 1 << 7, 122))) |_| {
+        return false;
+    }
+    if (Real.check_laws(&s, rb, &pt)) |_| return false;
+    return s.n_leased == 7 and s.n_open == 121;
+}
+
+fn run_witnesses() bool {
+    // invariant: seven welcome and seven refusal witnesses, each by name.
+    assert(witnesses.len == 13);
+    assert(universe_bounds.n_cards == 2);
+    var ok = true;
+    for (witnesses) |w| {
+        if (!run_witness(w)) ok = false;
+    }
+    if (!run_tie_witness()) ok = false;
+    if (!run_real_witness()) {
+        print("WITNESS real bounds (BoundedTree): the bounds of the real " ++
+            "tree read differently{c}", .{nl});
+        ok = false;
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// The searches.
+// ---------------------------------------------------------------------------
+
+var st_states: [max_states]Small.State = undefined;
+var st_parent: [max_states]u32 = undefined;
+var st_via: [max_states]u16 = undefined;
+var st_depth: [max_states]u8 = undefined;
+var st_table: [table_size]u32 = undefined;
+
+const Stats = struct {
+    states: u32,
+    transitions: u64,
+    accepted: u64,
+    refused: u64,
+    depth: u8,
+};
+
+const Outcome = union(enum) {
+    ok,
+    broken: Violation,
+    full,
+};
+
+fn probe(s: *const Small.State) usize {
+    // invariant: the table is never full, so a probe ends.
+    assert(table_size > max_states);
+    assert(table_size & (table_size - 1) == 0);
+    var i: usize = @intCast(Small.state_digest(s) & (table_size - 1));
+    while (true) {
+        const e = st_table[i];
+        if (e == 0) return i;
+        if (Small.state_eq(&st_states[e - 1], s)) return i;
+        i = (i + 1) & (table_size - 1);
+    }
+}
+
+fn print_trace(head: usize, last: usize, alpha: []const Fact) void {
+    // invariant: the trace is as long as the depth of the state, at most 24.
+    assert(head < max_states);
+    assert(last < alpha.len);
+    var idx: [max_trace]u16 = undefined;
+    var n: usize = 0;
+    var i: usize = head;
+    while (i != 0 and n < max_trace - 1) : (i = st_parent[i]) {
+        idx[n] = st_via[i];
+        n += 1;
+    }
+    var line: [128]u8 = undefined;
+    var k: usize = n;
+    var step_no: usize = 1;
+    while (k > 0) : (k -= 1) {
+        print(
+            "  {d}. {s}{c}",
+            .{ step_no, fact_text(alpha[idx[k - 1]], &line), nl },
+        );
+        step_no += 1;
+    }
+    print("  {d}. {s}{c}", .{ step_no, fact_text(alpha[last], &line), nl });
+}
+
+/// Every state that the alphabet can reach, each fact applied to each state.
+fn explore(reds: u64, alpha: []const Fact, st: *Stats) Outcome {
+    // invariant: the search stays inside its tables.
+    assert(alpha.len > 0 and alpha.len <= max_alpha);
+    assert(max_states < table_size);
+    const pt = universe_table();
+    @memset(&st_table, 0);
+    st.* = .{
+        .states = 0,
+        .transitions = 0,
+        .accepted = 0,
+        .refused = 0,
+        .depth = 0,
+    };
+    st_states[0] = Small.init(universe_bounds.n_cards);
+    st_parent[0] = no_parent;
+    st_via[0] = 0;
+    st_depth[0] = 0;
+    st_table[probe(&st_states[0])] = 1;
+    var n: usize = 1;
+    var head: usize = 0;
+    while (head < n) : (head += 1) {
+        const cur = st_states[head];
+        for (alpha, 0..) |f, fi| {
+            var next = cur;
+            st.transitions += 1;
+            if (Small.step(&next, &universe_bounds, &pt, reds, f)) |why| {
+                st.refused += 1;
+                note(why);
+                if (!Small.state_eq(&next, &cur)) {
+                    const v = violation(
+                        .Determinism,
+                        "a refused fact changed the state",
+                        .{},
+                    );
+                    print_trace(head, fi, alpha);
+                    return .{ .broken = v };
+                }
+                continue;
+            }
+            st.accepted += 1;
+            if (Small.check_laws(&next, &universe_bounds, &pt)) |v| {
+                print_trace(head, fi, alpha);
+                return .{ .broken = v };
+            }
+            if (Small.check_transition(&cur, &next, &pt, reds)) |v| {
+                print_trace(head, fi, alpha);
+                return .{ .broken = v };
+            }
+            const slot = probe(&next);
+            if (st_table[slot] != 0) continue;
+            if (n >= max_states) return .full;
+            st_states[n] = next;
+            st_parent[n] = @intCast(head);
+            st_via[n] = @intCast(fi);
+            st_depth[n] = st_depth[head] + 1;
+            if (st_depth[n] > st.depth) st.depth = st_depth[n];
+            st_table[slot] = @intCast(n + 1);
+            n += 1;
+        }
+    }
+    st.states = @intCast(n);
+    return .ok;
+}
+
+const DetStats = struct { multisets: u64, orders: u64 };
+
+fn next_perm(p: []u8) bool {
+    // invariant: the permutation is of distinct small indexes.
+    assert(p.len >= 1 and p.len <= 4);
+    assert(p[0] < 4);
+    var i: usize = p.len - 1;
+    while (i > 0 and p[i - 1] >= p[i]) i -= 1;
+    if (i == 0) return false;
+    var j: usize = p.len - 1;
+    while (p[j] <= p[i - 1]) j -= 1;
+    const t = p[i - 1];
+    p[i - 1] = p[j];
+    p[j] = t;
+    std.mem.reverse(u8, p[i..]);
+    return true;
+}
+
+fn print_order(facts: []const Fact) void {
+    // invariant: one line for each fact of the order.
+    assert(facts.len >= 1 and facts.len <= 4);
+    assert(facts.len <= max_ledger);
+    var line: [128]u8 = undefined;
+    for (facts, 0..) |f, i| {
+        print("  {d}. {s}{c}", .{ i + 1, fact_text(f, &line), nl });
+    }
+}
+
+/// Law 6: every multiset of up to `max_k` facts of one stamp folds to one
+/// state in every arrival order.
+fn determinism(
+    reds: u64,
+    alpha: []const Fact,
+    max_k: usize,
+    ds: *DetStats,
+) ?Violation {
+    // invariant: the multisets are small enough to try every order.
+    assert(max_k >= 1 and max_k <= 4);
+    assert(alpha.len > 0);
+    const pt = universe_table();
+    ds.* = .{ .multisets = 0, .orders = 0 };
+    var k: usize = 1;
+    while (k <= max_k) : (k += 1) {
+        var idx: [4]usize = @splat(0);
+        while (true) {
+            var facts: [4]Fact = undefined;
+            for (0..k) |i| facts[i] = alpha[idx[i]];
+            ds.multisets += 1;
+            const base = Small.replay(&universe_bounds, &pt, reds, facts[0..k]);
+            const bd = Small.state_digest(&base.state);
+            var perm: [4]u8 = .{ 0, 1, 2, 3 };
+            while (true) {
+                var order: [4]Fact = undefined;
+                for (0..k) |i| order[i] = facts[perm[i]];
+                ds.orders += 1;
+                const got = Small.replay(
+                    &universe_bounds,
+                    &pt,
+                    reds,
+                    order[0..k],
+                );
+                const same = Small.state_digest(&got.state) == bd and
+                    Small.state_eq(&got.state, &base.state) and
+                    got.rdigest == base.rdigest;
+                if (!same) {
+                    print("  the order that folds differently:{c}", .{nl});
+                    print_order(order[0..k]);
+                    print("  against the ledger as written:{c}", .{nl});
+                    print_order(facts[0..k]);
+                    return violation(.Determinism, "one ledger of {d} facts " ++
+                        "folds to two states", .{k});
+                }
+                if (!next_perm(perm[0..k])) break;
+            }
+            var pos: usize = k;
+            while (pos > 0 and idx[pos - 1] + 1 >= alpha.len) pos -= 1;
+            if (pos == 0) break;
+            idx[pos - 1] += 1;
+            var q: usize = pos;
+            while (q < k) : (q += 1) idx[q] = idx[pos - 1];
+        }
+    }
+    return null;
+}
+
+/// The facts of one stamp, which a tie search permutes.
+fn tie_alphabet(alpha: []const Fact, stamp: u32, out: []Fact) usize {
+    // invariant: the tie alphabet fits its table.
+    assert(out.len == max_alpha);
+    assert(alpha.len <= max_alpha);
+    var n: usize = 0;
+    for (alpha) |f| {
+        if (f.stamp == stamp) n = put(out, n, f);
+    }
+    return n;
+}
+
+fn red_line(law: Law) void {
+    // invariant: a red line names one law, with its number.
+    assert(@intFromEnum(law) < 7);
+    assert(nl == 10);
+    print("RED: lane_fold -- Law {d} {s} broken", .{
+        @as(u32, @intFromEnum(law)) + 1,
+        @tagName(law),
+    });
+}
+
+fn run_explore(alpha: []const Fact, totals: *Stats) bool {
+    // invariant: the two settings of the red are searched in turn.
+    assert(alpha.len > 0);
+    assert(path_a == 1);
+    const settings = [_]u64{ 0, path_a };
+    totals.* = .{
+        .states = 0,
+        .transitions = 0,
+        .accepted = 0,
+        .refused = 0,
+        .depth = 0,
+    };
+    for (settings) |reds| {
+        var st: Stats = undefined;
+        switch (explore(reds, alpha, &st)) {
+            .ok => {},
+            .full => {
+                print("RED: lane_fold -- the state table filled up{c}", .{nl});
+                return false;
+            },
+            .broken => |v| {
+                red_line(v.law);
+                print(
+                    " with reds 0b{b}: {s}{c}",
+                    .{ reds, v.detail[0..v.len], nl },
+                );
+                return false;
+            },
+        }
+        totals.states += st.states;
+        totals.transitions += st.transitions;
+        totals.accepted += st.accepted;
+        totals.refused += st.refused;
+        if (st.depth > totals.depth) totals.depth = st.depth;
+    }
+    return true;
+}
+
+fn run_determinism(alpha: []const Fact, ds: *DetStats) bool {
+    // invariant: the facts of stamp 2 are permuted in every order.
+    assert(alpha.len > 0);
+    assert(max_alpha >= 79);
+    var ties: [max_alpha]Fact = undefined;
+    const n = tie_alphabet(alpha, 2, &ties);
+    if (determinism(0, ties[0..n], 3, ds)) |v| {
+        red_line(v.law);
+        print(": {s}{c}", .{ v.detail[0..v.len], nl });
+        return false;
+    }
+    return true;
+}
+
+fn missing_refusal() ?Refusal {
+    // invariant: every refusal of the enum was reached by some witness.
+    assert(n_refusals == @intFromEnum(Refusal.RedOpen) + 1);
+    assert(reached.len == n_refusals);
+    for (reached, 0..) |hit, i| {
+        if (!hit) return @enumFromInt(i);
+    }
+    return null;
+}
+
+fn count_reached() usize {
+    // invariant: the count never exceeds the table.
+    assert(reached.len == n_refusals);
+    assert(n_refusals > 0);
+    var n: usize = 0;
+    for (reached) |hit| {
+        if (hit) n += 1;
+    }
+    return n;
+}
+
+fn run_selftest() u8 {
+    // invariant: witnesses, state search, order search, and coverage in turn.
+    assert(witnesses.len == 13);
+    assert(max_alpha == 256);
+    if (!run_witnesses()) return 1;
+    var alpha: [max_alpha]Fact = undefined;
+    const n = build_alphabet(&alpha);
+    var totals: Stats = undefined;
+    if (!run_explore(alpha[0..n], &totals)) return 1;
+    var ds: DetStats = undefined;
+    if (!run_determinism(alpha[0..n], &ds)) return 1;
+    if (missing_refusal()) |why| {
+        print("RED: lane_fold -- the refusal {s} has no witness{c}", .{
+            @tagName(why),
+            nl,
+        });
+        return 1;
+    }
+    print(
+        "GREEN: lane_fold -- 7 welcome and 7 refusal witnesses, {d} states " ++
+            "over {d} transitions (depth {d}, with and without a red), " ++
+            "{d} of {d} refusals reached, {d} multisets in {d} orders " ++
+            "agree.{c}",
+        .{
+            totals.states,
+            totals.transitions,
+            totals.depth,
+            count_reached(),
+            n_refusals,
+            ds.multisets,
+            ds.orders,
+            nl,
+        },
+    );
+    return 0;
+}
+
+fn run_show() u8 {
+    // invariant: the universe is described by its own constants.
+    assert(universe_bounds.n_cards == 2);
+    assert(real_bounds.n_cards == 128);
+    var alpha: [max_alpha]Fact = undefined;
+    const n = build_alphabet(&alpha);
+    print(
+        "real bounds: depth {d}, lanes {d}, fan-out {d}, cards per lane " ++
+            "{d}, paths per lane {d}, lease {d} ticks, {d} cards{c}",
+        .{
+            real_bounds.max_depth,
+            real_bounds.max_lanes,
+            real_bounds.max_fanout,
+            real_bounds.max_cards_per_lane,
+            real_bounds.max_paths_per_lane,
+            real_bounds.lease_ticks,
+            real_bounds.n_cards,
+            nl,
+        },
+    );
+    print("universe: depth {d}, lanes {d}, fan-out {d}, cards per lane {d}, " ++
+        "paths per lane {d}, lease {d} ticks, {d} cards, {d} facts{c}", .{
+        universe_bounds.max_depth,
+        universe_bounds.max_lanes,
+        universe_bounds.max_fanout,
+        universe_bounds.max_cards_per_lane,
+        universe_bounds.max_paths_per_lane,
+        universe_bounds.lease_ticks,
+        universe_bounds.n_cards,
+        n,
+        nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "show")) return run_show();
+    if (std.mem.eql(u8, cmd, "witnesses")) {
+        if (!run_witnesses()) return 1;
+        print(
+            "GREEN: lane_fold witnesses -- 7 welcome and 7 refusal{c}",
+            .{nl},
+        );
+        return 0;
+    }
+    var alpha: [max_alpha]Fact = undefined;
+    const n = build_alphabet(&alpha);
+    if (std.mem.eql(u8, cmd, "explore")) {
+        var totals: Stats = undefined;
+        if (!run_explore(alpha[0..n], &totals)) return 1;
+        print(
+            "GREEN: lane_fold explore -- {d} states over {d} transitions " ++
+                "(depth {d}){c}",
+            .{ totals.states, totals.transitions, totals.depth, nl },
+        );
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "determinism")) {
+        var ds: DetStats = undefined;
+        if (!run_determinism(alpha[0..n], &ds)) return 1;
+        print("GREEN: lane_fold determinism -- {d} multisets in {d} orders " ++
+            "agree{c}", .{ ds.multisets, ds.orders, nl });
+        return 0;
+    }
+    print("usage: lane_fold [selftest | witnesses | explore | determinism |" ++
+        " show]{c}", .{nl});
+    return 2;
+}

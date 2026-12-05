@@ -1,0 +1,1780 @@
+//! modules/fusion/fail_word_census.rye -- the fail word of the Terrarium
+//! stages, read: each stage source either writes the full fail word to the
+//! test finisher or lacks it, the bare low half stands in zero sources, and
+//! the count of sources that lack the word only falls.
+//!
+//! Stamp: `20261203.114139`
+//! The Fire rule asks a tripped assertion in a freestanding stage to write
+//! `0x0001_3333` to the `sifive_test` finisher at `0x0010_0000`. QEMU reads
+//! the low half `0x3333` as a failure and the high half as the exit status,
+//! so the emulator ends at status 1. A bare `0x3333` carries status 0, so a
+//! stage that fails that way reads green by its status; the hub
+//! `tools/terrarium/terrarium_fail_word_witness.rish` wakes that case.
+//!
+//! The census reads the form of each source. A source holds the word when
+//! one of its lines, outside comments and strings, stores `0x0001_3333`
+//! through the finisher, as `p.* = W;` or `p[i] = W;`, where the target p
+//! names `finisher` or `sifive_test`, holds the address `0x0010_0000`, or
+//! is a pointer whose nearest declaration (`const p = @ptrFromInt(A)`, on
+//! one line or two) names the finisher, and W is a number or a constant of
+//! the same source (`const NAME = N;` with any type; among twin constants
+//! the bare half wins). A store of the
+//! bare low half `0x3333` that way reads bare, whatever else the source
+//! holds. Behavior belongs to the hub: a source that holds the word may
+//! still end another failure path at the pass word.
+//!
+//! The table names its room and holds one row for each source:
+//!   room PREFIX                    the folder of the stage sources
+//!   first-reading holds H bare B lacks L    the reading at the seat
+//!   ceiling lacks N                the count of `lacks` rows
+//!   holds PATH | lacks PATH        one row for each source
+//!
+//!   fail_word_census selftest
+//!   fail_word_census census PREFIX LIST [ROOT]     what stands, as rows
+//!   fail_word_census check TABLE LIST [ROOT]       hold the room to the table
+//!   fail_word_census emit TABLE STAMP LIST [ROOT]  record gains and leavers
+//!
+//! LIST is the output of `git ls-files -s`, or one path to a line. The room
+//! holds the listed `.rye` files that stand directly inside PREFIX, the one
+//! level that the wake door reads. A link to a sibling file of the room is a
+//! second name for that file and stays out; a link that leads out of the
+//! room is read through, under its own path.
+//!
+//! `check` reads green only when each source reads as its row:
+//!   BareLowHalf     a source stores the bare low half
+//!   WordLost        a holds row whose source lacks the word now
+//!   WordGained      a lacks row whose source holds the word now, until emit
+//!   StageUnlisted   a source of the room that the table lacks
+//!   RowGone         a row whose source left the room, until emit
+//!   CeilingRose     more sources lack the word than the ceiling allows
+//!   BadTable        a table that the grammar refuses
+//! `emit` writes one row for each source and sets the ceiling to the count
+//! that lacks the word. It refuses a bare low half, a lost word, a new
+//! source that lacks the word, and a count above the ceiling, so the count
+//! only falls: a new stage owes the word before its row, and a hand row with
+//! its ceiling is the one deliberate way to add a source that lacks it.
+//!
+//! TAME bounds, all static: 128 sources, 128 rows, 400 findings, 128
+//! constants in one source, 1,024 bytes in one line, 65,536 lines in one
+//! file, and 4 MiB read for one file.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261203.114139";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_sources: usize = 128;
+const max_rows: usize = 128;
+const max_findings: usize = 400;
+const max_consts: usize = 128;
+const max_aliases: usize = 64;
+const max_line_bytes: usize = 1024;
+const max_lines: usize = 1 << 16;
+const max_link_bytes: usize = 512;
+const read_cap: usize = 4 << 20;
+const max_hex_digits: u32 = 8;
+const max_number_chars: usize = 40;
+const format_name = "fail-word-census";
+const default_root = ".";
+const full_word: u32 = 0x0001_3333;
+const bare_word: u32 = 0x3333;
+const finisher_address: u32 = 0x0010_0000;
+
+comptime {
+    // invariant: one comparison can fill the sink at most this far: two
+    // findings for each source, one for each row, and the ceiling.
+    assert(max_findings >= 2 * max_sources + max_rows + 1);
+}
+
+const Mark = enum { holds, lacks, bare };
+
+const Drift = enum {
+    BadTable,
+    BareLowHalf,
+    WordLost,
+    WordGained,
+    StageUnlisted,
+    RowGone,
+    CeilingRose,
+};
+
+const Row = struct {
+    mark: Mark,
+    path: []const u8,
+};
+
+const Table = struct {
+    rows: [max_rows]Row,
+    n_rows: usize,
+    room: []const u8,
+    ceiling: u32,
+    first_holds: u32,
+    first_bare: u32,
+    first_lacks: u32,
+    stamp: []const u8,
+    seen_format: bool,
+    seen_voice: bool,
+    seen_first: bool,
+    seen_ceiling: bool,
+};
+
+const TableError = error{BadTable};
+const SourceError = error{ LineTooLong, SourceTooLong, TooManyConstants };
+
+const Source = struct {
+    path: []const u8,
+    mark: Mark,
+};
+
+/// What the room holds now: one mark for each source, sorted by path.
+const Standing = struct {
+    items: [max_sources]Source,
+    n: usize,
+};
+
+const Counts = struct { holds: u32, bare: u32, lacks: u32 };
+
+const Finding = struct {
+    drift: Drift,
+    path: []const u8,
+};
+
+const Sink = struct {
+    items: [max_findings]Finding,
+    n: usize,
+    dropped: u32,
+
+    fn add(self: *Sink, drift: Drift, path: []const u8) void {
+        // invariant: the sink is bounded, and a full sink counts the rest.
+        assert(self.n <= max_findings);
+        if (self.n == max_findings) {
+            self.dropped += 1;
+            return;
+        }
+        self.items[self.n] = .{ .drift = drift, .path = path };
+        self.n += 1;
+        // invariant: the count rose by one inside the bound.
+        assert(self.n >= 1 and self.n <= max_findings);
+    }
+};
+
+/// How many findings of each kind one comparison met, counted apart from
+/// the sink, so that a decision never rests on a full sink.
+const Tally = struct {
+    bare: u32 = 0,
+    lost: u32 = 0,
+    gained: u32 = 0,
+    joined_holds: u32 = 0,
+    joined_lacks: u32 = 0,
+    gone: u32 = 0,
+};
+
+const Env = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+};
+
+const Const = struct {
+    name: []const u8,
+    value: u32,
+};
+
+/// The constants of one source that a store may name.
+const Consts = struct {
+    items: [max_consts]Const,
+    n: usize,
+
+    fn add(self: *Consts, c: Const) SourceError!void {
+        // invariant: the constants stay inside their bound.
+        assert(self.n <= max_consts);
+        if (self.n == max_consts) return error.TooManyConstants;
+        self.items[self.n] = c;
+        self.n += 1;
+        // invariant: a constant has a name.
+        assert(c.name.len > 0);
+    }
+
+    /// The value of a name: among twins the bare half wins, then the full
+    /// word, then the first value read.
+    fn resolve(self: *const Consts, name: []const u8) ?u32 {
+        // invariant: a name is asked.
+        assert(name.len > 0);
+        var first: ?u32 = null;
+        var full = false;
+        var i: usize = 0;
+        while (i < self.n) : (i += 1) {
+            const c = self.items[i];
+            if (!std.mem.eql(u8, c.name, name)) continue;
+            if (c.value == bare_word) return bare_word;
+            if (c.value == full_word) full = true;
+            if (first == null) first = c.value;
+        }
+        // invariant: every constant was read.
+        assert(i == self.n);
+        if (full) return full_word;
+        return first;
+    }
+};
+
+/// What the stores of one source wrote: the full word, the bare half.
+const Seen = struct {
+    full: bool = false,
+    bare: bool = false,
+};
+
+const Alias = struct {
+    name: []const u8,
+    finisher: bool,
+};
+
+/// The pointer names of one source, each as its nearest declaration in
+/// line order left it: true when that declaration names the finisher.
+const Aliases = struct {
+    items: [max_aliases]Alias,
+    n: usize,
+
+    fn set(
+        self: *Aliases,
+        name: []const u8,
+        to_finisher: bool,
+    ) SourceError!void {
+        // invariant: the names stay inside their bound, and a name is given.
+        assert(self.n <= max_aliases and name.len > 0);
+        var i: usize = 0;
+        while (i < self.n) : (i += 1) {
+            if (std.mem.eql(u8, self.items[i].name, name)) {
+                self.items[i].finisher = to_finisher;
+                return;
+            }
+        }
+        if (self.n == max_aliases) return error.TooManyConstants;
+        self.items[self.n] = .{ .name = name, .finisher = to_finisher };
+        self.n += 1;
+        // invariant: the names stay inside their bound.
+        assert(self.n <= max_aliases);
+    }
+
+    fn at_finisher(self: *const Aliases, name: []const u8) bool {
+        // invariant: a name is asked.
+        assert(name.len > 0);
+        var i: usize = 0;
+        while (i < self.n) : (i += 1) {
+            const a = self.items[i];
+            if (std.mem.eql(u8, a.name, name)) return a.finisher;
+        }
+        // invariant: every name was read.
+        assert(i == self.n);
+        return false;
+    }
+};
+
+// -- numbers ----------------------------------------------------------------
+
+/// Reads a number such as `0x0001_3333`, past its underscores and leading
+/// zeros. Null for any other word, and for more than eight digits past the
+/// leading zeros.
+fn hex_value(word: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, word, "0x")) return null;
+    if (word.len > max_number_chars) return null;
+    var value: u32 = 0;
+    var digits: u32 = 0;
+    var any = false;
+    for (word[2..]) |c| {
+        if (c == '_') continue;
+        const d: u32 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        any = true;
+        if (digits == 0 and d == 0) continue;
+        digits += 1;
+        if (digits > max_hex_digits) return null;
+        value = value * 16 + d;
+    }
+    if (!any) return null;
+    // invariant: at most eight digits counted, so the value fits.
+    assert(digits <= max_hex_digits);
+    // invariant: the word stayed inside its bound.
+    assert(word.len <= max_number_chars);
+    return value;
+}
+
+/// Reads a plain decimal number such as `78643`, past its underscores.
+fn decimal_value(word: []const u8) ?u32 {
+    if (word.len == 0 or word.len > max_number_chars) return null;
+    if (word[0] < '0' or word[0] > '9') return null;
+    var value: u64 = 0;
+    var digits: u32 = 0;
+    for (word) |c| {
+        if (c == '_') continue;
+        if (c < '0' or c > '9') return null;
+        digits += 1;
+        if (digits > 10) return null;
+        value = value * 10 + (c - '0');
+    }
+    if (value > 0xFFFF_FFFF) return null;
+    // invariant: ten digits fit in sixty-four bits.
+    assert(digits <= 10);
+    // invariant: the value fits in thirty-two bits.
+    assert(value <= 0xFFFF_FFFF);
+    return @intCast(value);
+}
+
+fn number_value(word: []const u8) ?u32 {
+    if (std.mem.startsWith(u8, word, "0x")) return hex_value(word);
+    return decimal_value(word);
+}
+
+// -- the view of a line -------------------------------------------------------
+
+/// The code of one line, written into `buf` at the same columns, with the
+/// inside of each string and character literal blanked and the comment cut
+/// off. A line of a multiline string reads empty. Null for a line longer
+/// than the buffer.
+fn code_view(line: []const u8, buf: []u8) ?[]const u8 {
+    // invariant: the buffer holds a line of the bound.
+    assert(buf.len == max_line_bytes);
+    if (line.len > buf.len) return null;
+    const lead = std.mem.trimStart(u8, line, &ws);
+    if (std.mem.startsWith(u8, lead, "\\\\")) return buf[0..0];
+    var in_str = false;
+    var in_chr = false;
+    var escaped = false;
+    var n: usize = 0;
+    while (n < line.len) : (n += 1) {
+        const c = line[n];
+        if (in_str or in_chr) {
+            buf[n] = ' ';
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (in_str and c == '"') {
+                in_str = false;
+            } else if (in_chr and c == '\'') {
+                in_chr = false;
+            }
+            continue;
+        }
+        if (c == '/' and n + 1 < line.len and line[n + 1] == '/') break;
+        if (c == '"') in_str = true;
+        if (c == '\'') in_chr = true;
+        buf[n] = if (in_str or in_chr) ' ' else c;
+    }
+    // invariant: the view keeps the columns of its line.
+    assert(n <= line.len);
+    return buf[0..n];
+}
+
+fn ident_char(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_';
+}
+
+/// The end of the word that opens at `at`; `at` itself when none opens.
+fn ident_end(text: []const u8, at: usize) usize {
+    // invariant: the start lies inside the text.
+    assert(at <= text.len);
+    var k = at;
+    while (k < text.len and ident_char(text[k])) : (k += 1) {}
+    // invariant: the word ends inside the text.
+    assert(k >= at and k <= text.len);
+    return k;
+}
+
+/// True for an equals sign that assigns: neither a comparison, an arrow,
+/// nor a compound form such as `*=`. A `.*=` assigns through a pointer.
+fn plain_assign(view: []const u8, i: usize) bool {
+    // invariant: the index names an equals sign of the view.
+    assert(i < view.len and view[i] == '=');
+    if (i + 1 < view.len and (view[i + 1] == '=' or view[i + 1] == '>'))
+        return false;
+    if (i == 0) return false;
+    const p = view[i - 1];
+    if (p == '*') return i >= 2 and view[i - 2] == '.';
+    const compound = "=!<>+-/%&|^~";
+    // invariant: the compound signs are the twelve of the dialect.
+    assert(compound.len == 12);
+    return std.mem.indexOfScalar(u8, compound, p) == null;
+}
+
+/// The one word after an equals sign, when it stands alone up to `;`, `}`,
+/// `,`, `)`, or `else`. Null for an expression and for a word that runs on
+/// past the line.
+fn value_token(rest: []const u8) ?[]const u8 {
+    var k: usize = 0;
+    while (k < rest.len and rest[k] == ' ') : (k += 1) {}
+    const start = k;
+    const end = ident_end(rest, start);
+    if (end == start) return null;
+    var j = end;
+    while (j < rest.len and rest[j] == ' ') : (j += 1) {}
+    // invariant: the word lies inside the rest, ahead of what follows it.
+    assert(start < end and end <= j and j <= rest.len);
+    if (j == rest.len) return null;
+    const c = rest[j];
+    if (c == ';' or c == '}' or c == ',' or c == ')') return rest[start..end];
+    const after = rest[j..];
+    if (std.mem.startsWith(u8, after, "else") and
+        (after.len == 4 or !ident_char(after[4]))) return rest[start..end];
+    return null;
+}
+
+// -- constants --------------------------------------------------------------
+
+/// The index of the word `const` in a view, where a declaration opens.
+fn const_at(view: []const u8) ?usize {
+    var from: usize = 0;
+    var tries: usize = 0;
+    while (tries < view.len) : (tries += 1) {
+        const rel = std.mem.indexOf(u8, view[from..], "const ") orelse
+            return null;
+        const at = from + rel;
+        if (at == 0 or !ident_char(view[at - 1])) return at;
+        from = at + 1;
+    }
+    // invariant: each try moved past one hit of the view.
+    assert(tries == view.len and from <= view.len);
+    return null;
+}
+
+/// The number of `@ptrFromInt(N)`, the address a pointer constant holds.
+fn ptr_value(rest: []const u8) ?u32 {
+    const key = "@ptrFromInt(";
+    const lead = std.mem.trimStart(u8, rest, &ws);
+    if (!std.mem.startsWith(u8, lead, key)) return null;
+    const inner = lead[key.len..];
+    const end = ident_end(inner, 0);
+    // invariant: the number lies inside the call.
+    assert(end <= inner.len);
+    if (end == 0 or end == inner.len or inner[end] != ')') return null;
+    return number_value(inner[0..end]);
+}
+
+/// A declaration `const NAME[: T] = N;` of one view, or one whose value is
+/// `@ptrFromInt(N)`, with its name taken from the line itself. Null for
+/// any other line.
+fn view_const(line: []const u8, view: []const u8) ?Const {
+    // invariant: the view keeps the columns of its line.
+    assert(view.len <= line.len);
+    const at = const_at(view) orelse return null;
+    var k = at + "const ".len;
+    while (k < view.len and view[k] == ' ') : (k += 1) {}
+    const name_end = ident_end(view, k);
+    if (name_end == k) return null;
+    const eq = std.mem.indexOfScalarPos(u8, view, name_end, '=') orelse
+        return null;
+    if (!plain_assign(view, eq)) return null;
+    // invariant: the name lies ahead of its equals sign.
+    assert(name_end <= eq);
+    const rest = view[eq + 1 ..];
+    if (value_token(rest)) |tok| {
+        if (tok[0] >= '0' and tok[0] <= '9') {
+            const v = number_value(tok) orelse return null;
+            return .{ .name = line[k..name_end], .value = v };
+        }
+        return null;
+    }
+    const v = ptr_value(rest) orelse return null;
+    return .{ .name = line[k..name_end], .value = v };
+}
+
+// -- stores -----------------------------------------------------------------
+
+/// The index of the bracket that opens the one that closes at `close`.
+fn open_of(text: []const u8, close: usize) ?usize {
+    // invariant: the index names a closing bracket of the text.
+    assert(close < text.len and (text[close] == ')' or text[close] == ']'));
+    var depth: u32 = 0;
+    var k: usize = close + 1;
+    while (k > 0) {
+        k -= 1;
+        const c = text[k];
+        if (c == ')' or c == ']') depth += 1;
+        if (c == '(' or c == '[') {
+            depth -= 1;
+            if (depth == 0) return k;
+        }
+    }
+    // invariant: a bracket left open was read to the start of the text.
+    assert(k == 0 and depth > 0);
+    return null;
+}
+
+fn operand_char(c: u8) bool {
+    return ident_char(c) or c == '.' or c == '@';
+}
+
+/// The operand that a store writes through: the words ahead of the closing
+/// `.*` or index of its left side. Null for any other left side.
+fn store_target(lhs: []const u8) ?[]const u8 {
+    var end: usize = 0;
+    if (std.mem.endsWith(u8, lhs, ".*")) {
+        end = lhs.len - 2;
+    } else if (std.mem.endsWith(u8, lhs, "]")) {
+        end = open_of(lhs, lhs.len - 1) orelse return null;
+    } else {
+        return null;
+    }
+    var start = end;
+    var steps: usize = 0;
+    while (start > 0 and steps < lhs.len) : (steps += 1) {
+        const c = lhs[start - 1];
+        if (c == ')' or c == ']') {
+            start = open_of(lhs, start - 1) orelse return null;
+        } else if (operand_char(c)) {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    // invariant: the target lies inside the left side, ahead of its mark.
+    assert(start <= end and end <= lhs.len);
+    if (start == end) return null;
+    return lhs[start..end];
+}
+
+/// True when a text names the test finisher: a word that holds `finisher`
+/// or `sifive_test`, a number or a constant that is its address, or a
+/// pointer name whose nearest declaration named the finisher.
+fn names_finisher(
+    target: []const u8,
+    consts: *const Consts,
+    aliases: *const Aliases,
+) bool {
+    // invariant: a target holds at least one character.
+    assert(target.len > 0);
+    if (ident_end(target, 0) == target.len and aliases.at_finisher(target))
+        return true;
+    if (std.mem.indexOf(u8, target, "finisher") != null) return true;
+    if (std.mem.indexOf(u8, target, "sifive_test") != null) return true;
+    var k: usize = 0;
+    var words: usize = 0;
+    while (k < target.len and words < target.len) : (words += 1) {
+        if (!ident_char(target[k])) {
+            k += 1;
+            continue;
+        }
+        const end = ident_end(target, k);
+        const word = target[k..end];
+        const value = if (word[0] >= '0' and word[0] <= '9')
+            number_value(word)
+        else
+            consts.resolve(word);
+        if (value == finisher_address) return true;
+        k = end;
+    }
+    // invariant: the walk stayed inside the target.
+    assert(k <= target.len);
+    return false;
+}
+
+/// The value a store writes: a number, or a constant of the source.
+fn store_value(rest: []const u8, consts: *const Consts) ?u32 {
+    // invariant: the constants stay inside their bound.
+    assert(consts.n <= max_consts);
+    const tok = value_token(rest) orelse return null;
+    // invariant: a value is one word.
+    assert(tok.len > 0);
+    if (tok[0] >= '0' and tok[0] <= '9') return number_value(tok);
+    return consts.resolve(tok);
+}
+
+/// Reads every store of one view through the finisher.
+fn view_stores(
+    view: []const u8,
+    consts: *const Consts,
+    aliases: *const Aliases,
+    seen: *Seen,
+) void {
+    // invariant: a view fits its bound.
+    assert(view.len <= max_line_bytes);
+    var stores: usize = 0;
+    var i: usize = 0;
+    while (i < view.len) : (i += 1) {
+        if (view[i] != '=') continue;
+        if (!plain_assign(view, i)) continue;
+        const lhs = std.mem.trimEnd(u8, view[0..i], &ws);
+        const target = store_target(lhs) orelse continue;
+        if (!names_finisher(target, consts, aliases)) continue;
+        const value = store_value(view[i + 1 ..], consts) orelse continue;
+        stores += 1;
+        if (value == full_word) seen.full = true;
+        if (value == bare_word) seen.bare = true;
+    }
+    // invariant: the whole view was read, one equals sign at a time.
+    assert(i == view.len and stores <= view.len);
+}
+
+const PtrDecl = struct {
+    name: []const u8,
+    arg: []const u8,
+    open: bool,
+};
+
+/// A declaration `const NAME... = @ptrFromInt(ARG)` of one view: its name
+/// (from the line itself), its argument, and whether the argument runs on
+/// to the next line.
+fn view_ptr_decl(line: []const u8, view: []const u8) ?PtrDecl {
+    // invariant: the view keeps the columns of its line.
+    assert(view.len <= line.len);
+    const at = const_at(view) orelse return null;
+    var k = at + "const ".len;
+    while (k < view.len and view[k] == ' ') : (k += 1) {}
+    const name_end = ident_end(view, k);
+    if (name_end == k) return null;
+    const key = "@ptrFromInt(";
+    const call = std.mem.indexOfPos(u8, view, name_end, key) orelse
+        return null;
+    const inner = view[call + key.len ..];
+    // invariant: the call follows the name.
+    assert(call >= name_end);
+    const close = std.mem.indexOfScalar(u8, inner, ')') orelse
+        return .{ .name = line[k..name_end], .arg = inner, .open = true };
+    const arg = inner[0..close];
+    return .{ .name = line[k..name_end], .arg = arg, .open = false };
+}
+
+fn arg_names_finisher(
+    arg: []const u8,
+    consts: *const Consts,
+    aliases: *const Aliases,
+) bool {
+    const text = std.mem.trim(u8, arg, &ws);
+    if (text.len == 0) return false;
+    return names_finisher(text, consts, aliases);
+}
+
+// -- sources ----------------------------------------------------------------
+
+/// Reads the lines of one source for its mark: first its constants, then
+/// its stores. A source that stores the bare low half reads bare,
+/// whatever else it holds.
+fn read_source(text: []const u8) SourceError!Mark {
+    var consts = Consts{ .items = undefined, .n = 0 };
+    var buf: [max_line_bytes]u8 = undefined;
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |line| {
+        lines += 1;
+        if (lines > max_lines) return error.SourceTooLong;
+        const view = code_view(line, &buf) orelse return error.LineTooLong;
+        if (view_const(line, view)) |c| try consts.add(c);
+    }
+    var seen = Seen{};
+    var aliases = Aliases{ .items = undefined, .n = 0 };
+    var pending: ?[]const u8 = null;
+    var again: usize = 0;
+    it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |line| {
+        again += 1;
+        const view = code_view(line, &buf) orelse return error.LineTooLong;
+        if (pending) |name| {
+            const to = arg_names_finisher(view, &consts, &aliases);
+            try aliases.set(name, to);
+            pending = null;
+        }
+        if (view_ptr_decl(line, view)) |d| {
+            if (d.open) {
+                pending = d.name;
+            } else {
+                const to = arg_names_finisher(d.arg, &consts, &aliases);
+                try aliases.set(d.name, to);
+            }
+        }
+        view_stores(view, &consts, &aliases, &seen);
+    }
+    // invariant: both passes read the same lines.
+    assert(again == lines and lines >= 1);
+    // invariant: the constants stayed inside their bound.
+    assert(consts.n <= max_consts);
+    if (seen.bare) return .bare;
+    return if (seen.full) .holds else .lacks;
+}
+
+fn less_source(_: void, a: Source, b: Source) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+fn find_source(s: *const Standing, path: []const u8) ?usize {
+    // invariant: a path is asked of a bounded standing.
+    assert(path.len > 0 and s.n <= max_sources);
+    var i: usize = 0;
+    while (i < s.n) : (i += 1) {
+        if (std.mem.eql(u8, s.items[i].path, path)) return i;
+    }
+    // invariant: the whole standing was read.
+    assert(i == s.n);
+    return null;
+}
+
+fn counts_of(s: *const Standing) Counts {
+    // invariant: the standing is bounded.
+    assert(s.n <= max_sources);
+    var c = Counts{ .holds = 0, .bare = 0, .lacks = 0 };
+    var i: usize = 0;
+    while (i < s.n) : (i += 1) {
+        switch (s.items[i].mark) {
+            .holds => c.holds += 1,
+            .bare => c.bare += 1,
+            .lacks => c.lacks += 1,
+        }
+    }
+    // invariant: each source was counted once.
+    assert(i == s.n and c.holds + c.bare + c.lacks == s.n);
+    return c;
+}
+
+fn push_source(s: *Standing, path: []const u8, mark: Mark) !void {
+    // invariant: a source has a path.
+    assert(path.len > 0);
+    if (s.n == max_sources) return error.TooManySources;
+    s.items[s.n] = .{ .path = path, .mark = mark };
+    s.n += 1;
+    // invariant: the standing stays inside its bound.
+    assert(s.n <= max_sources);
+}
+
+/// True for a listed path that stands directly inside the room: it opens
+/// with the prefix, holds no further folder, and ends `.rye`.
+fn in_room(room: []const u8, path: []const u8) bool {
+    // invariant: a room names a folder.
+    assert(room.len >= 1 and room[room.len - 1] == '/');
+    if (!std.mem.startsWith(u8, path, room)) return false;
+    const name = path[room.len..];
+    // invariant: the name follows the prefix.
+    assert(name.len + room.len == path.len);
+    return name.len > ".rye".len and std.mem.endsWith(u8, name, ".rye") and
+        std.mem.indexOfScalar(u8, name, '/') == null;
+}
+
+// -- the table --------------------------------------------------------------
+
+/// A count of plain digits: at most nine, with zero signs or underscores.
+fn parse_count(word: ?[]const u8) TableError!u32 {
+    const w = word orelse return error.BadTable;
+    if (w.len == 0 or w.len > 9) return error.BadTable;
+    for (w) |c| {
+        if (c < '0' or c > '9') return error.BadTable;
+    }
+    // invariant: one to nine digits stand.
+    assert(w.len >= 1);
+    // invariant: nine digits fit in thirty-two bits.
+    assert(w.len <= 9);
+    return std.fmt.parseInt(u32, w, 10) catch return error.BadTable;
+}
+
+fn expect_word(word: ?[]const u8, want: []const u8) TableError!void {
+    const w = word orelse return error.BadTable;
+    if (!std.mem.eql(u8, w, want)) return error.BadTable;
+}
+
+fn row_mark(verb: []const u8) ?Mark {
+    if (std.mem.eql(u8, verb, "holds")) return .holds;
+    if (std.mem.eql(u8, verb, "lacks")) return .lacks;
+    return null;
+}
+
+fn mark_word(mark: Mark) []const u8 {
+    return switch (mark) {
+        .holds => "holds",
+        .lacks => "lacks",
+        .bare => "bare",
+    };
+}
+
+/// True for a stamp of the form YYYYMMDD.HHMMSS.
+fn stamp_shape(word: []const u8) bool {
+    if (word.len != 15 or word[8] != '.') return false;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        if (i == 8) continue;
+        if (word[i] < '0' or word[i] > '9') return false;
+    }
+    // invariant: each of the fifteen places was read.
+    assert(i == 15 and word.len == 15);
+    return true;
+}
+
+fn find_row(t: *const Table, path: []const u8) ?usize {
+    // invariant: a path is asked of a bounded table.
+    assert(path.len > 0 and t.n_rows <= max_rows);
+    var i: usize = 0;
+    while (i < t.n_rows) : (i += 1) {
+        if (std.mem.eql(u8, t.rows[i].path, path)) return i;
+    }
+    // invariant: the whole table was read.
+    assert(i == t.n_rows);
+    return null;
+}
+
+fn parse_row(t: *Table, mark: Mark, word: ?[]const u8) TableError!void {
+    if (t.n_rows == max_rows) return error.BadTable;
+    const path = word orelse return error.BadTable;
+    // invariant: a token has a character.
+    assert(path.len > 0);
+    if (find_row(t, path) != null) return error.BadTable;
+    t.rows[t.n_rows] = .{ .mark = mark, .path = path };
+    t.n_rows += 1;
+    // invariant: the rows stay inside the table.
+    assert(t.n_rows <= max_rows);
+}
+
+fn reset_table(t: *Table) void {
+    t.n_rows = 0;
+    t.room = "";
+    t.ceiling = 0;
+    t.first_holds = 0;
+    t.first_bare = 0;
+    t.first_lacks = 0;
+    t.stamp = "";
+    t.seen_format = false;
+    t.seen_voice = false;
+    t.seen_first = false;
+    t.seen_ceiling = false;
+}
+
+/// Reads one line of the table; each line of the head stands once.
+fn parse_line(t: *Table, line: []const u8) TableError!void {
+    // invariant: the caller passes a line with a word.
+    assert(line.len > 0);
+    var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+    const verb = tok.next() orelse return error.BadTable;
+    if (std.mem.eql(u8, verb, "format")) {
+        if (t.seen_format) return error.BadTable;
+        try expect_word(tok.next(), format_name);
+        t.seen_format = true;
+    } else if (std.mem.eql(u8, verb, "stamp")) {
+        if (t.stamp.len > 0) return error.BadTable;
+        const s = tok.next() orelse return error.BadTable;
+        if (!stamp_shape(s)) return error.BadTable;
+        t.stamp = s;
+    } else if (std.mem.eql(u8, verb, "voice")) {
+        if (t.seen_voice) return error.BadTable;
+        _ = tok.next() orelse return error.BadTable;
+        t.seen_voice = true;
+    } else if (std.mem.eql(u8, verb, "room")) {
+        if (t.room.len > 0) return error.BadTable;
+        const room = tok.next() orelse return error.BadTable;
+        if (room[room.len - 1] != '/') return error.BadTable;
+        t.room = room;
+    } else if (std.mem.eql(u8, verb, "first-reading")) {
+        if (t.seen_first) return error.BadTable;
+        try expect_word(tok.next(), "holds");
+        t.first_holds = try parse_count(tok.next());
+        try expect_word(tok.next(), "bare");
+        t.first_bare = try parse_count(tok.next());
+        try expect_word(tok.next(), "lacks");
+        t.first_lacks = try parse_count(tok.next());
+        t.seen_first = true;
+    } else if (std.mem.eql(u8, verb, "ceiling")) {
+        if (t.seen_ceiling) return error.BadTable;
+        try expect_word(tok.next(), "lacks");
+        t.ceiling = try parse_count(tok.next());
+        t.seen_ceiling = true;
+    } else if (row_mark(verb)) |mark| {
+        try parse_row(t, mark, tok.next());
+    } else {
+        return error.BadTable;
+    }
+    if (tok.next() != null) return error.BadTable;
+    // invariant: the rows stay inside the table.
+    assert(t.n_rows <= max_rows);
+}
+
+fn parse_table(text: []const u8, t: *Table) TableError!void {
+    reset_table(t);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        lines += 1;
+        if (lines > max_lines) return error.BadTable;
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        try parse_line(t, line);
+    }
+    if (!t.seen_format or !t.seen_first or !t.seen_ceiling)
+        return error.BadTable;
+    if (t.room.len == 0 or t.stamp.len == 0) return error.BadTable;
+    // Each row stands inside the room, and the ceiling is the count of the
+    // rows that lack the word.
+    var lacks: u32 = 0;
+    var i: usize = 0;
+    while (i < t.n_rows) : (i += 1) {
+        if (!in_room(t.room, t.rows[i].path)) return error.BadTable;
+        if (t.rows[i].mark == .lacks) lacks += 1;
+    }
+    if (lacks != t.ceiling) return error.BadTable;
+    // invariant: every row was read, and the rows stay inside the table.
+    assert(i == t.n_rows and t.n_rows <= max_rows);
+    // invariant: the ceiling counts rows of the table.
+    assert(t.ceiling <= t.n_rows);
+}
+
+// -- the comparison ---------------------------------------------------------
+
+fn compare(s: *const Standing, t: *const Table, sink: *Sink) Tally {
+    // invariant: both sides are bounded.
+    assert(s.n <= max_sources and t.n_rows <= max_rows);
+    var tally = Tally{};
+    var i: usize = 0;
+    while (i < s.n) : (i += 1) {
+        const src = s.items[i];
+        if (src.mark == .bare) {
+            tally.bare += 1;
+            sink.add(.BareLowHalf, src.path);
+        }
+        const k = find_row(t, src.path) orelse {
+            if (src.mark == .holds) {
+                tally.joined_holds += 1;
+            } else {
+                tally.joined_lacks += 1;
+            }
+            sink.add(.StageUnlisted, src.path);
+            continue;
+        };
+        const row = t.rows[k];
+        if (row.mark == .holds and src.mark != .holds) {
+            tally.lost += 1;
+            sink.add(.WordLost, src.path);
+        }
+        if (row.mark == .lacks and src.mark == .holds) {
+            tally.gained += 1;
+            sink.add(.WordGained, src.path);
+        }
+    }
+    var k: usize = 0;
+    while (k < t.n_rows) : (k += 1) {
+        const path = t.rows[k].path;
+        if (find_source(s, path) == null) {
+            tally.gone += 1;
+            sink.add(.RowGone, path);
+        }
+    }
+    // invariant: every source and every row was read.
+    assert(i == s.n and k == t.n_rows);
+    return tally;
+}
+
+fn teach(drift: Drift) []const u8 {
+    return switch (drift) {
+        .BadTable => "the table is malformed",
+        .BareLowHalf => "the source stores the bare low half 0x3333, which " ++
+            "QEMU ends at status 0; store 0x0001_3333",
+        .WordLost => "the source lacks the fail word that its row records; " ++
+            "write 0x0001_3333 on its failure path again",
+        .WordGained => "the source gained the fail word; record the gain " ++
+            "with emit",
+        .StageUnlisted => "a stage source stands without a row; an emit " ++
+            "records it once it writes the fail word",
+        .RowGone => "a row names a source that left the room; drop it " ++
+            "with emit",
+        .CeilingRose => "more sources lack the fail word than the ceiling " ++
+            "allows; the count only falls",
+    };
+}
+
+/// How many reasons refuse an emit: a bare store, a lost word, a new source
+/// that lacks the word, a count above the ceiling, and a full sink.
+fn emit_refusals(tally: Tally, c: Counts, ceiling: u32, dropped: u32) u32 {
+    // invariant: the tally and the counts agree on the bare stores.
+    assert(tally.bare == c.bare);
+    var r: u32 = 0;
+    if (c.bare > 0) r += 1;
+    if (tally.lost > 0) r += 1;
+    if (tally.joined_lacks > 0) r += 1;
+    if (c.lacks > ceiling) r += 1;
+    if (dropped > 0) r += 1;
+    // invariant: at most five reasons stand.
+    assert(r <= 5);
+    return r;
+}
+
+fn print_finding(f: Finding) void {
+    print("REFUSED {s} path={s}: {s}{c}", .{
+        @tagName(f.drift), f.path, teach(f.drift), nl,
+    });
+}
+
+fn print_findings(sink: *const Sink) void {
+    // invariant: the sink is bounded.
+    assert(sink.n <= max_findings);
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) print_finding(sink.items[i]);
+    // invariant: every finding was printed.
+    assert(i == sink.n);
+    if (sink.dropped > 0) {
+        print("REFUSED and {d} more finding(s) past the bound of {d}{c}", .{
+            sink.dropped, max_findings, nl,
+        });
+    }
+}
+
+// -- the reading ------------------------------------------------------------
+
+fn read_file(env: *const Env, rel: []const u8) ?[]const u8 {
+    const full = std.fmt.allocPrint(env.a, "{s}/{s}", .{ env.root, rel }) catch
+        return null;
+    return std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        full,
+        env.a,
+        .limited(read_cap),
+    ) catch null;
+}
+
+const LinkKind = enum { file, twin, through, missing };
+
+/// How a listed path stands: a plain file, a link to a sibling file of the
+/// room (a second name, kept out), or a link that leads elsewhere (read
+/// through, under its own path).
+fn link_kind(env: *const Env, rel: []const u8) LinkKind {
+    // invariant: a path is named.
+    assert(rel.len > 0);
+    var buf: [max_link_bytes]u8 = undefined;
+    const full = std.fmt.allocPrint(env.a, "{s}/{s}", .{ env.root, rel }) catch
+        return .file;
+    const n = std.Io.Dir.cwd().readLink(env.io, full, &buf) catch |err|
+        return if (err == error.FileNotFound) .missing else .file;
+    // invariant: the target fits its buffer.
+    assert(n <= max_link_bytes);
+    const target = buf[0..n];
+    const sibling = std.mem.indexOfScalar(u8, target, '/') == null and
+        std.mem.endsWith(u8, target, ".rye");
+    return if (sibling) .twin else .through;
+}
+
+/// Reads the listed sources of one room. Null when a list or a source is
+/// unreadable or passes a bound, with its name already printed.
+fn take(env: *const Env, room: []const u8, list_path: []const u8) !?*Standing {
+    // invariant: a room names a folder.
+    assert(room.len >= 1 and room[room.len - 1] == '/');
+    const list_text = std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        list_path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: fail_word_census -- the list {s} is unreadable.{c}", .{
+            list_path, nl,
+        });
+        return null;
+    };
+    const s = try env.a.create(Standing);
+    s.n = 0;
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, list_text, nl);
+    while (it.next()) |raw| {
+        lines += 1;
+        if (lines > max_lines) {
+            print("RED: fail_word_census -- the list {s} passes {d} " ++
+                "lines.{c}", .{ list_path, max_lines, nl });
+            return null;
+        }
+        const line = std.mem.trimEnd(u8, raw, &ws);
+        if (line.len == 0) continue;
+        var path = line;
+        var moded = false;
+        if (std.mem.indexOfScalar(u8, line, tab)) |t| {
+            path = line[t + 1 ..];
+            moded = true;
+        }
+        if (!in_room(room, path)) continue;
+        if (find_source(s, path) != null) continue;
+        // A listed link: a second name stays out, and so does a link that
+        // the root lacks; a link that leads out of the room is read through.
+        const linked = std.mem.startsWith(u8, line, "120000 ");
+        if (linked or !moded) {
+            const kind = link_kind(env, path);
+            if (kind == .twin) continue;
+            if (kind == .missing and linked) continue;
+        }
+        const text = read_file(env, path) orelse {
+            print("RED: fail_word_census -- {s} is unreadable under {s}.{c}", .{
+                path, env.root, nl,
+            });
+            return null;
+        };
+        const mark = read_source(text) catch |err| {
+            print("RED: fail_word_census -- {s} passes a bound ({s}).{c}", .{
+                path, @errorName(err), nl,
+            });
+            return null;
+        };
+        push_source(s, path, mark) catch {
+            print("RED: fail_word_census -- the room passes {d} sources.{c}", .{
+                max_sources, nl,
+            });
+            return null;
+        };
+    }
+    std.mem.sort(Source, s.items[0..s.n], {}, less_source);
+    // invariant: the standing stays inside its bound.
+    assert(s.n <= max_sources);
+    // invariant: the list was read inside its bound.
+    assert(lines <= max_lines);
+    return s;
+}
+
+fn load_table(env: *const Env, path: []const u8, t: *Table) bool {
+    // invariant: a table is named.
+    assert(path.len > 0);
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: fail_word_census -- the table {s} is unreadable.{c}", .{
+            path, nl,
+        });
+        return false;
+    };
+    parse_table(text, t) catch {
+        print("REFUSED BadTable path={s}: {s}{c}", .{
+            path, teach(.BadTable), nl,
+        });
+        print("RED: fail_word_census -- 1 refusal(s){c}", .{nl});
+        return false;
+    };
+    // invariant: a parsed table stays inside its bound.
+    assert(t.n_rows <= max_rows);
+    return true;
+}
+
+fn empty_room(list_path: []const u8, room: []const u8) u8 {
+    print("RED: fail_word_census -- the list {s} names zero sources of " ++
+        "{s}; list the tree with git ls-files -s from its root.{c}", .{
+        list_path, room, nl,
+    });
+    return 2;
+}
+
+fn cmd_census(env: *const Env, room: []const u8, list_path: []const u8) !u8 {
+    if (room.len == 0 or room[room.len - 1] != '/') {
+        print("RED: fail_word_census -- a room ends with a slash.{c}", .{nl});
+        return 2;
+    }
+    const s = (try take(env, room, list_path)) orelse return 2;
+    var i: usize = 0;
+    while (i < s.n) : (i += 1) {
+        const item = s.items[i];
+        print("{s} {s}{c}", .{ mark_word(item.mark), item.path, nl });
+    }
+    // invariant: every source was printed.
+    assert(i == s.n);
+    const c = counts_of(s);
+    // invariant: the counts cover the standing.
+    assert(c.holds + c.bare + c.lacks == s.n);
+    print("total sources {d} holds {d} bare {d} lacks {d}{c}", .{
+        s.n, c.holds, c.bare, c.lacks, nl,
+    });
+    return 0;
+}
+
+fn cmd_check(
+    env: *const Env,
+    table_path: []const u8,
+    list_path: []const u8,
+) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    const s = (try take(env, t.room, list_path)) orelse return 2;
+    if (s.n == 0) return empty_room(list_path, t.room);
+    const sink = try env.a.create(Sink);
+    sink.n = 0;
+    sink.dropped = 0;
+    const tally = compare(s, t, sink);
+    const c = counts_of(s);
+    if (c.lacks > t.ceiling) sink.add(.CeilingRose, t.room);
+    // invariant: the tally and the counts agree on the bare stores.
+    assert(tally.bare == c.bare);
+    if (sink.n > 0) {
+        print_findings(sink);
+        print("RED: fail_word_census -- {d} refusal(s){c}", .{
+            sink.n + sink.dropped, nl,
+        });
+        return 1;
+    }
+    // invariant: a green room holds zero bare stores, under its ceiling.
+    assert(c.bare == 0 and c.lacks <= t.ceiling);
+    print("GREEN: fail_word_census -- {d} stage sources in {s}: {d} " ++
+        "hold the fail word, {d} lack it under a ceiling of {d}, and {d} " ++
+        "store the bare low half (first reading: {d} held, {d} bare, {d} " ++
+        "lacked).{c}", .{
+        s.n,           t.room,       c.holds,       c.lacks, t.ceiling,
+        c.bare,        t.first_holds, t.first_bare, t.first_lacks,
+        nl,
+    });
+    return 0;
+}
+
+const head_fmt = "format {s}\nstamp {s}\nvoice Kyri\n" ++
+    "# The fail word of the Terrarium stages. A source holds the word\n" ++
+    "# when a line stores 0x0001_3333 through the test finisher, as a\n" ++
+    "# number or a constant of the source; a bare 0x3333 ends QEMU at\n" ++
+    "# status 0, so it stands in zero sources. The census reads form,\n" ++
+    "# and the hub wakes behavior. Hold the room with check, print what\n" ++
+    "# stands with census, and record a gain with emit. The ceiling\n" ++
+    "# counts the lacks rows and only falls: a new stage owes the word\n" ++
+    "# before its row, and a hand row with its ceiling is the one\n" ++
+    "# deliberate way to add a source that lacks it.\n" ++
+    "#   holds PATH   a source that writes the fail word\n" ++
+    "#   lacks PATH   a source that lacks it today\n" ++
+    "room {s}\nfirst-reading holds {d} bare {d} lacks {d}\n" ++
+    "ceiling lacks {d}\n";
+
+fn write_table(
+    env: *const Env,
+    s: *const Standing,
+    prev: *const Table,
+    stamp: []const u8,
+) ![]const u8 {
+    // invariant: a stamp is given, and the standing is bounded.
+    assert(stamp_shape(stamp) and s.n <= max_sources);
+    const c = counts_of(s);
+    // invariant: an emit writes only after the bare half is gone.
+    assert(c.bare == 0);
+    var out = try std.fmt.allocPrint(env.a, head_fmt, .{
+        format_name,      stamp,           prev.room,
+        prev.first_holds, prev.first_bare, prev.first_lacks,
+        c.lacks,
+    });
+    var i: usize = 0;
+    while (i < s.n) : (i += 1) {
+        const line = try std.fmt.allocPrint(env.a, "{s} {s}\n", .{
+            mark_word(s.items[i].mark), s.items[i].path,
+        });
+        out = try std.mem.concat(env.a, u8, &.{ out, line });
+    }
+    // invariant: one row was written for each source.
+    assert(i == s.n);
+    return out;
+}
+
+/// True for a finding that refuses an emit by itself.
+fn refuses(s: *const Standing, f: Finding) bool {
+    // invariant: a finding names a path.
+    assert(f.path.len > 0);
+    return switch (f.drift) {
+        .BareLowHalf, .WordLost, .CeilingRose, .BadTable => true,
+        .StageUnlisted => blk: {
+            const i = find_source(s, f.path) orelse break :blk true;
+            // invariant: the index names a source of the standing.
+            assert(i < s.n);
+            break :blk s.items[i].mark != .holds;
+        },
+        .WordGained, .RowGone => false,
+    };
+}
+
+fn cmd_emit(
+    env: *const Env,
+    table_path: []const u8,
+    stamp: []const u8,
+    list_path: []const u8,
+) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    if (!stamp_shape(stamp) or std.mem.order(u8, stamp, t.stamp) == .lt) {
+        print("RED: fail_word_census emit -- the stamp {s} is malformed " ++
+            "or older than the table's {s}.{c}", .{ stamp, t.stamp, nl });
+        return 1;
+    }
+    const s = (try take(env, t.room, list_path)) orelse return 2;
+    if (s.n == 0) return empty_room(list_path, t.room);
+    const sink = try env.a.create(Sink);
+    sink.n = 0;
+    sink.dropped = 0;
+    const tally = compare(s, t, sink);
+    const c = counts_of(s);
+    if (c.lacks > t.ceiling) sink.add(.CeilingRose, t.room);
+    const reasons = emit_refusals(tally, c, t.ceiling, sink.dropped);
+    if (reasons > 0) {
+        var k: usize = 0;
+        while (k < sink.n) : (k += 1) {
+            if (refuses(s, sink.items[k])) print_finding(sink.items[k]);
+        }
+        // invariant: every finding was read.
+        assert(k == sink.n);
+        if (sink.dropped > 0) {
+            print("REFUSED and {d} more finding(s) past the bound{c}", .{
+                sink.dropped, nl,
+            });
+        }
+        print("RED: fail_word_census emit -- {d} reason(s) refuse it; the " ++
+            "count of sources that lack the word only falls.{c}", .{
+            reasons, nl,
+        });
+        return 1;
+    }
+    // invariant: an emit writes zero bare stores, under the ceiling.
+    assert(c.bare == 0 and c.lacks <= t.ceiling);
+    // invariant: zero lost words and zero new sources that lack the word.
+    assert(tally.lost == 0 and tally.joined_lacks == 0);
+    const out = try write_table(env, s, t, stamp);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(env.io, .{ .sub_path = table_path, .data = out });
+    print("GREEN: fail_word_census emit -- {d} gain(s), {d} row(s) gone, " ++
+        "and {d} source(s) joined; {d} hold the word, and the ceiling " ++
+        "reads {d} in {s}.{c}", .{
+        tally.gained, tally.gone, tally.joined_holds, c.holds, c.lacks,
+        table_path,   nl,
+    });
+    return 0;
+}
+
+// -- selftest ---------------------------------------------------------------
+
+fn expect_table(text: []const u8) !void {
+    var t: Table = undefined;
+    if (parse_table(text, &t)) |_| {
+        return error.SelftestTableAccepted;
+    } else |err| {
+        if (err != error.BadTable) return error.SelftestWrongError;
+    }
+}
+
+fn expect_drift(sink: *const Sink, drift: Drift, path: []const u8) !void {
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) {
+        const f = sink.items[i];
+        if (f.drift == drift and std.mem.eql(u8, f.path, path)) return;
+    }
+    return error.SelftestFindingMissed;
+}
+
+const selftest_checks: u32 = 114;
+
+fn selftest_numbers() !u32 {
+    var n: u32 = 0;
+    // The full word, the bare half with and without its zeros, the pass
+    // word, the widest word, and the address of the finisher.
+    if (hex_value("0x0001_3333") != full_word) return error.SelftestHex;
+    if (hex_value("0x00013333") != full_word) return error.SelftestHex;
+    if (hex_value("0x3333") != bare_word) return error.SelftestHex;
+    if (hex_value("0x0000_3333") != bare_word) return error.SelftestHex;
+    if (hex_value("0x0000_0000_0000_3333") != bare_word)
+        return error.SelftestHex;
+    if (hex_value("0x5555") != 0x5555) return error.SelftestHex;
+    if (hex_value("0xFFFF_FFFF") != 0xFFFF_FFFF) return error.SelftestHex;
+    if (hex_value("0x0010_0000") != finisher_address) return error.SelftestHex;
+    n += 8;
+    // Words that are no hex number: a name, a bare prefix, a stray letter,
+    // nine digits that count, and a decimal word.
+    const words = [_][]const u8{
+        "finisher_pass", "0x", "0x33g3", "0x1_0000_0000", "13333",
+    };
+    for (words) |w| {
+        if (hex_value(w) != null) return error.SelftestHex;
+    }
+    n += 5;
+    // Decimal: the full word, the bare half, a word past thirty-two bits,
+    // and a stray letter.
+    if (decimal_value("78643") != full_word) return error.SelftestDecimal;
+    if (decimal_value("13107") != bare_word) return error.SelftestDecimal;
+    if (decimal_value("4294967296") != null) return error.SelftestDecimal;
+    if (decimal_value("12a") != null) return error.SelftestDecimal;
+    n += 4;
+    return n;
+}
+
+fn view_of(line: []const u8, buf: []u8) []const u8 {
+    return code_view(line, buf) orelse "";
+}
+
+fn selftest_views() !u32 {
+    var n: u32 = 0;
+    var buf: [max_line_bytes]u8 = undefined;
+    // A comment sign inside a string cuts nothing; a multiline string reads
+    // empty; a comment is cut; a string is blanked; a long line is refused.
+    const a = view_of("uart_print(\"a // b\"); x.* = 1;", &buf);
+    if (std.mem.indexOf(u8, a, "x.* = 1;") == null) return error.SelftestView;
+    const b = view_of("    \\\\    test_finisher.* = 0x3333;", &buf);
+    if (b.len != 0) return error.SelftestView;
+    const c = view_of("x = 'a'; // tail", &buf);
+    if (std.mem.indexOf(u8, c, "tail") != null) return error.SelftestView;
+    const d = view_of("p.* = \"0x3333\";", &buf);
+    if (std.mem.indexOf(u8, d, "3333") != null) return error.SelftestView;
+    const long: [max_line_bytes + 1]u8 = @splat('x');
+    if (code_view(&long, &buf) != null) return error.SelftestView;
+    n += 5;
+    return n;
+}
+
+fn line_seen(line: []const u8, consts: *const Consts) Seen {
+    var buf: [max_line_bytes]u8 = undefined;
+    var seen = Seen{};
+    const none = Aliases{ .items = undefined, .n = 0 };
+    const view = code_view(line, &buf) orelse return seen;
+    view_stores(view, consts, &none, &seen);
+    return seen;
+}
+
+fn selftest_lines() !u32 {
+    var n: u32 = 0;
+    var consts = Consts{ .items = undefined, .n = 0 };
+    try consts.add(.{ .name = "finisher_pass", .value = 0x5555 });
+    // The full word: through the finisher, through sifive_test, by index,
+    // through the address, as a decimal, and as the second store of a line.
+    const full = [_][]const u8{
+        "    test_finisher.* = 0x0001_3333;",
+        "        sifive_test.* = 0x0001_3333;",
+        "    test_finisher[0] = 0x0001_3333;",
+        "    @as(*volatile u32, @ptrFromInt(0x0010_0000)).* = 0x0001_3333;",
+        "    test_finisher.* = 78643;",
+        "x.* = 0; test_finisher.* = 0x0001_3333; // stop",
+    };
+    for (full) |line| {
+        const s = line_seen(line, &consts);
+        if (!s.full or s.bare) return error.SelftestStore;
+    }
+    n += 6;
+    // The bare half: with no spaces, by index, in the else of an if, past
+    // leading zeros, and after a comment sign inside a string.
+    const bare = [_][]const u8{
+        "    test_finisher.*=0x3333;",
+        "    test_finisher[0] = 0x3333;",
+        "    if (ok) test_finisher.* = finisher_pass else " ++
+            "test_finisher.* = 0x3333;",
+        "    test_finisher.* = 0x0000_0000_0000_3333;",
+        "    uart_print(\"//\"); test_finisher.* = 0x3333;",
+    };
+    for (bare) |line| {
+        const s = line_seen(line, &consts);
+        if (!s.bare) return error.SelftestStore;
+    }
+    n += 5;
+    // Neither: a comment, a string, a multiline string, a pixel, the pass
+    // word, an expression, a compound store, a store that runs on, another
+    // word, and a comparison.
+    const quiet = [_][]const u8{
+        "// test_finisher.* = 0x0001_3333;",
+        "    uart_print(\"test_finisher.* = 0x0001_3333;\");",
+        "    \\\\    test_finisher.* = 0x3333;",
+        "    pixel.* = 0x3333;",
+        "    test_finisher.* = finisher_pass;",
+        "    test_finisher.* = finisher_pass + 1;",
+        "    test_finisher *= 0x3333;",
+        "    test_finisher.* = 0x0001_3333",
+        "    test_finisher.* = 0x0002_3333;",
+        "    if (test_finisher.* == 0x3333) halt();",
+    };
+    for (quiet) |line| {
+        const s = line_seen(line, &consts);
+        if (s.full or s.bare) return error.SelftestStore;
+    }
+    n += 10;
+    return n;
+}
+
+fn const_of(line: []const u8) ?Const {
+    var buf: [max_line_bytes]u8 = undefined;
+    const view = code_view(line, &buf) orelse return null;
+    return view_const(line, view);
+}
+
+fn selftest_consts() !u32 {
+    var n: u32 = 0;
+    // A constant with a type, with usize, with a space ahead of its colon,
+    // and with none; and an address held by a pointer constant.
+    const full = const_of("const finisher_fail: u32 = 0x0001_3333;") orelse
+        return error.SelftestConst;
+    if (full.value != full_word or !std.mem.eql(u8, full.name, "finisher_fail"))
+        return error.SelftestConst;
+    const sized = const_of("pub const finisher_fail: usize = 0x3333;") orelse
+        return error.SelftestConst;
+    if (sized.value != bare_word) return error.SelftestConst;
+    const spaced = const_of("const finisher_fail : u32 = 0x3333;") orelse
+        return error.SelftestConst;
+    if (spaced.value != bare_word) return error.SelftestConst;
+    const plain = const_of("const finisher_fail = 0x3333;") orelse
+        return error.SelftestConst;
+    if (plain.value != bare_word) return error.SelftestConst;
+    const at = const_of("const exit_at: *volatile u32 = " ++
+        "@ptrFromInt(0x0010_0000);") orelse return error.SelftestConst;
+    if (at.value != finisher_address) return error.SelftestConst;
+    n += 5;
+    // Lines that declare none: a comment, a name for a value, and a var.
+    if (const_of("// const finisher_fail: u32 = 0x3333;") != null)
+        return error.SelftestConst;
+    if (const_of("const finisher_fail: u32 = finisher_pass;") != null)
+        return error.SelftestConst;
+    if (const_of("var finisher_fail: u32 = 0x3333;") != null)
+        return error.SelftestConst;
+    n += 3;
+    return n;
+}
+
+fn selftest_sources() !u32 {
+    var n: u32 = 0;
+    const store_full = "fn halt() void {\n" ++
+        "    test_finisher.* = 0x0001_3333;\n}\n";
+    const by_name = "    test_finisher.* = finisher_fail;\n";
+    const fail_full = "const finisher_fail: u32 = 0x0001_3333;\n";
+    const fail_bare = "const finisher_fail: u32 = 0x3333;\n";
+    // A store of the word, of its constant, of the bare half, and of a
+    // bare constant.
+    if (try read_source(store_full) != .holds) return error.SelftestSource;
+    if (try read_source(fail_full ++ by_name) != .holds)
+        return error.SelftestSource;
+    if (try read_source("    test_finisher.* = 0x3333;\n") != .bare)
+        return error.SelftestSource;
+    if (try read_source(fail_bare ++ by_name) != .bare)
+        return error.SelftestSource;
+    n += 4;
+    // A bare store beside a full one reads bare; a constant that is never
+    // stored, a comment, a pass store, and an empty text read lacks.
+    if (try read_source(store_full ++ "    test_finisher.* = 0x3333;\n") !=
+        .bare) return error.SelftestSource;
+    if (try read_source(fail_full) != .lacks) return error.SelftestSource;
+    if (try read_source("// test_finisher.* = 0x0001_3333;\n") != .lacks)
+        return error.SelftestSource;
+    if (try read_source("    test_finisher.* = finisher_pass;\n") != .lacks)
+        return error.SelftestSource;
+    if (try read_source("") != .lacks) return error.SelftestSource;
+    n += 5;
+    // Twin constants read bare; a usize constant reads bare; a store
+    // through a constant address reads holds; a long line is refused.
+    if (try read_source(fail_bare ++ fail_full ++ by_name) != .bare)
+        return error.SelftestSource;
+    if (try read_source("const finisher_fail: usize = 0x3333;\n" ++ by_name) !=
+        .bare) return error.SelftestSource;
+    const through = "const exit_at: usize = 0x0010_0000;\n" ++
+        "    @as(*volatile u32, @ptrFromInt(exit_at)).* = 0x0001_3333;\n";
+    if (try read_source(through) != .holds) return error.SelftestSource;
+    const long: [max_line_bytes + 1]u8 = @splat('x');
+    if (read_source(&long)) |_| {
+        return error.SelftestSource;
+    } else |err| {
+        if (err != error.LineTooLong) return error.SelftestSource;
+    }
+    n += 4;
+    // A local pointer to the finisher holds the word; one declared over two
+    // lines stores the bare half; the same name bound again to a frame
+    // buffer writes a grey pixel and reads lacks.
+    const local = "fn f() void {\n" ++
+        "    const ptr: *volatile u32 = @ptrFromInt(test_finisher);\n" ++
+        "    ptr.* = 0x0001_3333;\n}\n";
+    if (try read_source(local) != .holds) return error.SelftestSource;
+    const two = "    const p: *volatile u32 = @ptrFromInt(\n" ++
+        "        test_finisher,\n    );\n    p.* = 0x3333;\n";
+    if (try read_source(two) != .bare) return error.SelftestSource;
+    const rebound = "    const p: *volatile u32 = " ++
+        "@ptrFromInt(test_finisher);\n" ++
+        "    p.* = 0x5555;\n" ++
+        "    const p: *volatile u32 = @ptrFromInt(fb_base);\n" ++
+        "    p.* = 0x3333;\n";
+    if (try read_source(rebound) != .lacks) return error.SelftestSource;
+    n += 3;
+    return n;
+}
+
+fn selftest_room() !u32 {
+    var n: u32 = 0;
+    const room = "terrarium/src/";
+    // A source, a page, a room that only opens alike, a deeper folder, and
+    // a name with zero letters.
+    if (!in_room(room, "terrarium/src/a.rye")) return error.SelftestRoom;
+    if (in_room(room, "terrarium/src/a.md")) return error.SelftestRoom;
+    if (in_room(room, "terrarium/srcx/a.rye")) return error.SelftestRoom;
+    if (in_room(room, "terrarium/src/seal/a.rye")) return error.SelftestRoom;
+    if (in_room(room, "terrarium/src/.rye")) return error.SelftestRoom;
+    n += 5;
+    // Stamps: a true stamp, a space, a missing dot, and an empty word.
+    if (!stamp_shape("20261203.105921")) return error.SelftestStamp;
+    if (stamp_shape("2026 1203")) return error.SelftestStamp;
+    if (stamp_shape("20261203105921x")) return error.SelftestStamp;
+    if (stamp_shape("")) return error.SelftestStamp;
+    n += 4;
+    return n;
+}
+
+const t_head = "format fail-word-census\nstamp 20261203.000000\nvoice Kyri\n" ++
+    "room terrarium/src/\nfirst-reading holds 1 bare 1 lacks 1\n";
+
+fn selftest_tables() !u32 {
+    var n: u32 = 0;
+    var t: Table = undefined;
+    try parse_table(t_head ++ "ceiling lacks 1\n# a comment\n\n" ++
+        "holds terrarium/src/a.rye\nlacks terrarium/src/b.rye\n", &t);
+    if (t.n_rows != 2 or t.ceiling != 1 or t.first_bare != 1)
+        return error.SelftestTable;
+    try parse_table(t_head ++ "ceiling lacks 0\n", &t);
+    if (t.n_rows != 0 or !std.mem.eql(u8, t.stamp, "20261203.000000"))
+        return error.SelftestTable;
+    n += 2;
+    // Tables that the grammar refuses, each for one reason: a missing
+    // format, a missing ceiling, a room that names a file, a row outside
+    // the room, a bare row, rows that lack the word above and below the
+    // ceiling, a twin row, an extra word, a plus row after a true row, a
+    // twin ceiling, a twin first reading, a twin format, a twin stamp, a
+    // count with a sign, a count with an underscore, a malformed stamp,
+    // and a row in a deeper folder.
+    try expect_table("stamp 20261203.000000\nroom terrarium/src/\n" ++
+        "first-reading holds 0 bare 0 lacks 0\nceiling lacks 0\n");
+    try expect_table(t_head);
+    try expect_table("format fail-word-census\nstamp 20261203.000000\n" ++
+        "room terrarium/src\nfirst-reading holds 0 bare 0 lacks 0\n" ++
+        "ceiling lacks 0\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nholds modules/a.rye\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nbare terrarium/src/a.rye\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nlacks terrarium/src/b.rye\n");
+    try expect_table(t_head ++ "ceiling lacks 2\nlacks terrarium/src/b.rye\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nholds terrarium/src/a.rye\n" ++
+        "holds terrarium/src/a.rye\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nholds terrarium/src/a.rye " ++
+        "x\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nholds terrarium/src/a.rye\n" ++
+        "+ b.rye\n");
+    try expect_table(t_head ++ "ceiling lacks 0\nceiling lacks 0\n");
+    try expect_table(t_head ++ "first-reading holds 1 bare 1 lacks 1\n" ++
+        "ceiling lacks 0\n");
+    try expect_table(t_head ++ "format fail-word-census\nceiling lacks 0\n");
+    try expect_table(t_head ++ "stamp 20261203.000001\nceiling lacks 0\n");
+    try expect_table(t_head ++ "ceiling lacks +0\n");
+    try expect_table(t_head ++ "ceiling lacks 0_0\n");
+    try expect_table("format fail-word-census\nstamp 2026-12-03\n" ++
+        "room terrarium/src/\nfirst-reading holds 0 bare 0 lacks 0\n" ++
+        "ceiling lacks 0\n");
+    try expect_table(t_head ++ "ceiling lacks 1\n" ++
+        "lacks terrarium/src/seal/a.rye\n");
+    n += 18;
+    return n;
+}
+
+fn standing_of(items: []const Source) !Standing {
+    var s: Standing = .{ .items = undefined, .n = 0 };
+    for (items) |it| try push_source(&s, it.path, it.mark);
+    return s;
+}
+
+fn selftest_compare() !u32 {
+    var n: u32 = 0;
+    var t: Table = undefined;
+    try parse_table(t_head ++ "ceiling lacks 2\n" ++
+        "holds terrarium/src/a.rye\nlacks terrarium/src/b.rye\n" ++
+        "lacks terrarium/src/c.rye\n", &t);
+    // Level: each source reads as its row.
+    const level = try standing_of(&.{
+        .{ .path = "terrarium/src/a.rye", .mark = .holds },
+        .{ .path = "terrarium/src/b.rye", .mark = .lacks },
+        .{ .path = "terrarium/src/c.rye", .mark = .lacks },
+    });
+    var sink: Sink = undefined;
+    sink.n = 0;
+    sink.dropped = 0;
+    const calm = compare(&level, &t, &sink);
+    if (sink.n != 0 or calm.lost + calm.gained + calm.gone != 0)
+        return error.SelftestCompare;
+    n += 1;
+    // The word is lost and turned bare, the word is gained, a source that
+    // lacks it joins, a source that holds it joins, and a row's source
+    // leaves.
+    const moved = try standing_of(&.{
+        .{ .path = "terrarium/src/a.rye", .mark = .bare },
+        .{ .path = "terrarium/src/b.rye", .mark = .holds },
+        .{ .path = "terrarium/src/d.rye", .mark = .lacks },
+        .{ .path = "terrarium/src/e.rye", .mark = .holds },
+    });
+    sink.n = 0;
+    const tally = compare(&moved, &t, &sink);
+    try expect_drift(&sink, .BareLowHalf, "terrarium/src/a.rye");
+    try expect_drift(&sink, .WordLost, "terrarium/src/a.rye");
+    try expect_drift(&sink, .WordGained, "terrarium/src/b.rye");
+    try expect_drift(&sink, .StageUnlisted, "terrarium/src/d.rye");
+    try expect_drift(&sink, .StageUnlisted, "terrarium/src/e.rye");
+    try expect_drift(&sink, .RowGone, "terrarium/src/c.rye");
+    if (sink.n != 6) return error.SelftestCompare;
+    if (tally.bare != 1 or tally.lost != 1 or tally.gained != 1 or
+        tally.joined_lacks != 1 or tally.joined_holds != 1 or
+        tally.gone != 1) return error.SelftestCompare;
+    n += 8;
+    // What an emit refuses, one reason at a time, and what it records.
+    const zero = Counts{ .holds = 1, .bare = 0, .lacks = 1 };
+    if (emit_refusals(.{}, zero, 1, 0) != 0) return error.SelftestEmit;
+    if (emit_refusals(.{ .bare = 1 }, .{ .holds = 1, .bare = 1, .lacks = 1 },
+        1, 0) != 1) return error.SelftestEmit;
+    if (emit_refusals(.{ .lost = 1 }, zero, 1, 0) != 1)
+        return error.SelftestEmit;
+    if (emit_refusals(.{ .joined_lacks = 1 }, zero, 1, 0) != 1)
+        return error.SelftestEmit;
+    if (emit_refusals(.{}, .{ .holds = 1, .bare = 0, .lacks = 2 }, 1, 0) != 1)
+        return error.SelftestEmit;
+    if (emit_refusals(.{}, zero, 1, 1) != 1) return error.SelftestEmit;
+    const recorded = Tally{ .gained = 1, .gone = 1, .joined_holds = 1 };
+    if (emit_refusals(recorded, zero, 1, 0) != 0) return error.SelftestEmit;
+    n += 7;
+    // A full sink counts what it drops, and the counts cover the standing.
+    sink.n = 0;
+    sink.dropped = 0;
+    var k: usize = 0;
+    while (k < max_findings + 3) : (k += 1) sink.add(.RowGone, "x");
+    if (sink.n != max_findings or sink.dropped != 3)
+        return error.SelftestSink;
+    const c = counts_of(&moved);
+    if (c.holds != 2 or c.bare != 1 or c.lacks != 1) return error.SelftestEmit;
+    n += 2;
+    return n;
+}
+
+fn run_selftest() !u32 {
+    var n: u32 = 0;
+    n += try selftest_numbers();
+    n += try selftest_views();
+    n += try selftest_lines();
+    n += try selftest_consts();
+    n += try selftest_sources();
+    n += try selftest_room();
+    n += try selftest_tables();
+    n += try selftest_compare();
+    if (n != selftest_checks) {
+        print("RED: fail_word_census selftest -- {d} checks ran where " ++
+            "{d} were counted.{c}", .{ n, selftest_checks, nl });
+    }
+    // invariant: the count in the closing line equals the checks run.
+    assert(n == selftest_checks);
+    return n;
+}
+
+fn usage() u8 {
+    print("usage: fail_word_census [selftest |{c}", .{nl});
+    print("       census PREFIX LIST [ROOT] |{c}", .{nl});
+    print("       check TABLE LIST [ROOT] |{c}", .{nl});
+    print("       emit TABLE STAMP LIST [ROOT]]{c}", .{nl});
+    return 2;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        const n = try run_selftest();
+        print("GREEN: fail_word_census selftest -- {d} checks: numbers, " ++
+            "views, stores, constants, sources, the room, stamps, tables, " ++
+            "and each drift by name.{c}", .{ n, nl });
+        return 0;
+    }
+    var env = Env{ .io = init.io, .a = garden, .root = default_root };
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "census") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_census(&env, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "check") and args.len >= 4) {
+        if (args.len >= 5) env.root = args[4];
+        return cmd_check(&env, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "emit") and args.len >= 5) {
+        if (args.len >= 6) env.root = args[5];
+        return cmd_emit(&env, args[2], args[3], args[4]);
+    }
+    return usage();
+}

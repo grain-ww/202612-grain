@@ -1,0 +1,509 @@
+//! image/convexity_defects.rye -- DEPTH OF EACH
+//! DENT below the convex hull, point-by-point:
+//! where convex_hull.rye summarizes concavity as
+//! ONE solidity scalar, this rung reads WHERE the
+//! shape falls away and HOW FAR, one dent at a
+//! time -- classic convexity defects of
+//! Sklansky's hull work, the fingers-of-a-hand
+//! reader (each gap between fingers a defect).
+//!
+//! Chapter G (Open Media Primitives) --
+//! contour.rye walks the boundary ring,
+//! convex_hull.rye wraps it in its tightest
+//! convex polygon DROPPING every reflex corner.
+//! A hull edge that skips a reflex corner leaves
+//! a gap: the boundary dips INWARD to the reflex
+//! corner and back. That gap is a DEFECT.
+//! Solidity reads total emptiness as one
+//! fraction; a defect reads each dent's depth.
+//!
+//! THE CONSTRUCTION. Each hull vertex locates
+//! back to a ring position; consecutive hull
+//! vertices bound a RUN of boundary pixels. For
+//! each hull edge A->B, the defect is the run
+//! pixel FARTHEST below chord A-B, its depth the
+//! perpendicular distance. The farthest pixel is
+//! the ARGMAX of |cross(A, B, P)| -- twice the
+//! triangle area, exact in i64, NO tolerance.
+//!
+//! THE DEEPEST DEFECT is chosen ACROSS edges by
+//! EXACT i128 comparison: depth_i > depth_j iff
+//! cross_i^2 * len_sq_j > cross_j^2 * len_sq_i,
+//! clearing the square roots by squaring both
+//! sides. The WINNING dent is tolerance-free;
+//! only reported depth is f64.
+//!
+//! Compose not braid. This rung OWNS only the
+//! run walk, per-edge argmax, and exact
+//! cross-edge depth comparison. contour.rye owns
+//! Point and the ring; convex_hull.rye owns the
+//! hull and its cross product.
+//!
+//! Bounded before a byte: ring at most
+//! convex_hull_max_points pixels, cross under
+//! 2^40 in i64, square under 2^80, times len_sq
+//! under 2^29 = under 2^109 in i128. No network,
+//! no key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/convexity_defects.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const contour = @import("contour.rye");
+const convex_hull = @import("convex_hull.rye");
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+
+pub const convexity_defects_version = "20260818.201500";
+
+/// Max ring pixels -- same ceiling as
+/// convex_hull.rye. Longer ring refuses
+/// RingTooLong.
+pub const defects_max_points: u32 = convex_hull.convex_hull_max_points;
+
+/// Max defects -- bounded by hull edge count.
+pub const defects_max_count: u32 = convex_hull.convex_hull_max_points;
+
+pub const ConvexityDefectsError = error{
+    EmptySource,
+    RingTooLong,
+    HullVertexNotOnRing,
+    DefectsTooMany,
+};
+
+/// One convexity defect: hull edge start->end,
+/// deepest boundary pixel far, EXACT cross_area
+/// and chord_len_sq for i128 comparison, and
+/// reported depth in f64.
+pub const Defect = struct {
+    start: contour.Point,
+    end: contour.Point,
+    far: contour.Point,
+    cross_area: i64,
+    chord_len_sq: i64,
+    depth: f64,
+};
+
+/// Signed cross product of o->a with o->b,
+/// exact in i64. Coords under 2^14.
+fn cross(o: contour.Point, a: contour.Point, b: contour.Point) i64 {
+    const ax: i64 = @as(i64, a.x) - @as(i64, o.x);
+    const ay: i64 = @as(i64, a.y) - @as(i64, o.y);
+    const bx: i64 = @as(i64, b.x) - @as(i64, o.x);
+    const by: i64 = @as(i64, b.y) - @as(i64, o.y);
+    const c = ax * by - ay * bx;
+    // invariant: cross stays under 2^40 in i64.
+    assert(c < (@as(i64, 1) << 40));
+    assert(c > -(@as(i64, 1) << 40));
+    return c;
+}
+
+/// Absolute value of bounded i64 cross.
+fn abs_i64(v: i64) i64 {
+    // invariant: bounded cross, not i64 floor.
+    assert(v > -(@as(i64, 1) << 40));
+    return if (v < 0) -v else v;
+}
+
+/// Squared chord length a->b, exact in i64.
+fn len_sq(a: contour.Point, b: contour.Point) i64 {
+    const dx: i64 = @as(i64, a.x) - @as(i64, b.x);
+    const dy: i64 = @as(i64, a.y) - @as(i64, b.y);
+    const l = dx * dx + dy * dy;
+    // invariant: positive len_sq, under 2^29.
+    assert(l >= 1);
+    assert(l < (@as(i64, 1) << 40));
+    return l;
+}
+
+/// Ring index of first pixel equal to v, or
+/// null when v is not on the ring.
+fn index_in_ring(ring: []const contour.Point, v: contour.Point) ?usize {
+    var i: usize = 0;
+    while (i < ring.len) : (i += 1) {
+        if (ring[i].x == v.x and ring[i].y == v.y) return i;
+    }
+    return null;
+}
+
+/// TRUE when defect i is deeper than j, exact
+/// i128: cross_i^2*len_sq_j > cross_j^2*len_sq_i.
+fn deeper_than(i: Defect, j: Defect) bool {
+    const ci: i128 = @as(i128, i.cross_area);
+    const cj: i128 = @as(i128, j.cross_area);
+    const li: i128 = @as(i128, i.chord_len_sq);
+    const lj: i128 = @as(i128, j.chord_len_sq);
+    // invariant: i128 products bounded.
+    assert(ci >= 0);
+    assert(cj >= 0);
+    assert(li >= 1);
+    assert(lj >= 1);
+    return ci * ci * lj > cj * cj * li;
+}
+
+/// Perpendicular depth in f64:
+/// cross_area / sqrt(chord_len_sq).
+fn depth_of(cross_area: i64, chord_len_sq: i64) f64 {
+    // invariant: positive chord_len_sq.
+    assert(chord_len_sq >= 1);
+    const area_f: f64 = @floatFromInt(cross_area);
+    const len_f: f64 = @floatFromInt(chord_len_sq);
+    return area_f / @sqrt(len_f);
+}
+
+/// Scan hull edge a->b over ring run between
+/// indices ai and bi (cyclic): return the
+/// deepest-cross Defect, or null if flush.
+fn edge_defect(
+    ring: []const contour.Point,
+    a: contour.Point,
+    b: contour.Point,
+    ai: usize,
+    bi: usize,
+) ?Defect {
+    // invariant: the two hull-vertex indices are real ring positions.
+    assert(ai < ring.len);
+    assert(bi < ring.len);
+    var best_cross: i64 = 0;
+    var best: contour.Point = a;
+    var found = false;
+    var steps: usize = 0;
+    var k: usize = (ai + 1) % ring.len;
+    while (k != bi) {
+        // invariant: walk bounded by ring.len.
+        assert(steps <= ring.len);
+        const p = ring[k];
+        const m = abs_i64(cross(a, b, p));
+        if (m > best_cross) {
+            best_cross = m;
+            best = p;
+            found = true;
+        }
+        steps += 1;
+        k = (k + 1) % ring.len;
+    }
+    if (!found or best_cross == 0) return null;
+    const l = len_sq(a, b);
+    return Defect{
+        .start = a,
+        .end = b,
+        .far = best,
+        .cross_area = best_cross,
+        .chord_len_sq = l,
+        .depth = depth_of(best_cross, l),
+    };
+}
+
+/// Convexity defects of ring given its hull --
+/// one Defect per hull edge that skips a reflex
+/// corner. Convex shape returns empty list.
+/// Refuses EmptySource, RingTooLong,
+/// HullVertexNotOnRing.
+pub fn convexity_defects(
+    allocator: std.mem.Allocator,
+    ring: []const contour.Point,
+    hull: []const contour.Point,
+) ![]Defect {
+    // invariant: a ring of nothing has no boundary to read.
+    if (ring.len == 0) return error.EmptySource;
+    // invariant: ring within ceiling.
+    if (ring.len > defects_max_points) return error.RingTooLong;
+    // degenerate hull: no defects.
+    if (hull.len < 3) return allocator.alloc(Defect, 0);
+
+    // locate hull vertices in ring, sort by
+    // ring position (insertion sort).
+
+    const idx = try allocator.alloc(usize, hull.len);
+    var h: usize = 0;
+    while (h < hull.len) : (h += 1) {
+        idx[h] = index_in_ring(ring, hull[h])
+            orelse return error.HullVertexNotOnRing;
+    }
+    var s: usize = 1;
+    while (s < idx.len) : (s += 1) {
+        const key = idx[s];
+        var t: usize = s;
+        while (t > 0 and idx[t - 1] > key) : (t -= 1) idx[t] = idx[t - 1];
+        idx[t] = key;
+    }
+
+    // one candidate defect per hull edge.
+    const scratch = try allocator.alloc(Defect, hull.len);
+    var n: usize = 0;
+    var e: usize = 0;
+    while (e < idx.len) : (e += 1) {
+        const ai = idx[e];
+        const bi = idx[(e + 1) % idx.len];
+        const a = ring[ai];
+        const b = ring[bi];
+        if (edge_defect(ring, a, b, ai, bi)) |d| {
+            // invariant: defects <= hull edges.
+            assert(n < scratch.len);
+            scratch[n] = d;
+            n += 1;
+        }
+    }
+    // invariant: the kept defects never outnumber the hull edges scanned.
+    assert(n <= hull.len);
+    if (n > defects_max_count) return error.DefectsTooMany;
+
+    const out = try allocator.alloc(Defect, n);
+    var i: usize = 0;
+    while (i < n) : (i += 1) out[i] = scratch[i];
+    return out;
+}
+
+/// Deepest defect by exact i128 comparison,
+/// or null when list is empty.
+pub fn deepest_defect(defects: []const Defect) ?Defect {
+    if (defects.len == 0) return null;
+    var best: Defect = defects[0];
+    var i: usize = 1;
+    while (i < defects.len) : (i += 1) {
+        if (deeper_than(defects[i], best)) best = defects[i];
+    }
+    return best;
+}
+
+/// Number of real dents. Zero for convex shape.
+pub fn defect_count(defects: []const Defect) u32 {
+    // invariant: defects bounded by ceiling.
+    assert(defects.len <= defects_max_count);
+    return @intCast(defects.len);
+}
+
+// --- selftest: block=0, L=1, plus=4 defects;
+//     exact i128 crux; refusals; determinism --
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: canvas within pixel ceiling.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid bw x bh block at (x, y).
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+/// Trace one-shape canvas to ring + hull.
+fn ring_and_hull(
+    garden: std.mem.Allocator,
+    img: *qoi.Pixmap,
+) !struct {
+    ring: contour.Contour,
+    hull: []contour.Point,
+} {
+    const map = try label.label_components(garden, img);
+    // invariant: each selftest fixture holds exactly one component.
+    assert(map.count == 1);
+    const ring = try contour.trace_contour(garden, &map, 1);
+    const hull = try convex_hull.convex_hull(garden, ring.points);
+    return .{ .ring = ring, .hull = hull };
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // --- BLOCK: zero defects -----------
+    var block = try make_canvas(garden, 7, 7, 0);
+    set_block(&block, 1, 1, 5, 5);
+    const bh = try ring_and_hull(garden, &block);
+    const bdef = try convexity_defects(garden, bh.ring.points, bh.hull);
+    if (defect_count(bdef) != 0)
+        return error.BlockHasDefects;
+    if (deepest_defect(bdef) != null) return error.BlockDeepestNotNull;
+
+    // --- L: one defect -----------------
+    var lshape = try make_canvas(garden, 8, 8, 0);
+    set_block(&lshape, 1, 1, 2, 5); // the upright: cols 1..2, rows 1..5
+    set_block(&lshape, 1, 5, 4, 2); // the foot: cols 1..4, rows 5..6
+    const lh = try ring_and_hull(garden, &lshape);
+    const ldef = try convexity_defects(garden, lh.ring.points, lh.hull);
+    if (defect_count(ldef) != 1)
+        return error.LDefectCountNotOne;
+    const ldeep = deepest_defect(ldef)
+        orelse return error.LDeepestMissing;
+    if (ldeep.depth <= 0.0)
+        return error.LDepthNotPositive;
+    if (index_in_ring(lh.ring.points, ldeep.far)
+        == null)
+        return error.LFarNotOnRing;
+
+    // --- PLUS: four defects ------------
+    var plus = try make_canvas(garden, 9, 9, 0);
+    set_block(&plus, 3, 1, 2, 7); // the upright bar
+    set_block(&plus, 1, 3, 7, 2); // the crossbar
+    const ph = try ring_and_hull(garden, &plus);
+    const pdef = try convexity_defects(garden, ph.ring.points, ph.hull);
+    if (defect_count(pdef) != 4)
+        return error.PlusDefectCountNotFour;
+    // every plus defect is a real dent with positive depth
+    var pi: usize = 0;
+    while (pi < pdef.len) : (pi += 1) {
+        if (pdef[pi].depth <= 0.0) return error.PlusDefectFlat;
+    }
+
+    // --- CRUX: exact i128 depth --------
+    var ring_pts = [_]contour.Point{
+        .{ .x = 0, .y = 0 }, //  0  hull corner (top-left)
+        .{ .x = 5, .y = 3 }, // shallow top dent
+        .{ .x = 10, .y = 0 }, //  2  hull corner (top-right)
+        .{ .x = 6, .y = 3 }, // deep right dent
+        .{ .x = 10, .y = 5 }, //  4  hull corner (bottom-right)
+        .{ .x = 0, .y = 5 }, //  5  hull corner (bottom-left)
+    };
+    var hull_pts = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 10, .y = 0 },
+        .{ .x = 10, .y = 5 },
+        .{ .x = 0, .y = 5 },
+    };
+    const cdef = try convexity_defects(
+        garden, ring_pts[0..], hull_pts[0..],
+    );
+    if (defect_count(cdef) != 2)
+        return error.CruxDefectCountNotTwo;
+    // find the two defects by their chord
+    var top: ?Defect = null;
+    var right: ?Defect = null;
+    var ci: usize = 0;
+    while (ci < cdef.len) : (ci += 1) {
+        const d = cdef[ci];
+        if (d.chord_len_sq == 100) top = d; // the length-10 top edge
+        if (d.chord_len_sq == 25) right = d; // the length-5 right edge
+    }
+    const td = top orelse return error.CruxTopDefectMissing;
+    const rd = right orelse return error.CruxRightDefectMissing;
+    // top has LARGER cross, right SMALLER
+    if (td.cross_area != 30) return error.CruxTopCrossWrong;
+    if (rd.cross_area != 20) return error.CruxRightCrossWrong;
+    // right DEEPER (4 > 3) by exact i128
+    if (!deeper_than(rd, td)) return error.CruxRightNotDeeperExact;
+    if (deeper_than(td, rd)) return error.CruxTopReadDeeper;
+    // deepest is right dent, exact i128
+    const cdeep = deepest_defect(cdef)
+        orelse return error.CruxDeepestMissing;
+    if (cdeep.far.x != 6 or cdeep.far.y != 3)
+        return error.CruxDeepestNotRightDent;
+    // reported depths: 3.0 and 4.0
+    if (td.depth < 2.999 or td.depth > 3.001) return error.CruxTopDepthWrong;
+    if (rd.depth < 3.999 or rd.depth > 4.001) return error.CruxRightDepthWrong;
+
+    // --- REFUSALS ---------------------
+    const empty_ring: []const contour.Point =
+        &[_]contour.Point{};
+    if (convexity_defects(
+        garden, empty_ring, hull_pts[0..],
+    )) |_| return error.EmptyNotRefused else |err| {
+        if (err != error.EmptySource) return error.WrongEmptyError;
+    }
+    // hull vertex not on ring
+    var alien_hull = [_]contour.Point{
+        .{ .x = 100, .y = 100 }, // not on ring_pts
+        .{ .x = 10, .y = 0 },
+        .{ .x = 10, .y = 5 },
+    };
+    if (convexity_defects(
+        garden, ring_pts[0..], alien_hull[0..],
+    )) |_| return error.AlienHullNotRefused else |err| {
+        if (err != error.HullVertexNotOnRing) return error.WrongAlienError;
+    }
+    // degenerate hull: empty, not refused
+    var seg_hull = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 10, .y = 0 },
+    };
+    const seg_def = try convexity_defects(garden, ring_pts[0..], seg_hull[0..]);
+    if (defect_count(seg_def) != 0) return error.SegmentHullHasDefects;
+
+    // --- DETERMINISM -------------------
+    const d1 = try convexity_defects(
+        garden, ph.ring.points, ph.hull,
+    );
+    const d2 = try convexity_defects(
+        garden, ph.ring.points, ph.hull,
+    );
+    if (d1.len != d2.len)
+        return error.DefectsNotDeterministicLength;
+    var di: usize = 0;
+    while (di < d1.len) : (di += 1) {
+        if (d1[di].far.x != d2[di].far.x
+            or d1[di].far.y != d2[di].far.y)
+            return error.DefectsNotDeterministic;
+        if (d1[di].cross_area
+            != d2[di].cross_area)
+            return error.DefectsCrossNotDeterministic;
+    }
+
+    print("GREEN image-convexity-defects:" ++
+        " block=0, L=1, plus=4 defects;" ++
+        " exact i128 crux picks right" ++
+        " dent (depth 4) over top" ++
+        " (depth 3) despite smaller" ++
+        " raw cross (20 < 30);" ++
+        " refusals EmptySource and" ++
+        " HullVertexNotOnRing;" ++
+        " deterministic\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: convexity_defects selftest\n", .{});
+    return 1;
+}

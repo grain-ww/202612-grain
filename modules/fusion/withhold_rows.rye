@@ -1,0 +1,905 @@
+//! modules/fusion/withhold_rows.rye -- the withholding rows follow the tree.
+//!
+//! Stamp: `20261202.221500`
+//! A `sub_exclude` row of `template-manifest.kyri` is a path string, and the
+//! seed projector and the personal wall read it as one. When a withheld
+//! folder moves, the row withholds zero files and both walls stay green.
+//! This program reads every row against the tree, so a move turns the lap
+//! red ahead of any publish, and it reads a projected seed for any path that
+//! a row withholds.
+//!
+//!   withhold_rows check [MANIFEST ROOT]
+//!   withhold_rows seed [MANIFEST SEEDROOT]
+//!   withhold_rows selftest
+//!
+//! A row whose path stands in the tree is `present`. Every other row is at
+//! rest, and the manifest says why with a `rest` row that this program
+//! verifies:
+//!
+//!   rest left PATH        the file left the tree; the path stays absent
+//!   rest moved PATH       the content lives elsewhere; the next row is
+//!     to DEST             its home, which stands and is itself withheld
+//!   rest submodule PATH   `.gitmodules` declares the path
+//!   rest spaced ROW       the row holds a space, so the projector reads it
+//!                         short; the `seed` reading guards its file
+//!
+//! `check` stops at the first row that fails, and names it:
+//!   RowAdrift            the tree lacks the path and zero rest rows explain
+//!   RowNamesLink         the path is a link or passes through one; its
+//!                        content lives elsewhere, so a `moved` row is owed
+//!   RowBentPath          the path differs from the form git lists
+//!   RowReadsShort        the row holds a space and rests under another word
+//!   RowTwice, RestTwice  a row stands twice
+//!   RestRowAwake         a path at rest stands in the tree again
+//!   RestRowGhost         a rest row whose `sub_exclude` row is gone
+//!   RestMisfit           the word `spaced` on a row that holds zero spaces
+//!   MovedToAbsent        the new home is absent, or is a link
+//!   MovedToOpen          the new home ships: zero rows cover it, and its
+//!                        root lacks the `personal` verdict or holds `allow`
+//!   SubmoduleUndeclared  `.gitmodules` is silent about the path
+//!   RestMalformed        a `rest` or `to` row that the grammar refuses
+//! `seed` stops with `RowShipped` when a row, the short form of a spaced
+//! row, or the new home of a moved row stands under the seed root, and with
+//! `SeedAbsent` when the seed root is absent.
+//!
+//! One limit, named so that a later card may close it: a single file that
+//! leaves a withheld folder while the folder stays is outside this reading.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261202.221500";
+pub const max_rows: u32 = 512;
+pub const max_roots: u32 = 128;
+pub const max_file_bytes: usize = 262144;
+pub const max_path_bytes: usize = 1024;
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13 };
+const row_verb = "sub_exclude ";
+
+pub const RowError = error{
+    RowAdrift,
+    RowNamesLink,
+    RowBentPath,
+    RowReadsShort,
+    RowTwice,
+    RowShipped,
+    SeedAbsent,
+    RestRowAwake,
+    RestRowGhost,
+    RestTwice,
+    RestMisfit,
+    RestMalformed,
+    MovedToAbsent,
+    MovedToOpen,
+    SubmoduleUndeclared,
+    TableFull,
+};
+
+/// How a path stands in the tree.
+pub const Standing = enum { present, absent, link };
+
+/// Why a row may name a path that the tree lacks.
+pub const Reason = enum { left, moved, submodule, spaced };
+
+pub const Rest = struct {
+    reason: Reason,
+    /// The whole text of the `sub_exclude` row that this row explains.
+    path: []const u8,
+    /// For `moved`: where the content lives today.
+    dest: []const u8,
+    /// For `moved`: how the new home stands, read from the tree.
+    dest_standing: Standing,
+    /// For `submodule`: whether `.gitmodules` declares the path.
+    declared: bool,
+};
+
+pub const Tally = struct {
+    rows: u32,
+    present: u32,
+    resting: u32,
+    spaced: u32,
+};
+
+pub const Manifest = struct {
+    rows: [max_rows][]const u8,
+    row_count: u32,
+    rests: [max_rows]Rest,
+    rest_count: u32,
+    personal: [max_roots][]const u8,
+    personal_count: u32,
+    allow: [max_roots][]const u8,
+    allow_count: u32,
+};
+
+/// The part of a row that the projector reads: its first word.
+pub fn short_form(row: []const u8) []const u8 {
+    // invariant: a row holds at least one byte.
+    assert(row.len >= 1);
+    var end: usize = 0;
+    while (end < row.len) : (end += 1) {
+        if (row[end] == 32 or row[end] == tab) break;
+    }
+    // invariant: the short form is a prefix of the row.
+    assert(end <= row.len);
+    return row[0..end];
+}
+
+/// True when a path has the form git lists: names joined by single slashes,
+/// with zero dot steps and a name at each end.
+pub fn plain_path(path: []const u8) bool {
+    if (path.len == 0 or path.len > max_path_bytes) return false;
+    var steps: u32 = 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |step| {
+        if (step.len == 0) return false;
+        if (std.mem.eql(u8, step, ".")) return false;
+        if (std.mem.eql(u8, step, "..")) return false;
+        steps += 1;
+    }
+    // invariant: a path that holds a byte holds at least one step.
+    assert(steps >= 1);
+    return true;
+}
+
+/// The first name of a path: the root that the manifest gives a verdict.
+pub fn root_of(path: []const u8) []const u8 {
+    // invariant: a path holds at least one byte.
+    assert(path.len >= 1);
+    const cut = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
+    // invariant: the root is a prefix of the path.
+    assert(cut <= path.len);
+    return path[0..cut];
+}
+
+fn parse_reason(word: []const u8) ?Reason {
+    if (std.mem.eql(u8, word, "left")) return .left;
+    if (std.mem.eql(u8, word, "moved")) return .moved;
+    if (std.mem.eql(u8, word, "submodule")) return .submodule;
+    if (std.mem.eql(u8, word, "spaced")) return .spaced;
+    return null;
+}
+
+/// Gathers the `sub_exclude`, `rest`, `to`, `personal`, and `allow` rows of a
+/// manifest. On an error, `fault` holds the line that stopped the reading.
+pub fn parse_manifest(
+    bytes: []const u8,
+    m: *Manifest,
+    fault: *[]const u8,
+) RowError!void {
+    // invariant: the manifest fits the read bound.
+    assert(bytes.len <= max_file_bytes);
+    m.row_count = 0;
+    m.rest_count = 0;
+    m.personal_count = 0;
+    m.allow_count = 0;
+    // The index of a `rest moved` row that still waits for its `to` row.
+    var waiting: ?u32 = null;
+    var it = std.mem.splitScalar(u8, bytes, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        fault.* = line;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        if (std.mem.eql(u8, verb, "to")) {
+            const idx = waiting orelse return error.RestMalformed;
+            const dest = std.mem.trim(u8, tok.rest(), &ws);
+            if (!plain_path(dest)) return error.RestMalformed;
+            m.rests[idx].dest = dest;
+            waiting = null;
+            continue;
+        }
+        if (waiting != null) return error.RestMalformed;
+        if (std.mem.startsWith(u8, line, row_verb)) {
+            const text = std.mem.trim(u8, line[row_verb.len..], &ws);
+            if (text.len == 0) return error.RestMalformed;
+            if (m.row_count >= max_rows) return error.TableFull;
+            m.rows[m.row_count] = text;
+            m.row_count += 1;
+        } else if (std.mem.eql(u8, verb, "rest")) {
+            const word = tok.next() orelse return error.RestMalformed;
+            const reason = parse_reason(word) orelse return error.RestMalformed;
+            const text = std.mem.trim(u8, tok.rest(), &ws);
+            if (text.len == 0) return error.RestMalformed;
+            if (m.rest_count >= max_rows) return error.TableFull;
+            m.rests[m.rest_count] = .{
+                .reason = reason,
+                .path = text,
+                .dest = "",
+                .dest_standing = .absent,
+                .declared = false,
+            };
+            if (reason == .moved) waiting = m.rest_count;
+            m.rest_count += 1;
+        } else if (std.mem.eql(u8, verb, "personal")) {
+            const root = tok.next() orelse return error.RestMalformed;
+            if (m.personal_count >= max_roots) return error.TableFull;
+            m.personal[m.personal_count] = root;
+            m.personal_count += 1;
+        } else if (std.mem.eql(u8, verb, "allow")) {
+            const root = tok.next() orelse return error.RestMalformed;
+            if (m.allow_count >= max_roots) return error.TableFull;
+            m.allow[m.allow_count] = root;
+            m.allow_count += 1;
+        }
+    }
+    if (waiting) |idx| {
+        fault.* = m.rests[idx].path;
+        return error.RestMalformed;
+    }
+    // invariant: every count stays inside its table.
+    assert(m.row_count <= max_rows and m.rest_count <= max_rows);
+    assert(m.personal_count <= max_roots and m.allow_count <= max_roots);
+}
+
+/// Marks each `rest submodule` row that a `.gitmodules` text declares with a
+/// `path = NAME` line.
+pub fn mark_declared(gitmodules: []const u8, m: *Manifest) void {
+    // invariant: the count stays inside the table.
+    assert(m.rest_count <= max_rows);
+    var it = std.mem.splitScalar(u8, gitmodules, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (!std.mem.startsWith(u8, line, "path")) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], &ws);
+        if (!std.mem.eql(u8, key, "path")) continue;
+        const name = std.mem.trim(u8, line[eq + 1 ..], &ws);
+        var i: u32 = 0;
+        while (i < m.rest_count) : (i += 1) {
+            if (m.rests[i].reason != .submodule) continue;
+            if (std.mem.eql(u8, m.rests[i].path, name)) {
+                m.rests[i].declared = true;
+            }
+        }
+        // invariant: every rest row was read for this line.
+        assert(i == m.rest_count);
+    }
+}
+
+fn find_rest(m: *const Manifest, path: []const u8) ?u32 {
+    // invariant: the count stays inside the table.
+    assert(m.rest_count <= max_rows);
+    var i: u32 = 0;
+    while (i < m.rest_count) : (i += 1) {
+        if (std.mem.eql(u8, m.rests[i].path, path)) return i;
+    }
+    // invariant: the whole table was read.
+    assert(i == m.rest_count);
+    return null;
+}
+
+fn in_list(list: []const []const u8, name: []const u8) bool {
+    // invariant: a root name holds at least one byte.
+    assert(name.len >= 1);
+    var i: usize = 0;
+    while (i < list.len) : (i += 1) {
+        if (std.mem.eql(u8, list[i], name)) return true;
+    }
+    // invariant: the whole list was read.
+    assert(i == list.len);
+    return false;
+}
+
+/// True when the seed projector holds `path` back: a row covers it, or its
+/// root carries the `personal` verdict and zero `allow` rows.
+pub fn withheld(m: *const Manifest, path: []const u8) bool {
+    // invariant: a path holds at least one byte.
+    assert(path.len >= 1);
+    var i: u32 = 0;
+    while (i < m.row_count) : (i += 1) {
+        const row = m.rows[i];
+        if (short_form(row).len != row.len) continue;
+        if (std.mem.eql(u8, path, row)) return true;
+        if (path.len > row.len and path[row.len] == '/' and
+            std.mem.startsWith(u8, path, row)) return true;
+    }
+    // invariant: every row was read.
+    assert(i == m.row_count);
+    const root = root_of(path);
+    const personal = in_list(m.personal[0..m.personal_count], root);
+    const allowed = in_list(m.allow[0..m.allow_count], root);
+    return personal and !allowed;
+}
+
+/// Judges the rows against their standings. `standing[i]` is the standing
+/// of the short form of row `i`. On an error, `fault` names the row, or the
+/// new home, that stopped the check.
+pub fn judge(
+    m: *const Manifest,
+    standing: []const Standing,
+    fault: *[]const u8,
+) RowError!Tally {
+    // invariant: one standing for each row.
+    assert(standing.len == m.row_count);
+    var tally = Tally{
+        .rows = m.row_count,
+        .present = 0,
+        .resting = 0,
+        .spaced = 0,
+    };
+
+    var r: u32 = 0;
+    while (r < m.rest_count) : (r += 1) {
+        const rest = m.rests[r];
+        fault.* = rest.path;
+        var twin: u32 = r + 1;
+        while (twin < m.rest_count) : (twin += 1) {
+            if (std.mem.eql(u8, m.rests[twin].path, rest.path)) {
+                return error.RestTwice;
+            }
+        }
+        var held = false;
+        var k: u32 = 0;
+        while (k < m.row_count) : (k += 1) {
+            if (std.mem.eql(u8, m.rows[k], rest.path)) held = true;
+        }
+        if (!held) return error.RestRowGhost;
+    }
+
+    var i: u32 = 0;
+    while (i < m.row_count) : (i += 1) {
+        const row = m.rows[i];
+        fault.* = row;
+        var twin: u32 = i + 1;
+        while (twin < m.row_count) : (twin += 1) {
+            if (std.mem.eql(u8, m.rows[twin], row)) return error.RowTwice;
+        }
+        const short = short_form(row);
+        if (!plain_path(short)) return error.RowBentPath;
+        const found = find_rest(m, row);
+        if (short.len != row.len) {
+            const idx = found orelse return error.RowReadsShort;
+            if (m.rests[idx].reason != .spaced) return error.RowReadsShort;
+            tally.spaced += 1;
+            continue;
+        }
+        const idx = found orelse {
+            switch (standing[i]) {
+                .present => tally.present += 1,
+                .absent => return error.RowAdrift,
+                .link => return error.RowNamesLink,
+            }
+            continue;
+        };
+        const rest = m.rests[idx];
+        switch (rest.reason) {
+            .spaced => return error.RestMisfit,
+            .submodule => {
+                if (standing[i] == .link) return error.RowNamesLink;
+                if (!rest.declared) return error.SubmoduleUndeclared;
+                if (standing[i] == .present) {
+                    tally.present += 1;
+                } else {
+                    tally.resting += 1;
+                }
+            },
+            .left => {
+                if (standing[i] == .present) return error.RestRowAwake;
+                if (standing[i] == .link) return error.RowNamesLink;
+                tally.resting += 1;
+            },
+            .moved => {
+                if (standing[i] == .present) return error.RestRowAwake;
+                fault.* = rest.dest;
+                if (rest.dest_standing != .present) return error.MovedToAbsent;
+                if (!withheld(m, rest.dest)) return error.MovedToOpen;
+                tally.resting += 1;
+            },
+        }
+    }
+    // invariant: every row took exactly one reading.
+    assert(tally.present + tally.resting + tally.spaced == tally.rows);
+    return tally;
+}
+
+/// Reads how `path` stands under `root`. A path that is a link, or that
+/// passes through one, reads `link`: its content lives elsewhere.
+fn stand(io: std.Io, root: []const u8, path: []const u8) Standing {
+    // invariant: a root and a path are named.
+    assert(root.len >= 1 and path.len >= 1);
+    var buf: [max_path_bytes * 2]u8 = undefined;
+    const total = root.len + 1 + path.len;
+    if (total > buf.len) return .absent;
+    @memcpy(buf[0..root.len], root);
+    buf[root.len] = '/';
+    @memcpy(buf[root.len + 1 ..][0..path.len], path);
+    const full = buf[0..total];
+    // invariant: the joined path ends with the row's own path.
+    assert(std.mem.endsWith(u8, full, path));
+    const cwd = std.Io.Dir.cwd();
+    var link_buf: [max_path_bytes * 2]u8 = undefined;
+    var end: usize = root.len + 2;
+    while (end <= total) : (end += 1) {
+        if (end != total and full[end] != '/') continue;
+        if (cwd.readLink(io, full[0..end], &link_buf)) |_| {
+            return .link;
+        } else |_| {}
+    }
+    cwd.access(io, full, .{}) catch return .absent;
+    return .present;
+}
+
+/// The first withheld path that stands under the seed root, if any: a row
+/// read whole, the short form of a spaced row, or the new home of a moved
+/// row.
+fn first_shipped(
+    io: std.Io,
+    m: *const Manifest,
+    seed_root: []const u8,
+) ?[]const u8 {
+    // invariant: the counts stay inside their tables.
+    assert(m.row_count <= max_rows and m.rest_count <= max_rows);
+    var i: u32 = 0;
+    while (i < m.row_count) : (i += 1) {
+        const row = m.rows[i];
+        if (stand(io, seed_root, row) != .absent) return row;
+        const short = short_form(row);
+        if (short.len != row.len) {
+            if (stand(io, seed_root, short) != .absent) return row;
+        }
+    }
+    var r: u32 = 0;
+    while (r < m.rest_count) : (r += 1) {
+        const dest = m.rests[r].dest;
+        if (dest.len == 0) continue;
+        if (stand(io, seed_root, dest) != .absent) return dest;
+    }
+    // invariant: every row and every rest row was read.
+    assert(i == m.row_count and r == m.rest_count);
+    return null;
+}
+
+fn teach(err: RowError) []const u8 {
+    return switch (err) {
+        error.RowAdrift => "the tree lacks this path; find where its " ++
+            "content went, give the living path a row of its own, and " ++
+            "explain this row with a rest row",
+        error.RowNamesLink => "the path is a link or passes through one, " ++
+            "so its content lives elsewhere; give the real path a row and " ++
+            "explain this row with rest moved and its to row",
+        error.RowBentPath => "the projector matches a path exactly; write " ++
+            "it as git lists it, from the first folder name to the last name",
+        error.RowReadsShort => "the projector reads a row up to its first " ++
+            "space; rename the file, or explain the row with rest spaced",
+        error.RowTwice => "the manifest holds this row twice",
+        error.RowShipped => "a path that the manifest withholds stands in " ++
+            "the seed; stop the publish and read how it arrived",
+        error.SeedAbsent => "the seed root is absent; project the seed " ++
+            "first, so the reading has a seed to read",
+        error.RestRowAwake => "the path stands in the tree again; take its " ++
+            "rest row out of the manifest",
+        error.RestRowGhost => "the manifest holds zero sub_exclude rows " ++
+            "for this rest row",
+        error.RestTwice => "the manifest holds this rest row twice",
+        error.RestMisfit => "the word spaced fits a row that holds a space; " ++
+            "this row holds zero",
+        error.RestMalformed => "a rest row reads: rest left|moved|" ++
+            "submodule|spaced PATH, and rest moved is followed at once by " ++
+            "a row: to DEST",
+        error.MovedToAbsent => "the new home is absent or is a link; name " ++
+            "the folder or file where the content truly lives",
+        error.MovedToOpen => "the new home ships with the seed; give it a " ++
+            "sub_exclude row of its own, or move it under a personal root",
+        error.SubmoduleUndeclared => ".gitmodules is silent about this " ++
+            "path; declare it there, or explain the row with another word",
+        error.TableFull => "a table grew past its bound",
+    };
+}
+
+fn expect_fault(
+    manifest_text: []const u8,
+    gitmodules: []const u8,
+    standing: []const Standing,
+    dest_standing: Standing,
+    want: RowError,
+    want_fault: []const u8,
+) !void {
+    var m: Manifest = undefined;
+    var fault: []const u8 = "";
+    const parsed = parse_manifest(manifest_text, &m, &fault);
+    if (parsed) |_| {
+        mark_declared(gitmodules, &m);
+        var r: u32 = 0;
+        while (r < m.rest_count) : (r += 1) {
+            m.rests[r].dest_standing = dest_standing;
+        }
+        if (judge(&m, standing, &fault)) |_| {
+            return error.SelftestAcceptedAFault;
+        } else |err| {
+            if (err != want) return error.SelftestWrongName;
+        }
+    } else |err| {
+        if (err != want) return error.SelftestWrongName;
+    }
+    if (!std.mem.eql(u8, fault, want_fault)) return error.SelftestWrongRow;
+}
+
+const selftest_refusals: u32 = 19;
+
+fn run_selftest() !u32 {
+    const here = [_]Standing{.present};
+    const gone = [_]Standing{.absent};
+    const linked = [_]Standing{.link};
+    const mods = "[submodule \"lib/elm\"]\n\tpath = lib/elm\n\turl = x\n";
+    const roots = "personal vault\nallow docs\nallow lib\n";
+
+    // Welcome: seven rows, each kind of reading once and `moved` twice.
+    const welcome = roots ++
+        "sub_exclude docs/private\n" ++
+        "sub_exclude docs/gone.md\n" ++
+        "rest left docs/gone.md\n" ++
+        "sub_exclude docs/old\n" ++
+        "rest moved docs/old\n" ++
+        "  to docs/private/old\n" ++
+        "sub_exclude docs/tool.sh\n" ++
+        "rest moved docs/tool.sh\n" ++
+        "  to vault/tool.sh\n" ++
+        "sub_exclude lib/elm\n" ++
+        "rest submodule lib/elm\n" ++
+        "sub_exclude docs/a b.html\n" ++
+        "rest spaced docs/a b.html\n" ++
+        "sub_exclude docs/door\n" ++
+        "rest moved docs/door\n" ++
+        "  to vault/door\n";
+    var m: Manifest = undefined;
+    var fault: []const u8 = "";
+    try parse_manifest(welcome, &m, &fault);
+    if (m.row_count != 7 or m.rest_count != 6) return error.SelftestParse;
+    if (m.personal_count != 1 or m.allow_count != 2) return error.SelftestParse;
+    mark_declared(mods, &m);
+    var r: u32 = 0;
+    while (r < m.rest_count) : (r += 1) m.rests[r].dest_standing = .present;
+    const ok = [_]Standing{
+        .present, .absent, .absent, .absent, .absent, .absent, .link,
+    };
+    const tally = try judge(&m, &ok, &fault);
+    if (tally.rows != 7 or tally.present != 1 or tally.resting != 5 or
+        tally.spaced != 1) return error.SelftestTally;
+    // A declared submodule whose folder stands reads present.
+    const fetched = [_]Standing{
+        .present, .absent, .absent, .absent, .present, .absent, .link,
+    };
+    const tally2 = try judge(&m, &fetched, &fault);
+    if (tally2.present != 2 or tally2.resting != 4) return error.SelftestTally;
+    if (!withheld(&m, "docs/private/deep/x.md")) return error.SelftestCover;
+    if (withheld(&m, "docs/private-notes/x.md")) return error.SelftestCover;
+    if (!plain_path("a/b.c") or plain_path("a//b") or plain_path("./a") or
+        plain_path("a/../b") or plain_path("/a") or plain_path("a/"))
+    {
+        return error.SelftestPlainPath;
+    }
+
+    // Refusals, each by name, and each naming the row or the home at fault.
+    var n: u32 = 0;
+    const one = roots ++ "sub_exclude docs/private\n";
+    // 1. A folder moved, so its row is adrift.
+    try expect_fault(one, "", &gone, .absent, error.RowAdrift, "docs/private");
+    n += 1;
+    // 2. A link stands at the old path.
+    try expect_fault(
+        one,
+        "",
+        &linked,
+        .absent,
+        error.RowNamesLink,
+        "docs/private",
+    );
+    n += 1;
+    // 3, 4. A link explained by `left`, and by `submodule`.
+    const left = one ++ "rest left docs/private\n";
+    try expect_fault(
+        left,
+        "",
+        &linked,
+        .absent,
+        error.RowNamesLink,
+        "docs/private",
+    );
+    n += 1;
+    const sub = roots ++ "sub_exclude lib/elm\nrest submodule lib/elm\n";
+    try expect_fault(
+        sub,
+        mods,
+        &linked,
+        .absent,
+        error.RowNamesLink,
+        "lib/elm",
+    );
+    n += 1;
+    // 5. A path at rest that stands again.
+    try expect_fault(
+        left,
+        "",
+        &here,
+        .absent,
+        error.RestRowAwake,
+        "docs/private",
+    );
+    n += 1;
+    // 6. A moved path that stands again.
+    const moved = one ++ "rest moved docs/private\nto vault/private\n";
+    try expect_fault(
+        moved,
+        "",
+        &here,
+        .present,
+        error.RestRowAwake,
+        "docs/private",
+    );
+    n += 1;
+    // 7. A new home that is absent.
+    try expect_fault(
+        moved,
+        "",
+        &gone,
+        .absent,
+        error.MovedToAbsent,
+        "vault/private",
+    );
+    n += 1;
+    // 8. A new home in a room that ships, with zero rows over it.
+    const open = one ++ "rest moved docs/private\nto lib/private\n";
+    try expect_fault(
+        open,
+        "",
+        &gone,
+        .present,
+        error.MovedToOpen,
+        "lib/private",
+    );
+    n += 1;
+    // 9. A new home under a personal root that also holds an allow row.
+    const both = "allow vault\n" ++ moved;
+    try expect_fault(
+        both,
+        "",
+        &gone,
+        .present,
+        error.MovedToOpen,
+        "vault/private",
+    );
+    n += 1;
+    // 10. A submodule that `.gitmodules` leaves out.
+    try expect_fault(
+        sub,
+        "",
+        &gone,
+        .absent,
+        error.SubmoduleUndeclared,
+        "lib/elm",
+    );
+    n += 1;
+    // 11. A rest row whose row is gone.
+    const ghost = one ++ "rest left docs/never\n";
+    try expect_fault(
+        ghost,
+        "",
+        &here,
+        .absent,
+        error.RestRowGhost,
+        "docs/never",
+    );
+    n += 1;
+    // 12, 13. A rest row twice, and a row twice.
+    const rest2 = left ++ "rest left docs/private\n";
+    try expect_fault(
+        rest2,
+        "",
+        &gone,
+        .absent,
+        error.RestTwice,
+        "docs/private",
+    );
+    n += 1;
+    const two = [_]Standing{ .present, .present };
+    const row2 = one ++ "sub_exclude docs/private\n";
+    try expect_fault(row2, "", &two, .absent, error.RowTwice, "docs/private");
+    n += 1;
+    // 14. A path that ends in a slash.
+    const bent = roots ++ "sub_exclude docs/private/\n";
+    try expect_fault(
+        bent,
+        "",
+        &here,
+        .absent,
+        error.RowBentPath,
+        "docs/private/",
+    );
+    n += 1;
+    // 15. A spaced row with zero rest rows.
+    const spaced = roots ++ "sub_exclude docs/a b\n";
+    try expect_fault(
+        spaced,
+        "",
+        &gone,
+        .absent,
+        error.RowReadsShort,
+        "docs/a b",
+    );
+    n += 1;
+    // 16. The word `spaced` on a row that holds zero spaces.
+    const misfit = one ++ "rest spaced docs/private\n";
+    try expect_fault(
+        misfit,
+        "",
+        &gone,
+        .absent,
+        error.RestMisfit,
+        "docs/private",
+    );
+    n += 1;
+    // 17. A `to` row with zero `rest moved` rows above it.
+    const lone = one ++ "to vault/private\n";
+    try expect_fault(
+        lone,
+        "",
+        &here,
+        .absent,
+        error.RestMalformed,
+        "to vault/private",
+    );
+    n += 1;
+    // 18. A `rest moved` row that lacks its `to` row.
+    const half = one ++ "rest moved docs/private\n";
+    try expect_fault(
+        half,
+        "",
+        &gone,
+        .absent,
+        error.RestMalformed,
+        "docs/private",
+    );
+    n += 1;
+    // 19. A reason outside the four words.
+    const word = one ++ "rest tired docs/private\n";
+    try expect_fault(
+        word,
+        "",
+        &gone,
+        .absent,
+        error.RestMalformed,
+        "rest tired docs/private",
+    );
+    n += 1;
+    // invariant: the count in the closing line equals the cases run.
+    assert(n == selftest_refusals);
+    return n;
+}
+
+fn report(err: RowError, fault: []const u8) void {
+    print("RED: withhold_rows -- {s}: {s}{c}  {s}.{c}", .{
+        @errorName(err), fault, nl, teach(err), nl,
+    });
+}
+
+fn run_seed(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    manifest_path: []const u8,
+    seed_root: []const u8,
+) !u8 {
+    // invariant: a manifest and a seed root are named.
+    assert(manifest_path.len >= 1 and seed_root.len >= 1);
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, seed_root, .{}) catch {
+        report(error.SeedAbsent, seed_root);
+        return 1;
+    };
+    const bytes = try cwd.readFileAlloc(
+        io,
+        manifest_path,
+        garden,
+        .limited(max_file_bytes),
+    );
+    const m = try garden.create(Manifest);
+    var fault: []const u8 = "";
+    parse_manifest(bytes, m, &fault) catch |err| {
+        report(err, fault);
+        return 1;
+    };
+    if (first_shipped(io, m, seed_root)) |path| {
+        report(error.RowShipped, path);
+        return 1;
+    }
+    // invariant: the manifest was read whole.
+    assert(m.row_count <= max_rows);
+    print("GREEN: withhold_rows seed -- {d} rows, and zero of their paths " ++
+        "stand in {s}.{c}", .{ m.row_count, seed_root, nl });
+    return 0;
+}
+
+fn run_check(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    manifest_path: []const u8,
+    root: []const u8,
+) !u8 {
+    // invariant: a manifest and a root are named.
+    assert(manifest_path.len >= 1 and root.len >= 1);
+    const cwd = std.Io.Dir.cwd();
+    const bytes = try cwd.readFileAlloc(
+        io,
+        manifest_path,
+        garden,
+        .limited(max_file_bytes),
+    );
+    const m = try garden.create(Manifest);
+    var fault: []const u8 = "";
+    parse_manifest(bytes, m, &fault) catch |err| {
+        report(err, fault);
+        return 1;
+    };
+
+    // The tree's own declaration of submodules; an absent file declares zero.
+    const mods_path = try std.fmt.allocPrint(
+        garden,
+        "{s}/.gitmodules",
+        .{root},
+    );
+    const mods: []const u8 = cwd.readFileAlloc(
+        io,
+        mods_path,
+        garden,
+        .limited(max_file_bytes),
+    ) catch "";
+    mark_declared(mods, m);
+
+    var r: u32 = 0;
+    while (r < m.rest_count) : (r += 1) {
+        if (m.rests[r].dest.len == 0) continue;
+        m.rests[r].dest_standing = stand(io, root, m.rests[r].dest);
+    }
+    const standing = try garden.alloc(Standing, m.row_count);
+    var i: u32 = 0;
+    while (i < m.row_count) : (i += 1) {
+        const short = short_form(m.rows[i]);
+        standing[i] = if (plain_path(short))
+            stand(io, root, short)
+        else
+            .absent;
+    }
+    // invariant: one standing was read for each row.
+    assert(i == m.row_count and r == m.rest_count);
+
+    const tally = judge(m, standing, &fault) catch |err| {
+        report(err, fault);
+        return 1;
+    };
+    // invariant: the tally counts every row once.
+    assert(tally.rows == m.row_count);
+    print("GREEN: withhold_rows -- {d} rows follow the tree: {d} present, " ++
+        "{d} at rest, {d} spaced.{c}", .{
+        tally.rows, tally.present, tally.resting, tally.spaced, nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+    const manifest = "template-manifest.kyri";
+    const cache = "tools/.cache/fusion/seed_cache";
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        const n = try run_selftest();
+        print("GREEN: withhold_rows selftest -- one welcome of seven rows, " ++
+            "{d} refusals by name.{c}", .{ n, nl });
+        return 0;
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "seed")) {
+        if (args.len == 2) return run_seed(io, garden, manifest, cache);
+        if (args.len == 4) return run_seed(io, garden, args[2], args[3]);
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "check")) {
+        if (args.len == 2) return run_check(io, garden, manifest, ".");
+        if (args.len == 4) return run_check(io, garden, args[2], args[3]);
+    }
+    print("usage: withhold_rows check [MANIFEST ROOT] | " ++
+        "seed [MANIFEST SEEDROOT] | selftest{c}", .{nl});
+    return 2;
+}

@@ -1,0 +1,641 @@
+//! pond/apps/tablecloth.rye -- the named artifact
+//! store (compass-surface).
+//!
+//! Tablecloth is the naming layer over
+//! blaze/beading.rye's content-addressed BeadStore.
+//! An artifact is beaded into the shared store (a
+//! bead held twice is stored once, the dedup
+//! dividend), and the catalog binds a human name
+//! to that stored content address -- the whole
+//! digest and the bead-index recipe that
+//! reassembles it. Asking by name reassembles the
+//! artifact, every bead proving itself against its
+//! digest, so a tampered byte refuses before a
+//! single byte is trusted. Same bytes stored once,
+//! named many times, never rewritten in place --
+//! accrete-never-break.
+//!
+//! The Brix-facing face is a `format tablecloth-v1`
+//! flat-Kyri manifest -- one line per artifact,
+//! `artifact <name> <digest> <len>`. Render and
+//! parse round-trip it name for name and address
+//! for address. A name is one field of that line,
+//! so a space or newline refuses at the store edge
+//! (NameHasSeparator).
+//!
+//!   rye build pond/apps/tablecloth.rye \
+//!     -femit-bin=pond/bin/tablecloth
+//!   pond/bin/tablecloth selftest
+//!
+//! Scope: active-designing/date/202608/
+//!   20260812-142132_buhr-journey7-tablecloth
+//!   -artifact-store-exploration.md
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const beading = @import("blaze/beading.rye");
+const tally_copy = @import("tally_copy.rye");
+const parse_int = @import("parse_int.rye");
+const str_repeat = @import("tally_str_repeat.rye").str_repeat;
+
+pub const tablecloth_version = "20260812.142132";
+
+// An artifact's human name. Short and plain, so
+// a manifest line stays readable. Bounded on
+// LENGTH alone: grammar enforced by
+// name_is_one_field below.
+pub const max_name: u32 = 48;
+// The catalog's capacity - how many named artifacts one cloth holds.
+pub const max_artifacts: u32 = 32;
+// An artifact's whole byte budget, bounded by what a bead-index can address.
+pub const max_content_bytes: u32 = beading.max_resin_bytes;
+// A SHA3-256 whole digest rendered lowercase hex: two chars per raw byte.
+const digest_raw_len: u32 = 32;
+const digest_hex_len: u32 = digest_raw_len * 2;
+// A bead-index recipe is itself a resin, so it fits the same bound.
+const max_index_bytes: u32 = beading.max_resin_bytes;
+
+pub const ClothError = error{
+    NameEmpty,
+    NameTooLong,
+    NameHasSeparator,
+    NameTaken,
+    UnknownArtifact,
+    CatalogFull,
+    ContentTooLarge,
+    Overflow,
+    BadManifest,
+};
+
+// One named artifact: name, content address, and
+// rebuild recipe. name_len <= max_name.
+const Entry = struct {
+    name: [max_name]u8,
+    name_len: u32,
+    whole_digest: [32]u8,
+    whole_len: u32,
+    index: [max_index_bytes]u8,
+    index_len: u32,
+};
+
+/// Bounded catalog: names to content addresses
+/// over a shared BeadStore.
+// count <= max_artifacts; entries honor invariant.
+pub const Catalog = struct {
+    entries: [max_artifacts]Entry,
+    count: u32,
+
+    pub fn empty() Catalog {
+        return .{ .entries = undefined, .count = 0 };
+    }
+
+    fn find(self: *const Catalog, name: []const u8) ?u32 {
+        // invariant: the search stays within the live count
+        assert(self.count <= max_artifacts);
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            const e = &self.entries[i];
+            if (std.mem.eql(u8, e.name[0..e.name_len], name)) return i;
+        }
+        // invariant: a miss scanned every live entry
+        assert(i == self.count);
+        return null;
+    }
+};
+
+// Render raw bytes as lowercase hex, two chars per byte.
+fn write_hex_lower(bytes: []const u8, out: []u8) void {
+    // invariant: the output holds two hex chars per input byte
+    assert(out.len >= bytes.len * 2);
+    const digits = "0123456789abcdef";
+    var i: u32 = 0;
+    while (i < bytes.len) : (i += 1) {
+        out[i * 2] = digits[bytes[i] >> 4];
+        out[i * 2 + 1] = digits[bytes[i] & 0x0F];
+    }
+    // invariant: every input byte produced its two hex chars
+    assert(i == bytes.len);
+}
+
+// A name travels the manifest as one field on one
+// line, so space and newline can never sit inside
+// one. Read at the edge a name enters, so every
+// name the catalog holds parses back.
+fn name_is_one_field(name: []const u8) bool {
+    // invariant: the scan reads a name already inside its length bound
+    assert(name.len <= max_name);
+    var i: u32 = 0;
+    while (i < name.len) : (i += 1) {
+        if (name[i] == ' ' or name[i] == '\n') return false;
+    }
+    // invariant: a name that reaches here was read whole
+    assert(i == name.len);
+    return true;
+}
+
+/// Store an artifact under a name. Content is
+/// beaded into the shared store (dedup earned
+/// across artifacts sharing bytes). Returns the
+/// beading report. Refuses empty, overlong, or
+/// separator name, taken name, full catalog, or
+/// oversized content.
+pub fn store_artifact(
+    cat: *Catalog,
+    store: *beading.BeadStore,
+    name: []const u8,
+    content: []const u8,
+) (beading.BeadError || ClothError)!beading.BeadReport {
+    // a name carries at least one byte
+    if (name.len == 0) return error.NameEmpty;
+    if (name.len > max_name) return error.NameTooLong; // a name fits its budget
+    // a name is one manifest field
+    if (!name_is_one_field(name))
+        return error.NameHasSeparator;
+    if (content.len > max_content_bytes)
+        return error.ContentTooLarge;
+    // names are unique in a cloth
+    if (cat.find(name) != null)
+        return error.NameTaken;
+    if (cat.count >= max_artifacts)
+        return error.CatalogFull;
+    // invariant: room remains for exactly this entry
+    assert(cat.count < max_artifacts);
+
+    var index: [max_index_bytes]u8 = undefined;
+    const b = try beading.bead_content_defined(store, content, index[0..]);
+
+    var e = &cat.entries[cat.count];
+    tally_copy.copy_disjoint(u8, e.name[0..name.len], name);
+    e.name_len = @intCast(name.len);
+    e.whole_digest = b.whole_digest;
+    e.whole_len = @intCast(content.len);
+    tally_copy.copy_disjoint(u8, e.index[0..b.len], index[0..b.len]);
+    e.index_len = b.len;
+    cat.count += 1;
+
+    // invariant: the catalog grew and stays within its bound
+    assert(cat.count <= max_artifacts);
+    return b.report;
+}
+
+/// Fetch an artifact by name into out, returning
+/// its length. Reassembly proves every bead
+/// against its digest. Tampered bead refuses
+/// DigestMismatch; unknown name refuses.
+pub fn fetch_artifact(
+    cat: *const Catalog,
+    store: *const beading.BeadStore,
+    name: []const u8,
+    out: []u8,
+) (beading.BeadError || ClothError)!u32 {
+    const i = cat.find(name) orelse return error.UnknownArtifact;
+    // invariant: a found index is within the live catalog
+    assert(i < cat.count);
+    const e = &cat.entries[i];
+    const re = try beading.reassemble(
+        store,
+        beading.tile_bead_index,
+        e.index[0..e.index_len],
+        out,
+    );
+    // invariant: reassembly returns exactly the whole the name pins
+    assert(re.len == e.whole_len);
+    // invariant: reassembled address matches recorded
+    assert(std.mem.eql(
+        u8,
+        re.whole_digest[0..],
+        e.whole_digest[0..],
+    ));
+    return re.len;
+}
+
+/// The width, in bytes, of a rendered content address (lowercase hex digest).
+pub const address_hex_width: u32 = digest_hex_len;
+
+/// Write the content address a name pins as
+/// lowercase hex into out. Refuses unknown name.
+pub fn address_hex(
+    cat: *const Catalog,
+    name: []const u8,
+    out: []u8,
+) ClothError!void {
+    // invariant: the output holds a whole rendered address
+    assert(out.len >= digest_hex_len);
+    const i = cat.find(name) orelse return error.UnknownArtifact;
+    // invariant: a found index is within the live catalog
+    assert(i < cat.count);
+    write_hex_lower(
+        cat.entries[i].whole_digest[0..],
+        out[0..digest_hex_len],
+    );
+}
+
+/// Catalog index a name occupies, or null if
+/// unknown. The keyed layer reads the owning
+/// point alongside this index.
+pub fn index_of(
+    cat: *const Catalog,
+    name: []const u8,
+) ?u32 {
+    // invariant: the lookup stays within the catalog bound
+    assert(cat.count <= max_artifacts);
+    return cat.find(name);
+}
+
+/// Human name at catalog index `i`, as a slice
+/// into the catalog's own storage.
+pub fn artifact_name(
+    cat: *const Catalog,
+    i: u32,
+) []const u8 {
+    // invariant: the index names a live entry
+    assert(i < cat.count);
+    const e = &cat.entries[i];
+    // invariant: the held name honors its length bound
+    assert(e.name_len <= max_name);
+    return e.name[0..e.name_len];
+}
+
+/// Whole length of the artifact a name pins.
+pub fn artifact_len(
+    cat: *const Catalog,
+    name: []const u8,
+) ClothError!u32 {
+    // invariant: the search stays within the catalog bound
+    assert(cat.count <= max_artifacts);
+    const i = cat.find(name) orelse return error.UnknownArtifact;
+    // invariant: a found index is within the live catalog
+    assert(i < cat.count);
+    return cat.entries[i].whole_len;
+}
+
+/// Render the catalog as `format tablecloth-v1`
+/// manifest, returning its length.
+pub fn render_manifest(
+    cat: *const Catalog,
+    out: []u8,
+) ClothError!u32 {
+    // invariant: a manifest names at most the catalog bound
+    assert(cat.count <= max_artifacts);
+    const header = "format tablecloth-v1\n";
+    if (header.len > out.len) return error.Overflow;
+    tally_copy.copy_disjoint(u8, out[0..header.len], header);
+    var off: u32 = @intCast(header.len);
+
+    var i: u32 = 0;
+    while (i < cat.count) : (i += 1) {
+        const e = &cat.entries[i];
+        var hex: [digest_hex_len]u8 = undefined;
+        write_hex_lower(e.whole_digest[0..], hex[0..]);
+        const line = std.fmt.bufPrint(
+            out[off..],
+            "artifact {s} {s} {d}\n",
+            .{
+                e.name[0..e.name_len],
+                hex[0..],
+                e.whole_len,
+            },
+        ) catch return error.Overflow;
+        off += @intCast(line.len);
+    }
+    // invariant: the rendered manifest stays within the buffer
+    assert(off <= out.len);
+    return off;
+}
+
+// A parsed manifest entry: published name, address
+// (hex), and length. Recipe lives in Catalog.
+pub const ManifestEntry = struct {
+    name: [max_name]u8,
+    name_len: u32,
+    digest_hex: [digest_hex_len]u8,
+    whole_len: u32,
+};
+
+/// Manifest read back: names, addresses, lengths.
+// Invariant: count <= max_artifacts.
+pub const Manifest = struct {
+    entries: [max_artifacts]ManifestEntry,
+    count: u32,
+};
+
+/// Parse a `format tablecloth-v1` manifest into
+/// names, addresses, and lengths. Bad header or
+/// malformed line refuses (BadManifest).
+pub fn parse_manifest(text: []const u8, man: *Manifest) ClothError!void {
+    man.count = 0;
+    // invariant: parsing starts from an empty manifest
+    assert(man.count == 0);
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const first = lines.next() orelse return error.BadManifest;
+    if (!std.mem.eql(u8, first, "format tablecloth-v1"))
+        return error.BadManifest;
+
+    while (lines.next()) |line| {
+        // trailing newline yields empty final piece
+        if (line.len == 0) continue;
+        if (man.count >= max_artifacts) return error.CatalogFull;
+
+        var parts = std.mem.tokenizeScalar(u8, line, ' ');
+        const tag = parts.next() orelse return error.BadManifest;
+        if (!std.mem.eql(u8, tag, "artifact")) return error.BadManifest;
+        const name = parts.next() orelse return error.BadManifest;
+        const hex = parts.next() orelse return error.BadManifest;
+        const len_tok = parts.next() orelse return error.BadManifest;
+        // no slack past the fields
+        if (parts.next() != null)
+            return error.BadManifest;
+        if (name.len == 0) return error.BadManifest;
+        if (name.len > max_name) return error.BadManifest;
+        if (hex.len != digest_hex_len) return error.BadManifest;
+        const whole_len = parse_int.parse_int(
+            u32,
+            len_tok,
+            .{},
+        ) catch return error.BadManifest;
+
+        var e = &man.entries[man.count];
+        tally_copy.copy_disjoint(u8, e.name[0..name.len], name);
+        e.name_len = @intCast(name.len);
+        tally_copy.copy_disjoint(u8, e.digest_hex[0..], hex);
+        e.whole_len = whole_len;
+        man.count += 1;
+    }
+    // invariant: a parsed manifest holds no more than the bound
+    assert(man.count <= max_artifacts);
+}
+
+const doc_a = "linen holds the warp, hemp the weft" ++
+    " - a cloth over the table, plain and glad.";
+const doc_b = "ramie brightens the border where" ++
+    " the light lands, and the table keeps its word.";
+
+fn run_tablecloth_selftest() !u8 {
+    // Store two names over one content: same bytes
+    // stored once, named twice.
+    var store: beading.BeadStore = .empty();
+    var cat: Catalog = .empty();
+
+    const rep_a = try store_artifact(&cat, &store, "notes.txt", doc_a);
+    assert(rep_a.beads_deposited >= 1); // a fresh artifact deposits its beads
+    const rep_copy = try store_artifact(&cat, &store, "notes-copy.txt", doc_a);
+    // identical content: nothing new stored
+    assert(rep_copy.beads_deposited == 0);
+    // every bead already held
+    assert(
+        rep_copy.beads_deduped == rep_copy.bead_count,
+    );
+
+    const rep_b = try store_artifact(&cat, &store, "site.md", doc_b);
+    // different content deposits its own beads
+    assert(rep_b.beads_deposited >= 1);
+    assert(cat.count == 3);
+
+    // Fetch each by name and prove the bytes
+    // returned are exactly the bytes stored.
+    var out: [max_content_bytes]u8 = undefined;
+    const n1 = try fetch_artifact(&cat, &store, "notes.txt", out[0..]);
+    assert(std.mem.eql(u8, out[0..n1], doc_a));
+    const n2 = try fetch_artifact(&cat, &store, "notes-copy.txt", out[0..]);
+    // one storage, two true names
+    assert(std.mem.eql(u8, out[0..n2], doc_a));
+    const n3 = try fetch_artifact(&cat, &store, "site.md", out[0..]);
+    assert(std.mem.eql(u8, out[0..n3], doc_b));
+
+    // Manifest round-trips: render then parse
+    // recovers name, address, length per entry.
+    var man_bytes: [1024]u8 = undefined;
+    const man_len = try render_manifest(&cat, man_bytes[0..]);
+    var man: Manifest = undefined;
+    try parse_manifest(man_bytes[0..man_len], &man);
+    assert(man.count == cat.count);
+    {
+        var i: u32 = 0;
+        while (i < man.count) : (i += 1) {
+            const ce = &cat.entries[i];
+            const me = &man.entries[i];
+            assert(std.mem.eql(
+                u8,
+                me.name[0..me.name_len],
+                ce.name[0..ce.name_len],
+            ));
+            assert(me.whole_len == ce.whole_len);
+            var hex: [digest_hex_len]u8 = undefined;
+            write_hex_lower(ce.whole_digest[0..], hex[0..]);
+            assert(std.mem.eql(
+                u8,
+                me.digest_hex[0..],
+                hex[0..],
+            ));
+        }
+    }
+
+    // Unwelcome: tampered bead refuses fetch by
+    // digest. Corrupt a bead in a fresh store.
+    {
+        var store_t: beading.BeadStore = .empty();
+        var cat_t: Catalog = .empty();
+        _ = try store_artifact(&cat_t, &store_t, "brief.txt", doc_a);
+        store_t.beads[0].bytes[0] +%= 1; // flip one byte of a held bead
+        var scratch: [max_content_bytes]u8 = undefined;
+        if (fetch_artifact(&cat_t, &store_t, "brief.txt", scratch[0..])) |_| {
+            return error.DigestMismatch;
+        } else |err| {
+            assert(err == error.DigestMismatch);
+        }
+    }
+
+    // Unwelcome: an unknown name refuses.
+    {
+        var scratch: [max_content_bytes]u8 = undefined;
+        if (fetch_artifact(&cat, &store, "absent.txt", scratch[0..])) |_| {
+            return error.UnknownArtifact;
+        } else |err| {
+            assert(err == error.UnknownArtifact);
+        }
+    }
+
+    // Unwelcome: a name already taken refuses.
+    if (store_artifact(&cat, &store, "notes.txt", doc_b)) |_| {
+        return error.NameTaken;
+    } else |err| {
+        assert(err == error.NameTaken);
+    }
+
+    // Unwelcome: an empty and an overlong name refuse.
+    if (store_artifact(&cat, &store, "", doc_a)) |_| {
+        return error.NameEmpty;
+    } else |err| {
+        assert(err == error.NameEmpty);
+    }
+    {
+        const long_name = str_repeat("x", (max_name + 1));
+        if (store_artifact(&cat, &store, long_name, doc_a)) |_| {
+            return error.NameTooLong;
+        } else |err| {
+            assert(err == error.NameTooLong);
+        }
+    }
+
+    // Unwelcome: manifest separator in name refuses.
+    // Space splits fields; newline splits lines.
+    {
+        if (store_artifact(&cat, &store, "my notes", doc_a)) |_| {
+            return error.NameHasSeparator;
+        } else |err| {
+            assert(err == error.NameHasSeparator);
+        }
+        if (store_artifact(&cat, &store, "two\nlines", doc_a)) |_| {
+            return error.NameHasSeparator;
+        } else |err| {
+            assert(err == error.NameHasSeparator);
+        }
+    }
+
+    // Proven from the parser's side: the line such
+    // a name WOULD render reads as a different shape
+    // and refuses. 256 bytes holds header, one line,
+    // a 64-char address, and a length.
+    {
+        var line_buf: [256]u8 = undefined;
+        var hex: [digest_hex_len]u8 = undefined;
+        write_hex_lower(cat.entries[0].whole_digest[0..], hex[0..]);
+        const split = std.fmt.bufPrint(
+            line_buf[0..],
+            "format tablecloth-v1\n" ++
+                "artifact my notes {s} {d}\n",
+            .{
+                hex[0..],
+                cat.entries[0].whole_len,
+            },
+        ) catch return error.Overflow;
+        var bad: Manifest = undefined;
+        if (parse_manifest(split, &bad)) |_| {
+            return error.BadManifest;
+        } else |err| {
+            assert(err == error.BadManifest);
+        }
+    }
+
+    // Unwelcome: content past the resin bound refuses.
+    {
+        var big: [max_content_bytes + 1]u8 = undefined;
+        var i: u32 = 0;
+        while (i < big.len) : (i += 1) big[i] = 'z';
+        if (store_artifact(&cat, &store, "too-big.bin", big[0..])) |_| {
+            return error.ContentTooLarge;
+        } else |err| {
+            assert(err == error.ContentTooLarge);
+        }
+    }
+
+    // Unwelcome: a manifest with the wrong header refuses.
+    {
+        var bad: Manifest = undefined;
+        if (parse_manifest("format not-a-cloth\nartifact a ff 1\n", &bad)) |_| {
+            return error.BadManifest;
+        } else |err| {
+            assert(err == error.BadManifest);
+        }
+    }
+
+    // Unwelcome: a full catalog refuses the next
+    // name. Fresh cloth so working one stays. Same
+    // content dedups, so catalog fills, not store.
+    {
+        var store_f: beading.BeadStore = .empty();
+        var cat_f: Catalog = .empty();
+        var n: u32 = 0;
+        while (n < max_artifacts) : (n += 1) {
+            // 16 bytes holds every name this loop writes
+            var nm: [16]u8 = undefined;
+            const name = std.fmt.bufPrint(
+                nm[0..],
+                "f{d}.txt",
+                .{n},
+            ) catch return error.Overflow;
+            _ = try store_artifact(&cat_f, &store_f, name, doc_a);
+        }
+        // invariant: catalog exactly full before refusal
+        assert(cat_f.count == max_artifacts);
+        if (store_artifact(&cat_f, &store_f, "one-too-many.txt", doc_a)) |_| {
+            return error.CatalogFull;
+        } else |err| {
+            assert(err == error.CatalogFull);
+        }
+    }
+
+    // Unwelcome: a buffer too small refuses Overflow.
+    // Proven at BOTH doors: eight bytes cannot hold
+    // the header, and forty holds header but no line.
+    {
+        var tiny: [8]u8 = undefined;
+        if (render_manifest(&cat, tiny[0..])) |_| {
+            return error.Overflow;
+        } else |err| {
+            assert(err == error.Overflow);
+        }
+        var short: [40]u8 = undefined;
+        if (render_manifest(&cat, short[0..])) |_| {
+            return error.Overflow;
+        } else |err| {
+            assert(err == error.Overflow);
+        }
+    }
+
+    print("tablecloth: stored 3 names over" ++
+        " 2 contents; one stored once," ++
+        " named twice\n", .{});
+    print("tablecloth: dedup dividend -" ++
+        " notes-copy deposited {d}" ++
+        " beads, deduped {d}\n", .{
+        rep_copy.beads_deposited,
+        rep_copy.beads_deduped,
+    });
+    print("tablecloth: fetch by name" ++
+        " returned {d}/{d}/{d} bytes," ++
+        " each equal to stored\n", .{
+        n1, n2, n3,
+    });
+    print("tablecloth: tablecloth-v1" ++
+        " manifest round-tripped {d}" ++
+        " artifacts, len {d}\n", .{
+        man.count, man_len,
+    });
+    print("tablecloth: tampered bead," ++
+        " unknown name, taken name" ++
+        " refused whole GREEN\n", .{});
+    print("tablecloth: empty name," ++
+        " overlong name, oversized" ++
+        " content refused GREEN\n", .{});
+    print("tablecloth: separator in" ++
+        " name refused GREEN\n", .{});
+    print("tablecloth: bad manifest" ++
+        " header refused GREEN\n", .{});
+    print("tablecloth: full catalog and" ++
+        " buffer too small refused" ++
+        " GREEN\n", .{});
+    print("tablecloth: version {s}\n", .{
+        tablecloth_version,
+    });
+    print("GREEN: tablecloth; a name" ++
+        " pins a content address," ++
+        " fetch returns true bytes." ++
+        "\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2) {
+        const st = std.mem.eql(u8, args[1], "selftest");
+        const tc = std.mem.eql(u8, args[1], "tablecloth");
+        if (st or tc) {
+            return run_tablecloth_selftest();
+        }
+    }
+    return run_tablecloth_selftest();
+}

@@ -1,0 +1,878 @@
+//! modules/fusion/twin_index.rye -- the generated index of the design twin.
+//!
+//! Stamp: `20261201.094031` -- the twin room `active-designing-2/` holds one
+//! living page per topic, and this program writes `index.md`, the page that
+//! lists each living page once under its shelf. The text is a pure function of
+//! two inputs: the ledger (`perpetuate-ledger.kyri`: the stamp, the shelf list,
+//! and the fate of each row) and the pages (the title, the shelf, and the room
+//! mark of each), so the committed bytes can be held to the folder.
+//!
+//!   twin_index selftest        prove the generator on embedded text
+//!   twin_index emit [ROOM]     write ROOM/index.md
+//!   twin_index check [ROOM]    read ROOM/index.md against the folder
+//!
+//! `check` refuses by name: `NoIndex` (the file is absent), `IndexGhost` (a
+//! listed page has no file), `IndexMissing` (a page is absent from the index),
+//! `IndexTwice` (a page is listed more than once), and `IndexStale` (the bytes
+//! differ from the regenerated text, as when a count or a shelf moved).
+//! `emit` refuses a page without a title, a shelf, or a room mark, a shelf that
+//! the ledger header lacks, a file name over 35 characters (the link line
+//! stays within 80 columns), and a room over 64 pages.
+//!
+//! The README door and this index stand outside the page count of
+//! `twin_gates.rye`, and `perpetuate_ledger.rye` leaves both out of its page
+//! list.
+//!
+//! TAME bounds: at most 64 pages, 16 shelves, 64 KiB read from each file, and
+//! a 32 KiB output, all static.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261201.094031";
+const nl: u8 = 10;
+
+const max_pages: usize = 64;
+const max_shelves: usize = 16;
+const read_cap: usize = 65536;
+const out_cap: usize = 32768;
+const max_name: usize = 35;
+const max_width: usize = 80;
+const default_room = "active-designing-2";
+const ledger_name = "perpetuate-ledger.kyri";
+const index_name = "index.md";
+const door_name = "README.md";
+const ledger_format = "perpetuate-ledger-v1";
+
+const fate_names = [_][]const u8{
+    "perpetuated", "kept", "superseded", "retired", "private", "open",
+};
+const n_fates: usize = fate_names.len;
+
+pub const IndexError = error{
+    NoLedger,
+    BadLedger,
+    UnknownShelf,
+    TooManyShelves,
+    MissingTitle,
+    MissingShelf,
+    MissingRoom,
+    NameTooLong,
+    TooManyPages,
+    OutputFull,
+    NoIndex,
+    IndexMissing,
+    IndexTwice,
+    IndexGhost,
+    IndexStale,
+};
+
+/// The page or the line that a refusal names.
+var bad_name: []const u8 = "";
+
+const Shelf = struct {
+    code: []const u8,
+    name: []const u8,
+    rows: u32,
+    fate: [n_fates]u32,
+};
+
+const Ledger = struct {
+    stamp: []const u8,
+    shelves: [max_shelves]Shelf,
+    n: usize,
+    rows: u32,
+    fate: [n_fates]u32,
+};
+
+const Page = struct {
+    name: []const u8,
+    title: []const u8,
+    shelf: []const u8,
+    room: []const u8,
+};
+
+// ---------------------------------------------------------------------------
+// A bounded writer.
+// ---------------------------------------------------------------------------
+
+const Out = struct {
+    buf: []u8,
+    n: usize,
+
+    fn put(self: *Out, s: []const u8) IndexError!void {
+        // invariant: the fill never passes the static buffer.
+        // invariant: a put that would pass its end refuses and writes zero.
+        assert(self.n <= self.buf.len);
+        if (self.n + s.len > self.buf.len) return error.OutputFull;
+        @memcpy(self.buf[self.n .. self.n + s.len], s);
+        self.n += s.len;
+    }
+
+    fn line(self: *Out, s: []const u8) IndexError!void {
+        // invariant: a line is its text and one newline.
+        // invariant: the writer stays within its buffer.
+        assert(self.n <= self.buf.len);
+        try self.put(s);
+        try self.put("\n");
+    }
+
+    fn fmt(self: *Out, comptime f: []const u8, args: anytype) IndexError!void {
+        // invariant: the formatted text goes to the unused tail only.
+        // invariant: a tail that is too short refuses.
+        assert(self.n <= self.buf.len);
+        const r = std.fmt.bufPrint(self.buf[self.n..], f, args) catch {
+            return error.OutputFull;
+        };
+        self.n += r.len;
+    }
+
+    fn text(self: *const Out) []const u8 {
+        // invariant: the text is the filled part of the buffer.
+        // invariant: the fill is within the buffer.
+        assert(self.n <= self.buf.len);
+        return self.buf[0..self.n];
+    }
+};
+
+/// Puts `s` as whole words, each line led by `indent`, within 80 columns.
+fn put_wrapped(o: *Out, indent: []const u8, s: []const u8) IndexError!void {
+    // invariant: a line is the indent and whole words within 80 columns.
+    // invariant: a word longer than the room stands on a line of its own.
+    assert(indent.len + 10 < max_width);
+    var used: usize = 0;
+    var open = false;
+    var words = std.mem.tokenizeScalar(u8, s, ' ');
+    while (words.next()) |w| {
+        if (open and indent.len + used + 1 + w.len > max_width) {
+            try o.put("\n");
+            used = 0;
+            open = false;
+        }
+        if (open) {
+            try o.put(" ");
+            used += 1;
+        } else {
+            try o.put(indent);
+        }
+        try o.put(w);
+        used += w.len;
+        open = true;
+    }
+    if (open) try o.put("\n");
+}
+
+// ---------------------------------------------------------------------------
+// The readers: the ledger and a page.
+// ---------------------------------------------------------------------------
+
+fn starts(s: []const u8, head: []const u8) bool {
+    // invariant: a head longer than the text never matches.
+    // invariant: the compare reads the head's bytes and no more.
+    assert(head.len > 0);
+    return std.mem.startsWith(u8, s, head);
+}
+
+fn fate_index(name: []const u8) ?usize {
+    // invariant: the table holds six fates, each a plain lowercase word.
+    // invariant: a name is found by an exact compare.
+    assert(n_fates == 6);
+    for (fate_names, 0..) |f, i| {
+        if (std.mem.eql(u8, f, name)) return i;
+    }
+    return null;
+}
+
+fn shelf_by_code(l: *const Ledger, code: []const u8) ?usize {
+    // invariant: only the filled shelves are read.
+    // invariant: a code is found by an exact compare.
+    assert(l.n <= max_shelves);
+    var i: usize = 0;
+    while (i < l.n) : (i += 1) {
+        if (std.mem.eql(u8, l.shelves[i].code, code)) return i;
+    }
+    return null;
+}
+
+fn shelf_by_name(l: *const Ledger, name: []const u8) ?usize {
+    // invariant: only the filled shelves are read.
+    // invariant: a name is found by an exact compare.
+    assert(l.n <= max_shelves);
+    var i: usize = 0;
+    while (i < l.n) : (i += 1) {
+        if (std.mem.eql(u8, l.shelves[i].name, name)) return i;
+    }
+    return null;
+}
+
+fn add_shelf(l: *Ledger, rest: []const u8) IndexError!void {
+    // invariant: a shelf line is a code, a space, and a name of plain words.
+    // invariant: the shelf table has a ceiling.
+    const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse {
+        return error.BadLedger;
+    };
+    if (l.n >= max_shelves) return error.TooManyShelves;
+    const name = std.mem.trim(u8, rest[sp + 1 ..], " \t");
+    if (name.len == 0) return error.BadLedger;
+    l.shelves[l.n] = .{
+        .code = rest[0..sp],
+        .name = name,
+        .rows = 0,
+        .fate = @splat(0),
+    };
+    l.n += 1;
+}
+
+fn add_row(l: *Ledger, line: []const u8) IndexError!void {
+    // invariant: a row is `perpetuate KEY ID FATE SHELF PAGE`, six words.
+    // invariant: a row counts once in the totals and once in its shelf.
+    var tok = std.mem.tokenizeScalar(u8, line, ' ');
+    _ = tok.next();
+    _ = tok.next();
+    _ = tok.next();
+    const fate = tok.next() orelse return error.BadLedger;
+    const code = tok.next() orelse return error.BadLedger;
+    const fi = fate_index(fate) orelse return error.BadLedger;
+    l.rows += 1;
+    l.fate[fi] += 1;
+    if (std.mem.eql(u8, code, "-")) return;
+    const si = shelf_by_code(l, code) orelse return error.UnknownShelf;
+    l.shelves[si].rows += 1;
+    l.shelves[si].fate[fi] += 1;
+}
+
+/// Reads the header and the rows of a ledger.
+fn parse_ledger(text: []const u8, l: *Ledger) IndexError!void {
+    // invariant: the header names the format, a stamp, and a shelf list.
+    // invariant: each row is counted once, whatever the order of the lines.
+    l.stamp = "";
+    l.n = 0;
+    l.rows = 0;
+    l.fate = @splat(0);
+    var format_ok = false;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (starts(line, "format ")) {
+            const v = std.mem.trim(u8, line[7..], " \t");
+            format_ok = std.mem.eql(u8, v, ledger_format);
+        } else if (starts(line, "stamp ")) {
+            l.stamp = std.mem.trim(u8, line[6..], " \t");
+        } else if (starts(line, "shelf ")) {
+            try add_shelf(l, line[6..]);
+        } else if (starts(line, "perpetuate ")) {
+            try add_row(l, line);
+        }
+    }
+    if (!format_ok or l.stamp.len == 0 or l.n == 0) return error.BadLedger;
+}
+
+/// The room mark of a header block: the word after `Room: `.
+fn room_of(head: []const u8) []const u8 {
+    // invariant: the mark is a run of lowercase letters after `Room: `.
+    // invariant: a header without the mark reads as empty.
+    const key = "Room: ";
+    const at = std.mem.indexOf(u8, head, key) orelse return "";
+    const rest = head[at + key.len ..];
+    var end: usize = 0;
+    while (end < rest.len and rest[end] >= 'a' and rest[end] <= 'z') end += 1;
+    assert(end <= rest.len);
+    return rest[0..end];
+}
+
+/// Reads the title, the shelf, and the room mark of one page.
+fn parse_page(file: []const u8, text: []const u8) IndexError!Page {
+    // invariant: the file name ends in `.md`, and its stem stays short.
+    // invariant: the header block runs to the first rule line.
+    assert(std.mem.endsWith(u8, file, ".md"));
+    const stem = file[0 .. file.len - 3];
+    bad_name = stem;
+    if (stem.len > max_name) return error.NameTooLong;
+    const cut = std.mem.indexOf(u8, text, "\n---") orelse text.len;
+    const head = text[0..cut];
+    var title: []const u8 = "";
+    var shelf: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, head, nl);
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (title.len == 0 and starts(line, "# ")) title = line[2..];
+        if (starts(line, "**Shelf:**")) {
+            shelf = std.mem.trim(u8, line[10..], " \t");
+        }
+    }
+    if (title.len == 0) return error.MissingTitle;
+    if (shelf.len == 0) return error.MissingShelf;
+    const room = room_of(head);
+    if (room.len == 0) return error.MissingRoom;
+    return .{ .name = stem, .title = title, .shelf = shelf, .room = room };
+}
+
+fn page_less(_: void, a: Page, b: Page) bool {
+    // invariant: pages order by file stem, so the output is stable.
+    // invariant: the compare reads the two stems only.
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+// ---------------------------------------------------------------------------
+// The generator.
+// ---------------------------------------------------------------------------
+
+/// Writes a list such as "46 perpetuated, 7 private, and 282 open".
+fn put_fates(o: *Out, fate: *const [n_fates]u32) IndexError!void {
+    // invariant: a fate that counts zero stays out of the list.
+    // invariant: one item reads plain, two read `a and b`, more read `a, b,
+    // and c`.
+    var present: usize = 0;
+    for (fate) |c| {
+        if (c > 0) present += 1;
+    }
+    assert(present <= n_fates);
+    var seen: usize = 0;
+    for (fate, 0..) |c, i| {
+        if (c == 0) continue;
+        seen += 1;
+        if (seen > 1 and present == 2) try o.put(" and ");
+        if (seen > 1 and present > 2) {
+            try o.put(if (seen == present) ", and " else ", ");
+        }
+        try o.fmt("{d} {s}", .{ c, fate_names[i] });
+    }
+}
+
+fn put_standing(o: *Out, l: *const Ledger, n_pages: usize) IndexError!void {
+    // invariant: the sentence reads the totals of the ledger and the pages.
+    // invariant: the sentence is composed once, then wrapped.
+    var raw: [512]u8 = undefined;
+    var s = Out{ .buf = &raw, .n = 0 };
+    try s.fmt("The elder room holds {d} rows: ", .{l.rows});
+    try put_fates(&s, &l.fate);
+    try s.fmt(". The twin holds {d} living ", .{n_pages});
+    try s.put(if (n_pages == 1) "page" else "pages");
+    try s.fmt(" on {d} shelves.", .{l.n});
+    try put_wrapped(o, "", s.text());
+}
+
+fn put_shelf(
+    o: *Out,
+    l: *const Ledger,
+    si: usize,
+    ps: []const Page,
+) IndexError!void {
+    // invariant: a shelf names its code, its rows, and its pages in order.
+    // invariant: a shelf without a page waits for its first one.
+    assert(si < l.n);
+    const sh = &l.shelves[si];
+    try o.fmt("## {s}\n\n", .{sh.name});
+    var raw: [256]u8 = undefined;
+    var s = Out{ .buf = &raw, .n = 0 };
+    try s.fmt("`{s}` -- ", .{sh.code});
+    if (sh.rows == 0) {
+        try s.put("zero rows.");
+    } else {
+        try s.fmt("{d} rows: ", .{sh.rows});
+        try put_fates(&s, &sh.fate);
+        try s.put(".");
+    }
+    try put_wrapped(o, "", s.text());
+    try o.put("\n");
+    var listed: usize = 0;
+    for (ps) |p| {
+        if (!std.mem.eql(u8, p.shelf, sh.name)) continue;
+        try o.fmt("- [{s}]({s}.md)\n", .{ p.name, p.name });
+        try put_wrapped(o, "  ", p.title);
+        try o.fmt("  Room: {s}\n", .{p.room});
+        listed += 1;
+    }
+    if (listed == 0) try o.line("The shelf waits for its first page.");
+    try o.put("\n");
+}
+
+/// Writes the whole index for a ledger and a sorted list of pages.
+fn render(l: *const Ledger, pages: []const Page, o: *Out) IndexError!void {
+    // invariant: each page names a shelf that the ledger header lists.
+    // invariant: each page is written once, under that shelf.
+    for (pages) |p| {
+        bad_name = p.name;
+        _ = shelf_by_name(l, p.shelf) orelse return error.UnknownShelf;
+    }
+    try o.line(
+        "# The Index of the Living Pages -- each page once under its shelf",
+    );
+    try o.line("");
+    try o.line("**Language:** EN");
+    try o.fmt("**Stamp:** `{s}` (EST)\n", .{l.stamp});
+    try o.line("**Voice:** Kyri");
+    try o.line("**Style:** Gauge, generated (`0.0%` prose negation)");
+    try o.line("**Status:** Generated (`Room: checkable` -- " ++
+        "`twin_index emit` writes this");
+    try o.line("page, and `tools/fusion/twin_index_witness.rish` " ++
+        "holds it to the folder)");
+    try o.line("");
+    try o.line("---");
+    try o.line("");
+    try o.line("## Standing Counts");
+    try o.line("");
+    try put_standing(o, l, pages.len);
+    try o.line("");
+    var si: usize = 0;
+    while (si < l.n) : (si += 1) try put_shelf(o, l, si, pages);
+    try o.line("---");
+    try o.line("");
+    try o.line(
+        "*May every living page find its shelf, and every shelf its pages.*",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The check of a committed index.
+// ---------------------------------------------------------------------------
+
+/// The page name of a listing line `- [name](name.md)`, or null.
+fn listed_name(line: []const u8) ?[]const u8 {
+    // invariant: a listing starts `- [` and names the page up to `](`.
+    // invariant: any other line reads as null.
+    if (!starts(line, "- [")) return null;
+    const rest = line[3..];
+    const end = std.mem.indexOf(u8, rest, "](") orelse return null;
+    return rest[0..end];
+}
+
+fn page_known(pages: []const Page, name: []const u8) bool {
+    // invariant: a name is found by an exact compare.
+    // invariant: only the given pages are read.
+    for (pages) |p| {
+        if (std.mem.eql(u8, p.name, name)) return true;
+    }
+    return false;
+}
+
+fn times_listed(index: []const u8, name: []const u8) usize {
+    // invariant: each listing line counts once.
+    // invariant: a name is found by an exact compare.
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, index, nl);
+    while (lines.next()) |raw| {
+        const got = listed_name(raw) orelse continue;
+        if (std.mem.eql(u8, got, name)) n += 1;
+    }
+    return n;
+}
+
+/// Holds a committed index to the pages and to the regenerated bytes.
+fn verify(
+    l: *const Ledger,
+    pages: []const Page,
+    index: []const u8,
+) IndexError!void {
+    // invariant: the refusals come in a fixed order: ghost, missing, twice,
+    // then stale, so a planted drift reads by the first name that fits it.
+    // invariant: the regenerated text is held in one static buffer.
+    var lines = std.mem.splitScalar(u8, index, nl);
+    while (lines.next()) |raw| {
+        const got = listed_name(raw) orelse continue;
+        bad_name = got;
+        if (!page_known(pages, got)) return error.IndexGhost;
+    }
+    for (pages) |p| {
+        bad_name = p.name;
+        const n = times_listed(index, p.name);
+        if (n == 0) return error.IndexMissing;
+        if (n > 1) return error.IndexTwice;
+    }
+    var buf: [out_cap]u8 = undefined;
+    var o = Out{ .buf = &buf, .n = 0 };
+    try render(l, pages, &o);
+    bad_name = index_name;
+    if (!std.mem.eql(u8, o.text(), index)) return error.IndexStale;
+}
+
+// ---------------------------------------------------------------------------
+// The proof on embedded text.
+// ---------------------------------------------------------------------------
+
+const SelftestFailed = error{SelftestFailed};
+
+fn fail(comptime f: []const u8, args: anytype) SelftestFailed {
+    // invariant: a failure names its witness before the program exits.
+    // invariant: the message ends with one newline.
+    print("SELFTEST: " ++ f ++ "{c}", args ++ .{nl});
+    return error.SelftestFailed;
+}
+
+const fx_ledger = "format perpetuate-ledger-v1\nstamp 20261201.000001\n" ++
+    "voice Kyri\nelder active-designing\nshelf surf surfaces and studio\n" ++
+    "shelf docs docs and rooms\nshelf boot hardware and boot\n" ++
+    "perpetuate k1 aaaaaaaaaaaa perpetuated surf alpha\n" ++
+    "perpetuate k2 bbbbbbbbbbbb open surf -\n" ++
+    "perpetuate k3 cccccccccccc open docs -\n" ++
+    "perpetuate k4 dddddddddddd private - -\n";
+
+const fx_alpha = "# Alpha -- A Sample Page\n\n**Language:** EN\n" ++
+    "**Status:** Living (`Room: mixed` -- a plain reason)\n" ++
+    "**Shelf:** surfaces and studio\n\n---\n\n## What It Is\n";
+
+const fx_beta = "# Beta -- A Page With A Title That Runs Long Enough " ++
+    "To Need A Second Line Of Words\n\n**Status:** Living (`Room: vision`)\n" ++
+    "**Shelf:** docs and rooms\n\n---\n";
+
+fn load_fixture(l: *Ledger, pages: *[2]Page) !void {
+    // invariant: the fixture holds three shelves and two pages on two of them.
+    // invariant: the pages stand in name order.
+    try parse_ledger(fx_ledger, l);
+    pages[0] = try parse_page("alpha.md", fx_alpha);
+    pages[1] = try parse_page("beta.md", fx_beta);
+    assert(l.n == 3 and l.rows == 4);
+}
+
+fn render_fixture(buf: []u8) !Out {
+    // invariant: the render of the fixture fits the buffer.
+    // invariant: the render is a pure function of the fixture.
+    var l: Ledger = undefined;
+    var pages: [2]Page = undefined;
+    try load_fixture(&l, &pages);
+    var o = Out{ .buf = buf, .n = 0 };
+    try render(&l, &pages, &o);
+    return o;
+}
+
+fn has(text: []const u8, part: []const u8) bool {
+    // invariant: an empty part is a mistake of the caller.
+    // invariant: the scan reads the text once.
+    assert(part.len > 0);
+    return std.mem.indexOf(u8, text, part) != null;
+}
+
+fn selftest_text() !void {
+    // invariant: the render names each shelf, each page once, and the counts.
+    // invariant: every line stays within 80 columns of plain ASCII.
+    var buf: [out_cap]u8 = undefined;
+    const o = try render_fixture(&buf);
+    const t = o.text();
+    if (!has(t, "## surfaces and studio\n"))
+        return fail("T1 shelf heading", .{});
+    if (!has(t, "`surf` -- 2 rows: 1 perpetuated and 1 open.")) {
+        return fail("T2 shelf counts", .{});
+    }
+    if (!has(
+        t,
+        "- [alpha](alpha.md)\n  Alpha -- A Sample Page\n  Room: mixed\n",
+    )) {
+        return fail("T3 entry", .{});
+    }
+    if (!has(
+        t,
+        "The elder room holds 4 rows: 1 perpetuated, 1 private, and 2 open.",
+    )) {
+        return fail("T4 standing counts", .{});
+    }
+    if (!has(
+        t,
+        "`boot` -- zero rows.\n\nThe shelf waits for its first page.",
+    )) {
+        return fail("T5 empty shelf", .{});
+    }
+    if (!has(t, "**Stamp:** `20261201.000001` (EST)"))
+        return fail("T6 stamp", .{});
+    const wrapped = "  Beta -- A Page With A Title That Runs Long Enough To " ++
+        "Need A Second Line Of\n  Words\n";
+    if (!has(t, wrapped)) return fail("T7 wrap", .{});
+    var lines = std.mem.splitScalar(u8, t, nl);
+    while (lines.next()) |raw| {
+        if (raw.len > max_width) return fail("T8 width {d}", .{raw.len});
+        for (raw) |c| {
+            if (c > 126 or (c < 32 and c != 9)) return fail("T9 ascii", .{});
+        }
+    }
+    var again: [out_cap]u8 = undefined;
+    const o2 = try render_fixture(&again);
+    if (!std.mem.eql(u8, t, o2.text())) return fail("T10 determinism", .{});
+}
+
+fn expect_verify(want: IndexError, index: []const u8) !void {
+    // invariant: each drift is refused with its own name.
+    // invariant: an index that passes is a failure of the witness.
+    var l: Ledger = undefined;
+    var pages: [2]Page = undefined;
+    try load_fixture(&l, &pages);
+    if (verify(&l, &pages, index)) |_| {
+        return fail("V0 {s} was accepted", .{@errorName(want)});
+    } else |err| {
+        if (err != want) {
+            return fail("V0 wanted {s}, read {s}", .{
+                @errorName(want),
+                @errorName(err),
+            });
+        }
+    }
+}
+
+/// Copies `text` to `o`, dropping or repeating the first line that holds `key`.
+fn rewrite(o: *Out, text: []const u8, key: []const u8, times: usize) !void {
+    // invariant: `times` of zero drops the line, two repeats it.
+    // invariant: only the first line that holds the key changes.
+    var done = false;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        if (!done and has(raw, key)) {
+            done = true;
+            var k: usize = 0;
+            while (k < times) : (k += 1) try o.line(raw);
+            continue;
+        }
+        try o.put(raw);
+        if (lines.peek() != null) try o.put("\n");
+    }
+    if (!done) return error.SelftestFailed;
+}
+
+/// Copies `text` to `o` with the first `old` replaced by `new`.
+fn swap(o: *Out, text: []const u8, old: []const u8, new: []const u8) !void {
+    // invariant: the old text must occur, or the witness itself has drifted.
+    // invariant: only the first occurrence changes.
+    assert(old.len > 0);
+    const at = std.mem.indexOf(u8, text, old) orelse {
+        return error.SelftestFailed;
+    };
+    try o.put(text[0..at]);
+    try o.put(new);
+    try o.put(text[at + old.len ..]);
+}
+
+fn selftest_verify() !void {
+    // invariant: the render passes, and each planted drift reads by name.
+    // invariant: the drifts are a missing line, a repeated line, a ghost, and
+    // a stale count.
+    var buf: [out_cap]u8 = undefined;
+    const good = (try render_fixture(&buf)).text();
+    var l: Ledger = undefined;
+    var pages: [2]Page = undefined;
+    try load_fixture(&l, &pages);
+    try verify(&l, &pages, good);
+    var m: [out_cap]u8 = undefined;
+    var o = Out{ .buf = &m, .n = 0 };
+    try rewrite(&o, good, "- [alpha](", 0);
+    try expect_verify(error.IndexMissing, o.text());
+    o.n = 0;
+    try rewrite(&o, good, "- [beta](", 2);
+    try expect_verify(error.IndexTwice, o.text());
+    o.n = 0;
+    try o.put(good);
+    try o.line("- [gamma](gamma.md)");
+    try expect_verify(error.IndexGhost, o.text());
+    o.n = 0;
+    try swap(&o, good, "`surf` -- 2 rows", "`surf` -- 3 rows");
+    try expect_verify(error.IndexStale, o.text());
+}
+
+fn expect_page(want: IndexError, file: []const u8, text: []const u8) !void {
+    // invariant: each malformed page is refused with its own name.
+    // invariant: a page that parses is a failure of the witness.
+    if (parse_page(file, text)) |_| {
+        return fail("P0 {s} was accepted", .{@errorName(want)});
+    } else |err| {
+        if (err != want) {
+            return fail("P0 wanted {s}, read {s}", .{
+                @errorName(want),
+                @errorName(err),
+            });
+        }
+    }
+}
+
+fn selftest_inputs() !void {
+    // invariant: a page needs a title, a shelf, a room mark, and a short name.
+    // invariant: the ledger needs its format, a stamp, and a shelf list.
+    const head =
+        "**Status:** Living (`Room: mixed`)\n**Shelf:** docs and rooms\n";
+    try expect_page(error.MissingTitle, "a.md", head);
+    try expect_page(
+        error.MissingShelf,
+        "a.md",
+        "# T\n\n**Status:** (`Room: mixed`)\n",
+    );
+    try expect_page(
+        error.MissingRoom,
+        "a.md",
+        "# T\n\n**Shelf:** docs and rooms\n",
+    );
+    const long = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md";
+    assert(long.len == max_name + 1 + 3);
+    try expect_page(error.NameTooLong, long, "# T\n" ++ head);
+    var l: Ledger = undefined;
+    const bad = [_][]const u8{
+        "stamp 1\nshelf a b\n",
+        "format perpetuate-ledger-v1\nshelf a b\n",
+        "format perpetuate-ledger-v1\nstamp 1\n",
+        "format perpetuate-ledger-v2\nstamp 1\nshelf a b\n",
+        "format perpetuate-ledger-v1\nstamp 1\nshelf a b\n" ++
+            "perpetuate k i weird a p\n",
+    };
+    for (bad) |text| {
+        if (parse_ledger(text, &l)) |_| {
+            return fail("L0 a bad ledger was accepted", .{});
+        } else |err| {
+            if (err != error.BadLedger)
+                return fail("L0 read {s}", .{@errorName(err)});
+        }
+    }
+    const unk = "format perpetuate-ledger-v1\nstamp 1\nshelf a b\n" ++
+        "perpetuate k i open z p\n";
+    if (parse_ledger(unk, &l)) |_| {
+        return fail("L1 an unknown shelf code was accepted", .{});
+    } else |err| {
+        if (err != error.UnknownShelf)
+            return fail("L1 read {s}", .{@errorName(err)});
+    }
+    var pages: [1]Page = undefined;
+    try parse_ledger(fx_ledger, &l);
+    pages[0] = try parse_page("alpha.md", fx_alpha);
+    pages[0].shelf = "storage and shelves";
+    var buf: [out_cap]u8 = undefined;
+    var o = Out{ .buf = &buf, .n = 0 };
+    if (render(&l, &pages, &o)) |_| {
+        return fail("R0 an unknown shelf was rendered", .{});
+    } else |err| {
+        if (err != error.UnknownShelf)
+            return fail("R0 read {s}", .{@errorName(err)});
+    }
+}
+
+fn run_selftest() !u8 {
+    // invariant: the text, the check, and the inputs run in turn.
+    // invariant: a failure returns before the GREEN line prints.
+    try selftest_text();
+    try selftest_verify();
+    try selftest_inputs();
+    print("GREEN: twin_index -- generator, check, and refusals proven on " ++
+        "embedded text.{c}", .{nl});
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The room.
+// ---------------------------------------------------------------------------
+
+const Room = struct {
+    ledger: Ledger,
+    pages: [max_pages]Page,
+    n: usize,
+};
+
+/// Reads the ledger and every living page of the room at `path`.
+fn read_room(
+    io: std.Io,
+    a: std.mem.Allocator,
+    path: []const u8,
+    r: *Room,
+) !void {
+    // invariant: the door and the index are no living pages.
+    // invariant: the page table is the static one, and a 65th page refuses.
+    const cwd = std.Io.Dir.cwd();
+    var dir = cwd.openDir(io, path, .{ .iterate = true }) catch {
+        return error.NoLedger;
+    };
+    defer dir.close(io);
+    const limit: std.Io.Limit = .limited(read_cap);
+    const lt = dir.readFileAlloc(io, ledger_name, a, limit) catch {
+        return error.NoLedger;
+    };
+    try parse_ledger(lt, &r.ledger);
+    r.n = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.name, ".md")) continue;
+        if (std.mem.eql(u8, e.name, door_name)) continue;
+        if (std.mem.eql(u8, e.name, index_name)) continue;
+        if (r.n >= max_pages) return error.TooManyPages;
+        const name = try a.dupe(u8, e.name);
+        const text = try dir.readFileAlloc(io, e.name, a, limit);
+        r.pages[r.n] = try parse_page(name, text);
+        r.n += 1;
+    }
+    std.sort.pdq(Page, r.pages[0..r.n], {}, page_less);
+}
+
+fn refusal(err: anyerror) u8 {
+    // invariant: a refusal prints its name and the page or file it names.
+    // invariant: the exit code of a refusal is one.
+    print("RED: twin_index -- {s}", .{@errorName(err)});
+    if (bad_name.len > 0) print(" {s}", .{bad_name});
+    print("{c}", .{nl});
+    return 1;
+}
+
+fn count_lines(text: []const u8) usize {
+    // invariant: a final line without a newline counts as a line.
+    // invariant: the count is at most the length of the text.
+    var n: usize = 0;
+    for (text) |c| {
+        if (c == nl) n += 1;
+    }
+    if (text.len > 0 and text[text.len - 1] != nl) n += 1;
+    assert(n <= text.len);
+    return n;
+}
+
+fn cmd_emit(io: std.Io, a: std.mem.Allocator, room: []const u8) !u8 {
+    // invariant: the file is written only after a whole render succeeds.
+    // invariant: the render is the one that `check` regenerates.
+    const r = try a.create(Room);
+    read_room(io, a, room, r) catch |err| return refusal(err);
+    var buf: [out_cap]u8 = undefined;
+    var o = Out{ .buf = &buf, .n = 0 };
+    render(&r.ledger, r.pages[0..r.n], &o) catch |err| return refusal(err);
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ room, index_name });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = path, .data = o.text() });
+    print("GREEN: twin_index emit -- {d} pages on {d} shelves, {d} lines, " ++
+        "written to {s}.{c}", .{ r.n, r.ledger.n, count_lines(
+            o.text(),
+        ), path, nl });
+    return 0;
+}
+
+fn cmd_check(io: std.Io, a: std.mem.Allocator, room: []const u8) !u8 {
+    // invariant: the index is read once and held to the folder.
+    // invariant: each refusal names its page or file.
+    const r = try a.create(Room);
+    read_room(io, a, room, r) catch |err| return refusal(err);
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ room, index_name });
+    const cwd = std.Io.Dir.cwd();
+    const limit: std.Io.Limit = .limited(read_cap);
+    const index = cwd.readFileAlloc(io, path, a, limit) catch {
+        bad_name = index_name;
+        return refusal(error.NoIndex);
+    };
+    verify(&r.ledger, r.pages[0..r.n], index) catch |err| return refusal(err);
+    print("GREEN: twin_index check -- {d} pages listed once each under " ++
+        "{d} shelves, and the bytes equal the regenerated text.{c}", .{
+        r.n, r.ledger.n, nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    // invariant: a command is `selftest`, `emit`, or `check`; any other exits
+    // 2.
+    // invariant: a room defaults to the live twin.
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    const cmd = if (args.len >= 2) args[1] else "selftest";
+    const room = if (args.len >= 3) args[2] else default_room;
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        return run_selftest() catch |err| {
+            print("RED: twin_index -- {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+    if (std.mem.eql(u8, cmd, "emit")) return cmd_emit(init.io, garden, room);
+    if (std.mem.eql(u8, cmd, "check")) return cmd_check(init.io, garden, room);
+    print(
+        "usage: twin_index [selftest | emit [ROOM] | check [ROOM]]{c}",
+        .{nl},
+    );
+    return 2;
+}

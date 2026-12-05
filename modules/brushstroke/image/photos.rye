@@ -1,0 +1,2319 @@
+//! image/photos.rye -- open-image: the first Photos
+//! verb, a crop over the decoded grid.
+//!
+//! Chapter A (Hardware & Right-to-Repair) - waymark
+//! open-image - opening journey Open Image - rung
+//! open-image (quest close).
+//! Design read: active-designing/date/202608/
+//! 20260813-144218_hunk-season-a-open-image-
+//! exploration.md (the open-image quest).
+//! Teacher, thanked clean-room: the common iCloud
+//! Photos / Google Photos crop gesture (concept
+//! only, siloed).
+//!
+//! open-image decoded an image, gave it a content
+//! address, painted it. This rung gives a keeper
+//! the first thing a Photos app is *for*: a crop.
+//! A crop is a pure, bounded function over the
+//! decoded RGBA grid -- it reads a rectangle and
+//! returns a fresh, smaller image, leaving the
+//! source untouched. Nothing proprietary: the verb
+//! stands on the open module the quest built, so a
+//! cropped image re-encodes and round-trips
+//! byte-for-byte. An out-of-bounds or empty rect
+//! refuses by name. No network, no key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/photos.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const qoi = @import("qoi.rye");
+const tally_copy = @import("tally_copy.rye");
+
+pub const photos_version = "20260813.173146";
+
+pub const PhotosError = error{
+    EmptyRect,
+    OutOfBounds,
+    EmptyImage,
+    BadContrast,
+    BadBrightness,
+    BadSaturation,
+    NotDownscale,
+    BadKernel,
+};
+
+/// Brightness delta ceiling: full channel range.
+pub const adjust_brightness_max: i32 = 255;
+/// Contrast ratio ceiling -- bounds the affine map
+/// so no product wraps (127*(1<<16) fits i64).
+pub const adjust_contrast_max: u32 = 1 << 16;
+/// Saturation ratio ceiling -- bounds luma-preserving
+/// map so no product wraps (255*(1<<16) fits i64).
+pub const saturate_max: u32 = 1 << 16;
+/// Convolution weight ceiling -- bounds 3x3 sum so
+/// no term wraps (9*255*(1<<16)+bias fits i64).
+pub const kernel_weight_max: i32 = 1 << 16;
+
+/// Rec.601 luma weights summing to 256 so gray
+/// maps exactly: 77+150+29==256, >>8 divides.
+const luma_r: u32 = 77;
+const luma_g: u32 = 150;
+const luma_b: u32 = 29;
+
+/// Rec.601 luma of one RGB pixel, 0..255. Computed
+/// in u32 (max 65280) and >>8 to divide exactly.
+fn luma_of(r: u8, g: u8, b: u8) u8 {
+    // invariant: weights sum to 256 (gray exact).
+    assert(luma_r + luma_g + luma_b == 256);
+    const sum = @as(u32, r) * luma_r +
+        @as(u32, g) * luma_g +
+        @as(u32, b) * luma_b;
+    // invariant: weighted sum fits byte after >>8.
+    assert((sum >> 8) <= 255);
+    return @intCast(sum >> 8);
+}
+
+/// Crop (x,y,w,h) from a decoded RGBA image into
+/// a fresh Pixmap. Pure. Refuses EmptyRect and
+/// OutOfBounds.
+pub fn crop(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (w == 0 or h == 0) return error.EmptyRect;
+    // Right/bottom edges checked in u64 (no wrap).
+    if (@as(u64, x) + @as(u64, w) > pm.width) return error.OutOfBounds;
+    if (@as(u64, y) + @as(u64, h) > pm.height) return error.OutOfBounds;
+
+    const total = @as(u64, w) * @as(u64, h);
+    if (total > qoi.qoi_max_pixels) return error.OutOfBounds;
+    // invariant: the crop fits the codec's own pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+
+    const out = try allocator.alloc(u8, @as(usize, @intCast(total)) * 4);
+    // invariant: the output buffer is exactly four bytes per cropped pixel.
+    assert(out.len == @as(usize, @intCast(total)) * 4);
+
+    var row: u32 = 0;
+    while (row < h) : (row += 1) {
+        // Copy one source row slice into output.
+        const src_off = (@as(usize, y + row) *
+            @as(usize, pm.width) +
+            @as(usize, x)) * 4;
+        const dst_off = @as(usize, row) * @as(usize, w) * 4;
+        const span = @as(usize, w) * 4;
+        tally_copy.copy_disjoint(
+            u8,
+            out[dst_off .. dst_off + span],
+            pm.pixels[src_off .. src_off + span],
+        );
+    }
+
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Mirror left-to-right into a fresh Pixmap.
+/// Pure. Refuses EmptyImage.
+pub fn flip_h(allocator: std.mem.Allocator, pm: *const qoi.Pixmap) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+    var y: u32 = 0;
+    while (y < pm.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < pm.width) : (x += 1) {
+            const src_off = (@as(usize, y) *
+                @as(usize, pm.width) +
+                @as(usize, x)) * 4;
+            const dst_off = (@as(usize, y) *
+                @as(usize, pm.width) +
+                @as(usize, pm.width - 1 - x)) * 4;
+            tally_copy.copy_disjoint(
+                u8,
+                out[dst_off .. dst_off + 4],
+                pm.pixels[src_off .. src_off + 4],
+            );
+        }
+    }
+
+    // invariant: mirror keeps pixel count.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Mirror top-to-bottom into a fresh Pixmap. Pure.
+/// Refuses EmptyImage. Copies whole rows.
+/// each row's own pixels stay in place.
+pub fn flip_v(allocator: std.mem.Allocator, pm: *const qoi.Pixmap) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+    const span = @as(usize, pm.width) * 4;
+    var y: u32 = 0;
+    while (y < pm.height) : (y += 1) {
+        const src_off = @as(usize, y) * span;
+        const dst_off = @as(usize, pm.height - 1 - y) * span;
+        tally_copy.copy_disjoint(
+            u8,
+            out[dst_off .. dst_off + span],
+            pm.pixels[src_off .. src_off + span],
+        );
+    }
+
+    // invariant: mirror keeps pixel count.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Rotate clockwise by turns%4 quarter turns into
+/// a fresh Pixmap. Pure. Refuses EmptyImage.
+pub fn rotate_quarter(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    turns: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+
+    const q = turns % 4;
+    // Quarter or 3/4 turn transposes the grid.
+    const swap = (q == 1 or q == 3);
+    const ow: u32 = if (swap) pm.height else pm.width;
+    const oh: u32 = if (swap) pm.width else pm.height;
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+    var y: u32 = 0;
+    while (y < pm.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < pm.width) : (x += 1) {
+            // Clockwise dest of (x,y) in ow*oh grid.
+            var nx: u32 = x;
+            var ny: u32 = y;
+            switch (q) {
+                1 => { // 90 degrees clockwise: (x, y) -> (h-1-y, x)
+                    nx = pm.height - 1 - y;
+                    ny = x;
+                },
+                2 => { // 180 degrees: (x, y) -> (w-1-x, h-1-y)
+                    nx = pm.width - 1 - x;
+                    ny = pm.height - 1 - y;
+                },
+                3 => { // 270 degrees clockwise: (x, y) -> (y, w-1-x)
+                    nx = y;
+                    ny = pm.width - 1 - x;
+                },
+                else => {}, // 0: identity
+            }
+            const src_off = (@as(usize, y) *
+                @as(usize, pm.width) +
+                @as(usize, x)) * 4;
+            const dst_off = (@as(usize, ny) *
+                @as(usize, ow) +
+                @as(usize, nx)) * 4;
+            tally_copy.copy_disjoint(
+                u8,
+                out[dst_off .. dst_off + 4],
+                pm.pixels[src_off .. src_off + 4],
+            );
+        }
+    }
+
+    // invariant: rotation keeps pixel count.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = ow,
+        .height = oh,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Nearest-neighbor resize to new_w*new_h. Pure.
+/// Refuses EmptyImage and OutOfBounds.
+pub fn scale(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    new_w: u32,
+    new_h: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0 or
+        new_w == 0 or new_h == 0)
+        return error.EmptyImage;
+
+    const total = @as(u64, new_w) * @as(u64, new_h);
+    if (total > qoi.qoi_max_pixels) return error.OutOfBounds;
+    // invariant: the target fits the codec's own pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+
+    const out = try allocator.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var ny: u32 = 0;
+    while (ny < new_h) : (ny += 1) {
+        // Source row in u64 (no wrap).
+        const sy: u32 = @intCast(
+            (@as(u64, ny) * @as(u64, pm.height)) /
+                @as(u64, new_h),
+        );
+        var nx: u32 = 0;
+        while (nx < new_w) : (nx += 1) {
+            const sx: u32 = @intCast(
+                (@as(u64, nx) * @as(u64, pm.width)) /
+                    @as(u64, new_w),
+            );
+            const src_off = (@as(usize, sy) *
+                @as(usize, pm.width) +
+                @as(usize, sx)) * 4;
+            const dst_off = (@as(usize, ny) *
+                @as(usize, new_w) +
+                @as(usize, nx)) * 4;
+            tally_copy.copy_disjoint(
+                u8,
+                out[dst_off .. dst_off + 4],
+                pm.pixels[src_off .. src_off + 4],
+            );
+        }
+    }
+
+    // invariant: output is 4 bytes per pixel.
+    assert(out.len == @as(usize, @intCast(total)) * 4);
+    return qoi.Pixmap{
+        .width = new_w,
+        .height = new_h,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Area-average downscale to new_w*new_h. Each
+/// output pixel is the mean of its source cell.
+/// Refuses EmptyImage and NotDownscale.
+pub fn scale_area(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    new_w: u32,
+    new_h: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0 or
+        new_w == 0 or new_h == 0)
+        return error.EmptyImage;
+    // Area avg is downscale only; refuse upscale.
+    if (new_w > pm.width or new_h > pm.height) return error.NotDownscale;
+
+    const total = @as(u64, new_w) * @as(u64, new_h);
+    // invariant: target fits codec ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+
+    const out = try allocator.alloc(u8, @as(usize, @intCast(total)) * 4);
+
+    var oy: u32 = 0;
+    while (oy < new_h) : (oy += 1) {
+        // Source row band [y0,y1) in u64 (no wrap).
+        const y0: u32 = @intCast(
+            (@as(u64, oy) * @as(u64, pm.height)) /
+                @as(u64, new_h),
+        );
+        const y1: u32 = @intCast(
+            (@as(u64, oy + 1) *
+                @as(u64, pm.height)) /
+                @as(u64, new_h),
+        );
+        var ox: u32 = 0;
+        while (ox < new_w) : (ox += 1) {
+            const x0: u32 = @intCast(
+                (@as(u64, ox) *
+                    @as(u64, pm.width)) /
+                    @as(u64, new_w),
+            );
+            const x1: u32 = @intCast(
+                (@as(u64, ox + 1) *
+                    @as(u64, pm.width)) /
+                    @as(u64, new_w),
+            );
+            // invariant: column band non-empty.
+            assert(x1 > x0);
+            // invariant: row band non-empty.
+            assert(y1 > y0);
+            const area = (x1 - x0) * (y1 - y0);
+            // invariant: block >= 1 pixel.
+            assert(area >= 1);
+            // invariant: area fits codec ceiling.
+            assert(area <= qoi.qoi_max_pixels);
+
+            var sum_r: u32 = 0;
+            var sum_g: u32 = 0;
+            var sum_b: u32 = 0;
+            var sum_a: u32 = 0;
+            var sy: u32 = y0;
+            while (sy < y1) : (sy += 1) {
+                var sx: u32 = x0;
+                while (sx < x1) : (sx += 1) {
+                    const s_off =
+                        (@as(usize, sy) *
+                            @as(usize, pm.width) +
+                            @as(usize, sx)) * 4;
+                    sum_r += pm.pixels[s_off];
+                    sum_g += pm.pixels[s_off + 1];
+                    sum_b += pm.pixels[s_off + 2];
+                    sum_a += pm.pixels[s_off + 3];
+                }
+            }
+            // invariant: channel sum fits u32.
+            assert(sum_r <= 255 * area);
+            // invariant: alpha sum fits u32.
+            assert(sum_a <= 255 * area);
+
+            const d_off = (@as(usize, oy) *
+                @as(usize, new_w) +
+                @as(usize, ox)) * 4;
+            out[d_off] = @intCast(sum_r / area);
+            out[d_off + 1] = @intCast(sum_g / area);
+            out[d_off + 2] = @intCast(sum_b / area);
+            out[d_off + 3] = @intCast(sum_a / area);
+        }
+    }
+
+    // invariant: the output buffer is exactly four bytes per resized pixel.
+    assert(out.len == @as(usize, @intCast(total)) * 4);
+    return qoi.Pixmap{
+        .width = new_w,
+        .height = new_h,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Fixed-point fraction bits for bilinear. 8 bits
+/// so corner weights fit [0,256].
+const bilinear_frac: u6 = 8;
+/// Fixed-point unit (2^bilinear_frac).
+const bilinear_unit: i64 = 1 << bilinear_frac;
+
+/// Half-pixel-center source coordinate in fixed
+/// point. i64 so no product wraps. Identity size
+/// lands exactly on integer pixels.
+fn bilinear_pos(n: u32, src: u32, dst: u32) i64 {
+    // invariant: target axis non-empty.
+    assert(dst > 0);
+    const numer = bilinear_unit *
+        ((2 * @as(i64, n) + 1) *
+            @as(i64, src) - @as(i64, dst));
+    return @divFloor(numer, 2 * @as(i64, dst));
+}
+
+/// Bilinear resize to new_w*new_h. Blends four
+/// source corners per output pixel. Fixed-point,
+/// no float, identity is byte-exact. Pure.
+/// Refuses EmptyImage and OutOfBounds.
+pub fn scale_bilinear(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    new_w: u32,
+    new_h: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0 or
+        new_w == 0 or new_h == 0)
+        return error.EmptyImage;
+
+    const total = @as(u64, new_w) * @as(u64, new_h);
+    if (total > qoi.qoi_max_pixels) return error.OutOfBounds;
+    // invariant: the target fits the codec's own pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+
+    const unit = bilinear_unit;
+    // round-to-nearest bias before divide by unit^2.
+    const half = unit * unit >> 1;
+    const out = try allocator.alloc(u8, @as(usize, @intCast(total)) * 4);
+
+    var ny: u32 = 0;
+    while (ny < new_h) : (ny += 1) {
+        const py = bilinear_pos(ny, pm.height, new_h);
+        const iy = @divFloor(py, unit);
+        const fy = py - iy * unit;
+        // invariant: frac non-negative.
+        assert(fy >= 0);
+        // invariant: frac < one pixel.
+        assert(fy < unit);
+        // Clamp source rows into image bounds.
+        const y0: u32 = @intCast(clamp_index(iy, pm.height));
+        const y1: u32 = @intCast(clamp_index(iy + 1, pm.height));
+
+        var nx: u32 = 0;
+        while (nx < new_w) : (nx += 1) {
+            const px = bilinear_pos(nx, pm.width, new_w);
+            const ix = @divFloor(px, unit);
+            const fx = px - ix * unit;
+            // invariant: frac non-negative.
+            assert(fx >= 0);
+            // invariant: frac < one pixel.
+            assert(fx < unit);
+            const x0: u32 = @intCast(clamp_index(ix, pm.width));
+            const x1: u32 = @intCast(clamp_index(ix + 1, pm.width));
+
+            // Weights sum to unit^2.
+            const w_tl: i64 = (unit - fx) * (unit - fy);
+            const w_tr: i64 = fx * (unit - fy);
+            const w_bl: i64 = (unit - fx) * fy;
+            const w_br: i64 = fx * fy;
+            // invariant: weights sum to unit^2.
+            assert(w_tl + w_tr + w_bl + w_br == unit * unit);
+
+            const pw = @as(usize, pm.width);
+            const tl = (@as(usize, y0) * pw +
+                @as(usize, x0)) * 4;
+            const tr = (@as(usize, y0) * pw +
+                @as(usize, x1)) * 4;
+            const bl = (@as(usize, y1) * pw +
+                @as(usize, x0)) * 4;
+            const br = (@as(usize, y1) * pw +
+                @as(usize, x1)) * 4;
+            const d_off = (@as(usize, ny) *
+                @as(usize, new_w) +
+                @as(usize, nx)) * 4;
+
+            var c: usize = 0;
+            while (c < 4) : (c += 1) {
+                const blend =
+                    w_tl * @as(i64, pm.pixels[tl + c]) +
+                    w_tr * @as(i64, pm.pixels[tr + c]) +
+                    w_bl * @as(i64, pm.pixels[bl + c]) +
+                    w_br * @as(i64, pm.pixels[br + c]);
+                // invariant: blend non-negative.
+                assert(blend >= 0);
+                // invariant: blend <= 255*unit^2.
+                assert(blend <= 255 * unit * unit);
+                out[d_off + c] = @intCast(@divFloor(blend + half, unit * unit));
+            }
+        }
+    }
+
+    // invariant: the output buffer is exactly four bytes per resized pixel.
+    assert(out.len == @as(usize, @intCast(total)) * 4);
+    return qoi.Pixmap{
+        .width = new_w,
+        .height = new_h,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Clamp source index into [0, len-1].
+fn clamp_index(i: i64, len: u32) i64 {
+    // invariant: dimension non-zero.
+    assert(len > 0);
+    if (i < 0) return 0;
+    if (i > @as(i64, len - 1)) return @as(i64, len - 1);
+    return i;
+}
+
+/// Brightness+contrast adjust on color channels,
+/// alpha untouched. Affine map clamped to 0..255.
+/// Pure. Refuses EmptyImage, BadBrightness,
+/// BadContrast.
+pub fn adjust(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    brightness: i32,
+    contrast_num: u32,
+    contrast_den: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+    if (brightness < -adjust_brightness_max or
+        brightness > adjust_brightness_max)
+        return error.BadBrightness;
+    // Den must be real; both under ceiling.
+    if (contrast_den == 0 or
+        contrast_den > adjust_contrast_max)
+        return error.BadContrast;
+    if (contrast_num > adjust_contrast_max) return error.BadContrast;
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+
+    const num = @as(i64, contrast_num);
+    const den = @as(i64, contrast_den);
+    const bright = @as(i64, brightness);
+
+    var i: usize = 0;
+    while (i < pm.pixels.len) : (i += 4) {
+        // Color channels: affine map; alpha through.
+        var c: usize = 0;
+        while (c < 3) : (c += 1) {
+            const v = @as(i64, pm.pixels[i + c]);
+            // i64: no product wraps; clamp to byte.
+            const mapped = @divTrunc(
+                (v - 128) * num, den,
+            ) + 128 + bright;
+            const clamped: i64 = if (mapped < 0)
+                0
+            else if (mapped > 255)
+                255
+            else
+                mapped;
+            out[i + c] = @intCast(clamped);
+        }
+        out[i + 3] = pm.pixels[i + 3];
+    }
+
+    // invariant: output length matches source.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Scale color toward/away from Rec.601 luma,
+/// alpha untouched. Luma-preserving map clamped
+/// to 0..255. Pure. Refuses EmptyImage and
+/// BadSaturation.
+pub fn saturate(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    sat_num: u32,
+    sat_den: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+    // Den must be real; both under ceiling.
+    if (sat_den == 0 or sat_den > saturate_max)
+        return error.BadSaturation;
+    if (sat_num > saturate_max) return error.BadSaturation;
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+
+    const num = @as(i64, sat_num);
+    const den = @as(i64, sat_den);
+
+    var i: usize = 0;
+    while (i < pm.pixels.len) : (i += 4) {
+        const l = @as(i64, luma_of(
+            pm.pixels[i],
+            pm.pixels[i + 1],
+            pm.pixels[i + 2],
+        ));
+        // Color: luma-preserving map; alpha through.
+        var c: usize = 0;
+        while (c < 3) : (c += 1) {
+            const v = @as(i64, pm.pixels[i + c]);
+            // i64: no wraps; clamp to byte.
+            const mapped = l +
+                @divTrunc((v - l) * num, den);
+            const clamped: i64 = if (mapped < 0)
+                0
+            else if (mapped > 255)
+                255
+            else
+                mapped;
+            out[i + c] = @intCast(clamped);
+        }
+        out[i + 3] = pm.pixels[i + 3];
+    }
+
+    // invariant: output length matches source.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Rotate hue by 120-degree thirds via channel
+/// permutation. Pure. Refuses EmptyImage.
+pub fn hue_turn(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    thirds: u32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+
+    const t = thirds % 3;
+    // invariant: reduced turn in 0..2.
+    assert(t < 3);
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+
+    var i: usize = 0;
+    while (i < pm.pixels.len) : (i += 4) {
+        const r = pm.pixels[i];
+        const g = pm.pixels[i + 1];
+        const b = pm.pixels[i + 2];
+        // Channel permutation: +120 or +240.
+        if (t == 1) {
+            out[i] = b;
+            out[i + 1] = r;
+            out[i + 2] = g;
+        } else if (t == 2) {
+            out[i] = g;
+            out[i + 1] = b;
+            out[i + 2] = r;
+        } else {
+            out[i] = r;
+            out[i + 1] = g;
+            out[i + 2] = b;
+        }
+        out[i + 3] = pm.pixels[i + 3];
+    }
+
+    // invariant: output length matches source.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// 3x3 convolution on color channels, alpha
+/// untouched. Edges clamp. Pure. Refuses
+/// EmptyImage and BadKernel.
+pub fn convolve(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    kernel: *const [9]i32,
+    divisor: i32,
+    bias: i32,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+    // Divisor must be real and bounded.
+    if (divisor == 0 or
+        divisor > kernel_weight_max or
+        divisor < -kernel_weight_max)
+        return error.BadKernel;
+    {
+        var k: usize = 0;
+        while (k < 9) : (k += 1) {
+            if (kernel[k] > kernel_weight_max or
+                kernel[k] < -kernel_weight_max)
+                return error.BadKernel;
+        }
+    }
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+
+    const div = @as(i64, divisor);
+    const b = @as(i64, bias);
+    const w = pm.width;
+    const h = pm.height;
+
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const dst_off = (@as(usize, y) *
+                @as(usize, w) +
+                @as(usize, x)) * 4;
+            // 3x3 weighted sum in i64; alpha through.
+            var c: usize = 0;
+            while (c < 3) : (c += 1) {
+                var acc: i64 = 0;
+                var ky: i64 = -1;
+                while (ky <= 1) : (ky += 1) {
+                    var kx: i64 = -1;
+                    while (kx <= 1) : (kx += 1) {
+                        const sx = clamp_index(@as(i64, x) + kx, w);
+                        const sy = clamp_index(@as(i64, y) + ky, h);
+                        const s_off =
+                            (@as(usize, @intCast(sy)) *
+                                @as(usize, w) +
+                                @as(usize, @intCast(sx))) * 4;
+                        const ki = @as(usize, @intCast(
+                            (ky + 1) * 3 + (kx + 1),
+                        ));
+                        const weight = @as(i64, kernel[ki]);
+                        acc += weight * @as(i64, pm.pixels[s_off + c]);
+                    }
+                }
+                const mapped = @divTrunc(acc, div) + b;
+                const clamped: i64 =
+                    if (mapped < 0) 0
+                    else if (mapped > 255) 255
+                    else mapped;
+                out[dst_off + c] = @intCast(clamped);
+            }
+            out[dst_off + 3] = pm.pixels[dst_off + 3];
+        }
+    }
+
+    // invariant: output length matches source.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Box blur (3x3 mean). Pure. Refuses EmptyImage.
+pub fn blur(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    const k = [9]i32{ 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    return convolve(allocator, pm, &k, 9, 0);
+}
+
+/// Sharpen (5-neighborhood high-pass). Pure.
+/// Refuses EmptyImage.
+pub fn sharpen(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    const k = [9]i32{ 0, -1, 0, -1, 5, -1, 0, -1, 0 };
+    return convolve(allocator, pm, &k, 1, 0);
+}
+
+/// Auto-levels: stretch each channel's range to
+/// fill 0..255, alpha untouched. Pure. Refuses
+/// EmptyImage.
+pub fn stretch(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+
+    // First scan: per-channel lo/hi.
+    var lo = [3]u8{ 255, 255, 255 };
+    var hi = [3]u8{ 0, 0, 0 };
+    {
+        var i: usize = 0;
+        while (i < pm.pixels.len) : (i += 4) {
+            var c: usize = 0;
+            while (c < 3) : (c += 1) {
+                const v = pm.pixels[i + c];
+                if (v < lo[c]) lo[c] = v;
+                if (v > hi[c]) hi[c] = v;
+            }
+        }
+    }
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+    // Map [lo,hi] -> [0,255] per channel.
+    // Zero-range passes through.
+    var i: usize = 0;
+    while (i < pm.pixels.len) : (i += 4) {
+        var c: usize = 0;
+        while (c < 3) : (c += 1) {
+            const v = pm.pixels[i + c];
+            if (hi[c] == lo[c]) {
+                out[i + c] = v;
+            } else {
+                const range = @as(u32, hi[c] - lo[c]);
+                // u32: max 65025; +range/2 rounds.
+                const num = @as(u32, v - lo[c]) * 255 + range / 2;
+                const mapped = num / range;
+                // invariant: mapped in byte range.
+                assert(mapped <= 255);
+                out[i + c] = @intCast(mapped);
+            }
+        }
+        out[i + 3] = pm.pixels[i + 3];
+    }
+
+    // invariant: output length matches source.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+/// Sobel edge detection: L1 gradient magnitude
+/// over luma, returned as grayscale. Pure.
+/// Refuses EmptyImage.
+pub fn edges(
+    allocator: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    // invariant: the source buffer is exactly four bytes per pixel.
+    assert(pm.pixels.len == @as(usize, pm.width) * @as(usize, pm.height) * 4);
+    if (pm.width == 0 or pm.height == 0) return error.EmptyImage;
+
+    const gx = [9]i32{ -1, 0, 1, -2, 0, 2, -1, 0, 1 };
+    const gy = [9]i32{ -1, -2, -1, 0, 0, 0, 1, 2, 1 };
+
+    const out = try allocator.alloc(u8, pm.pixels.len);
+    const w = pm.width;
+    const h = pm.height;
+
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            // 3x3 luma gradient; max 1020/dir.
+            var sx: i32 = 0;
+            var sy: i32 = 0;
+            var ky: i64 = -1;
+            while (ky <= 1) : (ky += 1) {
+                var kx: i64 = -1;
+                while (kx <= 1) : (kx += 1) {
+                    const px = clamp_index(@as(i64, x) + kx, w);
+                    const py = clamp_index(@as(i64, y) + ky, h);
+                    const s_off =
+                        (@as(usize, @intCast(py)) *
+                            @as(usize, w) +
+                            @as(usize, @intCast(px))) * 4;
+                    const lum = @as(i32, luma_of(
+                        pm.pixels[s_off],
+                        pm.pixels[s_off + 1],
+                        pm.pixels[s_off + 2],
+                    ));
+                    const k = @as(usize, @intCast(
+                        (ky + 1) * 3 + (kx + 1),
+                    ));
+                    sx += gx[k] * lum;
+                    sy += gy[k] * lum;
+                }
+            }
+            const mag_x: i32 = if (sx < 0) -sx else sx;
+            const mag_y: i32 = if (sy < 0) -sy else sy;
+            const mag: i32 = mag_x + mag_y;
+            const clamped: i32 = if (mag > 255) 255 else mag;
+            const dst_off = (@as(usize, y) *
+                @as(usize, w) +
+                @as(usize, x)) * 4;
+            const g: u8 = @intCast(clamped);
+            // Grayscale: same mag on RGB, alpha 255.
+            out[dst_off] = g;
+            out[dst_off + 1] = g;
+            out[dst_off + 2] = g;
+            out[dst_off + 3] = 255;
+        }
+    }
+
+    // invariant: output length matches source.
+    assert(out.len == pm.pixels.len);
+    return qoi.Pixmap{
+        .width = pm.width,
+        .height = pm.height,
+        .channels = pm.channels,
+        .colorspace = pm.colorspace,
+        .pixels = out,
+    };
+}
+
+// --- selftest: crop, pixel proofs, purity,
+// open round-trip, and refusals ----------
+
+/// Build 6x6 coordinate-tagged image for
+/// crop proofs: pixel(x,y) = (x*40,y*40,x+y,255).
+fn craft_tagged(allocator: std.mem.Allocator) !qoi.Pixmap {
+    const w: u32 = 6;
+    const h: u32 = 6;
+    const buf = try allocator.alloc(u8, w * h * 4);
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const off = (@as(usize, y) * @as(usize, w) + @as(usize, x)) * 4;
+            buf[off] = @intCast(x * 40);
+            buf[off + 1] = @intCast(y * 40);
+            buf[off + 2] = @intCast(x + y);
+            buf[off + 3] = 255;
+        }
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = buf,
+    };
+}
+
+/// Build non-square w*h coordinate-tagged image
+/// for orientation proofs.
+fn craft_tagged_wh(allocator: std.mem.Allocator, w: u32, h: u32) !qoi.Pixmap {
+    const buf = try allocator.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const off = (@as(usize, y) * @as(usize, w) + @as(usize, x)) * 4;
+            buf[off] = @intCast(x * 30);
+            buf[off + 1] = @intCast(y * 30);
+            buf[off + 2] = @intCast(x * 7 + y);
+            buf[off + 3] = 255;
+        }
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = buf,
+    };
+}
+
+/// Prove orient verbs by algebra. Returns
+/// rotated dimensions for GREEN line.
+fn run_orient(
+    garden: std.mem.Allocator,
+) !struct { rw: u32, rh: u32 } {
+    const w: u32 = 3;
+    const h: u32 = 5;
+    const pm = try craft_tagged_wh(garden, w, h);
+
+    // Mirror is own inverse: double flip = id.
+    const h1 = try flip_h(garden, &pm);
+    const hh = try flip_h(garden, &h1);
+    assert(hh.same_bytes(&pm));
+    const v1 = try flip_v(garden, &pm);
+    const vv = try flip_v(garden, &v1);
+    assert(vv.same_bytes(&pm));
+
+    // Four quarter turns = identity.
+    const r1 = try rotate_quarter(garden, &pm, 1);
+    const r2 = try rotate_quarter(garden, &r1, 1);
+    const r3 = try rotate_quarter(garden, &r2, 1);
+    const r4 = try rotate_quarter(garden, &r3, 1);
+    assert(r4.same_bytes(&pm));
+
+    // Half turn = both mirrors composed.
+    const half = try rotate_quarter(garden, &pm, 2);
+    const fv = try flip_v(garden, &pm);
+    const both = try flip_h(garden, &fv);
+    assert(half.same_bytes(&both));
+
+    // turns arg composes honestly.
+    assert(rotate_eq(garden, &pm, 2, &r2));
+    assert(rotate_eq(garden, &pm, 3, &r3));
+
+    // 90-deg swaps dimensions.
+    assert(r1.width == h);
+    assert(r1.height == w);
+    assert(half.width == w);
+    assert(half.height == h);
+
+    // CW witness: (0,0) -> top-right.
+    const tr_off = (@as(usize, r1.width - 1)) * 4;
+    assert(r1.pixels[tr_off] == pm.pixels[0]);
+    assert(r1.pixels[tr_off + 1] == pm.pixels[1]);
+    assert(r1.pixels[tr_off + 2] == pm.pixels[2]);
+
+    // Pure: source untouched.
+    assert(pm.pixels[0] == 0);
+    assert(pm.pixels[3] == 255);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(r1.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&r1, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&r1));
+
+    // Refusal: zero-dimension refuses.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (flip_h(garden, &empty)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+    if (flip_v(garden, &empty)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+    if (rotate_quarter(garden, &empty, 1)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .rw = r1.width, .rh = r1.height };
+}
+
+/// True when rotate_quarter(pm, turns) == want.
+fn rotate_eq(
+    garden: std.mem.Allocator,
+    pm: *const qoi.Pixmap,
+    turns: u32,
+    want: *const qoi.Pixmap,
+) bool {
+    const got = rotate_quarter(
+        garden, pm, turns,
+    ) catch return false;
+    return got.same_bytes(want);
+}
+
+/// Prove scale verb: identity, 2x upscale, 1x1
+/// downscale, purity, open, and refusals.
+fn run_scale(
+    garden: std.mem.Allocator,
+) !struct { uw: u32, uh: u32 } {
+    const w: u32 = 3;
+    const h: u32 = 4;
+    const pm = try craft_tagged_wh(garden, w, h);
+
+    // Identity resize recovers the source byte-for-byte.
+    const same = try scale(garden, &pm, w, h);
+    assert(same.same_bytes(&pm));
+
+    // A 2x nearest upscale: every output pixel equals src(nx/2, ny/2).
+    const up = try scale(garden, &pm, w * 2, h * 2);
+    assert(up.width == w * 2);
+    assert(up.height == h * 2);
+    {
+        var ny: u32 = 0;
+        while (ny < up.height) : (ny += 1) {
+            var nx: u32 = 0;
+            while (nx < up.width) : (nx += 1) {
+                const u_off =
+                    (@as(usize, ny) *
+                        @as(usize, up.width) +
+                        @as(usize, nx)) * 4;
+                const s_off =
+                    (@as(usize, ny / 2) *
+                        @as(usize, w) +
+                        @as(usize, nx / 2)) * 4;
+                assert(up.pixels[u_off] ==
+                    pm.pixels[s_off]);
+                assert(up.pixels[u_off + 1] ==
+                    pm.pixels[s_off + 1]);
+                assert(up.pixels[u_off + 2] ==
+                    pm.pixels[s_off + 2]);
+                assert(up.pixels[u_off + 3] ==
+                    pm.pixels[s_off + 3]);
+            }
+        }
+    }
+
+    // 1x1 downscale picks top-left pixel.
+    const one = try scale(garden, &pm, 1, 1);
+    assert(one.width == 1);
+    assert(one.height == 1);
+    assert(one.pixels[0] == pm.pixels[0]);
+    assert(one.pixels[3] == pm.pixels[3]);
+
+    // Pure: the source is untouched.
+    assert(pm.pixels[0] == 0);
+    assert(pm.pixels[3] == 255);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(up.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&up, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&up));
+
+    // Refusal: zero-dimension.
+    if (scale(garden, &pm, 4, 0)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage)
+            return error.WrongEmpty;
+    }
+    // Refusal: over-ceiling target.
+    if (scale(garden, &pm, 1 << 11, 1 << 10)) |_|
+        return error.BoundsSlipped
+    else |e| {
+        if (e != error.OutOfBounds) return error.WrongBounds;
+    }
+
+    return .{ .uw = up.width, .uh = up.height };
+}
+
+/// Prove area downscale: identity, solid-color
+/// invariant, 2x2->1x1 mean, purity, refusals.
+fn run_scale_area(
+    garden: std.mem.Allocator,
+) !struct { mean_r: u8 } {
+    // 2x2: four known colors, mean unambiguous.
+    const buf = try garden.alloc(u8, 2 * 2 * 4);
+    const cols = [_][4]u8{
+        .{ 10, 20, 30, 40 }, //   top-left
+        .{ 20, 40, 60, 80 }, //   top-right
+        .{ 40, 60, 80, 100 }, //  bottom-left
+        .{ 60, 80, 100, 120 }, // bottom-right
+    };
+    var i: u32 = 0;
+    while (i < 4) : (i += 1) {
+        buf[i * 4] = cols[i][0];
+        buf[i * 4 + 1] = cols[i][1];
+        buf[i * 4 + 2] = cols[i][2];
+        buf[i * 4 + 3] = cols[i][3];
+    }
+    const pm = qoi.Pixmap{
+        .width = 2,
+        .height = 2,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = buf,
+    };
+
+    // Identity: source byte-for-byte.
+    const same = try scale_area(garden, &pm, 2, 2);
+    assert(same.same_bytes(&pm));
+
+    // 2x2->1x1: exact mean per channel.
+    // r=32 g=50 b=67 a=85.
+    const one = try scale_area(garden, &pm, 1, 1);
+    assert(one.width == 1);
+    assert(one.height == 1);
+    assert(one.pixels[0] == 32);
+    assert(one.pixels[1] == 50);
+    assert(one.pixels[2] == 67);
+    assert(one.pixels[3] == 85);
+
+    // Solid color: invariant at any smaller size.
+    {
+        const sw: u32 = 6;
+        const sh: u32 = 4;
+        const solid = try garden.alloc(
+            u8,
+            @as(usize, sw) * @as(usize, sh) * 4,
+        );
+        var p: u32 = 0;
+        while (p < sw * sh) : (p += 1) {
+            solid[p * 4] = 77;
+            solid[p * 4 + 1] = 88;
+            solid[p * 4 + 2] = 99;
+            solid[p * 4 + 3] = 111;
+        }
+        const flat = qoi.Pixmap{
+            .width = sw,
+            .height = sh,
+            .channels = 4,
+            .colorspace = 0,
+            .pixels = solid,
+        };
+        const small = try scale_area(garden, &flat, 2, 3);
+        assert(small.width == 2);
+        assert(small.height == 3);
+        var q: u32 = 0;
+        while (q < small.width * small.height) : (q += 1) {
+            assert(small.pixels[q * 4] == 77);
+            assert(small.pixels[q * 4 + 1] == 88);
+            assert(small.pixels[q * 4 + 2] == 99);
+            assert(small.pixels[q * 4 + 3] == 111);
+        }
+    }
+
+    // Pure: the source is untouched.
+    assert(pm.pixels[0] == 10);
+    assert(pm.pixels[15] == 120);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(one.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&one, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&one));
+
+    // Refusal: upscale refuses NotDownscale.
+    if (scale_area(garden, &pm, 3, 2)) |_|
+        return error.UpscaleSlipped
+    else |e| {
+        if (e != error.NotDownscale) return error.WrongUpscale;
+    }
+    // Refusal: zero-dimension.
+    if (scale_area(garden, &pm, 1, 0)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .mean_r = one.pixels[0] };
+}
+
+/// Prove bilinear: identity, solid invariant,
+/// midpoint blend, purity, open, refusals.
+fn run_bilinear(
+    garden: std.mem.Allocator,
+) !struct { uw: u32, uh: u32 } {
+    const w: u32 = 3;
+    const h: u32 = 4;
+    const pm = try craft_tagged_wh(garden, w, h);
+
+    // Identity: source byte-for-byte.
+    const same = try scale_bilinear(garden, &pm, w, h);
+    assert(same.same_bytes(&pm));
+
+    // Midpoint blend: 2x1 -> 3x1.
+    {
+        const two = try garden.alloc(u8, 2 * 1 * 4);
+        two[0] = 0;
+        two[1] = 10;
+        two[2] = 20;
+        two[3] = 200;
+        two[4] = 100;
+        two[5] = 30;
+        two[6] = 60;
+        two[7] = 40;
+        const line = qoi.Pixmap{
+            .width = 2,
+            .height = 1,
+            .channels = 4,
+            .colorspace = 0,
+            .pixels = two,
+        };
+        const wide = try scale_bilinear(
+            garden, &line, 3, 1,
+        );
+        assert(wide.width == 3);
+        assert(wide.height == 1);
+        // Outer pixels clamp to source.
+        assert(wide.pixels[0] == 0);
+        assert(wide.pixels[1] == 10);
+        assert(wide.pixels[2] == 20);
+        assert(wide.pixels[3] == 200);
+        assert(wide.pixels[8] == 100);
+        assert(wide.pixels[9] == 30);
+        assert(wide.pixels[10] == 60);
+        assert(wide.pixels[11] == 40);
+        // Center = exact average per channel.
+        assert(wide.pixels[4] == 50);
+        assert(wide.pixels[5] == 20);
+        assert(wide.pixels[6] == 40);
+        assert(wide.pixels[7] == 120);
+    }
+
+    // Solid color: invariant at any size.
+    {
+        const sw: u32 = 5;
+        const sh: u32 = 3;
+        const solid = try garden.alloc(
+            u8,
+            @as(usize, sw) * @as(usize, sh) * 4,
+        );
+        var p: u32 = 0;
+        while (p < sw * sh) : (p += 1) {
+            solid[p * 4] = 33;
+            solid[p * 4 + 1] = 66;
+            solid[p * 4 + 2] = 99;
+            solid[p * 4 + 3] = 222;
+        }
+        const flat = qoi.Pixmap{
+            .width = sw,
+            .height = sh,
+            .channels = 4,
+            .colorspace = 0,
+            .pixels = solid,
+        };
+        // Grow and shrink: both stay exact color.
+        const big = try scale_bilinear(
+            garden, &flat, 8, 7,
+        );
+        const small = try scale_bilinear(
+            garden, &flat, 2, 2,
+        );
+        var q: u32 = 0;
+        while (q < big.width * big.height) : (q += 1) {
+            assert(big.pixels[q * 4] == 33);
+            assert(big.pixels[q * 4 + 1] == 66);
+            assert(big.pixels[q * 4 + 2] == 99);
+            assert(big.pixels[q * 4 + 3] == 222);
+        }
+        q = 0;
+        while (q < small.width * small.height) : (q += 1) {
+            assert(small.pixels[q * 4] == 33);
+            assert(small.pixels[q * 4 + 1] == 66);
+            assert(small.pixels[q * 4 + 2] == 99);
+            assert(small.pixels[q * 4 + 3] == 222);
+        }
+    }
+
+    // 2x upscale for round-trip + GREEN dims.
+    const up = try scale_bilinear(garden, &pm, w * 2, h * 2);
+    assert(up.width == w * 2);
+    assert(up.height == h * 2);
+
+    // Pure: the source is untouched.
+    assert(pm.pixels[0] == 0);
+    assert(pm.pixels[3] == 255);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(up.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&up, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&up));
+
+    // Refusal: zero-dimension.
+    if (scale_bilinear(garden, &pm, 0, 4)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+    // Refusal: over-ceiling target.
+    if (scale_bilinear(
+        garden, &pm, 1 << 11, 1 << 10,
+    )) |_|
+        return error.BoundsSlipped
+    else |e| {
+        if (e != error.OutOfBounds) return error.WrongBounds;
+    }
+
+    return .{ .uw = up.width, .uh = up.height };
+}
+
+/// Prove adjust: neutral, brightness, contrast,
+/// midpoint flatten, alpha pass-through, refusals.
+fn run_adjust(
+    garden: std.mem.Allocator,
+) !struct { w: u32, h: u32 } {
+    // 4x1 strip with known grays + varied alpha.
+    const w: u32 = 4;
+    const h: u32 = 1;
+    const buf = try garden.alloc(u8, w * h * 4);
+    const grays = [_]u8{ 0, 100, 200, 255 };
+    const alphas = [_]u8{ 255, 200, 128, 0 };
+    var i: u32 = 0;
+    while (i < w) : (i += 1) {
+        buf[i * 4] = grays[i];
+        buf[i * 4 + 1] = grays[i];
+        buf[i * 4 + 2] = grays[i];
+        buf[i * 4 + 3] = alphas[i];
+    }
+    const pm = qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = buf,
+    };
+
+    // Neutral: source byte-for-byte.
+    const neutral = try adjust(garden, &pm, 0, 1, 1);
+    assert(neutral.same_bytes(&pm));
+
+    // Brightness +40: add 40, clamp at 255.
+    const lit = try adjust(garden, &pm, 40, 1, 1);
+    assert(lit.pixels[0] == 40); //   0 -> 40
+    assert(lit.pixels[4] == 140); // 100 -> 140
+    assert(lit.pixels[8] == 240); // 200 -> 240
+    assert(lit.pixels[12] == 255);
+    // Alpha passes through.
+    assert(lit.pixels[3] == 255);
+    assert(lit.pixels[7] == 200);
+    assert(lit.pixels[11] == 128);
+    assert(lit.pixels[15] == 0);
+
+    // A brightness cut of -40 subtracts and clamps at 0.
+    const dim = try adjust(garden, &pm, -40, 1, 1);
+    assert(dim.pixels[0] == 0); //   0 -> clamp 0
+    assert(dim.pixels[4] == 60); // 100 -> 60
+
+    // Contrast 2/1: push from midpoint.
+    const punch = try adjust(garden, &pm, 0, 2, 1);
+    assert(punch.pixels[0] == 0);
+    assert(punch.pixels[4] == 72);
+    assert(punch.pixels[8] == 255);
+
+    // Contrast 0/1: flatten to 128.
+    const flat = try adjust(garden, &pm, 0, 0, 1);
+    assert(flat.pixels[0] == 128);
+    assert(flat.pixels[4] == 128);
+    assert(flat.pixels[8] == 128);
+
+    // Pure: the source is untouched.
+    assert(pm.pixels[0] == 0);
+    assert(pm.pixels[4] == 100);
+    assert(pm.pixels[12] == 255);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(lit.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&lit, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&lit));
+
+    // Refusal: zero contrast denominator.
+    if (adjust(garden, &pm, 0, 1, 0)) |_|
+        return error.ContrastSlipped
+    else |e| {
+        if (e != error.BadContrast) return error.WrongContrast;
+    }
+    // Refusal: brightness past range.
+    if (adjust(garden, &pm, 300, 1, 1)) |_|
+        return error.BrightnessSlipped
+    else |e| {
+        if (e != error.BadBrightness) return error.WrongBrightness;
+    }
+    // Refusal: zero-dimension.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (adjust(garden, &empty, 0, 1, 1)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .w = w, .h = h };
+}
+
+/// Prove saturate: neutral, desaturate, gray
+/// fixed-point, boost, alpha, purity, refusals.
+fn run_saturate(
+    garden: std.mem.Allocator,
+) !struct { w: u32, h: u32 } {
+    // 4x1: three colors + one gray, varied alpha.
+    const w: u32 = 4;
+    const h: u32 = 1;
+    const buf = try garden.alloc(u8, w * h * 4);
+    const cols = [_][4]u8{
+        .{ 200, 50, 50, 255 }, //  a warm red
+        .{ 40, 180, 90, 200 }, //  a green
+        .{ 60, 90, 220, 128 }, //  a blue
+        .{ 130, 130, 130, 0 }, //  already gray -- a fixed point
+    };
+    var i: u32 = 0;
+    while (i < w) : (i += 1) {
+        buf[i * 4] = cols[i][0];
+        buf[i * 4 + 1] = cols[i][1];
+        buf[i * 4 + 2] = cols[i][2];
+        buf[i * 4 + 3] = cols[i][3];
+    }
+    const pm = qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = buf,
+    };
+
+    // Neutral: source byte-for-byte.
+    const neutral = try saturate(garden, &pm, 1, 1);
+    assert(neutral.same_bytes(&pm));
+
+    // Zero: flatten to per-pixel luma.
+    const gray = try saturate(garden, &pm, 0, 1);
+    {
+        var p: u32 = 0;
+        while (p < w) : (p += 1) {
+            const off = @as(usize, p) * 4;
+            const l = luma_of(
+                pm.pixels[off],
+                pm.pixels[off + 1],
+                pm.pixels[off + 2],
+            );
+            assert(gray.pixels[off] == l);
+            assert(gray.pixels[off + 1] == l);
+            assert(gray.pixels[off + 2] == l);
+            assert(gray.pixels[off + 3] ==
+                pm.pixels[off + 3]);
+        }
+    }
+
+    // Gray pixel: fixed point at every sat.
+    const boost = try saturate(garden, &pm, 2, 1);
+    assert(boost.pixels[12] == 130);
+    assert(boost.pixels[13] == 130);
+    assert(boost.pixels[14] == 130);
+    assert(gray.pixels[12] == 130);
+    assert(gray.pixels[13] == 130);
+    assert(gray.pixels[14] == 130);
+
+    // Boost widens chroma.
+    {
+        const l0 = @as(i32, luma_of(
+            pm.pixels[0],
+            pm.pixels[1],
+            pm.pixels[2],
+        ));
+        assert(@as(i32, boost.pixels[0]) >=
+            @as(i32, pm.pixels[0]));
+        assert(@as(i32, boost.pixels[1]) <=
+            @as(i32, pm.pixels[1]));
+        // Boosted stays on far side of luma.
+        assert(@as(i32, boost.pixels[0]) >= l0);
+        assert(@as(i32, boost.pixels[1]) <= l0);
+    }
+
+    // Alpha passes through.
+    assert(gray.pixels[3] == 255);
+    assert(gray.pixels[7] == 200);
+    assert(gray.pixels[11] == 128);
+    assert(gray.pixels[15] == 0);
+    assert(boost.pixels[3] == 255);
+    assert(boost.pixels[15] == 0);
+
+    // Pure: the source is untouched.
+    assert(pm.pixels[0] == 200);
+    assert(pm.pixels[12] == 130);
+    assert(pm.pixels[15] == 0);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(gray.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&gray, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&gray));
+
+    // Refusal: zero denominator.
+    if (saturate(garden, &pm, 1, 0)) |_|
+        return error.SaturationSlipped
+    else |e| {
+        if (e != error.BadSaturation) return error.WrongSaturation;
+    }
+    // Refusal: over-ceiling numerator.
+    if (saturate(
+        garden, &pm, saturate_max + 1, 1,
+    )) |_|
+        return error.SaturationSlipped
+    else |e| {
+        if (e != error.BadSaturation) return error.WrongSaturation;
+    }
+    // Refusal: zero-dimension.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (saturate(garden, &empty, 1, 1)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .w = w, .h = h };
+}
+
+/// Prove hue_turn: identity, three-compose,
+/// red walk, chroma preserved, gray fixed, alpha,
+/// purity, open, refusals.
+fn run_hue_turn(
+    garden: std.mem.Allocator,
+) !struct { w: u32, h: u32 } {
+    // 4x1: three colors + one gray, varied alpha.
+    const w: u32 = 4;
+    const h: u32 = 1;
+    const buf = try garden.alloc(u8, w * h * 4);
+    const cols = [_][4]u8{
+        .{ 200, 50, 30, 255 }, //  a warm red -- max red, min blue
+        .{ 40, 180, 90, 200 }, //  a green
+        .{ 60, 90, 220, 128 }, //  a blue
+        .{ 130, 130, 130, 0 }, //  already gray -- a fixed point at every turn
+    };
+    var i: u32 = 0;
+    while (i < w) : (i += 1) {
+        buf[i * 4] = cols[i][0];
+        buf[i * 4 + 1] = cols[i][1];
+        buf[i * 4 + 2] = cols[i][2];
+        buf[i * 4 + 3] = cols[i][3];
+    }
+    const pm = qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = buf,
+    };
+
+    // Zero turn (and multiples of 3): identity.
+    const zero = try hue_turn(garden, &pm, 0);
+    assert(zero.same_bytes(&pm));
+    const three = try hue_turn(garden, &pm, 3);
+    assert(three.same_bytes(&pm));
+
+    const one = try hue_turn(garden, &pm, 1);
+    const two = try hue_turn(garden, &pm, 2);
+
+    // Order 3: circle closes.
+    const one1 = try hue_turn(garden, &one, 1);
+    const one2 = try hue_turn(garden, &one1, 1);
+    assert(one2.same_bytes(&pm));
+    // turn(1) then turn(2) is also the identity.
+    const back = try hue_turn(garden, &one, 2);
+    assert(back.same_bytes(&pm));
+    // turn(2) equals two single thirds -- the thirds argument is honest.
+    assert(one1.same_bytes(&two));
+
+    // Direction: red -> (b,r,g) -> (g,b,r).
+    assert(one.pixels[0] == 30);
+    assert(one.pixels[1] == 200);
+    assert(one.pixels[2] == 50);
+    assert(two.pixels[0] == 50);
+    assert(two.pixels[1] == 30);
+    assert(two.pixels[2] == 200);
+
+    // Max/min channels preserved at every turn.
+    {
+        var p: u32 = 0;
+        while (p < w) : (p += 1) {
+            const off = @as(usize, p) * 4;
+            const smax = @max(
+                pm.pixels[off],
+                @max(pm.pixels[off + 1],
+                    pm.pixels[off + 2]),
+            );
+            const smin = @min(
+                pm.pixels[off],
+                @min(pm.pixels[off + 1],
+                    pm.pixels[off + 2]),
+            );
+            const omax1 = @max(
+                one.pixels[off],
+                @max(one.pixels[off + 1],
+                    one.pixels[off + 2]),
+            );
+            const omin1 = @min(
+                one.pixels[off],
+                @min(one.pixels[off + 1],
+                    one.pixels[off + 2]),
+            );
+            const omax2 = @max(
+                two.pixels[off],
+                @max(two.pixels[off + 1],
+                    two.pixels[off + 2]),
+            );
+            const omin2 = @min(
+                two.pixels[off],
+                @min(two.pixels[off + 1],
+                    two.pixels[off + 2]),
+            );
+            assert(omax1 == smax);
+            assert(omin1 == smin);
+            assert(omax2 == smax);
+            assert(omin2 == smin);
+        }
+    }
+
+    // Gray pixel: fixed at every turn.
+    assert(one.pixels[12] == 130);
+    assert(one.pixels[13] == 130);
+    assert(one.pixels[14] == 130);
+    assert(two.pixels[12] == 130);
+    assert(two.pixels[13] == 130);
+    assert(two.pixels[14] == 130);
+
+    // Alpha passes through.
+    assert(one.pixels[3] == 255);
+    assert(one.pixels[7] == 200);
+    assert(one.pixels[11] == 128);
+    assert(one.pixels[15] == 0);
+    assert(two.pixels[3] == 255);
+    assert(two.pixels[15] == 0);
+
+    // Pure: the source is untouched.
+    assert(pm.pixels[0] == 200);
+    assert(pm.pixels[12] == 130);
+    assert(pm.pixels[15] == 0);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(one.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&one, dst);
+    const decoded = try qoi.decode(garden, dst[0..res.len]);
+    assert(decoded.same_bytes(&one));
+
+    // Refusal: zero-dimension.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (hue_turn(garden, &empty, 1)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .w = w, .h = h };
+}
+
+/// Prove convolve + blur + sharpen: identity,
+/// solid fixed-point, box-blur mean, purity,
+/// open, refusals.
+fn run_convolve(
+    garden: std.mem.Allocator,
+) !struct { w: u32, h: u32 } {
+    // Identity kernel: source byte-for-byte.
+    const tag = try craft_tagged_wh(garden, 4, 3);
+    const identity = [9]i32{ 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+    const same = try convolve(
+        garden, &tag, &identity, 1, 0,
+    );
+    assert(same.same_bytes(&tag));
+
+    // Solid: fixed point of blur + sharpen.
+    const sw: u32 = 4;
+    const sh: u32 = 4;
+    const solid = try garden.alloc(u8, sw * sh * 4);
+    {
+        var i: usize = 0;
+        while (i < solid.len) : (i += 4) {
+            solid[i] = 120;
+            solid[i + 1] = 60;
+            solid[i + 2] = 200;
+            solid[i + 3] = 255;
+        }
+    }
+    const solid_pm = qoi.Pixmap{
+        .width = sw,
+        .height = sh,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = solid,
+    };
+    const blurred_solid = try blur(garden, &solid_pm);
+    assert(blurred_solid.same_bytes(&solid_pm));
+    const sharp_solid = try sharpen(
+        garden, &solid_pm,
+    );
+    assert(sharp_solid.same_bytes(&solid_pm));
+
+    // Box blur averages: [0,90,0] -> [30,30,30].
+    const row = try garden.alloc(u8, 3 * 1 * 4);
+    const reds = [3]u8{ 0, 90, 0 };
+    {
+        var x: usize = 0;
+        while (x < 3) : (x += 1) {
+            row[x * 4] = reds[x];
+            row[x * 4 + 1] = 0;
+            row[x * 4 + 2] = 0;
+            row[x * 4 + 3] = 255;
+        }
+    }
+    const row_pm = qoi.Pixmap{
+        .width = 3,
+        .height = 1,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = row,
+    };
+    const row_blur = try blur(garden, &row_pm);
+    // All three pixels land on mean 30.
+    assert(row_blur.pixels[0] == 30);
+    assert(row_blur.pixels[4] == 30);
+    assert(row_blur.pixels[8] == 30);
+    // Alpha rode through the blur untouched.
+    assert(row_blur.pixels[7] == 255);
+
+    // Pure: the source row's center is untouched.
+    assert(row_pm.pixels[4] == 90);
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(row_blur.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&row_blur, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&row_blur));
+
+    // Refusal: zero-dimension.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (convolve(
+        garden, &empty, &identity, 1, 0,
+    )) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+    // Refusal: zero divisor.
+    if (convolve(
+        garden, &solid_pm, &identity, 0, 0,
+    )) |_|
+        return error.KernelSlipped
+    else |e| {
+        if (e != error.BadKernel) return error.WrongKernel;
+    }
+    // Refusal: over-ceiling weight.
+    const huge = [9]i32{
+        kernel_weight_max + 1,
+        0, 0, 0, 1, 0, 0, 0, 0,
+    };
+    if (convolve(
+        garden, &solid_pm, &huge, 1, 0,
+    )) |_|
+        return error.KernelSlipped
+    else |e| {
+        if (e != error.BadKernel) return error.WrongKernel;
+    }
+
+    return .{ .w = same.width, .h = same.height };
+}
+
+fn run_stretch(
+    garden: std.mem.Allocator,
+) !struct { w: u32, h: u32 } {
+    // Red ramp {40,60,80,100} -> [0,255].
+    // Flat green/blue pass through.
+    const reds = [4]u8{ 40, 60, 80, 100 };
+    const ramp = try garden.alloc(u8, 4 * 1 * 4);
+    {
+        var x: usize = 0;
+        while (x < 4) : (x += 1) {
+            ramp[x * 4] = reds[x];
+            ramp[x * 4 + 1] = 90; // green flat
+            ramp[x * 4 + 2] = 200; // blue flat
+            ramp[x * 4 + 3] = 128; // alpha carried, not stretched
+        }
+    }
+    const ramp_pm = qoi.Pixmap{
+        .width = 4,
+        .height = 1,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = ramp,
+    };
+    const wide = try stretch(garden, &ramp_pm);
+    assert(wide.pixels[0] == 0);
+    assert(wide.pixels[4] == 85);
+    assert(wide.pixels[8] == 170);
+    assert(wide.pixels[12] == 255);
+    // Flat channels untouched.
+    {
+        var x: usize = 0;
+        while (x < 4) : (x += 1) {
+            assert(wide.pixels[x * 4 + 1] == 90);
+            assert(wide.pixels[x * 4 + 2] == 200);
+            assert(wide.pixels[x * 4 + 3] == 128);
+        }
+    }
+    // Monotone: the stretched red channel never decreases across the ramp.
+    assert(wide.pixels[0] <= wide.pixels[4]);
+    assert(wide.pixels[4] <= wide.pixels[8]);
+    assert(wide.pixels[8] <= wide.pixels[12]);
+
+    // Pure: the source ramp's first red is untouched.
+    assert(ramp_pm.pixels[0] == 40);
+
+    // Full-range channel: fixed point.
+    const full = try garden.alloc(u8, 2 * 1 * 4);
+    full[0] = 0;
+    full[1] = 10;
+    full[2] = 20;
+    full[3] = 255;
+    full[4] = 255;
+    full[5] = 10;
+    full[6] = 20;
+    full[7] = 255;
+    const full_pm = qoi.Pixmap{
+        .width = 2,
+        .height = 1,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = full,
+    };
+    const same = try stretch(garden, &full_pm);
+    assert(same.same_bytes(&full_pm));
+
+    // Solid: flat channels -> fixed point.
+    const sw: u32 = 3;
+    const sh: u32 = 3;
+    const solid = try garden.alloc(u8, sw * sh * 4);
+    {
+        var i: usize = 0;
+        while (i < solid.len) : (i += 4) {
+            solid[i] = 120;
+            solid[i + 1] = 60;
+            solid[i + 2] = 200;
+            solid[i + 3] = 255;
+        }
+    }
+    const solid_pm = qoi.Pixmap{
+        .width = sw,
+        .height = sh,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = solid,
+    };
+    const solid_out = try stretch(garden, &solid_pm);
+    assert(solid_out.same_bytes(&solid_pm));
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(wide.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&wide, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&wide));
+
+    // Refusal: zero-dimension.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (stretch(garden, &empty)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .w = wide.width, .h = wide.height };
+}
+
+fn run_edges(
+    garden: std.mem.Allocator,
+) !struct { w: u32, h: u32 } {
+    // Sharp vertical step: [0,0,255,255].
+    // Edge magnitudes: [0,255,255,0].
+    const lum = [4]u8{ 0, 0, 255, 255 };
+    const step = try garden.alloc(u8, 4 * 1 * 4);
+    {
+        var x: usize = 0;
+        while (x < 4) : (x += 1) {
+            step[x * 4] = lum[x];
+            step[x * 4 + 1] = lum[x];
+            step[x * 4 + 2] = lum[x];
+            step[x * 4 + 3] = 200;
+        }
+    }
+    const step_pm = qoi.Pixmap{
+        .width = 4,
+        .height = 1,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = step,
+    };
+    const edged = try edges(garden, &step_pm);
+    const want = [4]u8{ 0, 255, 255, 0 };
+    {
+        var x: usize = 0;
+        while (x < 4) : (x += 1) {
+            // Grayscale + alpha opaque.
+            assert(edged.pixels[x * 4] == want[x]);
+            assert(edged.pixels[x * 4 + 1] == want[x]);
+            assert(edged.pixels[x * 4 + 2] == want[x]);
+            assert(edged.pixels[x * 4 + 3] == 255);
+        }
+    }
+
+    // Pure: source untouched.
+    assert(step_pm.pixels[3] == 200);
+    assert(step_pm.pixels[4] == 0);
+
+    // Solid: fixed point at black.
+    const sw: u32 = 4;
+    const sh: u32 = 4;
+    const solid = try garden.alloc(u8, sw * sh * 4);
+    {
+        var i: usize = 0;
+        while (i < solid.len) : (i += 4) {
+            solid[i] = 120;
+            solid[i + 1] = 60;
+            solid[i + 2] = 200;
+            solid[i + 3] = 255;
+        }
+    }
+    const solid_pm = qoi.Pixmap{
+        .width = sw,
+        .height = sh,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = solid,
+    };
+    const flat = try edges(garden, &solid_pm);
+    {
+        var i: usize = 0;
+        while (i < flat.pixels.len) : (i += 4) {
+            assert(flat.pixels[i] == 0);
+            assert(flat.pixels[i + 1] == 0);
+            assert(flat.pixels[i + 2] == 0);
+            assert(flat.pixels[i + 3] == 255);
+        }
+    }
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(edged.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&edged, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&edged));
+
+    // Refusal: zero-dimension.
+    const empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (edges(garden, &empty)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyImage) return error.WrongEmpty;
+    }
+
+    return .{ .w = edged.width, .h = edged.height };
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const pm = try craft_tagged(garden);
+
+    // Crop 3x2 at (2,1); verify pixel equality.
+    const cx: u32 = 2;
+    const cy: u32 = 1;
+    const cw: u32 = 3;
+    const ch: u32 = 2;
+    const cut = try crop(garden, &pm, cx, cy, cw, ch);
+    assert(cut.width == cw);
+    assert(cut.height == ch);
+    {
+        var y: u32 = 0;
+        while (y < ch) : (y += 1) {
+            var x: u32 = 0;
+            while (x < cw) : (x += 1) {
+                const c_off =
+                    (@as(usize, y) *
+                        @as(usize, cw) +
+                        @as(usize, x)) * 4;
+                const s_off =
+                    (@as(usize, cy + y) *
+                        @as(usize, pm.width) +
+                        @as(usize, cx + x)) * 4;
+                assert(cut.pixels[c_off] ==
+                    pm.pixels[s_off]);
+                assert(cut.pixels[c_off + 1] ==
+                    pm.pixels[s_off + 1]);
+                assert(cut.pixels[c_off + 2] ==
+                    pm.pixels[s_off + 2]);
+                assert(cut.pixels[c_off + 3] ==
+                    pm.pixels[s_off + 3]);
+            }
+        }
+    }
+
+    // Pure: source untouched.
+    assert(pm.pixels[0] == 0);
+    const last = (@as(usize, pm.height - 1) *
+        @as(usize, pm.width) +
+        @as(usize, pm.width - 1)) * 4;
+    assert(pm.pixels[last] ==
+        @as(u8, @intCast((pm.width - 1) * 40)));
+
+    // Identity crop: source byte-for-byte.
+    const whole = try crop(
+        garden, &pm, 0, 0, pm.width, pm.height,
+    );
+    assert(whole.same_bytes(&pm));
+
+    // OPEN: round-trips through codec.
+    const cap = qoi.encoded_bound(cut.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const res = try qoi.encode(&cut, dst);
+    const back = try qoi.decode(garden, dst[0..res.len]);
+    assert(back.same_bytes(&cut));
+
+    // Refusal: empty rectangle.
+    if (crop(garden, &pm, 0, 0, 0, 2)) |_|
+        return error.EmptySlipped
+    else |e| {
+        if (e != error.EmptyRect) return error.WrongEmpty;
+    }
+    // Refusal: past right edge.
+    if (crop(garden, &pm, 4, 0, 3, 2)) |_|
+        return error.BoundsSlipped
+    else |e| {
+        if (e != error.OutOfBounds) return error.WrongBounds;
+    }
+    // Refusal: past bottom edge.
+    if (crop(garden, &pm, 0, 5, 2, 3)) |_|
+        return error.BoundsSlipped
+    else |e| {
+        if (e != error.OutOfBounds) return error.WrongBounds;
+    }
+
+    print(
+        "GREEN image-photos: crop" ++
+        " {d}x{d} at ({d},{d})" ++
+        " out of {d}x{d}" ++
+        " -- pixel proof, pure," ++
+        " identity, round-trip," ++
+        " refusals\n",
+        .{ cw, ch, cx, cy, pm.width, pm.height },
+    );
+
+    const orient = try run_orient(garden);
+    print(
+        "GREEN image-photos-orient:" ++
+        " 3x5 -> {d}x{d}" ++
+        " -- four turns = id," ++
+        " mirrors, pure," ++
+        " round-trip, refusals\n",
+        .{ orient.rw, orient.rh },
+    );
+
+    const scaled = try run_scale(garden);
+    print(
+        "GREEN image-photos-scale:" ++
+        " 3x4 -> {d}x{d}" ++
+        " -- identity, 2x," ++
+        " 1x1, pure," ++
+        " round-trip, refusals\n",
+        .{ scaled.uw, scaled.uh },
+    );
+
+    const area = try run_scale_area(garden);
+    print(
+        "GREEN image-photos-scale-area:" ++
+        " 2x2 -> 1x1 mean_r={d}" ++
+        " -- identity, solid," ++
+        " exact mean, pure," ++
+        " round-trip, refusals\n",
+        .{area.mean_r},
+    );
+
+    const bilin = try run_bilinear(garden);
+    print(
+        "GREEN image-photos-bilinear:" ++
+        " 3x4 -> {d}x{d}" ++
+        " -- identity, solid," ++
+        " midpoint blend, pure," ++
+        " round-trip, refusals\n",
+        .{ bilin.uw, bilin.uh },
+    );
+
+    const tuned = try run_adjust(garden);
+    print(
+        "GREEN image-photos-adjust:" ++
+        " {d}x{d}" ++
+        " -- neutral, brightness," ++
+        " contrast, flatten," ++
+        " alpha, pure," ++
+        " round-trip, refusals\n",
+        .{ tuned.w, tuned.h },
+    );
+
+    const sat = try run_saturate(garden);
+    print(
+        "GREEN image-photos-saturate:" ++
+        " {d}x{d}" ++
+        " -- neutral, desaturate," ++
+        " gray fixed, boost," ++
+        " alpha, pure," ++
+        " round-trip, refusals\n",
+        .{ sat.w, sat.h },
+    );
+
+    const hue = try run_hue_turn(garden);
+    print(
+        "GREEN image-photos-hue-turn:" ++
+        " {d}x{d}" ++
+        " -- zero, compose," ++
+        " red walk, chroma," ++
+        " gray fixed, alpha, pure," ++
+        " round-trip, refusals\n",
+        .{ hue.w, hue.h },
+    );
+
+    const conv = try run_convolve(garden);
+    print(
+        "GREEN image-photos-convolve:" ++
+        " {d}x{d}" ++
+        " -- identity, solid," ++
+        " box-blur mean, alpha," ++
+        " pure, round-trip," ++
+        " refusals\n",
+        .{ conv.w, conv.h },
+    );
+
+    const str = try run_stretch(garden);
+    print(
+        "GREEN image-photos-stretch:" ++
+        " {d}x{d}" ++
+        " -- ramp, monotone," ++
+        " full-range fixed," ++
+        " solid fixed, alpha," ++
+        " pure, round-trip," ++
+        " refusals\n",
+        .{ str.w, str.h },
+    );
+
+    const edg = try run_edges(garden);
+    print(
+        "GREEN image-photos-edges:" ++
+        " {d}x{d}" ++
+        " -- step detected," ++
+        " grayscale opaque," ++
+        " solid fixed at black," ++
+        " pure, round-trip," ++
+        " refusals\n",
+        .{ edg.w, edg.h },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: photos selftest\n", .{});
+    return 1;
+}

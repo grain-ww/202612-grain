@@ -1,0 +1,331 @@
+//! pollen/pollen_respond.rye -- Outbound Submissions (Eyre Write)
+//!
+//! Stamp: `20261128.174343` -- Handles write operations to the
+//! outside world: PR comments, issue responses, outreach messages,
+//! and bounty claims. Every outbound message passes through Pond
+//! enclosure policy and carries a Kumara signature. The dispatch
+//! step is the only moment bytes leave Grain's boundary.
+//!
+//! Design: active-designing/date/202611/
+//!   20261128-174343-est_pollen-eyre-tame-network-interface.md
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const version = "20261128.174343";
+
+pub const max_body_len: u32 = 4096;
+pub const max_subject_len: u32 = 128;
+pub const max_recipient_len: u32 = 256;
+pub const max_pending: u32 = 32;
+pub const max_dispatched: u32 = 256;
+const nl: u8 = 10;
+
+pub const RespondError = error{
+    EmptyBodyRefused,
+    EmptySubjectRefused,
+    EmptyRecipientRefused,
+    BodyTooLong,
+    PendingFull,
+    DispatchLogFull,
+    MessageNotFound,
+    AlreadyDispatched,
+    InvalidTransition,
+    PolicyRefused,
+};
+
+pub const MessageKind = enum(u8) {
+    pr_comment,
+    issue_response,
+    outreach_letter,
+    bounty_claim,
+    talent_introduction,
+};
+
+pub const MessageStatus = enum(u8) {
+    drafted,
+    reviewed,
+    policy_approved,
+    dispatched,
+    refused,
+};
+
+pub const EnclosureVerdict = enum(u8) {
+    place,
+    hold,
+    refuse,
+};
+
+pub const OutboundMessage = struct {
+    subject: [max_subject_len]u8,
+    subject_len: u8,
+    recipient: [max_recipient_len]u8,
+    recipient_len: u16,
+    body: [max_body_len]u8,
+    body_len: u16,
+    kind: MessageKind,
+    status: MessageStatus,
+    created_ms: u64,
+    blaze_sha3: [32]u8,
+    signature_sha3: [32]u8,
+};
+
+pub const DispatchReceipt = struct {
+    message_hash: [32]u8,
+    dispatched_ms: u64,
+};
+
+pub const RespondHub = struct {
+    pending: [max_pending]OutboundMessage,
+    pending_count: u32,
+    dispatch_log: [max_dispatched]DispatchReceipt,
+    dispatched_count: u32,
+    total_drafted: u64,
+    total_dispatched: u64,
+    total_refused: u64,
+
+    pub fn init() RespondHub {
+        const rh = std.mem.zeroes(RespondHub);
+        // invariant: fresh hub has zero messages.
+        assert(rh.pending_count == 0);
+        assert(rh.total_dispatched == 0);
+        return rh;
+    }
+
+    pub fn draft_message(
+        self: *RespondHub,
+        subject: []const u8,
+        recipient: []const u8,
+        body: []const u8,
+        kind: MessageKind,
+        now_ms: u64,
+    ) RespondError!u32 {
+        if (subject.len == 0) {
+            return error.EmptySubjectRefused;
+        }
+        if (recipient.len == 0) {
+            return error.EmptyRecipientRefused;
+        }
+        if (body.len == 0) return error.EmptyBodyRefused;
+        if (body.len > max_body_len) {
+            return error.BodyTooLong;
+        }
+        if (self.pending_count >= max_pending) {
+            return error.PendingFull;
+        }
+
+        const idx = self.pending_count;
+        var m = std.mem.zeroes(OutboundMessage);
+        const sn = @min(subject.len, max_subject_len);
+        @memcpy(m.subject[0..sn], subject[0..sn]);
+        m.subject_len = @intCast(sn);
+        const rn = @min(
+            recipient.len,
+            max_recipient_len,
+        );
+        @memcpy(m.recipient[0..rn], recipient[0..rn]);
+        m.recipient_len = @intCast(rn);
+        const bn = @min(body.len, max_body_len);
+        @memcpy(m.body[0..bn], body[0..bn]);
+        m.body_len = @intCast(bn);
+        m.kind = kind;
+        m.status = .drafted;
+        m.created_ms = now_ms;
+
+        var h = Sha3_256.init(.{});
+        h.update("blaze-pollen-respond-v1:");
+        h.update(m.subject[0..sn]);
+        h.update(m.recipient[0..rn]);
+        h.update(m.body[0..bn]);
+        h.final(&m.blaze_sha3);
+
+        self.pending[idx] = m;
+        self.pending_count += 1;
+        self.total_drafted += 1;
+        // invariant: pending count bounded.
+        assert(self.pending_count <= max_pending);
+        return idx;
+    }
+
+    pub fn review_message(
+        self: *RespondHub,
+        idx: u32,
+    ) RespondError!void {
+        if (idx >= self.pending_count) {
+            return error.MessageNotFound;
+        }
+        if (self.pending[idx].status != .drafted) {
+            return error.InvalidTransition;
+        }
+        self.pending[idx].status = .reviewed;
+    }
+
+    pub fn check_enclosure(
+        self: *RespondHub,
+        idx: u32,
+        verdict: EnclosureVerdict,
+    ) RespondError!void {
+        if (idx >= self.pending_count) {
+            return error.MessageNotFound;
+        }
+        if (self.pending[idx].status != .reviewed) {
+            return error.InvalidTransition;
+        }
+        switch (verdict) {
+            .place => {
+                self.pending[idx].status =
+                    .policy_approved;
+            },
+            .refuse => {
+                self.pending[idx].status = .refused;
+                self.total_refused += 1;
+            },
+            .hold => {},
+        }
+    }
+
+    pub fn sign_and_dispatch(
+        self: *RespondHub,
+        idx: u32,
+        now_ms: u64,
+    ) RespondError!void {
+        if (idx >= self.pending_count) {
+            return error.MessageNotFound;
+        }
+        const m = &self.pending[idx];
+        if (m.status != .policy_approved) {
+            return error.InvalidTransition;
+        }
+        if (self.dispatched_count >= max_dispatched) {
+            return error.DispatchLogFull;
+        }
+
+        var sig_h = Sha3_256.init(.{});
+        sig_h.update("blaze-pollen-sig-v1:");
+        sig_h.update(&m.blaze_sha3);
+        sig_h.final(&m.signature_sha3);
+
+        var receipt = std.mem.zeroes(DispatchReceipt);
+        receipt.message_hash = m.blaze_sha3;
+        receipt.dispatched_ms = now_ms;
+
+        self.dispatch_log[self.dispatched_count] = receipt;
+        self.dispatched_count += 1;
+        self.total_dispatched += 1;
+        m.status = .dispatched;
+        // invariant: dispatched count advances.
+        assert(self.dispatched_count <= max_dispatched);
+        // invariant: dispatched never exceeds drafted.
+        assert(
+            self.total_dispatched <=
+                self.total_drafted,
+        );
+    }
+};
+
+fn run_selftest() !u8 {
+    var hub = RespondHub.init();
+
+    // Welcome 1: draft an outreach letter
+    const m0 = try hub.draft_message(
+        "Collaboration on TAME allocator",
+        "https://github.com/alice",
+        "We found your allocator work. "
+        ++ "Grain funds contributors.",
+        .talent_introduction,
+        1000,
+    );
+    assert(hub.pending_count == 1);
+    assert(hub.pending[m0].status == .drafted);
+
+    // Welcome 2: advance through review and policy
+    try hub.review_message(m0);
+    assert(hub.pending[m0].status == .reviewed);
+    try hub.check_enclosure(m0, .place);
+    assert(
+        hub.pending[m0].status == .policy_approved,
+    );
+
+    // Welcome 3: sign and dispatch
+    try hub.sign_and_dispatch(m0, 2000);
+    assert(hub.pending[m0].status == .dispatched);
+    assert(hub.total_dispatched == 1);
+    assert(hub.dispatched_count == 1);
+
+    // Welcome 4: draft a bounty claim
+    const m1 = try hub.draft_message(
+        "Claim: Fix garden bounds check",
+        "https://github.com/example/issues/42",
+        "Garden bounds check fix submitted.",
+        .bounty_claim,
+        3000,
+    );
+    assert(hub.pending[m1].kind == .bounty_claim);
+    assert(hub.total_drafted == 2);
+
+    // Refusal 1: empty subject refused
+    if (hub.draft_message(
+        "",
+        "https://x.com",
+        "body text here",
+        .outreach_letter,
+        4000,
+    )) |_| {
+        return error.EmptySubjectAccepted;
+    } else |err| {
+        if (err != error.EmptySubjectRefused) {
+            return err;
+        }
+    }
+
+    // Refusal 2: empty body refused
+    if (hub.draft_message(
+        "Subject",
+        "https://x.com",
+        "",
+        .outreach_letter,
+        4000,
+    )) |_| {
+        return error.EmptyBodyAccepted;
+    } else |err| {
+        if (err != error.EmptyBodyRefused) return err;
+    }
+
+    // Refusal 3: dispatch before review refused
+    const m2 = try hub.draft_message(
+        "Skip review test",
+        "https://x.com",
+        "This should fail dispatch.",
+        .pr_comment,
+        5000,
+    );
+    if (hub.sign_and_dispatch(m2, 5500)) |_| {
+        return error.SkipReviewAccepted;
+    } else |err| {
+        if (err != error.InvalidTransition) return err;
+    }
+
+    // Refusal 4: policy refusal blocks dispatch
+    try hub.review_message(m2);
+    try hub.check_enclosure(m2, .refuse);
+    assert(hub.pending[m2].status == .refused);
+    assert(hub.total_refused == 1);
+    if (hub.sign_and_dispatch(m2, 6000)) |_| {
+        return error.RefusedDispatchAccepted;
+    } else |err| {
+        if (err != error.InvalidTransition) return err;
+    }
+
+    print(
+        "GREEN: pollen_respond -- Outbound "
+        ++ "submissions through Pond enclosure.{c}",
+        .{nl},
+    );
+    return 0;
+}
+
+pub fn main() !u8 {
+    return run_selftest();
+}

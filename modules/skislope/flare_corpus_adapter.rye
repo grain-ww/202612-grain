@@ -1,0 +1,313 @@
+//! modules/skislope/flare_corpus_adapter.rye -- Flare Lattice/Husk -> SkiSlope
+//! Corpus Adapter (Scorpio 788).
+//!
+//! Stamp: `20261205.140203`
+//! Imports same-ring `modules/flare/flare_core.rye` and `skislope_core.rye`,
+//! parses a Flare Kyri corpus catalog (`parse_catalog`), hashes each chunk's
+//! `(path, kind, lines)` via SHA3-256, and translates the chunks directly into
+//! a content-addressed `SlopePlan` whose Fusion cache keys invalidate whenever
+//! any upstream Flare chunk changes.
+//!
+//! Pure TAME Rye: zero recursion, zero `-lc`, <= 80 columns, pure 7-bit ASCII.
+//!
+//!   flare_corpus_adapter [selftest]
+//!   flare_corpus_adapter adapt CORPUS_FILE [EXPECTED_DIGEST_HEX]
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const flare = @import("flare_core.rye");
+const ski = @import("skislope_core.rye");
+
+pub const version = "20261205.140203";
+pub const max_adapted_chunks: u32 = 16;
+const read_cap: usize = 1 << 20;
+const nl: u8 = 10;
+
+pub const AdapterError = error{
+    EmptyCorpus,
+    BadCorpus,
+    ChunkBudgetExceeded,
+    StaleDigestMismatch,
+    FileUnread,
+    SelftestFailed,
+};
+
+pub fn chunk_digest(c: *const flare.Chunk) [32]u8 {
+    // invariant: chunk path length fits inside Flare's max_path_len.
+    assert(c.path_len <= flare.max_path_len);
+    var h = Sha3_256.init(.{});
+    h.update("skislope:flare-chunk:v1:");
+    h.update(c.path_slice());
+    var meta: [5]u8 = undefined;
+    meta[0] = @intFromEnum(c.kind);
+    std.mem.writeInt(u32, meta[1..5], c.lines, .little);
+    h.update(&meta);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    // invariant: SHA3-256 always emits 32 bytes.
+    assert(out.len == 32);
+    return out;
+}
+
+pub fn catalog_digest(cat: *const flare.Catalog) [32]u8 {
+    // invariant: catalog chunk count respects Flare's static bound.
+    assert(cat.count <= flare.max_chunks);
+    var h = Sha3_256.init(.{});
+    h.update("skislope:flare-catalog:v1:");
+    var i: u32 = 0;
+    while (i < cat.count) : (i += 1) {
+        const d = chunk_digest(&cat.chunks[i]);
+        h.update(&d);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    assert(i == cat.count);
+    return out;
+}
+
+fn faculty_for(idx: u32) ski.Faculty {
+    return switch (idx % 4) {
+        0 => .flare_lattice,
+        1 => .flare_husk,
+        2 => .flare_lantern,
+        else => .flare_kiln,
+    };
+}
+
+fn token_for(idx: u32) ski.RingToken {
+    return switch (idx % 6) {
+        0 => .NALA,
+        1 => .WOOD,
+        2 => .WOV,
+        3 => .AEGE,
+        4 => .DAR,
+        else => .ORE,
+    };
+}
+
+/// Translates a parsed Flare `Catalog` into a `SlopePlan`:
+///   - Wave 0: one independent Flare task per chunk (`id = 0..n-1`), each
+///     carrying its chunk's SHA3-256 `corpus_hash` and disjoint `path_mask`.
+///   - Wave 1: one Gemini-4 synthesis task (`id = n`) depending on all Wave 0
+///     Flare chunks (`dep_mask = (1 << n) - 1`), so mutating ANY Flare chunk
+///     invalidates both its own Fusion cache key AND the synthesis cache key.
+pub fn catalog_to_plan(cat: *const flare.Catalog) !ski.SlopePlan {
+    if (cat.count == 0) return error.EmptyCorpus;
+    if (cat.count > max_adapted_chunks) return error.ChunkBudgetExceeded;
+    // invariant: adapted chunks plus synthesis task fit inside max_tasks.
+    assert(cat.count + 1 <= ski.max_tasks);
+
+    var plan = try ski.SlopePlan.init(4);
+    var all_deps: u64 = 0;
+    var i: u32 = 0;
+    while (i < cat.count) : (i += 1) {
+        const ch = &cat.chunks[i];
+        const bit = @as(u64, 1) << @intCast(i);
+        all_deps |= bit;
+        var tag_buf: [ski.max_tag_len]u8 = @splat(0);
+        const base = std.fs.path.basename(ch.path_slice());
+        const tlen: usize = @min(base.len, ski.max_tag_len);
+        @memcpy(tag_buf[0..tlen], base[0..tlen]);
+        try plan.add_task(ski.SlopeTask{
+            .id = i,
+            .sign = @intCast(i % ski.calfive_orbit),
+            .faculty = faculty_for(i),
+            .worker = .flare_local,
+            .path_mask = bit,
+            .dep_mask = 0,
+            .token = token_for(i),
+            .weight = 100 + @as(u64, ch.lines),
+            .tag = tag_buf,
+            .tag_len = @intCast(tlen),
+            .has_corpus_hash = true,
+            .corpus_hash = chunk_digest(ch),
+        });
+    }
+
+    // Synthesis task (Wave 1) depends on every Wave 0 Flare chunk.
+    const synth_id = cat.count;
+    const synth_bit = @as(u64, 1) << @intCast(synth_id);
+    var stag: [ski.max_tag_len]u8 = @splat(0);
+    const sname = "flare_synthesis";
+    @memcpy(stag[0..sname.len], sname);
+    try plan.add_task(ski.SlopeTask{
+        .id = synth_id,
+        .sign = 14,
+        .faculty = .gemini_subagent,
+        .worker = .gemini_4,
+        .path_mask = synth_bit,
+        .dep_mask = all_deps,
+        .token = .NALA,
+        .weight = 300,
+        .tag = stag,
+        .tag_len = sname.len,
+        .has_corpus_hash = true,
+        .corpus_hash = catalog_digest(cat),
+    });
+
+    // Conserved 6-token Mycelium voters (5 approve + 1 abstain = 2/3+).
+    const voters = [_]ski.Vote{
+        .{ .galaxy = 0, .token = .NALA, .weight = 300, .choice = .approve },
+        .{ .galaxy = 1, .token = .WOOD, .weight = 250, .choice = .approve },
+        .{ .galaxy = 2, .token = .WOV, .weight = 250, .choice = .approve },
+        .{ .galaxy = 3, .token = .AEGE, .weight = 200, .choice = .approve },
+        .{ .galaxy = 4, .token = .DAR, .weight = 150, .choice = .approve },
+        .{ .galaxy = 5, .token = .ORE, .weight = 150, .choice = .abstain },
+    };
+    for (voters) |v| try plan.add_vote(v);
+    // invariant: task count equals chunks plus synthesis node.
+    assert(plan.n_tasks == cat.count + 1);
+    return plan;
+}
+
+fn hex64(digest: [32]u8) [64]u8 {
+    const digits = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = digits[digest[i] >> 4];
+        out[i * 2 + 1] = digits[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+fn run_selftest() !u8 {
+    const sample =
+        \\chunk
+        \\path modules/flare/flare_core.rye
+        \\kind rye
+        \\lines 205
+        \\
+        \\chunk
+        \\path modules/skislope/skislope_core.rye
+        \\kind rye
+        \\lines 586
+        \\
+        \\chunk
+        \\path tools/skislope/skislope_witness.rish
+        \\kind rish
+        \\lines 114
+        \\
+    ;
+    var cat: flare.Catalog = .{};
+    flare.parse_catalog(sample, &cat) catch return error.BadCorpus;
+    const plan = try catalog_to_plan(&cat);
+
+    // 1. Cold run: 4 misses (3 Flare chunks + 1 synthesis), 2 waves.
+    var cache = ski.FusionCache{};
+    const r_cold = try ski.run_descent(&plan, &cache);
+    if (r_cold.cache_hits != 0 or r_cold.cache_misses != 4 or
+        r_cold.n_waves != 2) return error.SelftestFailed;
+
+    // 2. Warm replay: 4 hits, 0 misses, identical consensus seal.
+    const r_warm = try ski.run_descent(&plan, &cache);
+    if (r_warm.cache_hits != 4 or r_warm.cache_misses != 0) {
+        return error.SelftestFailed;
+    }
+
+    // 3. Stale-chunk invalidation: mutate chunk 1's line count (586 -> 587).
+    //    Chunks 0 & 2 STAY Fusion cache HITS (2 hits), while chunk 1 AND the
+    //    downstream synthesis task MISS (2 misses) and yield a new seal!
+    var stale_cat = cat;
+    stale_cat.chunks[1].lines = 587;
+    const stale_plan = try catalog_to_plan(&stale_cat);
+    const r_stale = try ski.run_descent(&stale_plan, &cache);
+    if (r_stale.cache_hits != 2 or r_stale.cache_misses != 2) {
+        return error.SelftestFailed;
+    }
+    if (std.mem.eql(u8, &r_cold.consensus_seal, &r_stale.consensus_seal)) {
+        return error.SelftestFailed;
+    }
+
+    // 4. Refusal 1: EmptyCorpus.
+    var empty: flare.Catalog = .{};
+    if (catalog_to_plan(&empty)) |_| {
+        return error.SelftestFailed;
+    } else |err| {
+        if (err != error.EmptyCorpus) return error.SelftestFailed;
+    }
+
+    // 5. Refusal 2: ChunkBudgetExceeded (> 16 chunks).
+    var big: flare.Catalog = .{};
+    big.count = max_adapted_chunks + 1;
+    if (catalog_to_plan(&big)) |_| {
+        return error.SelftestFailed;
+    } else |err| {
+        if (err != error.ChunkBudgetExceeded) return error.SelftestFailed;
+    }
+
+    // 6. Refusal 3: BadCorpus via flare.parse_catalog.
+    var bad: flare.Catalog = .{};
+    if (flare.parse_catalog("chunk\npath a.rye\n", &bad)) |_| {
+        return error.SelftestFailed;
+    } else |_| {}
+
+    print("GREEN: flare_corpus_adapter -- cold/warm/stale-invalidation " ++
+        "(2 hits, 2 misses) and 3 refusals proven; catalog {s}.{c}", .{
+        hex64(catalog_digest(&cat)), nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("RED: flare_corpus_adapter -- {s}{c}", .{
+                @errorName(err), nl,
+            });
+            return 1;
+        };
+    }
+    if (std.mem.eql(u8, args[1], "adapt") and args.len >= 3) {
+        const text = std.Io.Dir.cwd().readFileAlloc(
+            init.io,
+            args[2],
+            garden,
+            .limited(read_cap),
+        ) catch {
+            print("REFUSED FileUnread path={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        var cat: flare.Catalog = .{};
+        flare.parse_catalog(text, &cat) catch {
+            print("REFUSED BadCorpus path={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        const cdig = hex64(catalog_digest(&cat));
+        if (args.len >= 4 and !std.mem.eql(u8, &cdig, args[3])) {
+            print("REFUSED StaleDigestMismatch got={s} want={s}{c}", .{
+                cdig, args[3], nl,
+            });
+            return 1;
+        }
+        const plan = catalog_to_plan(&cat) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var cache = ski.FusionCache{};
+        const r1 = ski.run_descent(&plan, &cache) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const r2 = ski.run_descent(&plan, &cache) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        print("FLARE_ADAPTER chunks={d} tasks={d} waves={d} " ++
+            "cold_miss={d} warm_hit={d}{c}", .{
+            cat.count, plan.n_tasks, r1.n_waves, r1.cache_misses,
+            r2.cache_hits, nl,
+        });
+        print("CATALOG_DIGEST {s}{c}", .{ cdig, nl });
+        print("CONSENSUS_SEAL {s}{c}", .{ hex64(r1.consensus_seal), nl });
+        return 0;
+    }
+    print("usage: flare_corpus_adapter [selftest | adapt FILE [HEX]]{c}", .{
+        nl,
+    });
+    return 2;
+}

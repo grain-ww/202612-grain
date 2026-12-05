@@ -1,0 +1,364 @@
+//! modules/fusion/rishi_choir.rye -- runs the Rishi test choir from choir.kyri.
+//!
+//! Stamp: `20261205.105001` -- reads `languages/rishi/tests/choir.kyri`,
+//! proves 1-to-1 coverage against the tracked `.rish` files of
+//! `languages/rishi/tests/`, runs every live `test` entry through
+//! `languages/rishi/bin/rishi`, verifies exact exit status, output sentence,
+//! and lock cleanup, and refuses every drift by name.
+//!
+//! Verbs:
+//!   rishi_choir selftest
+//!   rishi_choir check TABLE LIST PEN
+//!
+//! Bounds (all static tables):
+//!   table       32,768 B  TableUnread
+//!   rows           128    TooManyTests
+//!   child out   65,536 B
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261205.105001";
+const format_line = "format rishi-choir-v1";
+const test_prefix = "languages/rishi/tests/";
+const max_table_bytes: usize = 32768;
+const max_tests: usize = 128;
+const max_child_bytes: usize = 65536;
+const nl: u8 = '\n';
+
+pub const ChoirError = error{
+    TableUnread,
+    BadFormat,
+    BadRow,
+    DuplicateTest,
+    TooManyTests,
+    TestUnlisted,
+    TestAbsent,
+    StatusDrift,
+    SentenceDrift,
+    LockLeftBehind,
+};
+
+const Mode = enum { run, pen, symlink_lock, relay, pinned };
+const Stream = enum { out, err, none };
+
+const Entry = struct {
+    path: []const u8 = "",
+    mode: Mode = .run,
+    rc: u8 = 0,
+    stream: Stream = .none,
+    needle: []const u8 = "",
+    seen: bool = false,
+};
+
+const Choir = struct {
+    entries: [max_tests]Entry = @splat(.{}),
+    count: usize = 0,
+    live_count: usize = 0,
+    pinned_count: usize = 0,
+
+    fn find(self: *const Choir, rel: []const u8) ?usize {
+        var i: usize = 0;
+        // bound: at most max_tests entries
+        while (i < self.count) : (i += 1) {
+            if (std.mem.eql(u8, self.entries[i].path, rel)) return i;
+        }
+        return null;
+    }
+
+    fn parse(self: *Choir, text: []const u8) ChoirError!void {
+        self.count = 0;
+        self.live_count = 0;
+        self.pinned_count = 0;
+        var it = std.mem.splitScalar(u8, text, nl);
+        const first = it.next() orelse return error.BadFormat;
+        if (!std.mem.eql(u8, first, format_line)) return error.BadFormat;
+        var lines: usize = 0;
+        // bound: at most text.len + 1 lines
+        while (it.next()) |raw| : (lines += 1) {
+            if (lines > text.len) break;
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (std.mem.startsWith(u8, line, "stamp ") or
+                std.mem.startsWith(u8, line, "voice ")) continue;
+            var tok = std.mem.tokenizeScalar(u8, line, ' ');
+            const verb = tok.next() orelse return error.BadRow;
+            if (std.mem.eql(u8, verb, "pinned")) {
+                const path = tok.next() orelse return error.BadRow;
+                const reason = std.mem.trim(u8, tok.rest(), " ");
+                if (reason.len == 0) return error.BadRow;
+                if (self.find(path) != null) return error.DuplicateTest;
+                if (self.count >= max_tests) return error.TooManyTests;
+                self.entries[self.count] = .{ .path = path, .mode = .pinned };
+                self.count += 1;
+                self.pinned_count += 1;
+            } else if (std.mem.eql(u8, verb, "test")) {
+                const path = tok.next() orelse return error.BadRow;
+                const m_s = tok.next() orelse return error.BadRow;
+                const rc_s = tok.next() orelse return error.BadRow;
+                const st_s = tok.next() orelse return error.BadRow;
+                const needle = std.mem.trim(u8, tok.rest(), " ");
+                if (needle.len == 0) return error.BadRow;
+                const mode = parse_mode(m_s) orelse return error.BadRow;
+                const rc = std.fmt.parseInt(u8, rc_s, 10) catch {
+                    return error.BadRow;
+                };
+                const stream = parse_stream(st_s) orelse return error.BadRow;
+                if (self.find(path) != null) return error.DuplicateTest;
+                if (self.count >= max_tests) return error.TooManyTests;
+                self.entries[self.count] = .{
+                    .path = path,
+                    .mode = mode,
+                    .rc = rc,
+                    .stream = stream,
+                    .needle = needle,
+                };
+                self.count += 1;
+                self.live_count += 1;
+            } else return error.BadRow;
+        }
+        assert(self.live_count + self.pinned_count == self.count);
+    }
+
+    fn verify_coverage(self: *Choir, list_text: []const u8) ChoirError!void {
+        var it = std.mem.splitScalar(u8, list_text, nl);
+        var turns: usize = 0;
+        // bound: at most list_text.len + 1 lines
+        while (it.next()) |raw| : (turns += 1) {
+            if (turns > list_text.len) break;
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len == 0) continue;
+            if (!std.mem.startsWith(u8, line, test_prefix)) continue;
+            const rel = line[test_prefix.len..];
+            const idx = self.find(rel) orelse {
+                print("REFUSED TestUnlisted {s}{c}", .{ rel, nl });
+                return error.TestUnlisted;
+            };
+            self.entries[idx].seen = true;
+        }
+        var i: usize = 0;
+        // bound: at most self.count entries
+        while (i < self.count) : (i += 1) {
+            if (!self.entries[i].seen) {
+                print("REFUSED TestAbsent {s}{c}", .{
+                    self.entries[i].path,
+                    nl,
+                });
+                return error.TestAbsent;
+            }
+        }
+    }
+};
+
+fn parse_mode(s: []const u8) ?Mode {
+    if (std.mem.eql(u8, s, "run")) return .run;
+    if (std.mem.eql(u8, s, "pen")) return .pen;
+    if (std.mem.eql(u8, s, "symlink-lock")) return .symlink_lock;
+    if (std.mem.eql(u8, s, "relay")) return .relay;
+    return null;
+}
+
+fn parse_stream(s: []const u8) ?Stream {
+    if (std.mem.eql(u8, s, "out")) return .out;
+    if (std.mem.eql(u8, s, "err")) return .err;
+    if (std.mem.eql(u8, s, "none")) return .none;
+    return null;
+}
+
+fn run_one(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    root: []const u8,
+    pen: []const u8,
+    e: Entry,
+) ChoirError!void {
+    const rishi = std.fmt.allocPrint(
+        garden,
+        "{s}/languages/rishi/bin/rishi",
+        .{root},
+    ) catch return error.TableUnread;
+    const script = std.fmt.allocPrint(
+        garden,
+        "{s}/{s}{s}",
+        .{ root, test_prefix, e.path },
+    ) catch return error.TableUnread;
+
+    const cwd_dir = std.Io.Dir.cwd();
+    const res = switch (e.mode) {
+        .run => std.process.run(garden, io, .{
+            .argv = &.{ rishi, "run", script },
+            .stdout_limit = .limited(max_child_bytes),
+            .stderr_limit = .limited(max_child_bytes),
+        }) catch return error.StatusDrift,
+        .pen => blk: {
+            const lp = std.fmt.allocPrint(garden, "{s}/run.lock", .{pen})
+                catch return error.TableUnread;
+            cwd_dir.deleteFile(io, lp) catch {};
+            const r = std.process.run(garden, io, .{
+                .argv = &.{ rishi, "run", script },
+                .cwd = .{ .path = pen },
+                .stdout_limit = .limited(max_child_bytes),
+                .stderr_limit = .limited(max_child_bytes),
+            }) catch return error.StatusDrift;
+            if (cwd_dir.statFile(io, lp, .{})) |_| {
+                print("REFUSED LockLeftBehind {s}{c}", .{ e.path, nl });
+                return error.LockLeftBehind;
+            } else |_| {}
+            break :blk r;
+        },
+        .symlink_lock => blk: {
+            const cmd = std.fmt.allocPrint(
+                garden,
+                "rm -f run.lock tgt.txt && touch tgt.txt && " ++
+                    "ln -s tgt.txt run.lock && \"{s}\" run \"{s}\"",
+                .{ rishi, script },
+            ) catch return error.TableUnread;
+            break :blk std.process.run(garden, io, .{
+                .argv = &.{ "/bin/sh", "-c", cmd },
+                .cwd = .{ .path = pen },
+                .stdout_limit = .limited(max_child_bytes),
+                .stderr_limit = .limited(max_child_bytes),
+            }) catch return error.StatusDrift;
+        },
+        .relay => blk: {
+            const rel_sh = std.fmt.allocPrint(
+                garden,
+                "{s}/languages/rishi/tests/fixtures/process_relay_chunks.sh",
+                .{root},
+            ) catch return error.TableUnread;
+            const cmd = std.fmt.allocPrint(
+                garden,
+                "rm -f relay.out relay.err && RISHI_RELAY_SCRIPT=\"{s}\" " ++
+                    "\"{s}\" run \"{s}\"",
+                .{ rel_sh, rishi, script },
+            ) catch return error.TableUnread;
+            break :blk std.process.run(garden, io, .{
+                .argv = &.{ "/bin/sh", "-c", cmd },
+                .cwd = .{ .path = pen },
+                .stdout_limit = .limited(max_child_bytes),
+                .stderr_limit = .limited(max_child_bytes),
+            }) catch return error.StatusDrift;
+        },
+        .pinned => return,
+    };
+
+    const got_rc: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (got_rc != e.rc) {
+        print("REFUSED StatusDrift {s} got={d} want={d}{c}", .{
+            e.path,
+            got_rc,
+            e.rc,
+            nl,
+        });
+        return error.StatusDrift;
+    }
+    const hay = switch (e.stream) {
+        .out => res.stdout,
+        .err => res.stderr,
+        .none => return,
+    };
+    if (std.mem.indexOf(u8, hay, e.needle) == null) {
+        print("REFUSED SentenceDrift {s} missing='{s}'{c}", .{
+            e.path,
+            e.needle,
+            nl,
+        });
+        return error.SentenceDrift;
+    }
+}
+
+fn run_selftest() u8 {
+    var c: Choir = .{};
+    const sample =
+        "format rishi-choir-v1\n" ++
+        "test a.rish run 0 out ok\n" ++
+        "pinned b.rish host\n";
+    c.parse(sample) catch return 1;
+    assert(c.count == 2 and c.live_count == 1 and c.pinned_count == 1);
+    c.verify_coverage(
+        "languages/rishi/tests/a.rish\nlanguages/rishi/tests/b.rish\n",
+    ) catch return 1;
+
+    var bad: Choir = .{};
+    if (bad.parse("wrong\n")) |_| return 1 else |e| {
+        if (e != error.BadFormat) return 1;
+    }
+    if (bad.parse(sample ++ "test a.rish run 0 out ok\n")) |_| {
+        return 1;
+    } else |e| {
+        if (e != error.DuplicateTest) return 1;
+    }
+    if (bad.parse("format rishi-choir-v1\nbogus x\n")) |_| {
+        return 1;
+    } else |e| {
+        if (e != error.BadRow) return 1;
+    }
+    print("GREEN: rishi_choir -- selftest: parser, coverage, and named " ++
+        "refusals proven.{c}", .{nl});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    if (args.len != 5 or !std.mem.eql(u8, args[1], "check")) {
+        print("usage: rishi_choir selftest | check TABLE LIST PEN{c}", .{nl});
+        return 2;
+    }
+    const table_path = args[2];
+    const list_path = args[3];
+    const pen = args[4];
+    const cwd = std.Io.Dir.cwd();
+    const table_txt = cwd.readFileAlloc(
+        io,
+        table_path,
+        garden,
+        .limited(max_table_bytes),
+    ) catch {
+        print("REFUSED TableUnread {s}{c}", .{ table_path, nl });
+        return 1;
+    };
+    const list_txt = cwd.readFileAlloc(
+        io,
+        list_path,
+        garden,
+        .limited(max_table_bytes),
+    ) catch {
+        print("REFUSED TableUnread {s}{c}", .{ list_path, nl });
+        return 1;
+    };
+    var choir: Choir = .{};
+    choir.parse(table_txt) catch |e| {
+        print("REFUSED {s} {s}{c}", .{ @errorName(e), table_path, nl });
+        return 1;
+    };
+    choir.verify_coverage(list_txt) catch return 1;
+
+    var root_buf: [4096]u8 = undefined;
+    const root_len = try cwd.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var i: usize = 0;
+    // bound: at most choir.count entries
+    while (i < choir.count) : (i += 1) {
+        if (choir.entries[i].mode == .pinned) continue;
+        run_one(io, garden, root, pen, choir.entries[i]) catch return 1;
+    }
+    print("GREEN: rishi_choir -- {d} live tests sang, {d} host-pinned " ++
+        "accounted ({d} of {d} scripts covered).{c}", .{
+        choir.live_count,
+        choir.pinned_count,
+        choir.count,
+        choir.count,
+        nl,
+    });
+    return 0;
+}

@@ -1,0 +1,1509 @@
+//! modules/aurora/stage_check.rye -- the Aurora stages, held to their grid.
+//!
+//! Stamp: `20261201.053051` -- each stage of `modules/aurora/src/` builds as a
+//! freestanding RISC-V image, wakes on QEMU's `virt` machine, speaks some
+//! sentences, and ends with an exit status. The grid
+//! `modules/aurora/stages.kyri` records what every stage says and how it ends.
+//! `tools/aurora/aurora_run.rish` leaves one capture for each stage and width:
+//!
+//!   CAPTURES/rvWIDTH/STAGE.elf   the image that was built
+//!   CAPTURES/rvWIDTH/STAGE.out   what the hart spoke over the console
+//!   CAPTURES/rvWIDTH/STAGE.exit  the status the emulator ended with, or `-`
+//!                                while the stage has not woken
+//!
+//! This program reads the grid and the captures and names every refusal:
+//!   1. the grid is well formed (format line, widths, one record for each
+//!      stage with a rung, harts, an exit status, and its sentences),
+//!   2. the ladder pin of Glow (`gate-aurora-living-stages-eq-u32.glow`) says
+//!      as many living stages as the grid holds on the ladder,
+//!   3. every `.rye` file of the stage folder is a gridded stage or a gridded
+//!      library, every stage file carries an entry point (`fn _start`), and no
+//!      library does; every stage file also names the fail word
+//!      `0x0001_3333` and writes it to the finisher, so a failed proof can
+//!      end at status 1 in each of them (a static wall of `20261203.041802`;
+//!      the planted wakes of the hub prove the paths themselves),
+//!   4. each wake ended with the status the grid names (a wake that the
+//!      emulator had to cut short reads as timed out) and spoke exactly the
+//!      sentences of the grid, in order,
+//!   5. each image is an ELF of the width it was built for and of the RISC-V
+//!      machine (e_machine 243),
+//!   6. a stage that prints a message beside a SHA3-512 name has its name
+//!      recomputed here, on the host, so the hart is held to a hash that it
+//!      did not compute; a stage that prints a name that a hosted program
+//!      also prints (`hosted PROG KEY LINE`) is held to that program's own
+//!      capture, `CAPTURES/hosted/PROG.out`, so the hart and the hosted
+//!      build agree on one value.
+//!
+//! `stage_check selftest` proves the verifier on embedded text, welcome and
+//! refusal together. `stage_check show GRID` prints the table of the grid,
+//! `stage_check plan GRID OUT` writes the stage and hart lines that a runner
+//! loop reads, and `stage_check check GRID CAPTURES SRC [STAGE [WIDTH]]` holds
+//! the captures to the grid. Naming a stage (and a width) reads that wake
+//! alone, which the Rishi witness uses to plant drifts in a pen.
+//!
+//! TAME bounds: at most 16 stages, 96 sentences, 4 libraries, 4 widths, 32
+//! source files, and 64 findings, all static, with at most 4 MiB read per
+//! file.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_512 = std.crypto.hash.sha3.Sha3_512;
+
+pub const version = "20261203.041802";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 10, 13 };
+
+const max_stages: usize = 16;
+const max_says: usize = 96;
+const max_libs: usize = 4;
+const max_widths: usize = 4;
+const max_files: usize = 32;
+const max_findings: usize = 64;
+const max_line: usize = 80;
+const read_cap: usize = 4194304;
+const detail_cap: usize = 168;
+const clip_len: usize = 36;
+const elf_head: usize = 20;
+const machine_riscv: u8 = 243;
+const exit_timeout: u32 = 124;
+const format_name = "aurora-stages-v1";
+const default_grid = "modules/aurora/stages.kyri";
+const default_src = "modules/aurora/src";
+const hash_hex: usize = 32;
+
+pub const GridError = error{
+    MissingFormat,
+    BadFormat,
+    LineTooLong,
+    NonAscii,
+    BadRow,
+    BadName,
+    BadWidth,
+    DuplicateWidth,
+    TooManyWidths,
+    DuplicateStage,
+    TooManyStages,
+    TooManySays,
+    TooManyLibs,
+    BadRung,
+    BadHarts,
+    BadExit,
+    BadHash,
+    BadHosted,
+    SayBeforeStage,
+    NoStages,
+    NoWidths,
+};
+
+const Kind = enum {
+    LadderPinDrift,
+    PinUnreadable,
+    SourceUnlisted,
+    StageSourceMissing,
+    StageHasNoEntry,
+    StageLacksFailWord,
+    LibrarySourceMissing,
+    LibraryHasEntry,
+    WakeMissing,
+    WakeTimedOut,
+    ExitDrift,
+    OutputMissing,
+    SentenceDrift,
+    SentenceMissing,
+    SentenceExtra,
+    HashLineUnreadable,
+    HostedNameDrift,
+    HostedMissing,
+    ImageMissing,
+    ImageNotElf,
+    ImageWidthDrift,
+    ImageMachineDrift,
+};
+
+const Rung = enum { ladder, beside };
+
+const Stage = struct {
+    name: []const u8,
+    rung: Rung,
+    harts: u32,
+    exit: u32,
+    says_at: usize,
+    says_n: usize,
+    hash_msg: usize,
+    hash_name: usize,
+    host_prog: []const u8,
+    host_key: []const u8,
+    host_line: usize,
+};
+
+const Grid = struct {
+    stages: [max_stages]Stage,
+    n_stages: usize,
+    says: [max_says][]const u8,
+    n_says: usize,
+    libs: [max_libs][]const u8,
+    n_libs: usize,
+    widths: [max_widths]u32,
+    n_widths: usize,
+    pin: []const u8,
+};
+
+const SrcFile = struct {
+    stem: []const u8,
+    has_entry: bool,
+    has_fail: bool,
+};
+
+/// True when a source names the fail word and writes it to the finisher: the
+/// two marks of the fail-stop form that every stage carries.
+fn holds_fail_word(body: []const u8) bool {
+    const names = std.mem.indexOf(u8, body, "0x0001_3333") != null;
+    const write = "test_finisher.* = finisher_fail";
+    return names and std.mem.indexOf(u8, body, write) != null;
+}
+
+const Finding = struct {
+    kind: Kind,
+    stage: []const u8,
+    width: u32,
+    detail: [detail_cap]u8,
+    detail_len: usize,
+};
+
+/// The refusals of one reading, in the order they were found.
+const Sink = struct {
+    items: [max_findings]Finding,
+    n: usize,
+    dropped: u32,
+
+    fn reset(self: *Sink) void {
+        // invariant: a fresh sink holds nothing and has dropped nothing.
+        self.n = 0;
+        self.dropped = 0;
+        assert(self.n == 0);
+        assert(self.dropped == 0);
+    }
+
+    fn add(
+        self: *Sink,
+        kind: Kind,
+        stage: []const u8,
+        width: u32,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) void {
+        // invariant: the table is static; an overflow counts, never writes.
+        assert(self.n <= max_findings);
+        assert(stage.len <= 64);
+        if (self.n >= max_findings) {
+            self.dropped += 1;
+            return;
+        }
+        const f = &self.items[self.n];
+        f.kind = kind;
+        f.stage = stage;
+        f.width = width;
+        const text = std.fmt.bufPrint(&f.detail, fmt, args) catch
+            f.detail[0..0];
+        f.detail_len = text.len;
+        self.n += 1;
+    }
+
+    fn has(self: *const Sink, kind: Kind) bool {
+        // invariant: only the filled part of the table is read.
+        assert(self.n <= max_findings);
+        assert(self.dropped <= 1000000);
+        var i: usize = 0;
+        while (i < self.n) : (i += 1) {
+            if (self.items[i].kind == kind) return true;
+        }
+        return false;
+    }
+};
+
+fn empty_grid() Grid {
+    return .{
+        .stages = undefined,
+        .n_stages = 0,
+        .says = undefined,
+        .n_says = 0,
+        .libs = undefined,
+        .n_libs = 0,
+        .widths = undefined,
+        .n_widths = 0,
+        .pin = "",
+    };
+}
+
+/// A plain name: lower-case letters, digits, and underscores, at most 24.
+fn plain_name(s: []const u8) bool {
+    // invariant: the bound keeps a name inside one detail line.
+    assert(s.len <= 4096);
+    assert(max_line >= 24);
+    if (s.len == 0 or s.len > 24) return false;
+    for (s) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// A key of a hosted line: lower-case letters, digits, underscores, hyphens.
+fn plain_key(s: []const u8) bool {
+    // invariant: the bound keeps a key inside one detail line.
+    assert(s.len <= 4096);
+    assert(max_line >= 24);
+    if (s.len == 0 or s.len > 24) return false;
+    for (s) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn clip(s: []const u8) []const u8 {
+    // invariant: a clipped excerpt never exceeds the clip length.
+    assert(clip_len < detail_cap);
+    assert(s.len <= 1 << 20);
+    return if (s.len > clip_len) s[0..clip_len] else s;
+}
+
+/// The column where two sentences first differ, or the shorter length.
+fn first_diff(x: []const u8, y: []const u8) usize {
+    // invariant: the answer never passes the end of the shorter sentence.
+    assert(clip_len > 12);
+    assert(x.len <= 1 << 20 and y.len <= 1 << 20);
+    const n = @min(x.len, y.len);
+    var i: usize = 0;
+    while (i < n and x[i] == y[i]) i += 1;
+    return i;
+}
+
+/// An excerpt of a sentence that starts a little before the given column.
+fn window(s: []const u8, col: usize) []const u8 {
+    // invariant: the excerpt stays inside the sentence and the clip length.
+    assert(clip_len > 12);
+    assert(s.len <= 1 << 20);
+    const start = if (col > 12 and col - 12 < s.len) col - 12 else 0;
+    const end = @min(start + clip_len, s.len);
+    return s[start..end];
+}
+
+fn parse_uint(s: []const u8) ?u32 {
+    // invariant: digits only, so a sign or a space reads as no number.
+    assert(s.len <= 4096);
+    assert(max_findings > 0);
+    if (s.len == 0 or s.len > 9) return null;
+    return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+/// Closes the open record: the fields it must carry, and its hash lines.
+fn close_stage(g: *Grid, have: u8) GridError!void {
+    // invariant: a record is open, so the table holds at least one stage.
+    assert(g.n_stages >= 1);
+    assert(g.n_stages <= max_stages);
+    const s = &g.stages[g.n_stages - 1];
+    if (have & 1 == 0) return error.BadRung;
+    if (have & 2 == 0) return error.BadHarts;
+    if (have & 4 == 0) return error.BadExit;
+    if (s.hash_msg != 0 or s.hash_name != 0) {
+        const ok = s.hash_msg >= 1 and s.hash_name >= 1 and
+            s.hash_msg <= s.says_n and s.hash_name <= s.says_n and
+            s.hash_msg != s.hash_name;
+        if (!ok) return error.BadHash;
+    }
+    if (s.host_prog.len != 0) {
+        if (s.host_line < 1 or s.host_line > s.says_n) return error.BadHosted;
+    }
+}
+
+/// Reads the grid text into the table, refusing a malformed row by name.
+pub fn parse_grid(text: []const u8, g: *Grid) GridError!void {
+    // invariant: the grid starts empty and ends with a stage and a width.
+    g.* = empty_grid();
+    assert(g.n_stages == 0);
+    assert(g.n_widths == 0);
+    var saw_format = false;
+    var open = false;
+    var have: u8 = 0;
+    var lines = std.mem.splitScalar(u8, text, nl);
+    while (lines.next()) |raw| {
+        if (raw.len > max_line) return error.LineTooLong;
+        for (raw) |c| {
+            if (c >= 128) return error.NonAscii;
+        }
+        if (raw.len == 0) {
+            if (open) try close_stage(g, have);
+            open = false;
+            continue;
+        }
+        if (raw[0] == '#') continue;
+        const last = raw[raw.len - 1];
+        if (last == ' ' or last == 9 or last == 13) return error.BadRow;
+        if (std.mem.startsWith(u8, raw, "say |")) {
+            if (!open) return error.SayBeforeStage;
+            if (g.n_says >= max_says) return error.TooManySays;
+            const rest = raw[5..];
+            if (rest.len > 0 and rest[0] != ' ') return error.BadRow;
+            g.says[g.n_says] = if (rest.len == 0) rest else rest[1..];
+            g.n_says += 1;
+            g.stages[g.n_stages - 1].says_n += 1;
+            continue;
+        }
+        var tok = std.mem.tokenizeScalar(u8, raw, ' ');
+        const key = tok.next() orelse return error.BadRow;
+        const a1 = tok.next();
+        const a2 = tok.next();
+        const a3 = tok.next();
+        if (std.mem.eql(u8, key, "format")) {
+            const v = a1 orelse return error.BadFormat;
+            if (!std.mem.eql(u8, v, format_name)) return error.BadFormat;
+            saw_format = true;
+        } else if (std.mem.eql(u8, key, "stamp") or
+            std.mem.eql(u8, key, "voice"))
+        {
+            if (a1 == null) return error.BadRow;
+        } else if (std.mem.eql(u8, key, "width")) {
+            const w = parse_uint(a1 orelse return error.BadWidth) orelse
+                return error.BadWidth;
+            if (w != 32 and w != 64) return error.BadWidth;
+            var i: usize = 0;
+            while (i < g.n_widths) : (i += 1) {
+                if (g.widths[i] == w) return error.DuplicateWidth;
+            }
+            if (g.n_widths >= max_widths) return error.TooManyWidths;
+            g.widths[g.n_widths] = w;
+            g.n_widths += 1;
+        } else if (std.mem.eql(u8, key, "pin")) {
+            g.pin = a1 orelse return error.BadRow;
+        } else if (std.mem.eql(u8, key, "library")) {
+            const n = a1 orelse return error.BadName;
+            if (!plain_name(n)) return error.BadName;
+            if (g.n_libs >= max_libs) return error.TooManyLibs;
+            g.libs[g.n_libs] = n;
+            g.n_libs += 1;
+        } else if (std.mem.eql(u8, key, "stage")) {
+            if (open) try close_stage(g, have);
+            const n = a1 orelse return error.BadName;
+            if (!plain_name(n)) return error.BadName;
+            var i: usize = 0;
+            while (i < g.n_stages) : (i += 1) {
+                if (std.mem.eql(u8, g.stages[i].name, n)) {
+                    return error.DuplicateStage;
+                }
+            }
+            if (g.n_stages >= max_stages) return error.TooManyStages;
+            g.stages[g.n_stages] = .{
+                .name = n,
+                .rung = .beside,
+                .harts = 0,
+                .exit = 0,
+                .says_at = g.n_says,
+                .says_n = 0,
+                .hash_msg = 0,
+                .hash_name = 0,
+                .host_prog = "",
+                .host_key = "",
+                .host_line = 0,
+            };
+            g.n_stages += 1;
+            open = true;
+            have = 0;
+        } else if (std.mem.eql(u8, key, "rung")) {
+            if (!open) return error.SayBeforeStage;
+            const v = a1 orelse return error.BadRung;
+            const s = &g.stages[g.n_stages - 1];
+            if (std.mem.eql(u8, v, "ladder")) {
+                s.rung = .ladder;
+            } else if (std.mem.eql(u8, v, "beside")) {
+                s.rung = .beside;
+            } else return error.BadRung;
+            have |= 1;
+        } else if (std.mem.eql(u8, key, "harts")) {
+            if (!open) return error.SayBeforeStage;
+            const h = parse_uint(a1 orelse return error.BadHarts) orelse
+                return error.BadHarts;
+            if (h < 1 or h > 4) return error.BadHarts;
+            g.stages[g.n_stages - 1].harts = h;
+            have |= 2;
+        } else if (std.mem.eql(u8, key, "exit")) {
+            if (!open) return error.SayBeforeStage;
+            const e = parse_uint(a1 orelse return error.BadExit) orelse
+                return error.BadExit;
+            if (e > 255) return error.BadExit;
+            g.stages[g.n_stages - 1].exit = e;
+            have |= 4;
+        } else if (std.mem.eql(u8, key, "hash")) {
+            if (!open) return error.SayBeforeStage;
+            const kind = a1 orelse return error.BadHash;
+            if (!std.mem.eql(u8, kind, "sha3_512")) return error.BadHash;
+            const m = parse_uint(a2 orelse return error.BadHash) orelse
+                return error.BadHash;
+            const n = parse_uint(a3 orelse return error.BadHash) orelse
+                return error.BadHash;
+            const s = &g.stages[g.n_stages - 1];
+            s.hash_msg = m;
+            s.hash_name = n;
+        } else if (std.mem.eql(u8, key, "hosted")) {
+            if (!open) return error.SayBeforeStage;
+            const prog = a1 orelse return error.BadHosted;
+            const hkey = a2 orelse return error.BadHosted;
+            if (!plain_name(prog) or !plain_key(hkey)) return error.BadHosted;
+            const ln = parse_uint(a3 orelse return error.BadHosted) orelse
+                return error.BadHosted;
+            const s = &g.stages[g.n_stages - 1];
+            s.host_prog = prog;
+            s.host_key = hkey;
+            s.host_line = ln;
+        } else return error.BadRow;
+    }
+    if (open) try close_stage(g, have);
+    if (!saw_format) return error.MissingFormat;
+    if (g.n_stages == 0) return error.NoStages;
+    if (g.n_widths == 0) return error.NoWidths;
+}
+
+/// The lines a capture holds, without the empty piece after a final newline.
+fn split_lines(out: []const u8, lines: [][]const u8) usize {
+    // invariant: the table is static, so a long capture stops at its end.
+    assert(lines.len >= 1);
+    assert(out.len <= read_cap);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, out, nl);
+    while (it.next()) |piece| {
+        const final_empty = piece.len == 0 and it.peek() == null;
+        if (final_empty) break;
+        if (n >= lines.len) return n;
+        lines[n] = piece;
+        n += 1;
+    }
+    return n;
+}
+
+fn after_equals(line: []const u8) ?[]const u8 {
+    // invariant: the text after the first " = " is the value, or null.
+    assert(line.len <= 4096);
+    assert(clip_len > 0);
+    const at = std.mem.indexOf(u8, line, " = ") orelse return null;
+    return line[at + 3 ..];
+}
+
+fn hex_digit(v: u8) u8 {
+    // invariant: a nibble maps to one lower-case hex digit.
+    const digits = "0123456789abcdef";
+    assert(v < 16);
+    assert(digits.len == 16);
+    return digits[v];
+}
+
+/// Recomputes the name of a message on the host and holds the hart to it.
+fn judge_hash(
+    s: *const Stage,
+    width: u32,
+    got: []const []const u8,
+    sink: *Sink,
+) void {
+    // invariant: the stage names two lines, both inside the captured lines.
+    assert(s.hash_msg >= 1 and s.hash_name >= 1);
+    assert(s.hash_msg != s.hash_name);
+    if (s.hash_msg > got.len or s.hash_name > got.len) {
+        sink.add(.HashLineUnreadable, s.name, width, "the lines of the " ++
+            "message and the name were not spoken", .{});
+        return;
+    }
+    const msg = after_equals(got[s.hash_msg - 1]);
+    const nm = after_equals(got[s.hash_name - 1]);
+    if (msg == null or nm == null) {
+        sink.add(.HashLineUnreadable, s.name, width, "a line has no value " ++
+            "after its equals sign", .{});
+        return;
+    }
+    var name = nm.?;
+    if (std.mem.endsWith(u8, name, "...")) name = name[0 .. name.len - 3];
+    if (name.len != hash_hex) {
+        sink.add(.HashLineUnreadable, s.name, width, "the name holds {d} " ++
+            "hex digits, {d} were due", .{ name.len, hash_hex });
+        return;
+    }
+    var digest: [Sha3_512.digest_length]u8 = undefined;
+    Sha3_512.hash(msg.?, &digest, .{});
+    var want: [hash_hex]u8 = undefined;
+    var i: usize = 0;
+    while (i < hash_hex / 2) : (i += 1) {
+        want[2 * i] = hex_digit(digest[i] >> 4);
+        want[2 * i + 1] = hex_digit(digest[i] & 15);
+    }
+    if (!std.mem.eql(u8, &want, name)) {
+        sink.add(.HostedNameDrift, s.name, width, "the hart named {s}, the " ++
+            "host computes {s}", .{ name, want });
+    }
+}
+
+/// A value without its closing dots and surrounding blanks.
+fn strip_dots(v: []const u8) []const u8 {
+    // invariant: the result is a slice of the input, never longer.
+    assert(v.len <= 1 << 20);
+    assert(ws.len == 4);
+    var t = std.mem.trim(u8, v, &ws);
+    if (std.mem.endsWith(u8, t, "...")) t = t[0 .. t.len - 3];
+    return t;
+}
+
+/// A hosted program prints the same name that the hart speaks.
+fn judge_hosted(
+    s: *const Stage,
+    width: u32,
+    got: []const []const u8,
+    hosted: ?[]const u8,
+    sink: *Sink,
+) void {
+    // invariant: the stage names a program, a key, and a sentence line.
+    assert(s.host_prog.len > 0 and s.host_key.len > 0);
+    assert(s.host_line >= 1);
+    const text = hosted orelse {
+        sink.add(.HostedMissing, s.name, width, "no capture of the hosted " ++
+            "program {s}", .{s.host_prog});
+        return;
+    };
+    if (s.host_line > got.len) {
+        sink.add(.HostedMissing, s.name, width, "sentence {d} was not " ++
+            "spoken, so no name reads against {s}", .{
+            s.host_line,
+            s.host_prog,
+        });
+        return;
+    }
+    const mine = after_equals(got[s.host_line - 1]) orelse {
+        sink.add(.HashLineUnreadable, s.name, width, "sentence {d} has no " ++
+            "value after its equals sign", .{s.host_line});
+        return;
+    };
+    var theirs: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        const k = s.host_key.len;
+        if (line.len <= k + 3) continue;
+        if (!std.mem.startsWith(u8, line, s.host_key)) continue;
+        if (!std.mem.eql(u8, line[k .. k + 3], " = ")) continue;
+        theirs = line[k + 3 ..];
+        break;
+    }
+    const want = theirs orelse {
+        sink.add(.HostedMissing, s.name, width, "{s} prints no '{s} = ' " ++
+            "line", .{ s.host_prog, s.host_key });
+        return;
+    };
+    if (!std.mem.eql(u8, strip_dots(mine), strip_dots(want))) {
+        sink.add(.HostedNameDrift, s.name, width, "the hart spoke {s}, the " ++
+            "hosted {s} prints {s}", .{
+            clip(strip_dots(mine)),
+            s.host_prog,
+            clip(strip_dots(want)),
+        });
+    }
+}
+
+/// The ELF header of an image: magic, class for the width, RISC-V machine.
+fn judge_image(
+    stage: []const u8,
+    width: u32,
+    elf: ?[]const u8,
+    sink: *Sink,
+) void {
+    // invariant: the width is one of the two the grid may name.
+    assert(width == 32 or width == 64);
+    assert(elf_head == 20);
+    const img = elf orelse {
+        sink.add(.ImageMissing, stage, width, "no image was built", .{});
+        return;
+    };
+    const magic = img.len >= elf_head and img[0] == 0x7f and
+        img[1] == 'E' and img[2] == 'L' and img[3] == 'F';
+    if (!magic) {
+        sink.add(.ImageNotElf, stage, width, "the first bytes are not an " ++
+            "ELF header", .{});
+        return;
+    }
+    const want: u8 = if (width == 32) 1 else 2;
+    if (img[4] != want) {
+        sink.add(.ImageWidthDrift, stage, width, "ELF class {d}, class {d} " ++
+            "was due", .{ img[4], want });
+    }
+    if (img[18] != machine_riscv or img[19] != 0) {
+        const got: u32 = @as(u32, img[18]) + 256 * @as(u32, img[19]);
+        sink.add(.ImageMachineDrift, stage, width, "e_machine {d}, {d} " ++
+            "(RISC-V) was due", .{ got, @as(u32, machine_riscv) });
+    }
+}
+
+/// One wake of one stage at one width, held to the grid.
+fn judge_wake(
+    g: *const Grid,
+    s: *const Stage,
+    width: u32,
+    exit_text: ?[]const u8,
+    out: ?[]const u8,
+    elf: ?[]const u8,
+    hosted: ?[]const u8,
+    sink: *Sink,
+) void {
+    // invariant: the stage belongs to the grid and its sentences fit the table.
+    assert(s.says_at + s.says_n <= g.n_says);
+    assert(width == 32 or width == 64);
+    const status_text = std.mem.trim(u8, exit_text orelse "", &ws);
+    if (status_text.len == 0 or std.mem.eql(u8, status_text, "-")) {
+        sink.add(.WakeMissing, s.name, width, "no exit status; the stage " ++
+            "did not build or wake", .{});
+        return;
+    }
+    const status = parse_uint(status_text) orelse {
+        sink.add(.WakeMissing, s.name, width, "the exit status reads '{s}'", .{
+            clip(status_text),
+        });
+        return;
+    };
+    if (status == exit_timeout and s.exit != exit_timeout) {
+        sink.add(.WakeTimedOut, s.name, width, "the emulator cut the wake " ++
+            "short (status {d}); {d} was due", .{ status, s.exit });
+    } else if (status != s.exit) {
+        sink.add(.ExitDrift, s.name, width, "ended with status {d}, {d} " ++
+            "was due", .{ status, s.exit });
+    }
+    const text = out orelse {
+        sink.add(.OutputMissing, s.name, width, "no console capture", .{});
+        judge_image(s.name, width, elf, sink);
+        return;
+    };
+    var lines: [max_says + 8][]const u8 = undefined;
+    const n = split_lines(text, &lines);
+    const want = g.says[s.says_at .. s.says_at + s.says_n];
+    var i: usize = 0;
+    while (i < want.len and i < n) : (i += 1) {
+        if (!std.mem.eql(u8, want[i], lines[i])) {
+            const col = first_diff(want[i], lines[i]);
+            sink.add(.SentenceDrift, s.name, width, "line {d} differs at " ++
+                "column {d}: reads '{s}', '{s}' was due", .{
+                i + 1,
+                col + 1,
+                window(lines[i], col),
+                window(want[i], col),
+            });
+        }
+    }
+    if (n < want.len) {
+        sink.add(.SentenceMissing, s.name, width, "{d} sentences spoken, " ++
+            "{d} due; the first missing is line {d}", .{
+            n,
+            want.len,
+            n + 1,
+        });
+    } else if (n > want.len) {
+        sink.add(.SentenceExtra, s.name, width, "{d} sentences spoken, {d} " ++
+            "due; the first extra reads '{s}'", .{
+            n,
+            want.len,
+            clip(lines[want.len]),
+        });
+    }
+    if (s.hash_msg != 0) judge_hash(s, width, lines[0..n], sink);
+    if (s.host_prog.len != 0) judge_hosted(s, width, lines[0..n], hosted, sink);
+    judge_image(s.name, width, elf, sink);
+}
+
+/// Every source of the stage folder is a stage or a library of the grid.
+fn judge_cover(g: *const Grid, files: []const SrcFile, sink: *Sink) void {
+    // invariant: the file table is static and the grid names a stage at least.
+    assert(files.len <= max_files);
+    assert(g.n_stages >= 1);
+    for (files) |f| {
+        var kind: u8 = 0;
+        var i: usize = 0;
+        while (i < g.n_stages) : (i += 1) {
+            if (std.mem.eql(u8, g.stages[i].name, f.stem)) kind = 1;
+        }
+        i = 0;
+        while (i < g.n_libs) : (i += 1) {
+            if (std.mem.eql(u8, g.libs[i], f.stem)) kind = 2;
+        }
+        if (kind == 0) {
+            sink.add(.SourceUnlisted, f.stem, 0, "the file is neither a " ++
+                "stage nor a library of the grid", .{});
+        } else if (kind == 1 and !f.has_entry) {
+            sink.add(.StageHasNoEntry, f.stem, 0, "a stage needs " ++
+                "fn _start", .{});
+        } else if (kind == 2 and f.has_entry) {
+            sink.add(.LibraryHasEntry, f.stem, 0, "a library keeps no fn " ++
+                "_start; this file is a stage", .{});
+        }
+        if (kind == 1 and !f.has_fail) {
+            sink.add(.StageLacksFailWord, f.stem, 0, "a stage ends a failed " ++
+                "proof with the fail word 0x0001_3333", .{});
+        }
+    }
+    var i: usize = 0;
+    while (i < g.n_stages) : (i += 1) {
+        var found = false;
+        for (files) |f| {
+            if (std.mem.eql(u8, g.stages[i].name, f.stem)) found = true;
+        }
+        if (!found) {
+            sink.add(.StageSourceMissing, g.stages[i].name, 0, "the grid " ++
+                "names a stage with no source file", .{});
+        }
+    }
+    i = 0;
+    while (i < g.n_libs) : (i += 1) {
+        var found = false;
+        for (files) |f| {
+            if (std.mem.eql(u8, g.libs[i], f.stem)) found = true;
+        }
+        if (!found) {
+            sink.add(.LibrarySourceMissing, g.libs[i], 0, "the grid names a " ++
+                "library with no source file", .{});
+        }
+    }
+}
+
+fn ladder_count(g: *const Grid) usize {
+    // invariant: the count never exceeds the table of stages.
+    assert(g.n_stages <= max_stages);
+    assert(max_stages >= 1);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < g.n_stages) : (i += 1) {
+        if (g.stages[i].rung == .ladder) n += 1;
+    }
+    return n;
+}
+
+/// The Glow pin of the living stages equals the ladder of the grid.
+fn judge_pin(g: *const Grid, pin: ?[]const u8, sink: *Sink) void {
+    // invariant: a grid without a pin row has nothing to hold.
+    assert(g.pin.len <= 256);
+    assert(max_findings >= 1);
+    if (g.pin.len == 0) return;
+    const text = pin orelse {
+        sink.add(.PinUnreadable, g.pin, 0, "the pin file was not read", .{});
+        return;
+    };
+    const marker = "(eq sample ";
+    const at = std.mem.indexOf(u8, text, marker) orelse {
+        sink.add(.PinUnreadable, g.pin, 0, "no '(eq sample N)' in the " ++
+            "pin", .{});
+        return;
+    };
+    var end = at + marker.len;
+    while (end < text.len and text[end] >= '0' and text[end] <= '9') end += 1;
+    const said = parse_uint(text[at + marker.len .. end]) orelse {
+        sink.add(.PinUnreadable, g.pin, 0, "the pin holds no number", .{});
+        return;
+    };
+    const held = ladder_count(g);
+    if (said != held) {
+        sink.add(.LadderPinDrift, g.pin, 0, "the pin says {d} living " ++
+            "stages, the grid holds {d} on the ladder", .{ said, held });
+    }
+}
+
+fn print_findings(sink: *const Sink) void {
+    // invariant: only the filled part of the table is printed.
+    assert(sink.n <= max_findings);
+    assert(sink.n >= 1);
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) {
+        const f = &sink.items[i];
+        print("REFUSED {s} stage={s} width={d} {s}{c}", .{
+            @tagName(f.kind),
+            f.stage,
+            f.width,
+            f.detail[0..f.detail_len],
+            nl,
+        });
+    }
+    if (sink.dropped > 0) {
+        print("REFUSED more: {d} findings past the table{c}", .{
+            sink.dropped,
+            nl,
+        });
+    }
+}
+
+fn expect_kind(sink: *const Sink, kind: Kind) !void {
+    // invariant: a refusal test names the kind it expects.
+    assert(sink.n <= max_findings);
+    assert(@intFromEnum(kind) < 64);
+    if (!sink.has(kind)) {
+        print("SELFTEST: {s} was not refused (findings: {d}){c}", .{
+            @tagName(kind),
+            sink.n,
+            nl,
+        });
+        return error.ExpectedRefusal;
+    }
+}
+
+fn expect_clean(sink: *const Sink) !void {
+    // invariant: a welcome test finds nothing.
+    assert(sink.n <= max_findings);
+    assert(max_findings > 0);
+    if (sink.n != 0) {
+        print_findings(sink);
+        return error.ExpectedWelcome;
+    }
+}
+
+fn expect_grid_error(want: GridError, text: []const u8) !void {
+    // invariant: each malformed grid is refused with its own name.
+    assert(text.len <= 8192);
+    assert(want != error.NoStages or text.len > 0);
+    var g: Grid = undefined;
+    if (parse_grid(text, &g)) |_| {
+        print("SELFTEST: {s} was accepted{c}", .{ @errorName(want), nl });
+        return error.ExpectedRefusal;
+    } else |err| {
+        if (err != want) {
+            print("SELFTEST: wanted {s}, read {s}{c}", .{
+                @errorName(want),
+                @errorName(err),
+                nl,
+            });
+            return error.WrongRefusal;
+        }
+    }
+}
+
+/// A grid refusal test whose text joins a prefix and a tail at run time.
+fn expect_grid_join(
+    want: GridError,
+    front: []const u8,
+    tail: []const u8,
+) !void {
+    // invariant: the joined text fits the stack buffer of the test.
+    var buf: [512]u8 = undefined;
+    assert(front.len + tail.len <= buf.len);
+    assert(front.len > 0);
+    @memcpy(buf[0..front.len], front);
+    @memcpy(buf[front.len .. front.len + tail.len], tail);
+    try expect_grid_error(want, buf[0 .. front.len + tail.len]);
+}
+
+const head = "format aurora-stages-v1\nstamp 1\nvoice Kyri\n";
+const wrong_name = "00000000000000000000000000000000";
+const sample_name = "9c9f6b69ba766938dda360b25638dc54";
+const sample_grid = head ++
+    "# a comment line\n" ++
+    "width 32\n" ++
+    "width 64\n" ++
+    "pin glow/pin.glow\n" ++
+    "library helper\n" ++
+    "\n" ++
+    "stage alpha\n" ++
+    "rung ladder\n" ++
+    "harts 1\n" ++
+    "exit 0\n" ++
+    "say | Alpha: named on the bare hart.\n" ++
+    "say |   message = named on the bare hart\n" ++
+    "say |   name = " ++ sample_name ++ "...\n" ++
+    "hash sha3_512 2 3\n" ++
+    "\n" ++
+    "stage beta\n" ++
+    "rung beside\n" ++
+    "harts 2\n" ++
+    "exit 1\n";
+
+const alpha_out = "Alpha: named on the bare hart.\n" ++
+    "  message = named on the bare hart\n" ++
+    "  name = " ++ sample_name ++ "...\n";
+
+const host_grid = head ++
+    "width 32\n" ++
+    "stage gamma\n" ++
+    "rung beside\n" ++
+    "harts 1\n" ++
+    "exit 0\n" ++
+    "say | Gamma: sealed.\n" ++
+    "say |   name = abcd0123abcd0123abcd0123abcd0123...\n" ++
+    "hosted twin name 2\n";
+const gamma_out = "Gamma: sealed.\n" ++
+    "  name = abcd0123abcd0123abcd0123abcd0123...\n";
+const gamma_host = "twin ran\n  name = abcd0123abcd0123abcd0123abcd0123\n";
+
+fn elf_image(width: u32) [elf_head]u8 {
+    // invariant: a built header carries the class of its width.
+    assert(width == 32 or width == 64);
+    assert(elf_head == 20);
+    var h: [elf_head]u8 = @splat(0);
+    h[0] = 0x7f;
+    h[1] = 'E';
+    h[2] = 'L';
+    h[3] = 'F';
+    h[4] = if (width == 32) 1 else 2;
+    h[18] = machine_riscv;
+    return h;
+}
+
+fn run_selftest() !u8 {
+    // invariant: one grid, parsed once, serves every wake test below.
+    var g: Grid = undefined;
+    try parse_grid(sample_grid, &g);
+    assert(g.n_stages == 2);
+    assert(g.n_widths == 2);
+    assert(g.n_says == 3);
+    const alpha = &g.stages[0];
+    const beta = &g.stages[1];
+    var sink: Sink = undefined;
+    const e32 = elf_image(32);
+    const e64 = elf_image(64);
+
+    // welcome: both stages wake as the grid says, at both widths
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0\n", alpha_out, &e32, null, &sink);
+    judge_wake(&g, alpha, 64, "0\n", alpha_out, &e64, null, &sink);
+    judge_wake(&g, beta, 32, "1\n", "", &e32, null, &sink);
+    try expect_clean(&sink);
+
+    // refusals of the grid itself, each by its own name
+    try expect_grid_error(error.MissingFormat, "stamp 1\n");
+    try expect_grid_error(error.BadFormat, "format wrong\n");
+    try expect_grid_error(error.NonAscii, head ++ "# caf\xc3\xa9\n");
+    var wide: [84]u8 = undefined;
+    @memset(wide[0..82], 'x');
+    wide[0] = '#';
+    wide[82] = nl;
+    try expect_grid_join(error.LineTooLong, head, wide[0..83]);
+    try expect_grid_error(error.BadRow, head ++ "frobnicate 1\n");
+    try expect_grid_error(error.BadRow, head ++ "width 32 \n");
+    try expect_grid_error(error.BadWidth, head ++ "width 33\n");
+    try expect_grid_error(error.DuplicateWidth, head ++ "width 32\nwidth 32\n");
+    try expect_grid_error(error.BadName, head ++ "library Bad-Name\n");
+    try expect_grid_error(error.SayBeforeStage, head ++ "say | hello\n");
+    try expect_grid_error(error.SayBeforeStage, head ++ "harts 1\n");
+    const stage_open = head ++ "width 32\nstage a\n";
+    try expect_grid_error(error.BadRung, stage_open ++ "harts 1\nexit 0\n");
+    const ladder_open = stage_open ++ "rung ladder\n";
+    try expect_grid_error(error.BadHarts, ladder_open ++ "exit 0\n");
+    try expect_grid_error(error.BadExit, ladder_open ++ "harts 1\n");
+    try expect_grid_error(error.BadHarts, ladder_open ++ "harts 9\n");
+    try expect_grid_error(error.BadRung, stage_open ++ "rung high\n");
+    const full = stage_open ++ "rung ladder\nharts 1\nexit 0\nsay | a\n";
+    try expect_grid_error(error.BadHash, full ++ "hash sha3_512 1 2\n");
+    try expect_grid_error(error.BadHash, full ++ "hash md5 1 1\n");
+    try expect_grid_error(error.DuplicateStage, full ++ "\nstage a\n");
+    try expect_grid_error(error.NoStages, head ++ "width 32\n");
+    const no_width = head ++ "stage a\nrung ladder\nharts 1\nexit 0\n";
+    try expect_grid_error(error.NoWidths, no_width);
+    var many: [4096]u8 = undefined;
+    var len: usize = 0;
+    const open = head ++ "width 32\n";
+    @memcpy(many[0..open.len], open);
+    len = open.len;
+    var k: usize = 0;
+    while (k <= max_stages) : (k += 1) {
+        const row = std.fmt.bufPrint(
+            many[len..],
+            "stage s{d}\nrung ladder\nharts 1\nexit 0\n\n",
+            .{k},
+        ) catch unreachable;
+        len += row.len;
+    }
+    try expect_grid_error(error.TooManyStages, many[0..len]);
+
+    // refusals of a wake, each by its own name
+    sink.reset();
+    const wrongly = "Alpha: spoken wrongly.\n";
+    judge_wake(&g, alpha, 32, "0\n", wrongly, &e32, null, &sink);
+    try expect_kind(&sink, .SentenceDrift);
+    sink.reset();
+    const first_only = "Alpha: named on the bare hart.\n";
+    judge_wake(&g, alpha, 32, "0", first_only, &e32, null, &sink);
+    try expect_kind(&sink, .SentenceMissing);
+    sink.reset();
+    const one_more = alpha_out ++ "one more\n";
+    judge_wake(&g, alpha, 32, "0", one_more, &e32, null, &sink);
+    try expect_kind(&sink, .SentenceExtra);
+    sink.reset();
+    judge_wake(&g, beta, 32, "0", "", &e32, null, &sink);
+    try expect_kind(&sink, .ExitDrift);
+    sink.reset();
+    judge_wake(&g, alpha, 32, "124", alpha_out, &e32, null, &sink);
+    try expect_kind(&sink, .WakeTimedOut);
+    sink.reset();
+    judge_wake(&g, alpha, 32, "-\n", alpha_out, &e32, null, &sink);
+    try expect_kind(&sink, .WakeMissing);
+    sink.reset();
+    judge_wake(&g, alpha, 32, null, alpha_out, &e32, null, &sink);
+    try expect_kind(&sink, .WakeMissing);
+    sink.reset();
+    judge_wake(&g, alpha, 32, "x", alpha_out, &e32, null, &sink);
+    try expect_kind(&sink, .WakeMissing);
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0", null, &e32, null, &sink);
+    try expect_kind(&sink, .OutputMissing);
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0", alpha_out, null, null, &sink);
+    try expect_kind(&sink, .ImageMissing);
+    sink.reset();
+    const not_elf = "not an elf at all, no";
+    judge_wake(&g, alpha, 32, "0", alpha_out, not_elf, null, &sink);
+    try expect_kind(&sink, .ImageNotElf);
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0", alpha_out, &e64, null, &sink);
+    try expect_kind(&sink, .ImageWidthDrift);
+    var odd = e32;
+    odd[18] = 62;
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0", alpha_out, &odd, null, &sink);
+    try expect_kind(&sink, .ImageMachineDrift);
+
+    // the hosted name: a hart that prints a wrong name beside its message
+    var g2: Grid = undefined;
+    const wrong = wrong_name;
+    assert(wrong.len == hash_hex);
+    try parse_grid(
+        head ++ "width 32\nstage alpha\nrung ladder\nharts 1\nexit 0\n" ++
+            "say | Alpha: named on the bare hart.\n" ++
+            "say |   message = named on the bare hart\n" ++
+            "say |   name = " ++ wrong ++ "...\n" ++
+            "hash sha3_512 2 3\n",
+        &g2,
+    );
+    const wrong_out = "Alpha: named on the bare hart.\n" ++
+        "  message = named on the bare hart\n" ++
+        "  name = " ++ wrong ++ "...\n";
+    sink.reset();
+    judge_wake(&g2, &g2.stages[0], 32, "0", wrong_out, &e32, null, &sink);
+    try expect_kind(&sink, .HostedNameDrift);
+    assert(!sink.has(.SentenceDrift));
+    const short_out = "Alpha: named on the bare hart.\n" ++
+        "  message = named on the bare hart\n" ++
+        "  name = abc...\n";
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0", short_out, &e32, null, &sink);
+    try expect_kind(&sink, .HashLineUnreadable);
+    const bare_out = "Alpha: named on the bare hart.\n" ++
+        "  message named on the bare hart\n" ++
+        "  name = " ++ sample_name ++ "...\n";
+    sink.reset();
+    judge_wake(&g, alpha, 32, "0", bare_out, &e32, null, &sink);
+    try expect_kind(&sink, .HashLineUnreadable);
+
+    // a name that a hosted program prints too: welcome, drift, missing
+    var gh: Grid = undefined;
+    try parse_grid(host_grid, &gh);
+    const gamma = &gh.stages[0];
+    assert(gamma.host_line == 2);
+    sink.reset();
+    judge_wake(&gh, gamma, 32, "0", gamma_out, &e32, gamma_host, &sink);
+    try expect_clean(&sink);
+    const other_host = "twin ran\n  name = 00000000000000000000000000000000\n";
+    sink.reset();
+    judge_wake(&gh, gamma, 32, "0", gamma_out, &e32, other_host, &sink);
+    try expect_kind(&sink, .HostedNameDrift);
+    sink.reset();
+    judge_wake(&gh, gamma, 32, "0", gamma_out, &e32, null, &sink);
+    try expect_kind(&sink, .HostedMissing);
+    sink.reset();
+    judge_wake(&gh, gamma, 32, "0", gamma_out, &e32, "twin ran\n", &sink);
+    try expect_kind(&sink, .HostedMissing);
+    const host_open = head ++ "width 32\nstage g\nrung beside\nharts 1\n" ++
+        "exit 0\nsay | a\n";
+    try expect_grid_error(error.BadHosted, host_open ++ "hosted t name 9\n");
+    try expect_grid_error(error.BadHosted, host_open ++ "hosted Bad name 1\n");
+    try expect_grid_error(error.BadHosted, host_open ++ "hosted t name\n");
+
+    // the cover of the stage folder
+    const good = [_]SrcFile{
+        .{ .stem = "alpha", .has_entry = true, .has_fail = true },
+        .{ .stem = "beta", .has_entry = true, .has_fail = true },
+        .{ .stem = "helper", .has_entry = false, .has_fail = true },
+    };
+    sink.reset();
+    judge_cover(&g, &good, &sink);
+    try expect_clean(&sink);
+    const extra = good ++ [_]SrcFile{
+        .{ .stem = "gamma", .has_entry = true, .has_fail = true },
+    };
+    sink.reset();
+    judge_cover(&g, &extra, &sink);
+    try expect_kind(&sink, .SourceUnlisted);
+    sink.reset();
+    judge_cover(&g, good[1..], &sink);
+    try expect_kind(&sink, .StageSourceMissing);
+    try expect_kind(&sink, .StageSourceMissing);
+    const bare = [_]SrcFile{
+        .{ .stem = "alpha", .has_entry = false, .has_fail = true },
+        .{ .stem = "beta", .has_entry = true, .has_fail = true },
+        .{ .stem = "helper", .has_entry = false, .has_fail = true },
+    };
+    sink.reset();
+    judge_cover(&g, &bare, &sink);
+    try expect_kind(&sink, .StageHasNoEntry);
+    const staged = [_]SrcFile{
+        .{ .stem = "alpha", .has_entry = true, .has_fail = true },
+        .{ .stem = "beta", .has_entry = true, .has_fail = true },
+        .{ .stem = "helper", .has_entry = true, .has_fail = true },
+    };
+    sink.reset();
+    judge_cover(&g, &staged, &sink);
+    try expect_kind(&sink, .LibraryHasEntry);
+    sink.reset();
+    judge_cover(&g, good[0..2], &sink);
+    try expect_kind(&sink, .LibrarySourceMissing);
+    // the fail-stop wall: a stage that lacks the fail word is named, and a
+    // library is free of the duty
+    const wordless = [_]SrcFile{
+        .{ .stem = "alpha", .has_entry = true, .has_fail = false },
+        .{ .stem = "beta", .has_entry = true, .has_fail = true },
+        .{ .stem = "helper", .has_entry = false, .has_fail = false },
+    };
+    sink.reset();
+    judge_cover(&g, &wordless, &sink);
+    try expect_kind(&sink, .StageLacksFailWord);
+    if (sink.n != 1) return error.SelftestFailWordWall;
+    const form = "const finisher_fail: u32 = 0x0001_3333;\n" ++
+        "    test_finisher.* = finisher_fail;\n";
+    if (!holds_fail_word(form)) return error.SelftestFailWordWall;
+    if (holds_fail_word("const finisher_fail: u32 = 0x0001_3333;\n"))
+        return error.SelftestFailWordWall;
+    if (holds_fail_word("    test_finisher.* = finisher_fail;\n"))
+        return error.SelftestFailWordWall;
+    if (holds_fail_word("    test_finisher.* = finisher_pass;\n"))
+        return error.SelftestFailWordWall;
+
+    // the ladder pin of Glow
+    sink.reset();
+    judge_pin(&g, "|=  sample=@u32\n?:  (eq sample 1)  1  0\n", &sink);
+    try expect_clean(&sink);
+    sink.reset();
+    judge_pin(&g, "?:  (eq sample 6)  1  0\n", &sink);
+    try expect_kind(&sink, .LadderPinDrift);
+    sink.reset();
+    judge_pin(&g, "?:  (gth sample 6)  1  0\n", &sink);
+    try expect_kind(&sink, .PinUnreadable);
+    sink.reset();
+    judge_pin(&g, null, &sink);
+    try expect_kind(&sink, .PinUnreadable);
+
+    print("GREEN: aurora_stage_check -- comparator proven on embedded " ++
+        "text.{c}", .{nl});
+    return 0;
+}
+
+fn read_opt(
+    io: std.Io,
+    a: std.mem.Allocator,
+    path: []const u8,
+) ?[]const u8 {
+    // invariant: a path that cannot be read is no capture, never an error.
+    assert(path.len > 0);
+    assert(read_cap >= elf_head);
+    const cwd = std.Io.Dir.cwd();
+    return cwd.readFileAlloc(io, path, a, .limited(read_cap)) catch null;
+}
+
+fn scan_sources(
+    io: std.Io,
+    a: std.mem.Allocator,
+    src: []const u8,
+    out: []SrcFile,
+) !usize {
+    // invariant: the output table is the static file table.
+    assert(out.len <= max_files);
+    assert(src.len > 0);
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, src, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |e| {
+        // a link counts as a file: kumara.rye is a link to modules/tally
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, e.name, ".rye")) continue;
+        if (n >= out.len) return error.TooManyFiles;
+        const body = try dir.readFileAlloc(io, e.name, a, .limited(read_cap));
+        out[n] = .{
+            .stem = try a.dupe(u8, e.name[0 .. e.name.len - 4]),
+            .has_entry = std.mem.indexOf(u8, body, "fn _start") != null,
+            .has_fail = holds_fail_word(body),
+        };
+        n += 1;
+    }
+    return n;
+}
+
+fn load_grid(
+    io: std.Io,
+    a: std.mem.Allocator,
+    path: []const u8,
+    g: *Grid,
+) !void {
+    // invariant: the grid file is read whole, then parsed by name.
+    assert(path.len > 0);
+    assert(read_cap > max_line);
+    const cwd = std.Io.Dir.cwd();
+    const text = try cwd.readFileAlloc(io, path, a, .limited(read_cap));
+    parse_grid(text, g) catch |err| {
+        print("RED: aurora_stage_check -- grid {s}: {s}{c}", .{
+            path,
+            @errorName(err),
+            nl,
+        });
+        return err;
+    };
+}
+
+fn show(g: *const Grid) void {
+    // invariant: the table prints in grid order, one line for each stage.
+    assert(g.n_stages >= 1);
+    assert(g.n_widths >= 1);
+    var i: usize = 0;
+    while (i < g.n_stages) : (i += 1) {
+        const s = &g.stages[i];
+        const hosted = s.hash_msg != 0 or s.host_prog.len != 0;
+        const tag = if (hosted) "  hosted name" else "";
+        print("  {s:<15} {s:<7} harts {d}  exit {d}  {d} sentences{s}{c}", .{
+            s.name,
+            @tagName(s.rung),
+            s.harts,
+            s.exit,
+            s.says_n,
+            tag,
+            nl,
+        });
+    }
+    print("GREEN: aurora_stage_check show -- {d} stages ({d} on the " ++
+        "ladder), {d} libraries, {d} widths, {d} sentences.{c}", .{
+        g.n_stages,
+        ladder_count(g),
+        g.n_libs,
+        g.n_widths,
+        g.n_says,
+        nl,
+    });
+}
+
+fn stage_index(g: *const Grid, name: []const u8) ?usize {
+    // invariant: the index names a stage of the grid, or none.
+    assert(g.n_stages <= max_stages);
+    assert(name.len <= 4096);
+    var i: usize = 0;
+    while (i < g.n_stages) : (i += 1) {
+        if (std.mem.eql(u8, g.stages[i].name, name)) return i;
+    }
+    return null;
+}
+
+fn capture_path(
+    a: std.mem.Allocator,
+    dir: []const u8,
+    width: u32,
+    name: []const u8,
+    ext: []const u8,
+) ![]const u8 {
+    // invariant: one capture path for a stage, a width, and an extension.
+    assert(width == 32 or width == 64);
+    assert(ext.len > 0);
+    return std.fmt.allocPrint(a, "{s}/rv{d}/{s}.{s}", .{
+        dir,
+        width,
+        name,
+        ext,
+    });
+}
+
+const Counts = struct { wakes: u32, sentences: u32, hosted: u32 };
+
+fn read_wake(
+    io: std.Io,
+    a: std.mem.Allocator,
+    g: *const Grid,
+    dir: []const u8,
+    idx: usize,
+    width: u32,
+    sink: *Sink,
+    counts: *Counts,
+) !void {
+    // invariant: the stage index is inside the grid, and the width is named.
+    assert(idx < g.n_stages);
+    assert(width == 32 or width == 64);
+    const s = &g.stages[idx];
+    const exit_p = try capture_path(a, dir, width, s.name, "exit");
+    const out_p = try capture_path(a, dir, width, s.name, "out");
+    const elf_p = try capture_path(a, dir, width, s.name, "elf");
+    const exit_t = read_opt(io, a, exit_p);
+    const out_t = read_opt(io, a, out_p);
+    const elf_t = read_opt(io, a, elf_p);
+    var host_t: ?[]const u8 = null;
+    if (s.host_prog.len != 0) {
+        const host_p = try std.fmt.allocPrint(a, "{s}/hosted/{s}.out", .{
+            dir,
+            s.host_prog,
+        });
+        host_t = read_opt(io, a, host_p);
+    }
+    const before = sink.n;
+    judge_wake(g, s, width, exit_t, out_t, elf_t, host_t, sink);
+    counts.wakes += 1;
+    if (sink.n == before) {
+        counts.sentences += @intCast(s.says_n);
+        if (s.hash_msg != 0 or s.host_prog.len != 0) counts.hosted += 1;
+    }
+}
+
+fn run_check(
+    io: std.Io,
+    a: std.mem.Allocator,
+    grid_path: []const u8,
+    dir: []const u8,
+    src: []const u8,
+    only_stage: ?[]const u8,
+    only_width: ?u32,
+) !u8 {
+    // invariant: a named stage or width must exist in the grid.
+    assert(grid_path.len > 0);
+    assert(dir.len > 0);
+    var g: Grid = undefined;
+    load_grid(io, a, grid_path, &g) catch return 2;
+    var sink: Sink = undefined;
+    sink.reset();
+    var counts = Counts{ .wakes = 0, .sentences = 0, .hosted = 0 };
+    var wall_stages: usize = 0;
+    var wall_held: usize = 0;
+    var lo: usize = 0;
+    var hi: usize = g.n_stages;
+    if (only_stage) |name| {
+        const at = stage_index(&g, name) orelse {
+            print("RED: aurora_stage_check -- no stage {s} in the grid{c}", .{
+                name,
+                nl,
+            });
+            return 2;
+        };
+        lo = at;
+        hi = at + 1;
+    } else {
+        var files: [max_files]SrcFile = undefined;
+        const nf = try scan_sources(io, a, src, &files);
+        judge_cover(&g, files[0..nf], &sink);
+        for (files[0..nf]) |f| {
+            if (stage_index(&g, f.stem) == null) continue;
+            wall_stages += 1;
+            if (f.has_fail) wall_held += 1;
+        }
+        judge_pin(&g, read_opt(io, a, g.pin), &sink);
+    }
+    var i: usize = lo;
+    while (i < hi) : (i += 1) {
+        var w: usize = 0;
+        while (w < g.n_widths) : (w += 1) {
+            if (only_width) |ow| {
+                if (g.widths[w] != ow) continue;
+            }
+            try read_wake(io, a, &g, dir, i, g.widths[w], &sink, &counts);
+        }
+    }
+    if (sink.n > 0) {
+        print_findings(&sink);
+        print("RED: aurora_stage_check -- {d} refusal(s) in {d} wake(s){c}", .{
+            sink.n + sink.dropped,
+            counts.wakes,
+            nl,
+        });
+        return 1;
+    }
+    if (wall_stages > 0) {
+        // invariant: a green wall holds every stage that it read.
+        assert(wall_held == wall_stages);
+        print("aurora_stage_check: the fail word stands in {d} of {d} " ++
+            "stages.{c}", .{ wall_held, wall_stages, nl });
+    }
+    print("GREEN: aurora_stage_check -- {d} stages x {d} widths, {d} wakes " ++
+        "agree with the grid ({d} sentences, {d} exit statuses, {d} images, " ++
+        "{d} hosted names, ladder pin {d}).{c}", .{
+        hi - lo,
+        if (only_width == null) g.n_widths else @as(usize, 1),
+        counts.wakes,
+        counts.sentences,
+        counts.wakes,
+        counts.wakes,
+        counts.hosted,
+        ladder_count(&g),
+        nl,
+    });
+    return 0;
+}
+
+fn run_plan(
+    io: std.Io,
+    a: std.mem.Allocator,
+    grid_path: []const u8,
+    out_path: []const u8,
+) !u8 {
+    // invariant: one line for each stage, in grid order, name then harts.
+    assert(grid_path.len > 0);
+    assert(out_path.len > 0);
+    var g: Grid = undefined;
+    load_grid(io, a, grid_path, &g) catch return 2;
+    var buf: [max_stages * 40]u8 = undefined;
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < g.n_stages) : (i += 1) {
+        const row = try std.fmt.bufPrint(buf[len..], "{s} {d}\n", .{
+            g.stages[i].name,
+            g.stages[i].harts,
+        });
+        len += row.len;
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = out_path, .data = buf[0..len] });
+    print("GREEN: aurora_stage_check plan -- {d} stages written to {s}.{c}", .{
+        g.n_stages,
+        out_path,
+        nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "show")) {
+        const path = if (args.len >= 3) args[2] else default_grid;
+        var g: Grid = undefined;
+        load_grid(io, garden, path, &g) catch return 2;
+        show(&g);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "plan") and args.len >= 4) {
+        return run_plan(io, garden, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "check") and args.len >= 4) {
+        const src = if (args.len >= 5) args[4] else default_src;
+        const stage: ?[]const u8 = if (args.len >= 6) args[5] else null;
+        var width: ?u32 = null;
+        if (args.len >= 7) {
+            width = parse_uint(args[6]) orelse {
+                print("RED: aurora_stage_check -- width {s} is no number{c}", .{
+                    args[6],
+                    nl,
+                });
+                return 2;
+            };
+        }
+        return run_check(io, garden, args[2], args[3], src, stage, width);
+    }
+    print("usage: stage_check [selftest | show GRID | plan GRID OUT |{c}", .{
+        nl,
+    });
+    print("       check GRID CAPTURES [SRC [STAGE [WIDTH]]]]{c}", .{nl});
+    return 2;
+}

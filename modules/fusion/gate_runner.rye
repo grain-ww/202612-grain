@@ -1,0 +1,490 @@
+//! modules/fusion/gate_runner.rye -- declarative `.kyri` invariant evaluator.
+//!
+//! Orbit 7 of `20261115-053000` (`20261115.062500`).
+//! Evaluates `max_cols`, `room_max_cols`, `ascii_7bit`, and `must_contain`
+//! rules declared in `modules/fusion/gates.kyri` in one fast Rye pass,
+//! replacing dozens of single-purpose shell `grep`/`awk` scripts.
+//!
+//! A row that opens with a plus continues the row directly above it, and the
+//! text after the plus joins that row with zero space, so a long path breaks
+//! after a dash, a slash, or a dot and the table holds 80 columns itself
+//! (`20261203.015421`). `RowReader` is the one reader of that form for this
+//! table, and `stamp_no_serial_ratchet.rye` reads its rows through it.
+//!
+//! Each refusal carries a name: a plus row with zero rows directly above it
+//! (`ContinuationWithoutRow`), a plus row that carries zero text
+//! (`EmptyContinuation`), a joined row past `row_cap` (`RowTooLong`), a verb
+//! that the table lacks, and a path that reads as absent.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261205.104146";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const cr: u8 = 13;
+const ws = [_]u8{ 32, 9, 13 };
+
+/// The most bytes that one joined row may hold.
+pub const row_cap: usize = 1024;
+const max_walk_dirs: usize = 256;
+const max_walk_files: usize = 4096;
+
+pub const GateError = error{
+    LineTooLong,
+    NonAsciiByte,
+    MissingRequiredSubstring,
+    MalformedRule,
+};
+
+pub const RowError = error{
+    ContinuationWithoutRow,
+    EmptyContinuation,
+    RowTooLong,
+};
+
+const Line = struct { body: []const u8, next: usize };
+
+/// The physical line that opens at `at`, trimmed, with the place where the
+/// following line opens. The end of the text answers null.
+fn line_at(text: []const u8, at: usize) ?Line {
+    // invariant: a reader stays inside its text.
+    assert(at <= text.len);
+    if (at == text.len) return null;
+    const end = std.mem.indexOfScalarPos(u8, text, at, nl) orelse text.len;
+    const next = if (end < text.len) end + 1 else end;
+    // invariant: each line moves the reader forward.
+    assert(next > at);
+    return .{ .body = std.mem.trim(u8, text[at..end], &ws), .next = next };
+}
+
+/// Reads the rows of a Kyri table. A row is a line that is neither blank nor
+/// a comment. A line that opens with a plus continues the row directly above
+/// it: its text, trimmed, joins that row with zero space.
+pub const RowReader = struct {
+    text: []const u8,
+    pos: usize = 0,
+    /// The count of physical lines taken so far.
+    lines: u32 = 0,
+    /// The physical line where the row of the last `next` opened.
+    row_line: u32 = 0,
+    buf: [row_cap]u8 = undefined,
+
+    pub fn init(text: []const u8) RowReader {
+        return .{ .text = text };
+    }
+
+    /// The next row, joined with its plus rows, or null at the end of the
+    /// table. The slice lives until the following call.
+    pub fn next(self: *RowReader) RowError!?[]const u8 {
+        // invariant: the reader stays inside its text.
+        assert(self.pos <= self.text.len);
+        // bound: each turn takes one line, and a text of N bytes holds at
+        // most N lines.
+        var turns: usize = 0;
+        while (turns <= self.text.len) : (turns += 1) {
+            const line = line_at(self.text, self.pos) orelse return null;
+            self.pos = line.next;
+            self.lines += 1;
+            if (line.body.len == 0 or line.body[0] == '#') continue;
+            if (line.body[0] == '+') return error.ContinuationWithoutRow;
+            self.row_line = self.lines;
+            // invariant: a row opens on a line that the reader has taken.
+            assert(self.row_line >= 1);
+            return try self.join(line.body);
+        }
+        unreachable;
+    }
+
+    fn join(self: *RowReader, head: []const u8) RowError![]const u8 {
+        // invariant: a row opens on text of its own.
+        assert(head.len > 0 and head[0] != '+' and head[0] != '#');
+        var len = try self.append(0, head);
+        // bound: each turn takes one plus row out of the text.
+        var turns: usize = 0;
+        while (turns <= self.text.len) : (turns += 1) {
+            const more = line_at(self.text, self.pos) orelse break;
+            if (more.body.len == 0 or more.body[0] != '+') break;
+            self.pos = more.next;
+            self.lines += 1;
+            const piece = std.mem.trim(u8, more.body[1..], &ws);
+            if (piece.len == 0) return error.EmptyContinuation;
+            len = try self.append(len, piece);
+        }
+        // invariant: a row holds its head whole and stays inside the buffer.
+        assert(len >= head.len and len <= row_cap);
+        return self.buf[0..len];
+    }
+
+    fn append(
+        self: *RowReader,
+        len: usize,
+        piece: []const u8,
+    ) RowError!usize {
+        // invariant: the row so far fits the buffer.
+        assert(len <= row_cap);
+        if (piece.len > row_cap - len) return error.RowTooLong;
+        @memcpy(self.buf[len .. len + piece.len], piece);
+        // invariant: the row grew by the piece and still fits.
+        assert(len + piece.len <= row_cap);
+        return len + piece.len;
+    }
+};
+
+pub fn check_max_cols(bytes: []const u8, limit: u32) GateError!void {
+    // invariant: column limit is positive and reasonable.
+    assert(limit >= 1 and limit <= 4096);
+    var it = std.mem.splitScalar(u8, bytes, nl);
+    var line_no: u32 = 0;
+    while (it.next()) |raw| {
+        line_no += 1;
+        const clean = std.mem.trimEnd(u8, raw, &[_]u8{cr});
+        if (clean.len > limit) return error.LineTooLong;
+    }
+    // invariant: splitScalar yields at least 1 slice.
+    assert(line_no >= 1);
+}
+
+pub fn check_ascii_7bit(bytes: []const u8) GateError!void {
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const b = bytes[i];
+        const ok = (b >= 32 and b <= 126) or b == nl or b == tab or b == cr;
+        if (!ok) return error.NonAsciiByte;
+    }
+    // invariant: full slice scanned without early exit.
+    assert(i == bytes.len);
+}
+
+pub fn check_must_contain(
+    bytes: []const u8,
+    needle: []const u8,
+) GateError!void {
+    // invariant: non-empty needle required.
+    assert(needle.len >= 1);
+    if (std.mem.indexOf(u8, bytes, needle) == null) {
+        return error.MissingRequiredSubstring;
+    }
+}
+
+fn expect_rows(text: []const u8, want: []const []const u8) !void {
+    var rows = RowReader.init(text);
+    var i: usize = 0;
+    while (i <= want.len) : (i += 1) {
+        const row = (try rows.next()) orelse break;
+        if (i == want.len) return error.RowUnexpected;
+        if (!std.mem.eql(u8, row, want[i])) return error.RowDiffers;
+    }
+    if (i != want.len) return error.RowMissing;
+}
+
+fn expect_row_refusal(text: []const u8, want: RowError) !void {
+    var rows = RowReader.init(text);
+    var turns: usize = 0;
+    while (turns <= text.len) : (turns += 1) {
+        const got = rows.next() catch |err| {
+            if (err != want) return error.WrongRowRefusal;
+            return;
+        };
+        if (got == null) break;
+    }
+    return error.RowRefusalMissing;
+}
+
+fn selftest_rows() !void {
+    // welcome: a row and its plus row join with zero space
+    try expect_rows(
+        "max_cols 80 a/b-\n+ c.rye\n",
+        &.{"max_cols 80 a/b-c.rye"},
+    );
+    // welcome: three pieces, both spellings of a plus row, an open last line
+    try expect_rows("ascii_7bit a/\n+b/\n+   c.md", &.{"ascii_7bit a/b/c.md"});
+    // welcome: comments and blank lines stand between rows, and CRLF trims
+    try expect_rows(
+        "# c\r\n\r\nformat x\r\nmax_cols 80 p/\r\n+ q\r\n\r\n# d\r\nvoice r",
+        &.{ "format x", "max_cols 80 p/q", "voice r" },
+    );
+    // welcome: a table of comments holds zero rows
+    try expect_rows("", &.{});
+    try expect_rows("\n# a comment alone\n", &.{});
+
+    // refusal: a plus row that opens the table
+    try expect_row_refusal("+ x\n", error.ContinuationWithoutRow);
+    // refusal: a blank line between a row and its plus row
+    try expect_row_refusal(
+        "max_cols 80 a\n\n+ b\n",
+        error.ContinuationWithoutRow,
+    );
+    // refusal: a comment between a row and its plus row
+    try expect_row_refusal(
+        "max_cols 80 a\n# c\n+ b\n",
+        error.ContinuationWithoutRow,
+    );
+    // refusal: a plus row that carries zero text
+    try expect_row_refusal("max_cols 80 a\n+\n", error.EmptyContinuation);
+    try expect_row_refusal("max_cols 80 a\n+ \t \n", error.EmptyContinuation);
+
+    // bound: a joined row of `row_cap` bytes is welcome, and one byte more
+    // is refused. Layout: 600 bytes, a newline, a plus, then the piece.
+    var big: [row_cap + 8]u8 = @splat('a');
+    const head: usize = 600;
+    const fit = head + 2 + (row_cap - head);
+    big[head] = nl;
+    big[head + 1] = '+';
+    big[fit] = nl;
+    var whole = RowReader.init(big[0 .. fit + 1]);
+    const row = (try whole.next()) orelse return error.RowMissing;
+    if (row.len != row_cap) return error.RowDiffers;
+    if ((try whole.next()) != null) return error.RowUnexpected;
+    big[fit] = 'a';
+    big[fit + 1] = nl;
+    try expect_row_refusal(big[0 .. fit + 2], error.RowTooLong);
+    // bound: one line past `row_cap` is refused too
+    const long: [row_cap + 1]u8 = @splat('b');
+    try expect_row_refusal(&long, error.RowTooLong);
+}
+
+fn run_selftest() !u8 {
+    try check_max_cols("short line", 80);
+    if (check_max_cols("123456", 5)) |_| {
+        return error.OverlongAccepted;
+    } else |err| {
+        if (err != error.LineTooLong) return err;
+    }
+
+    try check_ascii_7bit("plain 7-bit ASCII");
+    if (check_ascii_7bit(&[_]u8{ 'a', 0xC3, 0xA9 })) |_| {
+        return error.NonAsciiAccepted;
+    } else |err| {
+        if (err != error.NonAsciiByte) return err;
+    }
+
+    try check_must_contain("Myofascia 56.529", "Myofascia");
+    if (check_must_contain("plain text", "missing")) |_| {
+        return error.MissingNeedleAccepted;
+    } else |err| {
+        if (err != error.MissingRequiredSubstring) return err;
+    }
+
+    try selftest_rows();
+    return 0;
+}
+
+fn is_header(row: []const u8) bool {
+    return std.mem.startsWith(u8, row, "format ") or
+        std.mem.startsWith(u8, row, "stamp ") or
+        std.mem.startsWith(u8, row, "voice ") or
+        std.mem.startsWith(u8, row, "status ");
+}
+
+fn room_pruned(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return true;
+    return std.mem.eql(u8, name, "yonder") or
+        std.mem.eql(u8, name, "fixtures") or
+        std.mem.eql(u8, name, "bin") or
+        std.mem.eql(u8, name, "zig-out");
+}
+
+fn room_gated_ext(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".rye") or
+        std.mem.endsWith(u8, name, ".glow") or
+        std.mem.endsWith(u8, name, ".brix") or
+        std.mem.endsWith(u8, name, ".kyri") or
+        std.mem.endsWith(u8, name, ".rish");
+}
+
+/// Walks `room` with an explicit folder stack (zero recursion) and holds every
+/// regular `.rye`/`.glow`/`.brix`/`.kyri`/`.rish` file inside `lim` columns.
+fn check_room_max_cols(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    room: []const u8,
+    lim: u32,
+    row_line: u32,
+) bool {
+    assert(room.len >= 1 and lim >= 1 and lim <= 4096);
+    const cwd = std.Io.Dir.cwd();
+    var stack: [max_walk_dirs][]const u8 = undefined;
+    var sp: usize = 0;
+    stack[sp] = room;
+    sp += 1;
+    var visited_dirs: usize = 0;
+    var checked_files: usize = 0;
+    // bound: at most max_walk_dirs folders walked per room rule.
+    while (sp > 0 and visited_dirs < max_walk_dirs) : (visited_dirs += 1) {
+        sp -= 1;
+        const cur = stack[sp];
+        var dir = cwd.openDir(io, cur, .{ .iterate = true }) catch |err| {
+            print("FAIL room_max_cols: {s} is unreadable ({s}), " ++
+                "row at line {d}{c}", .{ cur, @errorName(err), row_line, nl });
+            return false;
+        };
+        defer dir.close(io);
+        var it = dir.iterate();
+        // bound: at most max_walk_files entries read per room rule.
+        var step: usize = 0;
+        while (step < max_walk_files) : (step += 1) {
+            const entry = (it.next(io) catch |err| {
+                print("FAIL room_max_cols: {s} read failed ({s}), " ++
+                    "row at line {d}{c}", .{
+                    cur,
+                    @errorName(err),
+                    row_line,
+                    nl,
+                });
+                return false;
+            }) orelse break;
+            if (entry.kind == .directory) {
+                if (room_pruned(entry.name)) continue;
+                if (sp >= max_walk_dirs) {
+                    print("FAIL room_max_cols: {s} exceeds {d} folders{c}", .{
+                        room,
+                        max_walk_dirs,
+                        nl,
+                    });
+                    return false;
+                }
+                const sub = std.fmt.allocPrint(garden, "{s}/{s}", .{
+                    cur,
+                    entry.name,
+                }) catch return false;
+                stack[sp] = sub;
+                sp += 1;
+            } else if (entry.kind == .file) {
+                if (!room_gated_ext(entry.name)) continue;
+                checked_files += 1;
+                if (checked_files > max_walk_files) {
+                    print("FAIL room_max_cols: {s} exceeds {d} files{c}", .{
+                        room,
+                        max_walk_files,
+                        nl,
+                    });
+                    return false;
+                }
+                const fp = std.fmt.allocPrint(garden, "{s}/{s}", .{
+                    cur,
+                    entry.name,
+                }) catch return false;
+                const b = read_gated(io, garden, "room_max_cols", fp, row_line)
+                    orelse return false;
+                check_max_cols(b, lim) catch {
+                    print("FAIL room_max_cols {d} on {s} (room {s}){c}", .{
+                        lim,
+                        fp,
+                        room,
+                        nl,
+                    });
+                    return false;
+                };
+            }
+        }
+    }
+    return true;
+}
+
+/// The bytes of one gated file, or null after a named line when the path
+/// reads as absent (the usual mark of a row that broke in the wrong place).
+fn read_gated(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    verb: []const u8,
+    path: []const u8,
+    row_line: u32,
+) ?[]const u8 {
+    const max_f = 8 * 1024 * 1024;
+    const cwd = std.Io.Dir.cwd();
+    return cwd.readFileAlloc(io, path, garden, .limited(max_f)) catch |err| {
+        print("FAIL {s}: {s} is unreadable ({s}), row at line {d}{c}", .{
+            verb, path, @errorName(err), row_line, nl,
+        });
+        return null;
+    };
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    _ = try run_selftest();
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+
+    const gates_path = if (args.len >= 2)
+        args[1]
+    else
+        "modules/fusion/gates.kyri";
+
+    const spec = try cwd.readFileAlloc(
+        io,
+        gates_path,
+        garden,
+        .limited(1024 * 1024),
+    );
+    var rules_checked: u32 = 0;
+    var rows = RowReader.init(spec);
+    // bound: a table of N bytes holds at most N rows.
+    var turns: usize = 0;
+    while (turns <= spec.len) : (turns += 1) {
+        const got = rows.next() catch |err| {
+            print("FAIL {s} at line {d} of {s}{c}", .{
+                @errorName(err), rows.lines, gates_path, nl,
+            });
+            return 1;
+        };
+        const line = got orelse break;
+        if (is_header(line)) continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        const at = rows.row_line;
+        if (std.mem.eql(u8, verb, "max_cols")) {
+            const lim_s = tok.next() orelse return error.MalformedRule;
+            const path = tok.rest();
+            const lim = try std.fmt.parseInt(u32, lim_s, 10);
+            const b = read_gated(io, garden, verb, path, at) orelse return 1;
+            check_max_cols(b, lim) catch {
+                print("FAIL max_cols {d} on {s}{c}", .{ lim, path, nl });
+                return 1;
+            };
+            rules_checked += 1;
+        } else if (std.mem.eql(u8, verb, "room_max_cols")) {
+            const lim_s = tok.next() orelse return error.MalformedRule;
+            const room = std.mem.trim(u8, tok.rest(), &ws);
+            if (room.len == 0) return error.MalformedRule;
+            const lim = try std.fmt.parseInt(u32, lim_s, 10);
+            if (!check_room_max_cols(io, garden, room, lim, at)) return 1;
+            rules_checked += 1;
+        } else if (std.mem.eql(u8, verb, "ascii_7bit")) {
+            const path = std.mem.trim(u8, tok.rest(), &ws);
+            const b = read_gated(io, garden, verb, path, at) orelse return 1;
+            check_ascii_7bit(b) catch {
+                print("FAIL ascii_7bit on {s}{c}", .{ path, nl });
+                return 1;
+            };
+            rules_checked += 1;
+        } else if (std.mem.eql(u8, verb, "must_contain")) {
+            const path = tok.next() orelse return error.MalformedRule;
+            const needle = std.mem.trim(u8, tok.rest(), &ws);
+            const b = read_gated(io, garden, verb, path, at) orelse return 1;
+            check_must_contain(b, needle) catch {
+                print("FAIL must_contain '{s}' in {s}{c}", .{
+                    needle,
+                    path,
+                    nl,
+                });
+                return 1;
+            };
+            rules_checked += 1;
+        } else {
+            print("FAIL unknown verb '{s}' at line {d} of {s}{c}", .{
+                verb, at, gates_path, nl,
+            });
+            return 1;
+        }
+    }
+    assert(rules_checked >= 10);
+    print("GREEN: gate_runner -- {d} declarative invariants held.{c}", .{
+        rules_checked,
+        nl,
+    });
+    return 0;
+}

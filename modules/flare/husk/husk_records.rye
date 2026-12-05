@@ -1,0 +1,983 @@
+//! modules/flare/husk/husk_records.rye -- the records a Husk page repeats.
+//!
+//! Stamp: `20261204.053000` -- one written source in the form
+//! `husk-records-v1` holds the facts that a page shape repeats. Its header
+//! names the kinds of record, the fields of each kind, and the pages the
+//! source writes; each record below it opens with a line whose key is a
+//! kind. `expand` in `husk_template.rye` composes a page from these
+//! records. The reader copies every value into one static pool, so the
+//! source buffer may be freed after a read, and neither side allocates.
+//!
+//! The lines of a source:
+//!
+//!   format husk-records-v1                the first line, always
+//!   stamp TEXT, voice TEXT                header values ({{ stamp }})
+//!   kind NAME [in PARENT] count N         a kind of record: `in` nests it
+//!                                         under the latest open record of
+//!                                         PARENT, and N states how many
+//!                                         records of it the source holds
+//!   field NAME prose|list|flag in KIND    a field of KIND
+//!   page TEMPLATE OUT depth N             a page: N frames at most, M literal
+//!        [literal M] [bytes B]            rows, and B rendered bytes at most
+//!   KIND TEXT                             opens a record named TEXT
+//!   FIELD TEXT, or a flag FIELD alone     a field of the open record
+//!
+//! Rows are read through `RowReader` of `gate_runner.rye`, the tree's one
+//! reader of Kyri rows: a line that opens with a plus continues the row
+//! directly above it, and the text after the plus, trimmed, joins that row
+//! with zero space. A prose line that repeats the key of the value directly
+//! above continues that value with one space. A blank line or a comment
+//! closes the open value, so the same prose key after one reads as a
+//! second value of the field (`FieldRepeated`). Every raw line is checked
+//! first: at most 80 columns of printable 7-bit ASCII, with no tab, no
+//! carriage return, no leading or trailing space, and no double space, so
+//! each row has one spelling. The first line is the format line, byte for
+//! byte, and no plus line may continue it.
+//!
+//! Names of kinds and fields are 1 to 64 bytes of lowercase letters, digits,
+//! and hyphens, opening with a letter, and unique across both tables; the
+//! six header keys are never names. A kind names only an earlier kind as
+//! its parent (`KindParentMissing`, the name a record meets when no record
+//! of its parent kind is open). Two records of one kind never share a
+//! name. Opening a record closes every open record of its own kind and of
+//! the kinds nested under it.
+//!
+//! Bounds (all static; each refuses by name past it):
+//!
+//!   source                65,536 B  SourceTooLarge
+//!   line                      80 c  LineTooWide
+//!   joined row             1,024 B  RowTooLong (gate_runner.row_cap)
+//!   kinds                       16  TooManyKinds
+//!   field declarations          64  TooManyFieldDecls
+//!   pages                       16  TooManyPages
+//!   records                    512  TooManyRecords
+//!   values                   4,096  TooManyValues (a record's name is one)
+//!   pool                  61,440 B  PoolFull
+//!   one name                  64 B  NameTooLong
+//!   one value              2,048 B  ValueTooLong
+//!   depth stated by a page       8  DepthExceeded
+//!   count or literal stated    512  BadDecl (5 digits at most)
+//!   bytes stated by a page  65,536  BadDecl (1 to 65,536 B; 0 when omitted)
+//!   words of a declaration       8  BadDecl
+//!   parent chain                16  (a kind names only an earlier kind)
+//!
+//! The pool holds 15/16 of the source bound. Every pool byte is copied from
+//! a distinct source byte, so a pool as large as the source could never
+//! fill, and its refusal could never be proven by an input. An ordinary
+//! source (the lexicon's holds 85 pool bytes in 100) meets SourceTooLarge
+//! first; only lines denser than 15 in 16 (a one-letter key and 78 value
+//! bytes) fill the pool inside the source bound.
+
+const std = @import("std");
+const gate = @import("gate_runner.rye");
+const assert = std.debug.assert;
+
+pub const version = "20261205.101940";
+pub const format_line = "format husk-records-v1";
+
+pub const max_source_bytes: u32 = 65536;
+pub const max_line_cols: u32 = 80;
+pub const max_kinds: u32 = 16;
+pub const max_field_decls: u32 = 64;
+pub const max_pages: u32 = 16;
+pub const max_records: u32 = 512;
+pub const max_values: u32 = 4096;
+pub const max_pool_bytes: u32 = 61440;
+pub const max_name_bytes: u32 = 64;
+pub const max_value_bytes: u32 = 2048;
+pub const max_page_depth: u32 = 8;
+pub const max_page_bytes: u32 = 65536;
+pub const max_stated: u32 = 512;
+const max_decl_words: u32 = 8;
+const max_number_digits: u32 = 5;
+
+/// The index that stands for nothing: no parent, no record, no field.
+pub const none: u32 = 0xFFFF_FFFF;
+/// The field under which a record holds its own name.
+pub const name_field: u32 = 0xFFFF_FFFE;
+
+const header_keys = [_][]const u8{
+    "format", "stamp", "voice", "kind", "field", "page",
+};
+
+comptime {
+    // invariant: a joined row is shorter than one value, so ValueTooLong is
+    // reached only by a value continued over several rows
+    assert(gate.row_cap < max_value_bytes);
+    // invariant: the pool holds 15/16 of the source bound
+    assert(max_pool_bytes * 16 == max_source_bytes * 15);
+    // invariant: lines of 81 B that each add 78 pool bytes fill the pool
+    // inside the source bound, so PoolFull stays reachable
+    assert(max_pool_bytes < max_source_bytes / 81 * 78);
+    // invariant: the format line fits one line of a source
+    assert(format_line.len <= max_line_cols);
+    // invariant: each declared field has one bit of a record's masks
+    assert(max_field_decls <= 64);
+}
+
+pub const RecordError = error{
+    SourceTooLarge,
+    BadFormat,
+    LineTooWide,
+    NonAscii,
+    TabFound,
+    CarriageReturn,
+    LeadingSpace,
+    TrailingSpace,
+    DoubleSpace,
+    ContinuationWithoutValue,
+    EmptyContinuation,
+    RowTooLong,
+    UnknownKey,
+    HeaderAfterRecord,
+    BadDecl,
+    DuplicateDecl,
+    NameTooLong,
+    TooManyKinds,
+    TooManyFieldDecls,
+    TooManyPages,
+    DepthExceeded,
+    KindParentMissing,
+    FieldOutsideKind,
+    FieldRepeated,
+    FlagWithValue,
+    EmptyValue,
+    NameRepeated,
+    TooManyRecords,
+    TooManyValues,
+    ValueTooLong,
+    PoolFull,
+    CountDrift,
+};
+
+pub const Shape = enum(u8) { prose, list, flag };
+
+/// A run of pool bytes.
+pub const Span = struct { start: u32 = 0, len: u32 = 0 };
+
+pub const Kind = struct {
+    name: [max_name_bytes]u8 = @splat(0),
+    name_len: u32 = 0,
+    /// The kind this one nests under, or none.
+    parent: u32 = none,
+    /// The count the declaration states.
+    stated: u32 = 0,
+    /// The records of this kind the source holds.
+    seen: u32 = 0,
+    /// The line of the declaration, which CountDrift names.
+    line: u32 = 0,
+};
+
+pub const FieldDecl = struct {
+    name: [max_name_bytes]u8 = @splat(0),
+    name_len: u32 = 0,
+    shape: Shape = .prose,
+    kind: u32 = 0,
+};
+
+pub const Page = struct {
+    template: Span = .{},
+    out: Span = .{},
+    /// The frame budget the page states (at most max_page_depth).
+    depth: u32 = 0,
+    /// The literal rows its template may hold.
+    literal: u32 = 0,
+    /// The rendered byte ceiling (0 when unstated, at most max_page_bytes).
+    bytes: u32 = 0,
+};
+
+pub const Value = struct {
+    /// A declared field, or name_field for the record's own name.
+    field: u32 = 0,
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
+pub const Record = struct {
+    kind: u32 = 0,
+    /// The record this one nests under, or none.
+    parent: u32 = none,
+    /// The record's values: its name first, then its fields.
+    first: u32 = 0,
+    count: u32 = 0,
+    line: u32 = 0,
+    /// The declared fields the record holds, one bit each, so a test of a
+    /// field reads one word and never walks the values.
+    held: u64 = 0,
+    /// The declared fields the record holds more than once (list items).
+    many: u64 = 0,
+};
+
+/// The open state of one read.
+const ReadState = struct {
+    have_format: bool = false,
+    /// The last physical line of the row before, so a gap shows.
+    last_line: u32 = 0,
+    /// The prose value a repeated key continues, or none.
+    open: u32 = none,
+    /// The open record of each kind, or none.
+    open_of: [max_kinds]u32 = @splat(none),
+};
+
+pub const Records = struct {
+    kinds: [max_kinds]Kind = @splat(.{}),
+    kind_count: u32 = 0,
+    decls: [max_field_decls]FieldDecl = @splat(.{}),
+    decl_count: u32 = 0,
+    pages: [max_pages]Page = @splat(.{}),
+    page_count: u32 = 0,
+    stamp: Span = .{},
+    voice: Span = .{},
+    has_stamp: bool = false,
+    has_voice: bool = false,
+    records: [max_records]Record = @splat(.{}),
+    record_count: u32 = 0,
+    values: [max_values]Value = @splat(.{}),
+    value_count: u32 = 0,
+    pool: [max_pool_bytes]u8 = @splat(0),
+    pool_len: u32 = 0,
+    /// True once a whole source has been read with zero refusals.
+    read_ok: bool = false,
+    /// The physical line a refusal names (counted from one), or zero.
+    bad_line: u32 = 0,
+    /// The longest value read, for a report of used against bound.
+    widest: u32 = 0,
+
+    pub fn reset(self: *Records) void {
+        // invariant: a reset empties every table and unproves the read
+        self.kind_count = 0;
+        self.decl_count = 0;
+        self.page_count = 0;
+        self.record_count = 0;
+        self.value_count = 0;
+        self.pool_len = 0;
+        self.has_stamp = false;
+        self.has_voice = false;
+        self.stamp = .{};
+        self.voice = .{};
+        self.read_ok = false;
+        self.bad_line = 0;
+        self.widest = 0;
+        assert(self.kind_count == 0 and self.record_count == 0);
+        // invariant: the pool and the values start empty together
+        assert(self.pool_len == 0 and self.value_count == 0);
+    }
+
+    pub fn kind_name(self: *const Records, k: u32) []const u8 {
+        // invariant: a kind index names a declared kind
+        assert(k < self.kind_count);
+        const kd = &self.kinds[k];
+        // invariant: a declared name holds 1 to max_name_bytes bytes
+        assert(kd.name_len >= 1 and kd.name_len <= max_name_bytes);
+        return kd.name[0..kd.name_len];
+    }
+
+    pub fn decl_name(self: *const Records, d: u32) []const u8 {
+        // invariant: a field index names a declared field
+        assert(d < self.decl_count);
+        const fd = &self.decls[d];
+        // invariant: a declared name holds 1 to max_name_bytes bytes
+        assert(fd.name_len >= 1 and fd.name_len <= max_name_bytes);
+        return fd.name[0..fd.name_len];
+    }
+
+    pub fn kind_index(self: *const Records, name: []const u8) ?u32 {
+        // invariant: the scan stays inside the kind table
+        assert(self.kind_count <= max_kinds);
+        var k: u32 = 0;
+        // bound: at most max_kinds turns
+        while (k < self.kind_count) : (k += 1) {
+            if (std.mem.eql(u8, self.kind_name(k), name)) return k;
+        }
+        // invariant: every declared kind was compared
+        assert(k == self.kind_count);
+        return null;
+    }
+
+    pub fn decl_index(self: *const Records, name: []const u8) ?u32 {
+        // invariant: the scan stays inside the field table
+        assert(self.decl_count <= max_field_decls);
+        var d: u32 = 0;
+        // bound: at most max_field_decls turns
+        while (d < self.decl_count) : (d += 1) {
+            if (std.mem.eql(u8, self.decl_name(d), name)) return d;
+        }
+        // invariant: every declared field was compared
+        assert(d == self.decl_count);
+        return null;
+    }
+
+    pub fn span_text(self: *const Records, s: Span) []const u8 {
+        // invariant: the pool holds inside its bound
+        assert(self.pool_len <= max_pool_bytes);
+        // invariant: a span lies inside the written pool
+        assert(s.start + s.len <= self.pool_len);
+        return self.pool[s.start..][0..s.len];
+    }
+
+    pub fn text(self: *const Records, v: u32) []const u8 {
+        // invariant: a value index names a value read
+        assert(v < self.value_count);
+        const val = self.values[v];
+        // invariant: a value is never longer than its bound
+        assert(val.len <= max_value_bytes);
+        return self.span_text(.{ .start = val.start, .len = val.len });
+    }
+
+    pub fn name_of(self: *const Records, r: u32) []const u8 {
+        // invariant: the record is one read
+        assert(r < self.record_count);
+        const first = self.records[r].first;
+        // invariant: a record opens with its name value
+        assert(self.values[first].field == name_field);
+        return self.text(first);
+    }
+
+    /// A header value by its key, `stamp` or `voice`, when the source set
+    /// it.
+    pub fn header(self: *const Records, key: []const u8) ?[]const u8 {
+        // invariant: a stamp left unset holds no bytes
+        assert(self.has_stamp or self.stamp.len == 0);
+        // invariant: a voice left unset holds no bytes
+        assert(self.has_voice or self.voice.len == 0);
+        if (self.has_stamp and std.mem.eql(u8, key, "stamp"))
+            return self.span_text(self.stamp);
+        if (self.has_voice and std.mem.eql(u8, key, "voice"))
+            return self.span_text(self.voice);
+        return null;
+    }
+
+    /// True when record `r` holds field `d` at least once.
+    pub fn has_field(self: *const Records, r: u32, d: u32) bool {
+        // invariant: the record is one read, and the field one declared
+        assert(r < self.record_count and d < self.decl_count);
+        const rr = self.records[r];
+        // invariant: a field held more than once is held
+        assert(rr.many & ~rr.held == 0);
+        return rr.held & field_bit(d) != 0;
+    }
+
+    /// True when record `r` holds field `d` more than once.
+    pub fn has_many(self: *const Records, r: u32, d: u32) bool {
+        // invariant: the record is one read, and the field one declared
+        assert(r < self.record_count and d < self.decl_count);
+        const rr = self.records[r];
+        // invariant: a field held more than once is held
+        assert(rr.many & ~rr.held == 0);
+        return rr.many & field_bit(d) != 0;
+    }
+
+    /// The next value of field `d` in record `r` after value `after`
+    /// (none starts from the record's first value), or null.
+    pub fn next_item(self: *const Records, r: u32, d: u32, after: u32) ?u32 {
+        // invariant: the record is one read
+        assert(r < self.record_count);
+        const rr = self.records[r];
+        // invariant: the items of a record lie inside its own values
+        assert(rr.first + rr.count <= self.value_count);
+        // invariant: a walk resumes after one of the record's own values
+        assert(after == none or
+            (after >= rr.first and after < rr.first + rr.count));
+        var i: u32 = if (after == none) rr.first else after + 1;
+        // bound: at most the record's own values
+        while (i < rr.first + rr.count) : (i += 1) {
+            if (self.values[i].field == d) return i;
+        }
+        return null;
+    }
+
+    /// True when kind `k` nests under kind `ancestor`, at any depth.
+    pub fn kind_under(self: *const Records, k: u32, ancestor: u32) bool {
+        // invariant: both name declared kinds
+        assert(k < self.kind_count and ancestor < self.kind_count);
+        var p = self.kinds[k].parent;
+        var below: u32 = k;
+        var turns: u32 = 0;
+        // bound: a chain of parents holds fewer than max_kinds links
+        while (p != none and turns < max_kinds) : (turns += 1) {
+            // invariant: a kind names only an earlier kind as its parent
+            assert(p < below);
+            if (p == ancestor) return true;
+            below = p;
+            p = self.kinds[p].parent;
+        }
+        return false;
+    }
+
+    /// True when record `r` nests under record `anchor` (none: always).
+    pub fn record_under(self: *const Records, r: u32, anchor: u32) bool {
+        // invariant: the record is one read
+        assert(r < self.record_count);
+        if (anchor == none) return true;
+        assert(anchor < self.record_count);
+        var p = self.records[r].parent;
+        var below: u32 = r;
+        var turns: u32 = 0;
+        // bound: a chain of parents holds fewer than max_kinds links
+        while (p != none and turns < max_kinds) : (turns += 1) {
+            // invariant: a record nests only under an earlier record
+            assert(p < below);
+            if (p == anchor) return true;
+            below = p;
+            p = self.records[p].parent;
+        }
+        return false;
+    }
+
+    /// The next record of kind `k` under record `anchor` after record
+    /// `after` (none starts from the top), kept only when it holds field
+    /// `filter` (none keeps every record), or null.
+    pub fn next_record(
+        self: *const Records,
+        k: u32,
+        anchor: u32,
+        filter: u32,
+        after: u32,
+    ) ?u32 {
+        // invariant: the walk names a declared kind and a record read
+        assert(k < self.kind_count);
+        assert(after == none or after < self.record_count);
+        var i: u32 = if (after == none) 0 else after + 1;
+        // bound: at most max_records turns
+        while (i < self.record_count) : (i += 1) {
+            if (self.records[i].kind != k) continue;
+            if (!self.record_under(i, anchor)) continue;
+            if (filter != none and !self.has_field(i, filter)) continue;
+            return i;
+        }
+        // invariant: the walk ended at the end of the table
+        assert(i >= self.record_count);
+        return null;
+    }
+
+    /// Reads a whole source. On a refusal, `bad_line` names the line.
+    pub fn read(self: *Records, src: []const u8) RecordError!void {
+        // invariant: a read starts from empty tables
+        self.reset();
+        assert(!self.read_ok);
+        if (src.len > max_source_bytes) return error.SourceTooLarge;
+        try self.check_lines(src);
+        if (!opens_with_format(src)) {
+            self.bad_line = 1;
+            return error.BadFormat;
+        }
+        var st: ReadState = .{};
+        var rr = gate.RowReader.init(src);
+        const n: u32 = @intCast(src.len);
+        var turns: u32 = 0;
+        // bound: each turn takes at least one line, and a source of n bytes
+        // holds at most n + 1 lines
+        while (turns <= n) : (turns += 1) {
+            const got = rr.next() catch |e| {
+                self.bad_line = rr.lines;
+                return row_error(e);
+            };
+            const row = got orelse break;
+            self.bad_line = rr.row_line;
+            if (rr.row_line > st.last_line + 1) st.open = none;
+            st.last_line = rr.lines;
+            try self.take_row(&st, row, rr.row_line);
+        }
+        // invariant: a source that opens with the format line yields it as
+        // its first row, so the walk met it
+        assert(st.have_format);
+        try self.check_counts();
+        // invariant: the tables hold inside their bounds at the end
+        assert(self.record_count <= max_records);
+        assert(self.value_count <= max_values and
+            self.pool_len <= max_pool_bytes);
+        self.bad_line = 0;
+        self.read_ok = true;
+    }
+
+    /// Holds every raw line to its column, byte, and space rules. The row
+    /// reader trims a tab, a carriage return, and a space at either end of
+    /// a line, so each is refused here, ahead of it, by its own name.
+    fn check_lines(self: *Records, src: []const u8) RecordError!void {
+        // invariant: the source fits its bound before a line is checked
+        assert(src.len <= max_source_bytes);
+        var line: u32 = 1;
+        var col: u32 = 0;
+        var prev: u8 = '\n';
+        var i: u32 = 0;
+        const n: u32 = @intCast(src.len);
+        // bound: one turn per byte of the source
+        while (i < n) : (i += 1) {
+            const c = src[i];
+            self.bad_line = line;
+            if (c == '\n') {
+                if (prev == ' ') return error.TrailingSpace;
+                line += 1;
+                col = 0;
+                prev = c;
+                continue;
+            }
+            col += 1;
+            if (col > max_line_cols) return error.LineTooWide;
+            if (c == '\t') return error.TabFound;
+            if (c == '\r') return error.CarriageReturn;
+            if (c < 32 or c > 126) return error.NonAscii;
+            if (c == ' ' and col == 1) return error.LeadingSpace;
+            if (c == ' ' and prev == ' ') return error.DoubleSpace;
+            prev = c;
+        }
+        if (prev == ' ') return error.TrailingSpace;
+        // invariant: every byte was read, on lines counted from one
+        assert(i == n and line >= 1);
+        self.bad_line = 0;
+    }
+
+    fn take_row(
+        self: *Records,
+        st: *ReadState,
+        row: []const u8,
+        line: u32,
+    ) RecordError!void {
+        // invariant: a row holds text, read from a counted line
+        assert(row.len >= 1 and line >= 1);
+        const sp = std.mem.indexOfScalar(u8, row, ' ');
+        const key = if (sp) |i| row[0..i] else row;
+        const val = if (sp) |i| row[i + 1 ..] else row[row.len..];
+        // invariant: the key and the value never hold the space between them
+        assert(key.len + val.len + 1 == row.len or sp == null);
+        if (!st.have_format) {
+            // invariant: the source opens with the format line, so the first
+            // row opens on line 1
+            assert(line == 1);
+            // a plus line below the format line would join the format line
+            if (!std.mem.eql(u8, row, format_line)) return error.BadFormat;
+            st.have_format = true;
+            return;
+        }
+        if (st.open != none) {
+            const f = self.values[st.open].field;
+            if (std.mem.eql(u8, self.decl_name(f), key))
+                return self.continue_value(st.open, val);
+            st.open = none;
+        }
+        if (is_header_key(key)) return self.take_header(key, val);
+        if (self.kind_index(key)) |k|
+            return self.open_record(st, k, val, line);
+        if (self.decl_index(key)) |d| return self.take_field(st, d, val);
+        return error.UnknownKey;
+    }
+
+    fn take_header(
+        self: *Records,
+        key: []const u8,
+        val: []const u8,
+    ) RecordError!void {
+        // invariant: a header key is one of the six
+        assert(is_header_key(key));
+        if (self.record_count != 0) return error.HeaderAfterRecord;
+        if (std.mem.eql(u8, key, "format")) return error.BadFormat;
+        if (std.mem.eql(u8, key, "stamp")) {
+            if (self.has_stamp) return error.DuplicateDecl;
+            self.stamp = try self.put_text(val);
+            self.has_stamp = true;
+        } else if (std.mem.eql(u8, key, "voice")) {
+            if (self.has_voice) return error.DuplicateDecl;
+            self.voice = try self.put_text(val);
+            self.has_voice = true;
+        } else if (std.mem.eql(u8, key, "kind")) {
+            try self.declare_kind(val);
+        } else if (std.mem.eql(u8, key, "field")) {
+            try self.declare_field(val);
+        } else {
+            try self.declare_page(val);
+        }
+        // invariant: declarations stand before every record
+        assert(self.record_count == 0);
+    }
+
+    fn declare_kind(self: *Records, val: []const u8) RecordError!void {
+        // invariant: declarations stand before every record
+        assert(self.record_count == 0);
+        var w: [max_decl_words][]const u8 = undefined;
+        const n = try split_words(val, &w);
+        var parent: u32 = none;
+        var count_word: []const u8 = "";
+        if (n == 3 and std.mem.eql(u8, w[1], "count")) {
+            count_word = w[2];
+        } else if (n == 5 and std.mem.eql(u8, w[1], "in") and
+            std.mem.eql(u8, w[3], "count"))
+        {
+            // a parent declared later, or never, is missing where it is named
+            parent = self.kind_index(w[2]) orelse
+                return error.KindParentMissing;
+            count_word = w[4];
+        } else return error.BadDecl;
+        const stated = parse_number(count_word) orelse return error.BadDecl;
+        if (stated > max_stated) return error.BadDecl;
+        if (self.kind_count >= max_kinds) return error.TooManyKinds;
+        try self.check_name(w[0]);
+        const k = self.kind_count;
+        var kd = &self.kinds[k];
+        @memcpy(kd.name[0..w[0].len], w[0]);
+        kd.name_len = @intCast(w[0].len);
+        kd.parent = parent;
+        kd.stated = stated;
+        kd.seen = 0;
+        kd.line = self.bad_line;
+        self.kind_count += 1;
+        // invariant: a kind nests only under an earlier kind
+        assert(parent == none or parent < k);
+        assert(self.kind_count <= max_kinds);
+    }
+
+    fn declare_field(self: *Records, val: []const u8) RecordError!void {
+        // invariant: declarations stand before every record
+        assert(self.record_count == 0);
+        var w: [max_decl_words][]const u8 = undefined;
+        const n = try split_words(val, &w);
+        if (n != 4 or !std.mem.eql(u8, w[2], "in")) return error.BadDecl;
+        const shape = parse_shape(w[1]) orelse return error.BadDecl;
+        const k = self.kind_index(w[3]) orelse return error.BadDecl;
+        if (self.decl_count >= max_field_decls)
+            return error.TooManyFieldDecls;
+        try self.check_name(w[0]);
+        const d = self.decl_count;
+        var fd = &self.decls[d];
+        @memcpy(fd.name[0..w[0].len], w[0]);
+        fd.name_len = @intCast(w[0].len);
+        fd.shape = shape;
+        fd.kind = k;
+        self.decl_count += 1;
+        // invariant: a field belongs to a declared kind
+        assert(fd.kind < self.kind_count);
+        assert(self.decl_count <= max_field_decls);
+    }
+
+    fn declare_page(self: *Records, val: []const u8) RecordError!void {
+        // invariant: declarations stand before every record
+        assert(self.record_count == 0);
+        var w: [max_decl_words][]const u8 = undefined;
+        const n = try split_words(val, &w);
+        if (n < 4 or !std.mem.eql(u8, w[2], "depth")) return error.BadDecl;
+        const depth = parse_number(w[3]) orelse return error.BadDecl;
+        if (depth > max_page_depth) return error.DepthExceeded;
+        var at: u32 = 4;
+        var literal: u32 = 0;
+        if (at + 2 <= n and std.mem.eql(u8, w[at], "literal")) {
+            literal = parse_number(w[at + 1]) orelse return error.BadDecl;
+            if (literal > max_stated) return error.BadDecl;
+            at += 2;
+        }
+        var bytes: u32 = 0;
+        if (at + 2 <= n and std.mem.eql(u8, w[at], "bytes")) {
+            bytes = parse_number(w[at + 1]) orelse return error.BadDecl;
+            if (bytes == 0 or bytes > max_page_bytes) return error.BadDecl;
+            at += 2;
+        }
+        if (at != n) return error.BadDecl;
+        if (self.page_count >= max_pages) return error.TooManyPages;
+        var p: u32 = 0;
+        // bound: at most max_pages turns
+        while (p < self.page_count) : (p += 1) {
+            const out = self.span_text(self.pages[p].out);
+            if (std.mem.eql(u8, out, w[1])) return error.DuplicateDecl;
+        }
+        const template = try self.put_text(w[0]);
+        const out = try self.put_text(w[1]);
+        self.pages[self.page_count] = .{
+            .template = template,
+            .out = out,
+            .depth = depth,
+            .literal = literal,
+            .bytes = bytes,
+        };
+        self.page_count += 1;
+        // invariant: a page states bounds the engine can hold
+        assert(depth <= max_page_depth and bytes <= max_page_bytes);
+        assert(self.page_count <= max_pages);
+    }
+
+    /// A name of a kind or a field: its length, its letters, and its place
+    /// alone in both tables.
+    fn check_name(self: *const Records, name: []const u8) RecordError!void {
+        // invariant: a name comes out of a declaration's words
+        assert(std.mem.indexOfScalar(u8, name, ' ') == null);
+        if (name.len == 0) return error.BadDecl;
+        if (name.len > max_name_bytes) return error.NameTooLong;
+        if (name[0] < 'a' or name[0] > 'z') return error.BadDecl;
+        // bound: at most max_name_bytes turns, checked just above
+        for (name) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+                c == '-';
+            if (!ok) return error.BadDecl;
+        }
+        if (is_header_key(name)) return error.BadDecl;
+        if (self.kind_index(name) != null or self.decl_index(name) != null)
+            return error.DuplicateDecl;
+        // invariant: a name that passes fits its buffer
+        assert(name.len >= 1 and name.len <= max_name_bytes);
+    }
+
+    fn open_record(
+        self: *Records,
+        st: *ReadState,
+        k: u32,
+        val: []const u8,
+        line: u32,
+    ) RecordError!void {
+        // invariant: a record opens under a declared kind
+        assert(k < self.kind_count);
+        assert(st.open == none);
+        if (val.len == 0) return error.EmptyValue;
+        if (self.record_count >= max_records) return error.TooManyRecords;
+        var parent: u32 = none;
+        const pk = self.kinds[k].parent;
+        if (pk != none) {
+            parent = st.open_of[pk];
+            if (parent == none) return error.KindParentMissing;
+        }
+        var r: u32 = 0;
+        // bound: at most max_records turns
+        while (r < self.record_count) : (r += 1) {
+            if (self.records[r].kind != k) continue;
+            if (std.mem.eql(u8, self.name_of(r), val))
+                return error.NameRepeated;
+        }
+        const at = self.record_count;
+        self.records[at] = .{
+            .kind = k,
+            .parent = parent,
+            .first = self.value_count,
+            .count = 0,
+            .line = line,
+        };
+        self.record_count += 1;
+        try self.add_value(name_field, val);
+        var j: u32 = 0;
+        // bound: at most max_kinds turns
+        while (j < self.kind_count) : (j += 1) {
+            if (j == k or self.kind_under(j, k)) st.open_of[j] = none;
+        }
+        st.open_of[k] = at;
+        self.kinds[k].seen += 1;
+        // invariant: the record holds its name, and nests under an earlier
+        // record or none
+        assert(self.records[at].count == 1);
+        assert(parent == none or parent < at);
+    }
+
+    fn take_field(
+        self: *Records,
+        st: *ReadState,
+        d: u32,
+        val: []const u8,
+    ) RecordError!void {
+        // invariant: a field line names a declared field, with no value open
+        assert(d < self.decl_count);
+        assert(st.open == none);
+        if (self.record_count == 0) return error.FieldOutsideKind;
+        const cur = self.record_count - 1;
+        const fd = self.decls[d];
+        if (fd.kind != self.records[cur].kind) return error.FieldOutsideKind;
+        switch (fd.shape) {
+            .flag => {
+                if (val.len != 0) return error.FlagWithValue;
+                if (self.has_field(cur, d)) return error.FieldRepeated;
+                try self.add_value(d, val);
+            },
+            .prose => {
+                if (val.len == 0) return error.EmptyValue;
+                if (self.has_field(cur, d)) return error.FieldRepeated;
+                try self.add_value(d, val);
+                st.open = self.value_count - 1;
+            },
+            .list => {
+                if (val.len == 0) return error.EmptyValue;
+                try self.add_value(d, val);
+            },
+        }
+        // invariant: the value just read belongs to the open record
+        assert(self.values[self.value_count - 1].field == d);
+        assert(self.records[cur].first + self.records[cur].count ==
+            self.value_count);
+    }
+
+    /// A prose line that repeats the key of the value directly above joins
+    /// that value with one space.
+    fn continue_value(
+        self: *Records,
+        v: u32,
+        val: []const u8,
+    ) RecordError!void {
+        // invariant: the open value is the last value and ends the pool
+        assert(v + 1 == self.value_count);
+        const old = self.values[v];
+        assert(old.start + old.len == self.pool_len);
+        if (val.len == 0) return error.EmptyValue;
+        if (old.len + 1 + val.len > max_value_bytes)
+            return error.ValueTooLong;
+        _ = try self.pool_put(" ");
+        _ = try self.pool_put(val);
+        self.values[v].len = old.len + 1 + @as(u32, @intCast(val.len));
+        if (self.values[v].len > self.widest) self.widest = self.values[v].len;
+        // invariant: the value still ends the pool, inside its bound
+        assert(old.start + self.values[v].len == self.pool_len);
+        assert(self.values[v].len <= max_value_bytes);
+    }
+
+    fn add_value(self: *Records, field: u32, val: []const u8) RecordError!void {
+        // invariant: each value belongs to the record that is open
+        assert(self.record_count >= 1);
+        const cur = self.record_count - 1;
+        assert(self.records[cur].first + self.records[cur].count ==
+            self.value_count);
+        if (self.value_count >= max_values) return error.TooManyValues;
+        if (val.len > max_value_bytes) return error.ValueTooLong;
+        const s = try self.put_bytes(val);
+        self.values[self.value_count] = .{
+            .field = field,
+            .start = s.start,
+            .len = s.len,
+        };
+        self.value_count += 1;
+        self.records[cur].count += 1;
+        if (field != name_field) {
+            const bit = field_bit(field);
+            const rr = &self.records[cur];
+            if (rr.held & bit != 0) rr.many |= bit;
+            rr.held |= bit;
+        }
+        if (s.len > self.widest) self.widest = s.len;
+        // invariant: the table grew by one value inside its bound
+        assert(self.value_count <= max_values);
+    }
+
+    /// A header or page text: present, and inside the value bound.
+    fn put_text(self: *Records, val: []const u8) RecordError!Span {
+        // invariant: a header text holds no line break
+        assert(std.mem.indexOfScalar(u8, val, '\n') == null);
+        if (val.len == 0) return error.EmptyValue;
+        if (val.len > max_value_bytes) return error.ValueTooLong;
+        const s = try self.put_bytes(val);
+        // invariant: the text was copied whole
+        assert(s.len == val.len);
+        return s;
+    }
+
+    fn put_bytes(self: *Records, bytes: []const u8) RecordError!Span {
+        // invariant: a run of bytes fits one value
+        assert(bytes.len <= max_value_bytes);
+        const at = try self.pool_put(bytes);
+        // invariant: the span ends the pool
+        assert(at + bytes.len == self.pool_len);
+        return .{ .start = at, .len = @intCast(bytes.len) };
+    }
+
+    fn pool_put(self: *Records, bytes: []const u8) RecordError!u32 {
+        // invariant: the pool only grows, inside its bound
+        assert(self.pool_len <= max_pool_bytes);
+        if (bytes.len > max_pool_bytes - self.pool_len) return error.PoolFull;
+        const at = self.pool_len;
+        @memcpy(self.pool[at..][0..bytes.len], bytes);
+        self.pool_len += @intCast(bytes.len);
+        // invariant: the pool grew by the bytes and still fits
+        assert(self.pool_len == at + bytes.len);
+        return at;
+    }
+
+    /// Each kind holds the count its declaration states.
+    fn check_counts(self: *Records) RecordError!void {
+        // invariant: the kind table holds inside its bound
+        assert(self.kind_count <= max_kinds);
+        var k: u32 = 0;
+        // bound: at most max_kinds turns
+        while (k < self.kind_count) : (k += 1) {
+            const kd = self.kinds[k];
+            if (kd.seen != kd.stated) {
+                self.bad_line = kd.line;
+                return error.CountDrift;
+            }
+        }
+        // invariant: every kind agrees with its statement
+        assert(k == self.kind_count);
+    }
+};
+
+/// The bit of a record's masks that stands for declared field `d`.
+fn field_bit(d: u32) u64 {
+    // invariant: a declared field has a bit of its own
+    assert(d < max_field_decls);
+    return @as(u64, 1) << @intCast(d);
+}
+
+/// True when the first line of `src` is the format line, byte for byte.
+fn opens_with_format(src: []const u8) bool {
+    // invariant: the source was held to its bound before
+    assert(src.len <= max_source_bytes);
+    const n = format_line.len;
+    // invariant: the format line is one line of text
+    comptime assert(std.mem.indexOfScalar(u8, format_line, '\n') == null);
+    if (src.len < n) return false;
+    if (!std.mem.eql(u8, src[0..n], format_line)) return false;
+    return src.len == n or src[n] == '\n';
+}
+
+fn row_error(e: gate.RowError) RecordError {
+    return switch (e) {
+        error.ContinuationWithoutRow => error.ContinuationWithoutValue,
+        error.EmptyContinuation => error.EmptyContinuation,
+        error.RowTooLong => error.RowTooLong,
+    };
+}
+
+fn is_header_key(key: []const u8) bool {
+    // invariant: the header holds six keys
+    comptime assert(header_keys.len == 6);
+    // invariant: a key is one word, with no space in it
+    assert(std.mem.indexOfScalar(u8, key, ' ') == null);
+    // bound: the six header keys
+    for (header_keys) |h| {
+        if (std.mem.eql(u8, h, key)) return true;
+    }
+    return false;
+}
+
+fn parse_shape(word: []const u8) ?Shape {
+    if (std.mem.eql(u8, word, "prose")) return .prose;
+    if (std.mem.eql(u8, word, "list")) return .list;
+    if (std.mem.eql(u8, word, "flag")) return .flag;
+    return null;
+}
+
+/// A decimal count of 1 to 5 digits, with no sign and no leading zero.
+pub fn parse_number(word: []const u8) ?u32 {
+    // invariant: the digits fit a u32 long before its end
+    comptime assert(max_number_digits <= 9);
+    if (word.len == 0 or word.len > max_number_digits) return null;
+    if (word.len > 1 and word[0] == '0') return null;
+    var v: u32 = 0;
+    // bound: at most max_number_digits turns, checked just above
+    for (word) |c| {
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    // invariant: the value holds no more digits than its bound allows
+    assert(v < 100000);
+    return v;
+}
+
+/// Splits a declaration on its single spaces (the source holds no double
+/// space). More than max_decl_words words is a declaration out of shape.
+fn split_words(
+    val: []const u8,
+    w: *[max_decl_words][]const u8,
+) RecordError!u32 {
+    // invariant: a declaration is one row, with no line break
+    assert(std.mem.indexOfScalar(u8, val, '\n') == null);
+    var n: u32 = 0;
+    var it = std.mem.splitScalar(u8, val, ' ');
+    // bound: at most max_decl_words + 1 turns
+    while (it.next()) |word| {
+        if (n >= max_decl_words) return error.BadDecl;
+        w[n] = word;
+        n += 1;
+    }
+    // invariant: a split of any text holds at least one word
+    assert(n >= 1 and n <= max_decl_words);
+    return n;
+}

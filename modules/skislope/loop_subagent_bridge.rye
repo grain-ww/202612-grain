@@ -1,0 +1,394 @@
+//! modules/skislope/loop_subagent_bridge.rye -- Loop Lane-Fold -> SkiSlope
+//! Subagent Bridge (Sagittarius 789).
+//!
+//! Stamp: `20261205.140453`
+//! Imports same-ring `modules/loop/lane_fold.rye` and `skislope_core.rye`.
+//! Replays a declarative Kyri lease ledger (`skislope-leases-v1`) through
+//! `lane_fold.Fold(20, 32).step`, refusing overlapping leases (`PathOverlap`),
+//! expired leases (`LeaseExpired`), and open Standfast reds (`RedOpen`), then
+//! translates the verified disjoint Gemini-4 subagent leases into checked
+//! SkiSlope Pulp multithread waves and seals via Mycelium 6-token quorum.
+//!
+//! Pure TAME Rye: static bounds, zero recursion, zero `-lc`, <= 80 columns.
+//!
+//!   loop_subagent_bridge [selftest]
+//!   loop_subagent_bridge bridge LEASES_FILE
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const lf = @import("lane_fold.rye");
+const ski = @import("skislope_core.rye");
+
+pub const version = "20261205.140453";
+const max_cap_lanes: usize = 20;
+const max_cap_cards: usize = 16;
+const max_paths: usize = 16;
+const max_facts_in: usize = 48;
+const read_cap: usize = 1 << 20;
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+const F = lf.Fold(max_cap_lanes, max_cap_cards);
+
+pub const BridgeError = error{
+    BadLedger,
+    NoLeases,
+    PathOverlap,
+    LeaseExpired,
+    RedOpen,
+    NotCaptain,
+    FoldRefused,
+    FileUnread,
+    SelftestFailed,
+};
+
+const LeaseLedger = struct {
+    paths: [max_paths][]const u8 = undefined,
+    n_paths: usize = 0,
+    reds: u64 = 0,
+    facts: [max_facts_in]lf.Fact = undefined,
+    n_facts: usize = 0,
+    eval_stamp: u32 = 0,
+    has_eval: bool = false,
+};
+
+fn parse_u64_auto(tok: []const u8) BridgeError!u64 {
+    if (std.mem.startsWith(u8, tok, "0x") or
+        std.mem.startsWith(u8, tok, "0X"))
+    {
+        return std.fmt.parseInt(u64, tok[2..], 16) catch
+            return error.BadLedger;
+    }
+    return std.fmt.parseInt(u64, tok, 10) catch return error.BadLedger;
+}
+
+fn parse_u32(tok: []const u8) BridgeError!u32 {
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadLedger;
+}
+
+fn parse_u8(tok: []const u8) BridgeError!u8 {
+    return std.fmt.parseInt(u8, tok, 10) catch return error.BadLedger;
+}
+
+pub fn parse_ledger(text: []const u8) BridgeError!LeaseLedger {
+    var l = LeaseLedger{};
+    var seen_fmt = false;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, 9 });
+        const verb = tok.next() orelse continue;
+        if (std.mem.eql(u8, verb, "format")) {
+            const v = tok.next() orelse return error.BadLedger;
+            if (!std.mem.eql(u8, v, "skislope-leases-v1")) {
+                return error.BadLedger;
+            }
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, verb, "stamp") or
+            std.mem.eql(u8, verb, "voice"))
+        {
+            _ = tok.next() orelse return error.BadLedger;
+        } else if (std.mem.eql(u8, verb, "path")) {
+            if (l.n_paths >= max_paths) return error.BadLedger;
+            l.paths[l.n_paths] = tok.next() orelse return error.BadLedger;
+            l.n_paths += 1;
+        } else if (std.mem.eql(u8, verb, "red")) {
+            const w = tok.next() orelse return error.BadLedger;
+            l.reds = try parse_u64_auto(w);
+        } else if (std.mem.eql(u8, verb, "eval_stamp")) {
+            const w = tok.next() orelse return error.BadLedger;
+            l.eval_stamp = try parse_u32(w);
+            l.has_eval = true;
+        } else if (std.mem.eql(u8, verb, "open")) {
+            if (l.n_facts >= max_facts_in) return error.BadLedger;
+            const st = try parse_u32(tok.next() orelse return error.BadLedger);
+            const ln = try parse_u8(tok.next() orelse return error.BadLedger);
+            const pa = try parse_u8(tok.next() orelse return error.BadLedger);
+            l.facts[l.n_facts] = lf.mk_open(st, ln, pa);
+            l.n_facts += 1;
+        } else if (std.mem.eql(u8, verb, "grant")) {
+            if (l.n_facts >= max_facts_in) return error.BadLedger;
+            const st = try parse_u32(tok.next() orelse return error.BadLedger);
+            const ln = try parse_u8(tok.next() orelse return error.BadLedger);
+            const cd = try parse_u8(tok.next() orelse return error.BadLedger);
+            const pm = try parse_u64_auto(
+                tok.next() orelse return error.BadLedger,
+            );
+            const ex = try parse_u32(tok.next() orelse return error.BadLedger);
+            l.facts[l.n_facts] = lf.mk_grant(st, ln, cd, pm, ex);
+            l.n_facts += 1;
+        } else if (std.mem.eql(u8, verb, "submit")) {
+            if (l.n_facts >= max_facts_in) return error.BadLedger;
+            const st = try parse_u32(tok.next() orelse return error.BadLedger);
+            const ln = try parse_u8(tok.next() orelse return error.BadLedger);
+            const cd = try parse_u8(tok.next() orelse return error.BadLedger);
+            l.facts[l.n_facts] = lf.mk_submit(st, ln, cd);
+            l.n_facts += 1;
+        } else if (std.mem.eql(u8, verb, "seal")) {
+            if (l.n_facts >= max_facts_in) return error.BadLedger;
+            const st = try parse_u32(tok.next() orelse return error.BadLedger);
+            const wr = try parse_u8(tok.next() orelse return error.BadLedger);
+            const lm = try parse_u64_auto(
+                tok.next() orelse return error.BadLedger,
+            );
+            l.facts[l.n_facts] = lf.mk_seal(st, wr, @intCast(lm));
+            l.n_facts += 1;
+        } else {
+            return error.BadLedger;
+        }
+    }
+    if (!seen_fmt or l.n_paths == 0 or l.n_facts == 0) return error.BadLedger;
+    // invariant: parsed ledger holds paths and facts inside static bounds.
+    assert(l.n_paths <= max_paths and l.n_facts <= max_facts_in);
+    return l;
+}
+
+fn map_refusal(r: lf.Refusal) BridgeError {
+    return switch (r) {
+        .PathsOverlap => error.PathOverlap,
+        .LeaseNotLive => error.LeaseExpired,
+        .RedOpen => error.RedOpen,
+        .NotCaptain => error.NotCaptain,
+        else => error.FoldRefused,
+    };
+}
+
+fn token_for(idx: u32) ski.RingToken {
+    return switch (idx % 6) {
+        0 => .NALA,
+        1 => .WOOD,
+        2 => .WOV,
+        3 => .AEGE,
+        4 => .DAR,
+        else => .ORE,
+    };
+}
+
+pub const BridgeOutcome = struct {
+    n_leases: u32,
+    n_sealed: u32,
+    descent: ski.DescentResult,
+};
+
+/// Replays the Loop lease ledger through `lane_fold.Fold`, enforces expiry at
+/// `eval_stamp`, and translates the disjoint subagent leases into a checked
+/// SkiSlope Pulp multithread descent sealed by Mycelium 6-token quorum.
+pub fn run_bridge(l: *const LeaseLedger) !BridgeOutcome {
+    // invariant: path and fact counts stay within static bounds.
+    assert(l.n_paths >= 1 and l.n_paths <= max_paths);
+    const pt = lf.PathTable.build(l.paths[0..l.n_paths]);
+    var b = lf.real_bounds;
+    b.n_cards = @intCast(max_cap_cards);
+    var state = F.init(max_cap_cards);
+
+    // Track granted cards (paths + expiry) so we translate every verified
+    // subagent lease cleanly into Wave 0 SkiSlope tasks.
+    var card_seen: [max_cap_cards]bool = @splat(false);
+    var card_paths: [max_cap_cards]u64 = @splat(0);
+    var card_expiry: [max_cap_cards]u32 = @splat(0);
+    var card_lane: [max_cap_cards]u8 = @splat(0);
+
+    var i: usize = 0;
+    while (i < l.n_facts) : (i += 1) {
+        const f = l.facts[i];
+        if (F.step(&state, &b, &pt, l.reds, f)) |ref| {
+            return map_refusal(ref);
+        }
+        if (f.kind == .lease_grant) {
+            card_seen[f.card] = true;
+            card_paths[f.card] = f.paths;
+            card_expiry[f.card] = f.expiry;
+            card_lane[f.card] = f.lane;
+        }
+    }
+
+    var plan = try ski.SlopePlan.init(4);
+    var n_leases: u32 = 0;
+    var dep_all: u64 = 0;
+    var union_paths: u64 = 0;
+    var c: u32 = 0;
+    while (c < max_cap_cards) : (c += 1) {
+        if (!card_seen[c]) continue;
+        if (l.has_eval and l.eval_stamp > card_expiry[c]) {
+            return error.LeaseExpired;
+        }
+        if ((union_paths & card_paths[c]) != 0) return error.PathOverlap;
+        union_paths |= card_paths[c];
+        const bit = @as(u64, 1) << @intCast(n_leases);
+        dep_all |= bit;
+        var tbuf: [ski.max_tag_len]u8 = @splat(0);
+        const tstr = "gemini_lane";
+        @memcpy(tbuf[0..tstr.len], tstr);
+        try plan.add_task(ski.SlopeTask{
+            .id = n_leases,
+            .sign = @intCast((card_lane[c] + c) % ski.calfive_orbit),
+            .faculty = .gemini_subagent,
+            .worker = .gemini_4,
+            .path_mask = card_paths[c],
+            .dep_mask = 0,
+            .token = token_for(n_leases),
+            .weight = 200,
+            .tag = tbuf,
+            .tag_len = tstr.len,
+        });
+        n_leases += 1;
+    }
+    if (n_leases == 0) return error.NoLeases;
+
+    // Captain merge-seal node in Wave 1 depends on all Wave 0 subagent lanes.
+    var cbuf: [ski.max_tag_len]u8 = @splat(0);
+    const cname = "captain_seal";
+    @memcpy(cbuf[0..cname.len], cname);
+    try plan.add_task(ski.SlopeTask{
+        .id = n_leases,
+        .sign = 14,
+        .faculty = .steward_gate,
+        .worker = .gemini_4,
+        .path_mask = @as(u64, 1) << @intCast(l.n_paths),
+        .dep_mask = dep_all,
+        .token = .NALA,
+        .weight = 300,
+        .tag = cbuf,
+        .tag_len = cname.len,
+    });
+
+    const voters = [_]ski.Vote{
+        .{ .galaxy = 0, .token = .NALA, .weight = 300, .choice = .approve },
+        .{ .galaxy = 1, .token = .WOOD, .weight = 250, .choice = .approve },
+        .{ .galaxy = 2, .token = .WOV, .weight = 250, .choice = .approve },
+        .{ .galaxy = 3, .token = .AEGE, .weight = 200, .choice = .approve },
+        .{ .galaxy = 4, .token = .DAR, .weight = 150, .choice = .approve },
+        .{ .galaxy = 5, .token = .ORE, .weight = 150, .choice = .abstain },
+    };
+    for (voters) |v| try plan.add_vote(v);
+
+    var cache = ski.FusionCache{};
+    const res = try ski.run_descent(&plan, &cache);
+    // invariant: Wave 0 carries all subagent leases and Wave 1 seals them.
+    assert(res.n_waves == 2 and res.n_topo == n_leases + 1);
+    return .{
+        .n_leases = n_leases,
+        .n_sealed = state.n_sealed,
+        .descent = res,
+    };
+}
+
+fn hex64(digest: [32]u8) [64]u8 {
+    const digits = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = digits[digest[i] >> 4];
+        out[i * 2 + 1] = digits[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+fn run_selftest() !u8 {
+    const ok_txt =
+        \\format skislope-leases-v1
+        \\path modules/flare/lattice
+        \\path modules/skislope/cache
+        \\path modules/vantage/terminal
+        \\red 0x0
+        \\open 1 1 0
+        \\open 1 2 0
+        \\grant 2 1 0 0x1 20
+        \\grant 2 2 1 0x2 20
+        \\submit 4 1 0
+        \\submit 4 2 1
+        \\eval_stamp 5
+        \\seal 6 0 0x6
+        \\
+    ;
+    const l_ok = try parse_ledger(ok_txt);
+    const out = try run_bridge(&l_ok);
+    if (out.n_leases != 2 or out.n_sealed != 2) return error.SelftestFailed;
+
+    // Refusal 1: PathOverlap (prefix overlap modules/skislope vs child).
+    const ov_txt =
+        \\format skislope-leases-v1
+        \\path modules/skislope
+        \\path modules/skislope/cache
+        \\open 1 1 0
+        \\open 1 2 0
+        \\grant 2 1 0 0x1 20
+        \\grant 2 2 1 0x2 20
+        \\
+    ;
+    const l_ov = try parse_ledger(ov_txt);
+    if (run_bridge(&l_ov)) |_| return error.SelftestFailed else |err| {
+        if (err != error.PathOverlap) return error.SelftestFailed;
+    }
+
+    // Refusal 2: LeaseExpired (eval_stamp past expiry).
+    var l_ex = l_ok;
+    l_ex.eval_stamp = 25;
+    if (run_bridge(&l_ex)) |_| return error.SelftestFailed else |err| {
+        if (err != error.LeaseExpired) return error.SelftestFailed;
+    }
+
+    // Refusal 3: RedOpen (Standfast red open on leased path during seal).
+    var l_rd = l_ok;
+    l_rd.reds = 0x1;
+    if (run_bridge(&l_rd)) |_| return error.SelftestFailed else |err| {
+        if (err != error.RedOpen) return error.SelftestFailed;
+    }
+
+    // Refusal 4: NotCaptain (lane 1 attempts merge_seal).
+    var l_nc = l_ok;
+    l_nc.facts[l_nc.n_facts - 1].writer = 1;
+    if (run_bridge(&l_nc)) |_| return error.SelftestFailed else |err| {
+        if (err != error.NotCaptain) return error.SelftestFailed;
+    }
+
+    print("GREEN: loop_subagent_bridge -- welcome (2 leases, 2 waves) and " ++
+        "4 refusals (PathOverlap/LeaseExpired/RedOpen/NotCaptain) proven; " ++
+        "seal {s}.{c}", .{ hex64(out.descent.consensus_seal), nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("RED: loop_subagent_bridge -- {s}{c}", .{
+                @errorName(err), nl,
+            });
+            return 1;
+        };
+    }
+    if (std.mem.eql(u8, args[1], "bridge") and args.len >= 3) {
+        const text = std.Io.Dir.cwd().readFileAlloc(
+            init.io,
+            args[2],
+            garden,
+            .limited(read_cap),
+        ) catch {
+            print("REFUSED FileUnread path={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        const l = parse_ledger(text) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const out = run_bridge(&l) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        print("LOOP_BRIDGE leases={d} sealed={d} waves={d} tasks={d}{c}", .{
+            out.n_leases, out.n_sealed, out.descent.n_waves,
+            out.descent.n_topo, nl,
+        });
+        print("WEAVE_ROOT {s}{c}", .{ hex64(out.descent.weave_root), nl });
+        print("CONSENSUS_SEAL {s}{c}", .{
+            hex64(out.descent.consensus_seal), nl,
+        });
+        return 0;
+    }
+    print("usage: loop_subagent_bridge [selftest | bridge FILE]{c}", .{nl});
+    return 2;
+}

@@ -1,0 +1,1228 @@
+//! languages/glow/rune_matrix.rye -- the 48 live runes by seven stages.
+//!
+//! Stamp: `20261202.165830` -- measures how far each live rune of the Glow
+//! book travels through the Glow Mill, and prints the reading as a Kyri table
+//! (`languages/glow/rune-matrix.kyri`). The seven stages and their probes:
+//!   1. book     the rune has a live row in `front/rune_book.rye`,
+//!   2. lexer    `tokens.tokenize` reads the digraph as one `rune2` token,
+//!   3. parser   a parser file names the rune: the head parsers (the
+//!               `rune_*.rye` files that expose `pub fn parse`), the Sheaf
+//!               resolver, the `front/` helpers, `trellis/trellis_ast.rye`,
+//!               and `thresh/thresh_parse.rye`,
+//!   4. assay    a file of `assay/` names the rune,
+//!   5. pith     `rune_48_lower.lower_rune_pattern` returns a Rye pattern,
+//!   6. mill     a file of `mill/` or `driver/glow_compile_cli.rye` names it,
+//!   7. witness  a file that names the rune at the parser, assay, or mill
+//!               stage is run by a registered hub (the file itself or its
+//!               `_witness` twin appears in `tools/witness/registry.kyri`, or
+//!               in a registered Rishi script).
+//! A file *names* a rune when its code (comments excluded) holds a string
+//! literal that opens a line with the digraph, an identifier with the spoken
+//! name as one underscore segment (`bartis_gate` names `|=`), or the pair of
+//! character tests `x[0] == 'A' and x[1] == 'B'` that spell the digraph.
+//!
+//! A cell reads `ok` when a probe ran on metal, a file key when a file holds
+//! the proof, and `-` for a gap. `rune_matrix check` holds the recorded table
+//! to the measured one cell by cell, so a gap that closes, or a proof that
+//! goes missing, reads red until the table records it.
+//!
+//!   rune_matrix selftest | show [ROOT] | check [TABLE [ROOT]]
+//!   rune_matrix emit TABLE STAMP [ROOT]
+//!
+//! When several files name one rune, the file whose `//!` header names the
+//! digraph in backticks holds the proof; otherwise the first by path does.
+//!
+//! TAME bounds: at most 96 evidence files of 256 KiB, 1,024 registry sources
+//! (as many hubs as the parity reader admits), a registry text of 256 KiB, and
+//! a 16 KiB table, all static.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const rune_book = @import("rune_book.rye");
+const tokens = @import("tokens.rye");
+const lower = @import("rune_48_lower.rye");
+
+pub const version = "20261202.165830";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+const n_runes: usize = 48;
+const n_stages: usize = 7;
+const max_files: usize = 96;
+// As many sources as the parity reader admits hubs (modules/fusion/
+// witness_registry.rye), since the registry grows one hub at a time.
+const max_sources: usize = 1024;
+const max_line: usize = 80;
+const file_cap: usize = 262144;
+const key_cap: usize = 24;
+const table_cap: usize = 16384;
+// The pool holds one copy of the registry text, which the read caps at
+// file_cap, so a registry that was read can never overflow it.
+const pool_cap: usize = file_cap;
+const format_name = "rune-matrix-v1";
+const default_table = "languages/glow/rune-matrix.kyri";
+const default_root = "languages/glow";
+const default_registry = "tools/witness/registry.kyri";
+const logical_root = "languages/glow";
+const book_path = "languages/glow/front/rune_book.rye";
+
+pub const MatrixError = error{
+    MissingFormat,
+    BadFormat,
+    BadHeader,
+    LineTooLong,
+    NonAscii,
+    BadRow,
+    UnknownRune,
+    SpokenDrift,
+    DuplicateRow,
+    UncoveredRune,
+    BadCell,
+    StageLost,
+    StaleGap,
+    EvidenceMoved,
+    RunesCountDrift,
+    GapCountDrift,
+    StageNamesDrift,
+    TooManyFiles,
+    TooManySources,
+    TableOverflow,
+    KeyTooLong,
+};
+
+const Stage = enum(u8) { book, lexer, parser, assay, pith, mill, witness };
+const stage_names = [_][]const u8{
+    "book", "lexer", "parser", "assay", "pith", "mill", "witness",
+};
+
+/// One evidence file: where it sits under the root, which runes its code
+/// names (bit r for rune r), which runes its header names as its own, the
+/// stage it serves, and whether a registered hub runs it.
+pub const SrcFile = struct {
+    rel: []const u8,
+    mask: u64,
+    owner: u64,
+    stage: Stage,
+    exercised: bool,
+};
+
+const gap: u8 = 255;
+const ok_mark: u8 = 254;
+
+/// A cell holds `gap`, `ok_mark`, or the index of the evidence file.
+const Grid = [n_runes][n_stages]u8;
+
+// The line of the last refusal, and the rune and stage of a cell refusal.
+var bad_line: u32 = 0;
+var bad_rune: usize = 0;
+var bad_stage: usize = 0;
+
+fn ident_start(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_';
+}
+
+fn ident_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn line_end(text: []const u8, from: usize) usize {
+    // invariant: the scan starts inside the text and stops at its end.
+    assert(from <= text.len);
+    var j = from;
+    while (j < text.len and text[j] != nl) j += 1;
+    assert(j <= text.len);
+    return j;
+}
+
+fn string_close(text: []const u8, from: usize) usize {
+    // invariant: a literal closes on its own line, so the scan stops at the
+    // closing quote, the newline, or the end of the text.
+    assert(from <= text.len);
+    var j = from;
+    while (j < text.len) : (j += 1) {
+        const c = text[j];
+        if (c == '\\') {
+            j += 1;
+            continue;
+        }
+        if (c == '"' or c == nl) return j;
+    }
+    return text.len;
+}
+
+fn char_close(text: []const u8, from: usize) usize {
+    // invariant: a character literal closes on its own line.
+    assert(from <= text.len);
+    var j = from;
+    if (j < text.len and text[j] == '\\') j += 2 else j += 1;
+    while (j < text.len and text[j] != '\'' and text[j] != nl) j += 1;
+    return @min(j, text.len);
+}
+
+/// Bits for the character-pair idiom `x[0] == 'A' and x[1] == 'B'`, read from
+/// the literal `'A'` (opening quote at `open`, closing quote at `close`).
+fn char_pair_mask(text: []const u8, open: usize, close: usize) u64 {
+    // invariant: both quotes sit inside the text, the opener before the closer.
+    assert(open < close and close <= text.len);
+    const lead = "[0] == ";
+    const probe = "[1] == '";
+    if (open < lead.len or close != open + 2 or close >= text.len) return 0;
+    if (!std.mem.eql(u8, text[open - lead.len .. open], lead)) return 0;
+    const eol = line_end(text, close);
+    const at = std.mem.indexOfPos(u8, text[0..eol], close, probe) orelse {
+        return 0;
+    };
+    if (at + probe.len >= eol or text[at + probe.len] == '\\') return 0;
+    const pair = [2]u8{ text[open + 1], text[at + probe.len] };
+    assert(pair.len == 2);
+    return segment_mask(&pair);
+}
+
+/// Bits for the runes whose digraph opens `seg` (leading blanks skipped) and
+/// is followed by a blank or the end of the segment.
+fn segment_mask(seg: []const u8) u64 {
+    var mask: u64 = 0;
+    var s: usize = 0;
+    while (s < seg.len and (seg[s] == ' ' or seg[s] == 9)) s += 1;
+    // invariant: the start sits inside the segment, and the table is whole.
+    assert(s <= seg.len);
+    assert(rune_book.runes.len == n_runes);
+    if (seg.len - s < 2) return 0;
+    var r: usize = 0;
+    while (r < n_runes) : (r += 1) {
+        const d = rune_book.runes[r].digraph;
+        if (seg[s] != d[0] or seg[s + 1] != d[1]) continue;
+        const tail = seg.len == s + 2 or seg[s + 2] == ' ' or seg[s + 2] == 9;
+        if (tail) mask |= @as(u64, 1) << @as(u6, @intCast(r));
+    }
+    return mask;
+}
+
+/// Bits for the lines of a string literal body, split at its `\n` escapes.
+fn string_mask(body: []const u8) u64 {
+    var mask: u64 = 0;
+    var start: usize = 0;
+    var k: usize = 0;
+    // invariant: the cursor and the segment start stay inside the body.
+    assert(start <= body.len);
+    while (k + 1 < body.len) : (k += 1) {
+        if (body[k] == '\\' and body[k + 1] == 'n') {
+            mask |= segment_mask(body[start..k]);
+            start = k + 2;
+            k += 1;
+        }
+    }
+    assert(start <= body.len);
+    return mask | segment_mask(body[start..]);
+}
+
+/// Bits for the runes whose spoken name is one underscore segment of `id`.
+fn ident_mask(id: []const u8) u64 {
+    var mask: u64 = 0;
+    var it = std.mem.splitScalar(u8, id, '_');
+    // invariant: every spoken name has six letters, so only six-letter
+    // segments can name a rune.
+    assert(id.len >= 1);
+    assert(rune_book.runes[0].spoken.len == 6);
+    while (it.next()) |seg| {
+        if (seg.len != 6) continue;
+        var r: usize = 0;
+        while (r < n_runes) : (r += 1) {
+            const named = std.mem.eql(u8, seg, rune_book.runes[r].spoken);
+            if (named) mask |= @as(u64, 1) << @as(u6, @intCast(r));
+        }
+    }
+    return mask;
+}
+
+/// Bit r is set when the code of `text` names rune r. Comments are skipped,
+/// string literals count by the line-opening rule, and identifiers count by
+/// the spoken-name rule.
+pub fn mask_of(text: []const u8) u64 {
+    var mask: u64 = 0;
+    var i: usize = 0;
+    // invariant: the text is a bounded read, so the walk below ends.
+    assert(text.len <= file_cap);
+    while (i < text.len) {
+        const c = text[i];
+        const next: u8 = if (i + 1 < text.len) text[i + 1] else 0;
+        if (c == '/' and next == '/') {
+            i = line_end(text, i);
+        } else if (c == '\\' and next == '\\') {
+            const end = line_end(text, i);
+            mask |= segment_mask(text[i + 2 .. end]);
+            i = end;
+        } else if (c == '"') {
+            const close = string_close(text, i + 1);
+            mask |= string_mask(text[i + 1 .. close]);
+            i = close + 1;
+        } else if (c == '\'') {
+            const close = char_close(text, i + 1);
+            mask |= char_pair_mask(text, i, close);
+            i = close + 1;
+        } else if (ident_start(c)) {
+            var j = i + 1;
+            while (j < text.len and ident_char(text[j])) j += 1;
+            mask |= ident_mask(text[i..j]);
+            i = j;
+        } else {
+            i += 1;
+        }
+        assert(i <= text.len + 1);
+    }
+    return mask;
+}
+
+fn book_live(d: []const u8) bool {
+    assert(d.len == 2);
+    assert(rune_book.expected_live_count == n_runes);
+    if (rune_book.lookup(d)) |spec| return spec.status == .live;
+    return false;
+}
+
+fn lexer_reads(d: []const u8) bool {
+    assert(d.len == 2);
+    var buf: [3]u8 = undefined;
+    buf[0] = d[0];
+    buf[1] = d[1];
+    buf[2] = ' ';
+    var out: [4]tokens.Token = undefined;
+    const n = tokens.tokenize(&buf, &out) catch return false;
+    assert(n <= out.len);
+    if (n < 1) return false;
+    const t = out[0];
+    if (t.kind != .rune2 or t.len != 2) return false;
+    return std.mem.eql(u8, tokens.slice_of(&buf, t), d);
+}
+
+fn pith_lowers(d: []const u8) bool {
+    assert(d.len == 2);
+    assert(lower.total_live_runes == n_runes);
+    const pattern = lower.lower_rune_pattern(d) catch return false;
+    return pattern.len > 0;
+}
+
+/// Bits for the digraphs that the `//!` header of `text` names in backticks.
+pub fn owner_mask_of(text: []const u8) u64 {
+    var mask: u64 = 0;
+    var it = std.mem.splitScalar(u8, text, nl);
+    // invariant: the header scan reads a bounded text, one line at a time.
+    assert(text.len <= file_cap);
+    assert(rune_book.runes.len == n_runes);
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "//!")) continue;
+        var i: usize = 0;
+        while (i + 3 < line.len) : (i += 1) {
+            if (line[i] != '`' or line[i + 3] != '`') continue;
+            mask |= segment_mask(line[i + 1 .. i + 3]);
+        }
+    }
+    return mask;
+}
+
+pub fn file_of(
+    rel: []const u8,
+    text: []const u8,
+    stage: Stage,
+    exercised: bool,
+) SrcFile {
+    // invariant: a file has a name and a bounded body.
+    assert(rel.len > 0);
+    assert(text.len <= file_cap);
+    return .{
+        .rel = rel,
+        .mask = mask_of(text),
+        .owner = owner_mask_of(text),
+        .stage = stage,
+        .exercised = exercised,
+    };
+}
+
+/// The file that holds the proof for a rune at one stage: the first file that
+/// names it and owns it in its header, else the first file that names it.
+fn first_named(files: []const SrcFile, stage: Stage, bit: u64) u8 {
+    // invariant: a file index fits one byte, below the two marks.
+    assert(files.len <= max_files);
+    assert(max_files < ok_mark);
+    var f: usize = 0;
+    while (f < files.len) : (f += 1) {
+        if (files[f].stage != stage) continue;
+        if (files[f].mask & bit != 0 and files[f].owner & bit != 0) {
+            return @intCast(f);
+        }
+    }
+    f = 0;
+    while (f < files.len) : (f += 1) {
+        if (files[f].stage != stage) continue;
+        if (files[f].mask & bit != 0) return @intCast(f);
+    }
+    return gap;
+}
+
+fn any_exercised(files: []const SrcFile, bit: u64) bool {
+    assert(files.len <= max_files);
+    assert(bit != 0);
+    for (files) |f| if (f.exercised and f.mask & bit != 0) return true;
+    return false;
+}
+
+/// The whole reading: one row of seven cells for each live rune.
+pub fn measure_grid(files: []const SrcFile) Grid {
+    var g: Grid = undefined;
+    // invariant: the book holds exactly the 48 rows that the grid has.
+    assert(rune_book.runes.len == n_runes);
+    assert(files.len <= max_files);
+    var r: usize = 0;
+    while (r < n_runes) : (r += 1) {
+        const d = rune_book.runes[r].digraph;
+        const bit = @as(u64, 1) << @as(u6, @intCast(r));
+        const row = &g[r];
+        row[@intFromEnum(Stage.book)] = if (book_live(d)) ok_mark else gap;
+        row[@intFromEnum(Stage.lexer)] = if (lexer_reads(d)) ok_mark else gap;
+        row[@intFromEnum(Stage.parser)] = first_named(files, .parser, bit);
+        row[@intFromEnum(Stage.assay)] = first_named(files, .assay, bit);
+        row[@intFromEnum(Stage.pith)] = if (pith_lowers(d)) ok_mark else gap;
+        row[@intFromEnum(Stage.mill)] = first_named(files, .mill, bit);
+        row[@intFromEnum(Stage.witness)] =
+            if (any_exercised(files, bit)) ok_mark else gap;
+    }
+    return g;
+}
+
+/// The key of an evidence file: its name without the extension and without a
+/// leading `rune_`.
+pub fn key_of(rel: []const u8, buf: *[key_cap]u8) MatrixError![]const u8 {
+    assert(rel.len > 0);
+    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+    var name = if (slash) |s| rel[s + 1 ..] else rel;
+    if (std.mem.endsWith(u8, name, ".rye")) name = name[0 .. name.len - 4];
+    const lead = "rune_";
+    if (name.len > lead.len and std.mem.startsWith(u8, name, lead)) {
+        name = name[lead.len..];
+    }
+    if (name.len == 0 or name.len > key_cap) return error.KeyTooLong;
+    @memcpy(buf[0..name.len], name);
+    assert(name.len <= key_cap);
+    return buf[0..name.len];
+}
+
+fn cell_text(
+    cell: u8,
+    files: []const SrcFile,
+    buf: *[key_cap]u8,
+) MatrixError![]const u8 {
+    if (cell == gap) return "-";
+    if (cell == ok_mark) return "ok";
+    assert(cell < files.len);
+    return key_of(files[cell].rel, buf);
+}
+
+const Counts = struct {
+    gaps: u32,
+    by_stage: [n_stages]u32,
+};
+
+pub fn count_gaps(g: *const Grid) Counts {
+    var c = Counts{ .gaps = 0, .by_stage = @splat(0) };
+    // invariant: the grid has one row for each rune.
+    assert(g.len == n_runes);
+    for (g) |row| {
+        var s: usize = 0;
+        while (s < n_stages) : (s += 1) {
+            if (row[s] == gap) {
+                c.gaps += 1;
+                c.by_stage[s] += 1;
+            }
+        }
+    }
+    var sum: u32 = 0;
+    for (c.by_stage) |n| sum += n;
+    assert(sum == c.gaps);
+    return c;
+}
+
+fn put(out: []u8, pos: *usize, s: []const u8) MatrixError!void {
+    // invariant: the cursor stays inside the table buffer.
+    assert(pos.* <= out.len);
+    if (pos.* + s.len > out.len) return error.TableOverflow;
+    @memcpy(out[pos.* .. pos.* + s.len], s);
+    pos.* += s.len;
+    assert(pos.* <= out.len);
+}
+
+fn put_line(out: []u8, pos: *usize, line: []const u8) MatrixError!void {
+    if (line.len > max_line) return error.LineTooLong;
+    try put(out, pos, line);
+    try put(out, pos, "\n");
+}
+
+const comment_lines = [_][]const u8{
+    "# A dash marks a gap, ok marks a probe that ran, and a name is the file",
+    "# whose code holds the proof. Regenerate with rune_matrix emit.",
+    "#",
+    "# book     a live row stands in the Glow book",
+    "# lexer    tokens.tokenize reads the digraph as one rune2 token",
+    "# parser   a head parser, Sheaf, front, Trellis, or Thresh names the rune",
+    "# assay    a file of assay/ names the rune in code",
+    "# pith     rune_48_lower holds a Rye pattern for the rune",
+    "# mill     a file of mill/ or the compile driver names the rune in code",
+    "# witness  a registered hub runs a file that names the rune",
+    "#",
+    "# rune DIGRAPH SPOKEN book lexer parser assay pith mill witness",
+};
+
+/// Writes the table for `g` into `out` and returns its length.
+pub fn emit_table(
+    g: *const Grid,
+    files: []const SrcFile,
+    stamp: []const u8,
+    out: []u8,
+) MatrixError!usize {
+    var pos: usize = 0;
+    var line: [96]u8 = undefined;
+    assert(files.len <= max_files);
+    assert(stamp.len > 0);
+    try put_line(out, &pos, "format " ++ format_name);
+    const st = std.fmt.bufPrint(&line, "stamp {s}", .{stamp}) catch {
+        return error.LineTooLong;
+    };
+    try put_line(out, &pos, st);
+    try put_line(out, &pos, "voice Kyri");
+    try put_line(out, &pos, "book " ++ book_path);
+    try put_line(out, &pos, "stages " ++ stage_list);
+    for (comment_lines) |c| try put_line(out, &pos, c);
+    var r: usize = 0;
+    while (r < n_runes) : (r += 1) {
+        var kb: [n_stages][key_cap]u8 = undefined;
+        var t: [n_stages][]const u8 = undefined;
+        var s: usize = 0;
+        while (s < n_stages) : (s += 1) {
+            t[s] = try cell_text(g[r][s], files, &kb[s]);
+        }
+        const spec = rune_book.runes[r];
+        const row = std.fmt.bufPrint(
+            &line,
+            "rune {s} {s} {s} {s} {s} {s} {s} {s} {s}",
+            .{
+                spec.digraph, spec.spoken, t[0], t[1], t[2], t[3], t[4],
+                t[5],         t[6],
+            },
+        ) catch return error.LineTooLong;
+        try put_line(out, &pos, row);
+    }
+    const c = count_gaps(g);
+    const f1 = std.fmt.bufPrint(&line, "runes {d}", .{n_runes}) catch {
+        return error.LineTooLong;
+    };
+    try put_line(out, &pos, f1);
+    const f2 = std.fmt.bufPrint(&line, "gaps {d}", .{c.gaps}) catch {
+        return error.LineTooLong;
+    };
+    try put_line(out, &pos, f2);
+    const f3 = std.fmt.bufPrint(
+        &line,
+        "stagegaps {d} {d} {d} {d} {d} {d} {d}",
+        .{
+            c.by_stage[0], c.by_stage[1], c.by_stage[2], c.by_stage[3],
+            c.by_stage[4], c.by_stage[5], c.by_stage[6],
+        },
+    ) catch return error.LineTooLong;
+    try put_line(out, &pos, f3);
+    return pos;
+}
+
+const stage_list = "book lexer parser assay pith mill witness";
+
+fn line_shape(line: []const u8) MatrixError!void {
+    // invariant: the width bound is the tree's 80 columns of plain ASCII.
+    assert(max_line == 80);
+    if (line.len > max_line) return error.LineTooLong;
+    for (line) |c| if (c > 126 or (c < 32 and c != 9)) return error.NonAscii;
+    assert(line.len <= max_line);
+}
+
+fn rune_index(d: []const u8) ?usize {
+    assert(rune_book.runes.len == n_runes);
+    if (d.len != 2) return null;
+    var r: usize = 0;
+    while (r < n_runes) : (r += 1) {
+        if (std.mem.eql(u8, d, rune_book.runes[r].digraph)) return r;
+    }
+    return null;
+}
+
+fn cell_word_ok(s: usize, w: []const u8) bool {
+    assert(s < n_stages);
+    if (w.len == 0 or w.len > key_cap) return false;
+    if (std.mem.eql(u8, w, "-") or std.mem.eql(u8, w, "ok")) return true;
+    const stage: Stage = @enumFromInt(s);
+    const keyed = stage == .parser or stage == .assay or stage == .mill;
+    if (!keyed) return false;
+    for (w) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn compare_cell(measured: []const u8, recorded: []const u8) MatrixError!void {
+    // invariant: both readings are non-empty words.
+    assert(measured.len > 0 and recorded.len > 0);
+    if (std.mem.eql(u8, measured, recorded)) return;
+    const m_gap = std.mem.eql(u8, measured, "-");
+    const r_gap = std.mem.eql(u8, recorded, "-");
+    if (m_gap and !r_gap) return error.StageLost;
+    if (r_gap and !m_gap) return error.StaleGap;
+    return error.EvidenceMoved;
+}
+
+fn check_row(
+    line: []const u8,
+    g: *const Grid,
+    files: []const SrcFile,
+    seen: *[n_runes]bool,
+) MatrixError!void {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    var f: [10][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |t| {
+        if (n >= f.len) return error.BadRow;
+        f[n] = t;
+        n += 1;
+    }
+    // invariant: a row holds the word rune, two names, and seven cells.
+    if (n != f.len or !std.mem.eql(u8, f[0], "rune")) return error.BadRow;
+    assert(n == 10);
+    const r = rune_index(f[1]) orelse return error.UnknownRune;
+    if (!std.mem.eql(u8, f[2], rune_book.runes[r].spoken)) {
+        return error.SpokenDrift;
+    }
+    if (seen[r]) return error.DuplicateRow;
+    seen[r] = true;
+    var s: usize = 0;
+    while (s < n_stages) : (s += 1) {
+        const w = f[3 + s];
+        if (!cell_word_ok(s, w)) return error.BadCell;
+        var kb: [key_cap]u8 = undefined;
+        const m = try cell_text(g[r][s], files, &kb);
+        compare_cell(m, w) catch |err| {
+            bad_rune = r;
+            bad_stage = s;
+            return err;
+        };
+    }
+}
+
+fn parse_count_line(line: []const u8, key: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, line, key)) return null;
+    const rest = std.mem.trim(u8, line[key.len..], &ws);
+    return std.fmt.parseInt(u32, rest, 10) catch null;
+}
+
+/// Holds the recorded table `text` to the measured grid, cell by cell.
+pub fn check_table(
+    text: []const u8,
+    g: *const Grid,
+    files: []const SrcFile,
+) MatrixError!void {
+    var seen: [n_runes]bool = @splat(false);
+    var have_format = false;
+    var rows: usize = 0;
+    var runes_line: ?u32 = null;
+    var gaps_line: ?u32 = null;
+    var stagegaps_ok = false;
+    var line_no: u32 = 0;
+    bad_line = 0;
+    assert(files.len <= max_files);
+    const c = count_gaps(g);
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        line_no += 1;
+        bad_line = line_no;
+        const line = std.mem.trimEnd(u8, raw, &ws);
+        try line_shape(line);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "rune ")) {
+            if (!have_format) return error.MissingFormat;
+            try check_row(line, g, files, &seen);
+            rows += 1;
+        } else if (std.mem.startsWith(u8, line, "format ")) {
+            const v = std.mem.trim(u8, line[7..], &ws);
+            if (!std.mem.eql(u8, v, format_name)) return error.BadFormat;
+            have_format = true;
+        } else if (std.mem.startsWith(u8, line, "stages ")) {
+            const v = std.mem.trim(u8, line[7..], &ws);
+            if (!std.mem.eql(u8, v, stage_list)) return error.StageNamesDrift;
+        } else if (parse_count_line(line, "runes ")) |v| {
+            runes_line = v;
+        } else if (parse_count_line(line, "gaps ")) |v| {
+            gaps_line = v;
+        } else if (std.mem.startsWith(u8, line, "stagegaps ")) {
+            var b: [96]u8 = undefined;
+            const want = std.fmt.bufPrint(
+                &b,
+                "stagegaps {d} {d} {d} {d} {d} {d} {d}",
+                .{
+                    c.by_stage[0], c.by_stage[1], c.by_stage[2], c.by_stage[3],
+                    c.by_stage[4], c.by_stage[5], c.by_stage[6],
+                },
+            ) catch return error.GapCountDrift;
+            if (!std.mem.eql(u8, line, want)) return error.GapCountDrift;
+            stagegaps_ok = true;
+        } else {
+            const known = std.mem.startsWith(u8, line, "stamp ") or
+                std.mem.startsWith(u8, line, "voice ") or
+                std.mem.startsWith(u8, line, "book ");
+            if (!known) return error.BadHeader;
+        }
+    }
+    bad_line = 0;
+    if (!have_format) return error.MissingFormat;
+    for (seen) |s| if (!s) return error.UncoveredRune;
+    // invariant: every rune has exactly one row, so the rows equal the book.
+    assert(rows == n_runes);
+    if (runes_line == null or runes_line.? != n_runes) {
+        return error.RunesCountDrift;
+    }
+    if (gaps_line == null or gaps_line.? != c.gaps or !stagegaps_ok) {
+        return error.GapCountDrift;
+    }
+}
+
+/// Logical paths of the registered programs: every `source` of the registry,
+/// joined across `+` continuation lines, written into `pool`.
+pub fn registry_sources(
+    text: []const u8,
+    pool: []u8,
+    out: [][]const u8,
+) MatrixError!usize {
+    var n: usize = 0;
+    var used: usize = 0;
+    var start: usize = 0;
+    assert(out.len <= max_sources);
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, &ws);
+        const cont = line.len > 0 and line[0] == '+';
+        if (!cont) {
+            n = try close_source(pool, start, used, out, n);
+            start = used;
+        }
+        const body = if (cont) line[1..] else line;
+        if (used + body.len > pool.len) return error.TableOverflow;
+        @memcpy(pool[used .. used + body.len], body);
+        used += body.len;
+    }
+    n = try close_source(pool, start, used, out, n);
+    assert(n <= out.len);
+    return n;
+}
+
+fn close_source(
+    pool: []u8,
+    start: usize,
+    used: usize,
+    out: [][]const u8,
+    n: usize,
+) MatrixError!usize {
+    assert(start <= used and used <= pool.len);
+    const lead = "source ";
+    const logical = pool[start..used];
+    if (!std.mem.startsWith(u8, logical, lead)) return n;
+    if (n >= out.len) return error.TooManySources;
+    out[n] = logical[lead.len..];
+    return n + 1;
+}
+
+/// Adds every `languages/glow/...rye` path that a Rishi script names.
+pub fn rish_glow_paths(
+    text: []const u8,
+    out: [][]const u8,
+    n_in: usize,
+) MatrixError!usize {
+    var n = n_in;
+    var from: usize = 0;
+    assert(n <= out.len);
+    const lead = logical_root ++ "/";
+    while (std.mem.indexOfPos(u8, text, from, lead)) |at| {
+        var j = at + lead.len;
+        while (j < text.len) : (j += 1) {
+            const c = text[j];
+            const keep = std.ascii.isAlphanumeric(c) or c == '_' or
+                c == '/' or c == '.' or c == '-';
+            if (!keep) break;
+        }
+        if (std.mem.endsWith(u8, text[at..j], ".rye")) {
+            if (n >= out.len) return error.TooManySources;
+            out[n] = text[at..j];
+            n += 1;
+        }
+        from = j;
+    }
+    return n;
+}
+
+fn is_registered(reg: []const []const u8, path: []const u8) bool {
+    for (reg) |p| if (std.mem.eql(u8, p, path)) return true;
+    return false;
+}
+
+/// Marks each evidence file that a registered hub runs, itself or through
+/// its `_witness` twin.
+pub fn mark_exercised(files: []SrcFile, reg: []const []const u8) void {
+    var f: usize = 0;
+    assert(files.len <= max_files);
+    assert(reg.len <= max_sources);
+    while (f < files.len) : (f += 1) {
+        var a: [128]u8 = undefined;
+        var b: [144]u8 = undefined;
+        const rel = files[f].rel;
+        const stem = if (std.mem.endsWith(u8, rel, ".rye"))
+            rel[0 .. rel.len - 4]
+        else
+            rel;
+        const own = std.fmt.bufPrint(
+            &a,
+            "{s}/{s}",
+            .{ logical_root, rel },
+        ) catch continue;
+        const twin = std.fmt.bufPrint(
+            &b,
+            "{s}/{s}_witness.rye",
+            .{ logical_root, stem },
+        ) catch continue;
+        const runs = is_registered(reg, own);
+        files[f].exercised = runs or is_registered(reg, twin);
+    }
+}
+
+fn dupe(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    return try a.dupe(u8, s);
+}
+
+fn sort_names(names: [][]const u8) void {
+    // invariant: an insertion sort over a bounded list ends.
+    assert(names.len <= max_files);
+    var i: usize = 1;
+    while (i < names.len) : (i += 1) {
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            if (!std.mem.lessThan(u8, names[j], names[j - 1])) break;
+            const t = names[j];
+            names[j] = names[j - 1];
+            names[j - 1] = t;
+        }
+    }
+    assert(i == @max(names.len, 1));
+}
+
+fn list_rye(
+    io: std.Io,
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    out: [][]const u8,
+) !usize {
+    assert(out.len <= max_files);
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |e| {
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, e.name, ".rye")) continue;
+        if (n >= out.len) return error.TooManyFiles;
+        out[n] = try dupe(a, e.name);
+        n += 1;
+    }
+    sort_names(out[0..n]);
+    return n;
+}
+
+fn add_file(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    rel: []const u8,
+    stage: Stage,
+    require_parse: bool,
+    files: []SrcFile,
+    n: *usize,
+) !void {
+    // invariant: the file table is static and the count stays inside it.
+    assert(n.* <= files.len);
+    if (n.* >= files.len) return error.TooManyFiles;
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, rel });
+    const cwd = std.Io.Dir.cwd();
+    const text = try cwd.readFileAlloc(io, path, a, .limited(file_cap));
+    if (require_parse and !has_parse_fn(text)) return;
+    files[n.*] = file_of(rel, text, stage, false);
+    n.* += 1;
+}
+
+fn has_parse_fn(text: []const u8) bool {
+    // invariant: the scan reads a bounded text for the head-parser marker.
+    assert(text.len <= file_cap);
+    const lead = "pub fn parse";
+    if (std.mem.startsWith(u8, text, lead)) return true;
+    return std.mem.indexOf(u8, text, "\n" ++ lead) != null;
+}
+
+fn add_dir(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    sub: []const u8,
+    skip: []const u8,
+    stage: Stage,
+    files: []SrcFile,
+    n: *usize,
+) !void {
+    var names: [max_files][]const u8 = undefined;
+    const dir_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, sub });
+    const m = try list_rye(io, a, dir_path, &names);
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        if (std.mem.eql(u8, names[i], skip)) continue;
+        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ sub, names[i] });
+        try add_file(io, a, root, rel, stage, false, files, n);
+    }
+}
+
+/// Reads the evidence files of the three file stages under `root`.
+pub fn read_files(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    files: []SrcFile,
+) !usize {
+    var n: usize = 0;
+    var names: [max_files][]const u8 = undefined;
+    assert(files.len <= max_files);
+    const m = try list_rye(io, a, root, &names);
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        const name = names[i];
+        if (!std.mem.startsWith(u8, name, "rune_")) continue;
+        if (std.mem.endsWith(u8, name, "_witness.rye")) continue;
+        try add_file(io, a, root, name, .parser, true, files, &n);
+    }
+    try add_dir(io, a, root, "front", "rune_book.rye", .parser, files, &n);
+    try add_dir(io, a, root, "sheaf", "", .parser, files, &n);
+    const trellis = "trellis/trellis_ast.rye";
+    try add_file(io, a, root, trellis, .parser, false, files, &n);
+    const thresh = "thresh/thresh_parse.rye";
+    try add_file(io, a, root, thresh, .parser, false, files, &n);
+    try add_dir(io, a, root, "assay", "", .assay, files, &n);
+    try add_dir(io, a, root, "mill", "", .mill, files, &n);
+    const cli = "driver/glow_compile_cli.rye";
+    try add_file(io, a, root, cli, .mill, false, files, &n);
+    assert(n <= files.len);
+    return n;
+}
+
+/// Reads the registry and the glow programs that registered scripts name.
+fn read_registered(
+    io: std.Io,
+    a: std.mem.Allocator,
+    registry_path: []const u8,
+    out: [][]const u8,
+) !usize {
+    const cwd = std.Io.Dir.cwd();
+    const pool = try a.alloc(u8, pool_cap);
+    const cap: std.Io.Limit = .limited(file_cap);
+    const text = try cwd.readFileAlloc(io, registry_path, a, cap);
+    var n = try registry_sources(text, pool, out);
+    const direct = n;
+    var i: usize = 0;
+    while (i < direct) : (i += 1) {
+        if (!std.mem.endsWith(u8, out[i], ".rish")) continue;
+        const body = cwd.readFileAlloc(io, out[i], a, cap) catch {
+            continue;
+        };
+        n = try rish_glow_paths(body, out, n);
+    }
+    return n;
+}
+
+const Measured = struct {
+    files: [max_files]SrcFile,
+    n_files: usize,
+    grid: Grid,
+};
+
+fn measure_tree(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    m: *Measured,
+) !void {
+    var reg: [max_sources][]const u8 = undefined;
+    m.n_files = try read_files(io, a, root, &m.files);
+    const nr = try read_registered(io, a, default_registry, &reg);
+    mark_exercised(m.files[0..m.n_files], reg[0..nr]);
+    m.grid = measure_grid(m.files[0..m.n_files]);
+}
+
+fn print_summary(label: []const u8, g: *const Grid) void {
+    const c = count_gaps(g);
+    print(
+        "{s}: rune_matrix -- {d} rows, {d} gaps (book {d}, lexer {d}, " ++
+            "parser {d}, assay {d}, pith {d}, mill {d}, witness {d}).{c}",
+        .{
+            label,                n_runes,
+            c.gaps,               c.by_stage[0],
+            c.by_stage[1],        c.by_stage[2],
+            c.by_stage[3],        c.by_stage[4],
+            c.by_stage[5],        c.by_stage[6],
+            nl,
+        },
+    );
+}
+
+fn print_rows(g: *const Grid, files: []const SrcFile) !void {
+    var r: usize = 0;
+    while (r < n_runes) : (r += 1) {
+        var kb: [n_stages][key_cap]u8 = undefined;
+        const spec = rune_book.runes[r];
+        print("{s} {s:<7}", .{ spec.digraph, spec.spoken });
+        var s: usize = 0;
+        while (s < n_stages) : (s += 1) {
+            const w = try cell_text(g[r][s], files, &kb[s]);
+            print(" {s}", .{w});
+        }
+        print("{c}", .{nl});
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The verifier proves itself on embedded text, welcome and refusal together.
+// ---------------------------------------------------------------------------
+
+const snip_call =
+    \\//! parses `|=` in prose only, a comment that no probe counts.
+    \\pub fn parse(line: []const u8) !void {
+    \\    const note = "GREEN -- the call parses";
+    \\    _ = note;
+    \\    if (!std.mem.eql(u8, line[0..2], "%-")) return error.NotACall;
+    \\}
+;
+const snip_garden =
+    \\pub const NodeKind = enum(u8) {
+    \\    bartis_gate, // |=
+    \\    tisfas_bind, // =/
+    \\};
+    \\const quote: u8 = '"';
+    \\const src = "?:  c  t  f";
+;
+const snip_lines =
+    \\const heads =
+    \\    \\|%  core
+    \\    \\++  arm
+    \\;
+;
+const snip_pair =
+    \\const kind = blk: {
+    \\    if (line[0] == '?' and line[1] == '>') break :blk 1;
+    \\    if (line[0] == 'x' and line[1] == 'y') break :blk 2;
+    \\};
+;
+const snip_plain =
+    \\if (line.len >= 2 and line[0] == '=' and line[1] == '/') return true;
+;
+const snip_owner =
+    \\//! parses Glow's `=/` typed-let rune head.
+    \\const open = "=/  face=@ud  1";
+;
+
+fn expect_error(want: MatrixError, got: MatrixError!void) MatrixError!void {
+    if (got) |_| {
+        print("RED: a planted drift was accepted ({s}){c}", .{
+            @errorName(want),
+            nl,
+        });
+        return error.StageLost;
+    } else |err| {
+        if (err != want) {
+            print("RED: wanted {s}, got {s}{c}", .{
+                @errorName(want),
+                @errorName(err),
+                nl,
+            });
+            return err;
+        }
+    }
+}
+
+fn expect_table(
+    want: MatrixError,
+    text: []const u8,
+    g: *const Grid,
+    files: []const SrcFile,
+) MatrixError!void {
+    return expect_error(want, check_table(text, g, files));
+}
+
+fn bit_of(d: []const u8) u64 {
+    const r = rune_index(d).?;
+    return @as(u64, 1) << @as(u6, @intCast(r));
+}
+
+fn run_selftest() MatrixError!u8 {
+    // the naming rule: code counts, comments and prose dashes stay out
+    const m_call = mask_of(snip_call);
+    assert(m_call == bit_of("%-"));
+    const m_garden = mask_of(snip_garden);
+    assert(m_garden == bit_of("|=") | bit_of("=/") | bit_of("?:"));
+    const m_lines = mask_of(snip_lines);
+    assert(m_lines == bit_of("|%") | bit_of("++"));
+    // the character-pair idiom spells a digraph, and a stray pair stays out
+    assert(mask_of(snip_pair) == bit_of("?>"));
+    // a header that owns the rune wins over an earlier file that only names it
+    const duo = [_]SrcFile{
+        file_of("rune_core.rye", snip_plain, .parser, false),
+        file_of("rune_face.rye", snip_owner, .parser, false),
+    };
+    assert(duo[0].owner == 0 and duo[1].owner == bit_of("=/"));
+    const gd = measure_grid(&duo);
+    const r_bind = rune_index("=/").?;
+    assert(gd[r_bind][@intFromEnum(Stage.parser)] == 1);
+    var files = [_]SrcFile{
+        file_of("rune_call.rye", snip_call, .parser, false),
+        file_of("trellis/trellis_ast.rye", snip_garden, .parser, true),
+        file_of("mill/mill_emit.rye", snip_lines, .mill, true),
+    };
+    assert(files[0].mask == m_call and files[1].mask == m_garden);
+    assert(files[2].mask == m_lines);
+    const g = measure_grid(&files);
+    var kb: [key_cap]u8 = undefined;
+    const r_call = rune_index("%-").?;
+    const r_gate = rune_index("|=").?;
+    const r_core = rune_index("|%").?;
+    const p = @intFromEnum(Stage.parser);
+    const w = @intFromEnum(Stage.witness);
+    assert(std.mem.eql(u8, try cell_text(g[r_call][p], &files, &kb), "call"));
+    const garden_key = try cell_text(g[r_gate][p], &files, &kb);
+    assert(std.mem.eql(u8, garden_key, "trellis_ast"));
+    // a registered witness counts, an unregistered parser file stays a gap
+    assert(g[r_call][w] == gap);
+    assert(g[r_gate][w] == ok_mark and g[r_core][w] == ok_mark);
+    // the five probes that read live code answer ok for every rune
+    var r: usize = 0;
+    while (r < n_runes) : (r += 1) {
+        assert(g[r][@intFromEnum(Stage.book)] == ok_mark);
+        assert(g[r][@intFromEnum(Stage.lexer)] == ok_mark);
+        assert(g[r][@intFromEnum(Stage.pith)] == ok_mark);
+    }
+    // welcome: the table of a grid reads clean against the same grid
+    var buf: [table_cap]u8 = undefined;
+    const len = try emit_table(&g, &files, "20261201.000000", &buf);
+    const text = buf[0..len];
+    try check_table(text, &g, &files);
+    // refusal: a cell the table claims and the sources lack
+    var lost = g;
+    lost[r_call][w] = ok_mark;
+    var buf2: [table_cap]u8 = undefined;
+    const len2 = try emit_table(&lost, &files, "20261201.000000", &buf2);
+    try expect_error(error.StageLost, check_table(buf2[0..len2], &g, &files));
+    // refusal: a proof that stands and the table still calls a gap
+    try expect_error(error.StaleGap, check_table(text, &lost, &files));
+    // refusal: a proof held by another file than the table names
+    var moved = g;
+    moved[r_call][p] = 1;
+    var buf3: [table_cap]u8 = undefined;
+    const len3 = try emit_table(&moved, &files, "20261201.000000", &buf3);
+    try expect_table(error.EvidenceMoved, buf3[0..len3], &g, &files);
+    // refusal: a rune of the book without a row
+    const row_end = std.mem.indexOf(u8, text, "rune |= ").?;
+    const row_stop = std.mem.indexOfPos(u8, text, row_end, "\n").? + 1;
+    var cut: [table_cap]u8 = undefined;
+    @memcpy(cut[0..row_end], text[0..row_end]);
+    @memcpy(cut[row_end .. text.len - (row_stop - row_end)], text[row_stop..]);
+    const cut_len = text.len - (row_stop - row_end);
+    try expect_table(error.UncoveredRune, cut[0..cut_len], &g, &files);
+    // refusal: a row that repeats
+    var again: [table_cap]u8 = undefined;
+    const one = text[row_end..row_stop];
+    @memcpy(again[0..len], text);
+    @memcpy(again[len .. len + one.len], one);
+    const again_text = again[0 .. len + one.len];
+    try expect_table(error.DuplicateRow, again_text, &g, &files);
+    // refusal: a digraph that the book lacks
+    var ghost: [table_cap]u8 = undefined;
+    const extra = "rune /? ghost - - - - - - -\n";
+    @memcpy(ghost[0..len], text);
+    @memcpy(ghost[len .. len + extra.len], extra);
+    const ghost_text = ghost[0 .. len + extra.len];
+    try expect_table(error.UnknownRune, ghost_text, &g, &files);
+    // refusal: a line over 80 columns
+    var wide: [table_cap]u8 = undefined;
+    const pad: [80]u8 = @splat('x');
+    @memcpy(wide[0..len], text);
+    @memcpy(wide[len .. len + 82], "# " ++ pad);
+    try expect_table(error.LineTooLong, wide[0 .. len + 82], &g, &files);
+    // refusal: a format that no reader knows
+    const other = "format rune-matrix-v9\n";
+    try expect_error(error.BadFormat, check_table(other, &g, &files));
+    // refusal: a gap count that the grid contradicts
+    const tail = std.mem.indexOf(u8, text, "gaps ").?;
+    var bent: [table_cap]u8 = undefined;
+    @memcpy(bent[0..len], text);
+    bent[tail + 5] = if (bent[tail + 5] == '9') '8' else '9';
+    try expect_table(error.GapCountDrift, bent[0..len], &g, &files);
+    // the registry reader joins continuation lines and finds the sources
+    const reg_text = "hub a\nsource tools/x/y-\n+z.rye\nsource tools/q.rish\n";
+    var pool: [256]u8 = undefined;
+    var srcs: [8][]const u8 = undefined;
+    const ns = try registry_sources(reg_text, &pool, &srcs);
+    assert(ns == 2 and std.mem.eql(u8, srcs[0], "tools/x/y-z.rye"));
+    var named: [8][]const u8 = undefined;
+    const body = "let a = \"languages/glow/trellis/trellis_ast.rye\"";
+    const nn = try rish_glow_paths(body, &named, 0);
+    assert(nn == 1 and std.mem.endsWith(u8, named[0], "trellis_ast.rye"));
+    print("GREEN: rune_matrix -- verifier proven on embedded text.{c}", .{nl});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+    const cmd = if (args.len >= 2) args[1] else "check";
+    if (std.mem.eql(u8, cmd, "selftest")) return run_selftest();
+    var m: Measured = undefined;
+    if (std.mem.eql(u8, cmd, "emit")) {
+        if (args.len < 4) return error.BadRow;
+        const root = if (args.len >= 5) args[4] else default_root;
+        try measure_tree(io, garden, root, &m);
+        const buf = try garden.alloc(u8, table_cap);
+        const cells = m.files[0..m.n_files];
+        const len = try emit_table(&m.grid, cells, args[3], buf);
+        try cwd.writeFile(io, .{ .sub_path = args[2], .data = buf[0..len] });
+        print_summary("WROTE", &m.grid);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "show")) {
+        const root = if (args.len >= 3) args[2] else default_root;
+        try measure_tree(io, garden, root, &m);
+        try print_rows(&m.grid, m.files[0..m.n_files]);
+        print_summary("READ", &m.grid);
+        return 0;
+    }
+    const table = if (args.len >= 3) args[2] else default_table;
+    const root = if (args.len >= 4) args[3] else default_root;
+    try measure_tree(io, garden, root, &m);
+    const text = try cwd.readFileAlloc(io, table, garden, .limited(table_cap));
+    check_table(text, &m.grid, m.files[0..m.n_files]) catch |err| {
+        const spoken = rune_book.runes[bad_rune].digraph;
+        print("RED: {s} at table line {d} (rune {s}, stage {s}){c}", .{
+            @errorName(err), bad_line, spoken, stage_names[bad_stage], nl,
+        });
+        return err;
+    };
+    print_summary("GREEN", &m.grid);
+    return 0;
+}

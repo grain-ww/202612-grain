@@ -1,0 +1,918 @@
+//! modules/fusion/witness_registry.rye -- the witness registry and its parity.
+//!
+//! Stamp: `20261201.025305` -- reads the elder script `tools/witness_all.rish`
+//! and the registry `tools/witness/registry.kyri` with two separate parsers,
+//! groups each into hubs, and compares them row for row:
+//!   1. the header (builder, Rishi binary, prelude folder),
+//!   2. the hub list in order (kind, source, bin, build label),
+//!   3. each run step (its label and its arguments),
+//!   4. the measured hub and proof counts, printed beside the typed closing
+//!      line of the elder.
+//! `witness_registry selftest` proves both parsers on embedded text, welcome
+//! and refusal together. `witness_registry ELDER REGISTRY` compares any two
+//! files, which the Rishi witness uses to plant violations in a pen.
+//!
+//! TAME bounds: at most 1,024 hubs, 2,048 run steps, 4,096 arguments, 512 let
+//! bindings, 16 arguments per step, and a 256 KiB string pool, all static.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261201.025305";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_hubs: u32 = 1024;
+const max_runs: u32 = 2048;
+const max_args: u32 = 4096;
+const max_lets: u32 = 512;
+const max_argc: u32 = 16;
+const pool_cap: u32 = 262144;
+const bin_dir = "tools/.build/";
+const emit_flag = "-femit-bin=tools/.build/";
+const format_name = "witness-registry-v1";
+
+pub const ParityError = error{
+    PoolFull,
+    TooManyHubs,
+    TooManyRuns,
+    TooManyArgs,
+    TooManyLets,
+    TooManyElements,
+    ShortExpression,
+    UnclosedString,
+    UnclosedParen,
+    EscapeInString,
+    UnexpectedToken,
+    UnboundName,
+    UnrecognizedElderLine,
+    UnrecognizedRegistryLine,
+    UnknownStepKind,
+    BadPrelude,
+    BadBuildStep,
+    BuilderChanged,
+    RishiChanged,
+    BadFormat,
+    BadHubId,
+    DuplicateHubId,
+    BadKind,
+    MissingField,
+    FieldBeforeHub,
+    ArgBeforeRun,
+    ContinuationWithoutArg,
+    HeaderDiffers,
+    HubCountDiffers,
+    HubKindDiffers,
+    HubSourceDiffers,
+    HubBinDiffers,
+    BuildLabelDiffers,
+    BuildFlagDiffers,
+    BadFlag,
+    RunCountDiffers,
+    RunLabelDiffers,
+    RunArgCountDiffers,
+    RunArgDiffers,
+    ClosingLineDiffers,
+};
+
+const Kind = enum { build_run, rishi, run, cmd };
+
+const Run = struct {
+    label: []const u8,
+    arg_first: u32,
+    arg_count: u32,
+};
+
+const Hub = struct {
+    id: []const u8,
+    kind: Kind,
+    have_kind: bool,
+    source: []const u8,
+    bin: []const u8,
+    build: []const u8,
+    need_libc: bool,
+    run_first: u32,
+    run_count: u32,
+};
+
+const Side = struct {
+    hubs: [max_hubs]Hub,
+    hub_count: u32,
+    runs: [max_runs]Run,
+    run_count: u32,
+    args: [max_args][]const u8,
+    arg_count: u32,
+    pool: [pool_cap]u8,
+    pool_len: u32,
+    names: [max_lets][]const u8,
+    values: [max_lets][]const u8,
+    let_count: u32,
+    builder: []const u8,
+    rishi_bin: []const u8,
+    prelude: []const u8,
+    typed_hubs: u32,
+    typed_proofs: u32,
+    typed_seen: bool,
+    cont_start: u32,
+    cont_ok: bool,
+};
+
+var elder_side: Side = undefined;
+var reg_side: Side = undefined;
+// The selftest plants violations on purpose, and a quiet run keeps their RED
+// readings off the screen (a refusal reads GREEN when the planted one fails).
+var quiet: bool = false;
+
+fn note(comptime fmt: []const u8, args: anytype) void {
+    if (!quiet) print(fmt, args);
+}
+
+fn side_reset(s: *Side) void {
+    s.hub_count = 0;
+    s.run_count = 0;
+    s.arg_count = 0;
+    s.pool_len = 0;
+    s.let_count = 0;
+    s.builder = "";
+    s.rishi_bin = "";
+    s.prelude = "";
+    s.typed_hubs = 0;
+    s.typed_proofs = 0;
+    s.typed_seen = false;
+    s.cont_start = 0;
+    s.cont_ok = false;
+    assert(s.hub_count == 0 and s.pool_len == 0);
+}
+
+fn pool_copy(s: *Side, text: []const u8) ParityError![]const u8 {
+    assert(s.pool_len <= pool_cap);
+    if (s.pool_len + text.len > pool_cap) return error.PoolFull;
+    const start = s.pool_len;
+    @memcpy(s.pool[start .. start + text.len], text);
+    s.pool_len += @intCast(text.len);
+    assert(s.pool_len <= pool_cap);
+    return s.pool[start..s.pool_len];
+}
+
+fn pool_cat(
+    s: *Side,
+    a: []const u8,
+    b: []const u8,
+) ParityError![]const u8 {
+    assert(a.len <= pool_cap and b.len <= pool_cap);
+    const start = s.pool_len;
+    _ = try pool_copy(s, a);
+    _ = try pool_copy(s, b);
+    assert(s.pool_len - start == a.len + b.len);
+    return s.pool[start..s.pool_len];
+}
+
+fn skip_ws(src: []const u8, pos: *usize) void {
+    assert(pos.* <= src.len);
+    while (pos.* < src.len and (src[pos.*] == ' ' or src[pos.*] == 9)) {
+        pos.* += 1;
+    }
+}
+
+fn is_ident_start(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_';
+}
+
+fn is_ident_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn let_lookup(s: *const Side, name: []const u8) ?[]const u8 {
+    assert(s.let_count <= max_lets);
+    var i: u32 = 0;
+    while (i < s.let_count) : (i += 1) {
+        if (std.mem.eql(u8, s.names[i], name)) return s.values[i];
+    }
+    return null;
+}
+
+fn let_bind(
+    s: *Side,
+    name: []const u8,
+    value: []const u8,
+) ParityError!void {
+    assert(name.len > 0);
+    var i: u32 = 0;
+    while (i < s.let_count) : (i += 1) {
+        if (std.mem.eql(u8, s.names[i], name)) {
+            s.values[i] = value;
+            return;
+        }
+    }
+    if (s.let_count >= max_lets) return error.TooManyLets;
+    s.names[s.let_count] = name;
+    s.values[s.let_count] = value;
+    s.let_count += 1;
+    // invariant: the binding table never outgrows its static capacity.
+    assert(s.let_count <= max_lets);
+}
+
+fn eval_primary(
+    s: *Side,
+    src: []const u8,
+    pos: *usize,
+) ParityError![]const u8 {
+    // invariant: the cursor stays inside the line on every path out.
+    assert(pos.* <= src.len);
+    skip_ws(src, pos);
+    if (pos.* >= src.len) return error.ShortExpression;
+    assert(pos.* < src.len);
+    const c = src[pos.*];
+    if (c == '"') {
+        const start = pos.* + 1;
+        var i = start;
+        while (i < src.len and src[i] != '"') : (i += 1) {
+            if (src[i] == '\\') return error.EscapeInString;
+        }
+        if (i >= src.len) return error.UnclosedString;
+        pos.* = i + 1;
+        return src[start..i];
+    }
+    if (c == '(') {
+        pos.* += 1;
+        const v = try eval_concat(s, src, pos);
+        skip_ws(src, pos);
+        if (pos.* >= src.len or src[pos.*] != ')') {
+            return error.UnclosedParen;
+        }
+        pos.* += 1;
+        return v;
+    }
+    if (is_ident_start(c)) {
+        const start = pos.*;
+        var i = start;
+        while (i < src.len and is_ident_char(src[i])) : (i += 1) {}
+        pos.* = i;
+        return let_lookup(s, src[start..i]) orelse error.UnboundName;
+    }
+    return error.UnexpectedToken;
+}
+
+fn eval_concat(
+    s: *Side,
+    src: []const u8,
+    pos: *usize,
+) ParityError![]const u8 {
+    assert(s.pool_len <= pool_cap);
+    var acc = try eval_primary(s, src, pos);
+    while (true) {
+        skip_ws(src, pos);
+        if (pos.* >= src.len or src[pos.*] != '+') break;
+        pos.* += 1;
+        const rhs = try eval_primary(s, src, pos);
+        acc = try pool_cat(s, acc, rhs);
+    }
+    assert(pos.* <= src.len);
+    return acc;
+}
+
+fn hub_open(s: *Side, kind: Kind) ParityError!*Hub {
+    if (s.hub_count >= max_hubs) return error.TooManyHubs;
+    const h = &s.hubs[s.hub_count];
+    s.hub_count += 1;
+    h.* = .{
+        .id = "",
+        .kind = kind,
+        .have_kind = true,
+        .source = "",
+        .bin = "",
+        .build = "",
+        .need_libc = false,
+        .run_first = s.run_count,
+        .run_count = 0,
+    };
+    // invariant: hub and run tables hold at most their static capacity.
+    assert(s.hub_count <= max_hubs);
+    assert(s.run_count <= max_runs);
+    return h;
+}
+
+fn run_add(
+    s: *Side,
+    h: *Hub,
+    label: []const u8,
+    args: []const []const u8,
+) ParityError!void {
+    // invariant: counts stand within the tables before a run is added.
+    assert(s.run_count <= max_runs and s.arg_count <= max_args);
+    if (s.run_count >= max_runs) return error.TooManyRuns;
+    if (s.arg_count + args.len > max_args) return error.TooManyArgs;
+    s.runs[s.run_count] = .{
+        .label = label,
+        .arg_first = s.arg_count,
+        .arg_count = @intCast(args.len),
+    };
+    for (args) |a| {
+        s.args[s.arg_count] = a;
+        s.arg_count += 1;
+    }
+    s.run_count += 1;
+    h.run_count += 1;
+    assert(h.run_first + h.run_count == s.run_count);
+}
+
+fn last_hub(s: *Side) ?*Hub {
+    if (s.hub_count == 0) return null;
+    return &s.hubs[s.hub_count - 1];
+}
+
+fn step_add(
+    s: *Side,
+    argv: []const []const u8,
+    label: []const u8,
+) ParityError!void {
+    // invariant: every step has a program name and at most 16 elements.
+    assert(argv.len > 0 and argv.len <= max_argc);
+    assert(s.hub_count <= max_hubs);
+    const a0 = argv[0];
+    if (std.mem.eql(u8, a0, "mkdir")) {
+        if (s.prelude.len != 0 or s.hub_count != 0) return error.BadPrelude;
+        if (argv.len != 3 or !std.mem.eql(u8, argv[1], "-p")) {
+            return error.BadPrelude;
+        }
+        s.prelude = argv[2];
+        return;
+    }
+    if (std.mem.eql(u8, a0, "sh") and argv.len > 1 and
+        std.mem.endsWith(u8, argv[1], "rye_build.sh"))
+    {
+        const has_lc = argv.len == 5 and std.mem.eql(u8, argv[4], "-lc");
+        if ((argv.len != 4 and !has_lc) or
+            !std.mem.endsWith(u8, argv[2], ".rye"))
+        {
+            return error.BadBuildStep;
+        }
+        if (!std.mem.startsWith(u8, argv[3], emit_flag)) {
+            return error.BadBuildStep;
+        }
+        if (s.builder.len == 0) s.builder = argv[1];
+        if (!std.mem.eql(u8, s.builder, argv[1])) return error.BuilderChanged;
+        const h = try hub_open(s, .build_run);
+        h.source = argv[2];
+        h.bin = argv[3][emit_flag.len..];
+        h.build = label;
+        h.need_libc = has_lc;
+        return;
+    }
+    try step_add_run(s, argv, label);
+}
+
+fn step_add_run(
+    s: *Side,
+    argv: []const []const u8,
+    label: []const u8,
+) ParityError!void {
+    // invariant: the dispatch sees a real step and a table with room.
+    assert(argv.len > 0);
+    assert(s.hub_count <= max_hubs);
+    const a0 = argv[0];
+    if (std.mem.startsWith(u8, a0, bin_dir)) {
+        const bin = a0[bin_dir.len..];
+        if (last_hub(s)) |h| {
+            if (h.kind == .build_run and std.mem.eql(u8, h.bin, bin)) {
+                return run_add(s, h, label, argv[1..]);
+            }
+        }
+        const h = try hub_open(s, .run);
+        h.bin = bin;
+        return run_add(s, h, label, argv[1..]);
+    }
+    if (std.mem.endsWith(u8, a0, "/rishi") and argv.len > 2 and
+        std.mem.eql(u8, argv[1], "run"))
+    {
+        if (s.rishi_bin.len == 0) s.rishi_bin = a0;
+        if (!std.mem.eql(u8, s.rishi_bin, a0)) return error.RishiChanged;
+        const h = try hub_open(s, .rishi);
+        h.source = argv[2];
+        return run_add(s, h, label, argv[3..]);
+    }
+    if (std.mem.endsWith(u8, a0, "/grain-ww")) {
+        const h = try hub_open(s, .cmd);
+        h.source = a0;
+        return run_add(s, h, label, argv[1..]);
+    }
+    return error.UnknownStepKind;
+}
+
+fn parse_typed_counts(s: *Side, line: []const u8) void {
+    // invariant: a say line without the closing shape leaves both zero.
+    assert(line.len > 0);
+    assert(!s.typed_seen or s.typed_hubs > 0);
+    const mid = " spindles & ";
+    const at = std.mem.indexOf(u8, line, mid) orelse return;
+    var b = at;
+    while (b > 0 and std.ascii.isDigit(line[b - 1])) : (b -= 1) {}
+    var e = at + mid.len;
+    const proofs_start = e;
+    while (e < line.len and std.ascii.isDigit(line[e])) : (e += 1) {}
+    s.typed_hubs = std.fmt.parseInt(u32, line[b..at], 10) catch 0;
+    s.typed_proofs = std.fmt.parseInt(u32, line[proofs_start..e], 10) catch 0;
+    s.typed_seen = true;
+}
+
+fn parse_assert(s: *Side, line: []const u8) ParityError!void {
+    const head = "assert (run [";
+    assert(std.mem.startsWith(u8, line, head));
+    var pos: usize = head.len;
+    var argv: [max_argc][]const u8 = undefined;
+    var argc: u32 = 0;
+    while (true) {
+        skip_ws(line, &pos);
+        if (pos >= line.len) return error.ShortExpression;
+        if (line[pos] == ']') break;
+        if (argc >= max_argc) return error.TooManyElements;
+        argv[argc] = try eval_primary(s, line, &pos);
+        argc += 1;
+    }
+    // invariant: the loop stops on a closing bracket within the line.
+    assert(argc <= max_argc and pos < line.len);
+    pos += 1;
+    const tail = ").ok";
+    if (!std.mem.startsWith(u8, line[pos..], tail)) {
+        return error.UnexpectedToken;
+    }
+    pos += tail.len;
+    skip_ws(line, &pos);
+    var label: []const u8 = "-";
+    if (std.mem.startsWith(u8, line[pos..], "else")) {
+        pos += 4;
+        label = try eval_primary(s, line, &pos);
+    }
+    skip_ws(line, &pos);
+    if (pos != line.len or argc == 0) return error.UnexpectedToken;
+    try step_add(s, argv[0..argc], label);
+}
+
+pub fn parse_elder(s: *Side, text: []const u8) ParityError!void {
+    side_reset(s);
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "let ")) {
+            var pos: usize = 4;
+            skip_ws(line, &pos);
+            const start = pos;
+            while (pos < line.len and is_ident_char(line[pos])) pos += 1;
+            const name = line[start..pos];
+            skip_ws(line, &pos);
+            if (pos >= line.len or line[pos] != '=') {
+                return error.UnexpectedToken;
+            }
+            pos += 1;
+            const v = try eval_concat(s, line, &pos);
+            skip_ws(line, &pos);
+            if (pos != line.len) return error.UnexpectedToken;
+            try let_bind(s, name, v);
+        } else if (std.mem.startsWith(u8, line, "assert (run [")) {
+            try parse_assert(s, line);
+        } else if (std.mem.startsWith(u8, line, "say ")) {
+            parse_typed_counts(s, line);
+        } else {
+            note("RED: unrecognized elder line: {s}{c}", .{ line, nl });
+            return error.UnrecognizedElderLine;
+        }
+    }
+    // invariant: a clean parse leaves the tables within their capacity.
+    assert(s.hub_count <= max_hubs and s.let_count <= max_lets);
+}
+
+fn id_ok(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    if (!(std.ascii.isLower(id[0]) or std.ascii.isDigit(id[0]))) return false;
+    for (id) |c| {
+        const good = std.ascii.isLower(c) or std.ascii.isDigit(c) or
+            c == '_' or c == '-';
+        if (!good) return false;
+    }
+    return true;
+}
+
+fn kind_named(v: []const u8) ParityError!Kind {
+    if (std.mem.eql(u8, v, "build-run")) return .build_run;
+    if (std.mem.eql(u8, v, "rishi")) return .rishi;
+    if (std.mem.eql(u8, v, "run")) return .run;
+    if (std.mem.eql(u8, v, "cmd")) return .cmd;
+    return error.BadKind;
+}
+
+fn registry_header(
+    s: *Side,
+    key: []const u8,
+    val: []const u8,
+    have_format: *bool,
+) ParityError!void {
+    assert(s.hub_count == 0);
+    if (std.mem.eql(u8, key, "format")) {
+        if (!std.mem.eql(u8, val, format_name)) return error.BadFormat;
+        have_format.* = true;
+    } else if (std.mem.eql(u8, key, "builder")) {
+        s.builder = try pool_copy(s, val);
+    } else if (std.mem.eql(u8, key, "rishi")) {
+        s.rishi_bin = try pool_copy(s, val);
+    } else if (std.mem.eql(u8, key, "prelude")) {
+        s.prelude = try pool_copy(s, val);
+    } else if (!(std.mem.eql(u8, key, "stamp") or
+        std.mem.eql(u8, key, "voice") or std.mem.eql(u8, key, "elder")))
+    {
+        return error.UnrecognizedRegistryLine;
+    }
+}
+
+fn registry_hub_line(
+    s: *Side,
+    key: []const u8,
+    val: []const u8,
+) ParityError!void {
+    assert(s.hub_count > 0);
+    const h = &s.hubs[s.hub_count - 1];
+    if (std.mem.eql(u8, key, "kind")) {
+        h.kind = try kind_named(val);
+        h.have_kind = true;
+    } else if (std.mem.eql(u8, key, "source")) {
+        h.source = try pool_copy(s, val);
+    } else if (std.mem.eql(u8, key, "bin")) {
+        h.bin = try pool_copy(s, val);
+    } else if (std.mem.eql(u8, key, "build")) {
+        h.build = try pool_copy(s, val);
+    } else if (std.mem.eql(u8, key, "flag")) {
+        if (!std.mem.eql(u8, val, "-lc")) return error.BadFlag;
+        h.need_libc = true;
+    } else if (std.mem.eql(u8, key, "run")) {
+        const label = try pool_copy(s, val);
+        try run_add(s, h, label, &[_][]const u8{});
+        s.cont_ok = false;
+    } else if (std.mem.eql(u8, key, "arg")) {
+        if (h.run_count == 0) return error.ArgBeforeRun;
+        if (s.arg_count >= max_args) return error.TooManyArgs;
+        s.cont_start = s.pool_len;
+        s.args[s.arg_count] = try pool_copy(s, val);
+        s.arg_count += 1;
+        s.runs[s.run_count - 1].arg_count += 1;
+        s.cont_ok = true;
+    } else {
+        return error.UnrecognizedRegistryLine;
+    }
+}
+
+fn registry_continue(s: *Side, more: []const u8) ParityError!void {
+    if (!s.cont_ok or s.arg_count == 0) return error.ContinuationWithoutArg;
+    _ = try pool_copy(s, more);
+    s.args[s.arg_count - 1] = s.pool[s.cont_start..s.pool_len];
+    assert(s.cont_start < s.pool_len);
+}
+
+fn registry_check(s: *const Side, have_format: bool) ParityError!void {
+    if (!have_format) return error.BadFormat;
+    if (s.builder.len == 0 or s.rishi_bin.len == 0) return error.MissingField;
+    if (s.prelude.len == 0) return error.MissingField;
+    var i: u32 = 0;
+    while (i < s.hub_count) : (i += 1) {
+        const h = &s.hubs[i];
+        if (!h.have_kind or h.run_count == 0) return error.MissingField;
+        const need_source = h.kind != .run;
+        const need_bin = h.kind == .build_run or h.kind == .run;
+        if (need_source and h.source.len == 0) return error.MissingField;
+        if (need_bin and h.bin.len == 0) return error.MissingField;
+        if (h.kind == .build_run and h.build.len == 0) {
+            return error.MissingField;
+        }
+        var j: u32 = 0;
+        while (j < i) : (j += 1) {
+            if (std.mem.eql(u8, s.hubs[j].id, h.id)) {
+                return error.DuplicateHubId;
+            }
+        }
+    }
+}
+
+pub fn parse_registry(s: *Side, text: []const u8) ParityError!void {
+    side_reset(s);
+    var have_format = false;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '+') {
+            try registry_continue(s, line[1..]);
+            continue;
+        }
+        const sp = std.mem.indexOfScalar(u8, line, ' ');
+        const key = if (sp) |i| line[0..i] else line;
+        const val = if (sp) |i| std.mem.trim(u8, line[i + 1 ..], &ws) else "";
+        if (std.mem.eql(u8, key, "spindle")) {
+            if (!id_ok(val)) return error.BadHubId;
+            const h = try hub_open(s, .run);
+            h.have_kind = false;
+            h.id = try pool_copy(s, val);
+            s.cont_ok = false;
+        } else if (s.hub_count == 0) {
+            try registry_header(s, key, val, &have_format);
+        } else {
+            try registry_hub_line(s, key, val);
+        }
+    }
+    try registry_check(s, have_format);
+}
+
+fn same(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn compare_runs(
+    e: *const Side,
+    r: *const Side,
+    eh: *const Hub,
+    rh: *const Hub,
+) ParityError!void {
+    assert(eh.run_count == rh.run_count);
+    var k: u32 = 0;
+    while (k < eh.run_count) : (k += 1) {
+        const er = &e.runs[eh.run_first + k];
+        const rr = &r.runs[rh.run_first + k];
+        if (!same(er.label, rr.label)) {
+            note("RED: run label differs in hub {s}{c}", .{ rh.id, nl });
+            return error.RunLabelDiffers;
+        }
+        if (er.arg_count != rr.arg_count) {
+            note("RED: run args differ in hub {s}{c}", .{ rh.id, nl });
+            return error.RunArgCountDiffers;
+        }
+        var m: u32 = 0;
+        while (m < er.arg_count) : (m += 1) {
+            const ea = e.args[er.arg_first + m];
+            const ra = r.args[rr.arg_first + m];
+            if (!same(ea, ra)) {
+                note(
+                    "RED: arg differs in hub {s}: {s}{c}",
+                    .{ rh.id, ea, nl },
+                );
+                return error.RunArgDiffers;
+            }
+        }
+    }
+}
+
+fn compare_hub(
+    e: *const Side,
+    r: *const Side,
+    i: u32,
+) ParityError!void {
+    // invariant: the index stands inside both hub tables.
+    assert(i < e.hub_count and i < r.hub_count);
+    const eh = &e.hubs[i];
+    const rh = &r.hubs[i];
+    if (eh.kind != rh.kind) {
+        note("RED: kind differs in hub {s}{c}", .{ rh.id, nl });
+        return error.HubKindDiffers;
+    }
+    if (!same(eh.source, rh.source)) {
+        note("RED: source differs in hub {s}{c}", .{ rh.id, nl });
+        return error.HubSourceDiffers;
+    }
+    if (!same(eh.bin, rh.bin)) {
+        note("RED: bin differs in hub {s}{c}", .{ rh.id, nl });
+        return error.HubBinDiffers;
+    }
+    if (!same(eh.build, rh.build)) {
+        note("RED: build label differs in hub {s}{c}", .{ rh.id, nl });
+        return error.BuildLabelDiffers;
+    }
+    if (eh.need_libc != rh.need_libc) {
+        note("RED: build flag differs in hub {s}{c}", .{ rh.id, nl });
+        return error.BuildFlagDiffers;
+    }
+    if (eh.run_count != rh.run_count) {
+        note("RED: run count differs in hub {s}{c}", .{ rh.id, nl });
+        return error.RunCountDiffers;
+    }
+    try compare_runs(e, r, eh, rh);
+}
+
+pub fn compare(e: *const Side, r: *const Side) ParityError!void {
+    if (!same(e.builder, r.builder) or !same(e.rishi_bin, r.rishi_bin) or
+        !same(e.prelude, r.prelude))
+    {
+        note("RED: header differs (builder, rishi, or prelude){c}", .{nl});
+        return error.HeaderDiffers;
+    }
+    if (e.hub_count != r.hub_count) {
+        note(
+            "RED: elder holds {d} hubs and the registry holds {d}{c}",
+            .{ e.hub_count, r.hub_count, nl },
+        );
+        return error.HubCountDiffers;
+    }
+    var i: u32 = 0;
+    while (i < e.hub_count) : (i += 1) try compare_hub(e, r, i);
+    assert(i == r.hub_count);
+}
+
+fn proofs_of(s: *const Side) u32 {
+    var total: u32 = 0;
+    var i: u32 = 0;
+    while (i < s.hub_count) : (i += 1) {
+        const h = &s.hubs[i];
+        total += h.run_count + @as(u32, if (h.kind == .build_run) 1 else 0);
+    }
+    assert(total >= s.hub_count);
+    return total;
+}
+
+// A typed closing line must carry the measured counts, so the number printed
+// at the end of the elder script can never drift from the evidence behind it.
+fn closing_line(e: *const Side) ParityError!void {
+    const hubs = e.hub_count;
+    const proofs = proofs_of(e);
+    assert(hubs <= max_hubs and proofs >= hubs);
+    if (!e.typed_seen) return;
+    if (e.typed_hubs == hubs and e.typed_proofs == proofs) return;
+    note(
+        "RED: the closing line reads {d} spindles & {d} proofs, " ++
+            "measured {d} & {d}{c}",
+        .{ e.typed_hubs, e.typed_proofs, hubs, proofs, nl },
+    );
+    return error.ClosingLineDiffers;
+}
+
+fn check_pair(elder_text: []const u8, reg_text: []const u8) ParityError!void {
+    try parse_elder(&elder_side, elder_text);
+    try parse_registry(&reg_side, reg_text);
+    try compare(&elder_side, &reg_side);
+    try closing_line(&elder_side);
+}
+
+const mini_body =
+    \\let rb = "tools/fixtures/r/rye_build.sh"
+    \\let rishi = "languages/rishi/bin/rishi"
+    \\let dir = "docs/a/"
+    \\assert (run ["mkdir" "-p" "tools/.build"]).ok else "mkdir failed"
+    \\let s1 = "modules/a.rye"
+    \\let o1 = "-femit-bin=tools/.build/a"
+    \\assert (run ["sh" rb s1 o1]).ok else "a build"
+    \\assert (run ["tools/.build/a" "selftest"]).ok else "a run"
+    \\assert (run ["tools/.build/a" (dir + "long-name.md")]).ok
+    \\let w1 = "tools/x_witness.rish"
+    \\assert (run [rishi "run" w1]).ok else "x"
+    \\
+;
+
+const mini_say_good =
+    "say \"GREEN: witness_all -- 2 spindles & 4 proofs on metal!\"\n";
+const mini_say_drift =
+    "say \"GREEN: witness_all -- 9 spindles & 4 proofs on metal!\"\n";
+
+const mini_registry_head =
+    \\format witness-registry-v1
+    \\stamp 20261201.000000
+    \\voice Kyri
+    \\elder tools/witness_all.rish
+    \\builder tools/fixtures/r/rye_build.sh
+    \\rishi languages/rishi/bin/rishi
+    \\prelude tools/.build
+    \\
+    \\spindle a
+    \\kind build-run
+    \\source modules/a.rye
+    \\bin a
+    \\build a build
+    \\run a run
+    \\arg selftest
+    \\run -
+    \\arg docs/a/long-
+    \\+name.md
+    \\
+;
+
+const mini_registry_tail =
+    \\spindle x
+    \\kind rishi
+    \\source tools/x_witness.rish
+    \\run x
+    \\
+;
+
+fn expect_refusal(
+    which: ParityError,
+    elder_text: []const u8,
+    reg_text: []const u8,
+) ParityError!void {
+    if (check_pair(elder_text, reg_text)) |_| {
+        print("RED: a planted violation was accepted ({s}){c}", .{
+            @errorName(which),
+            nl,
+        });
+        return error.HubCountDiffers;
+    } else |err| {
+        if (err != which) {
+            print("RED: wanted {s}, got {s}{c}", .{
+                @errorName(which),
+                @errorName(err),
+                nl,
+            });
+            return err;
+        }
+    }
+}
+
+fn run_selftest() ParityError!u8 {
+    quiet = true;
+    const mini_elder = mini_body ++ mini_say_good;
+    const good = mini_registry_head ++ "\n" ++ mini_registry_tail;
+    // welcome: the mini elder and the mini registry agree, row for row
+    try check_pair(mini_elder, good);
+    assert(elder_side.hub_count == 2 and reg_side.hub_count == 2);
+    assert(proofs_of(&elder_side) == 4 and proofs_of(&reg_side) == 4);
+    assert(elder_side.typed_hubs == 2 and elder_side.typed_proofs == 4);
+    // refusal: a registry without its second hub
+    try expect_refusal(error.HubCountDiffers, mini_elder, mini_registry_head);
+    // refusal: a changed source path
+    const moved = mini_registry_head ++ "\n" ++
+        "spindle x\nkind rishi\nsource tools/y_witness.rish\nrun x\n";
+    try expect_refusal(error.HubSourceDiffers, mini_elder, moved);
+    // refusal: a repeated spindle id
+    const twice = mini_registry_head ++ "\n" ++ "spindle a\nkind rishi\n" ++
+        "source tools/x_witness.rish\nrun x\n";
+    try expect_refusal(error.DuplicateHubId, mini_elder, twice);
+    // refusal: an elder line that no rule reads
+    try expect_refusal(
+        error.UnrecognizedElderLine,
+        mini_elder ++ "frobnicate\n",
+        good,
+    );
+    // refusal: a closing line that carries a stale count
+    try expect_refusal(
+        error.ClosingLineDiffers,
+        mini_body ++ mini_say_drift,
+        good,
+    );
+    // refusal: a format name that no reader knows
+    try expect_refusal(error.BadFormat, mini_elder, "format other-v1\n");
+    // refusal: a continuation line that follows no argument
+    try expect_refusal(
+        error.ContinuationWithoutArg,
+        mini_elder,
+        "format witness-registry-v1\n+x\n",
+    );
+    // refusal: a name that no let binding holds
+    try expect_refusal(
+        error.UnboundName,
+        mini_elder ++ "assert (run [nosuch]).ok\n",
+        good,
+    );
+    // refusal: a step that no hub kind covers
+    try expect_refusal(
+        error.UnknownStepKind,
+        mini_elder ++ "assert (run [\"echo\" \"hi\"]).ok\n",
+        good,
+    );
+    // refusal: a new elder hub that the registry lacks
+    try expect_refusal(
+        error.HubCountDiffers,
+        mini_elder ++ "assert (run [\"tools/.build/z\"]).ok else \"z\"\n",
+        good,
+    );
+    quiet = false;
+    print(
+        "GREEN: witness_registry -- parsers and parity proven on text.{c}",
+        .{nl},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    const pair = args.len >= 3;
+    const elder_path = if (pair) args[1] else "tools/witness_all.rish";
+    const reg_path = if (pair) args[2] else "tools/witness/registry.kyri";
+    const cap: std.Io.Limit = .limited(262144);
+    const elder_text = try cwd.readFileAlloc(io, elder_path, garden, cap);
+    const reg_text = try cwd.readFileAlloc(io, reg_path, garden, cap);
+    try check_pair(elder_text, reg_text);
+
+    const hubs = elder_side.hub_count;
+    const proofs = proofs_of(&elder_side);
+    assert(hubs == reg_side.hub_count and proofs == proofs_of(&reg_side));
+    print(
+        "GREEN: witness_registry -- {d} spindles & {d} proofs agree " ++
+            "row by row.{c}",
+        .{ hubs, proofs, nl },
+    );
+    if (elder_side.typed_seen) {
+        print("The typed closing line carries the measured counts.{c}", .{nl});
+    }
+    return 0;
+}
