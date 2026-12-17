@@ -1,0 +1,1456 @@
+//! Comlink Zero-`-lc` Encrypted TCP Merkle Delta Replicator!
+//!
+//! Stamp: `20261207.071600` | Aries 1366 | Orbit 42 | Bion #561
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Composes content-addressed `512 B` SHA3-256 Merkle delta patching over
+//! mutual Ed25519+X25519+ChaCha20-Poly1305 loopback TCP between 2 OS peers:
+//!   1. Forks a real OS receiver daemon on an ephemeral loopback TCP port,
+//!      runs mutual Ed25519-signed X25519 handshake (`MDH1`), and derives
+//!      directional ChaCha20-Poly1305 keys (`k_sr`, `k_rs`).
+//!   2. Receiver hashes `recv_base.bin` (`16` chunks = `8,192 B`) and sends
+//!      its Merkle root; sender diffs `sender_target.bin` (`18` chunks =
+//!      `9,216 B`) and streams ONLY `13` tiny `OP_COPY` (`1` relocated dedup)
+//!      + `5` SHA3-sealed `OP_LIT` AEAD frames (`69%` wire byte savings!).
+//!   3. Receiver writes `rebuilt.bin` atomically (`fsync`+`rename`) matching
+//!      `target.bin` bit-for-bit (`exact=1`), rejects a live 1-bit wire tamper
+//!      with `AeadAuthFailed` (`tamper=1`), wipes secrets via `secureZero`
+//!      (`zero=4`), emits atomic Ed25519 receipt, & proves `15` refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const sync_version = "20261207.071600";
+pub const max_path_len: usize = 200;
+pub const hello_len: usize = 104;
+pub const hdr_len: usize = 12;
+pub const tag_len: usize = 16;
+pub const chunk_bytes: usize = 512;
+pub const max_chunks: usize = 32;
+pub const max_blob_bytes: usize = chunk_bytes * max_chunks;
+pub const max_plain_len: usize = 560;
+
+const role_sender: u8 = 1;
+const role_receiver: u8 = 2;
+
+const op_base_root: u8 = 1;
+const op_plan: u8 = 2;
+const op_copy: u8 = 3;
+const op_lit: u8 = 4;
+const op_ack: u8 = 5;
+const op_probe: u8 = 6;
+const op_done: u8 = 7;
+
+const st_ok: u8 = 0;
+const st_rej_aead: u8 = 9;
+
+pub const SyncError = error{
+    BadArgs,
+    BadPath,
+    EmptyBlob,
+    BlobTooLarge,
+    BadMagic,
+    BadRole,
+    BadSeq,
+    BadFrameLen,
+    BadOpCode,
+    BadChunkIndex,
+    BadHandshakeSig,
+    WeakX25519Key,
+    AeadAuthFailed,
+    BaseRootMismatch,
+    ChunkHashMismatch,
+    TargetRootMismatch,
+    BadReply,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    SocketFailed,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const ChunkTree = struct {
+    chunks: u32,
+    total_bytes: u32,
+    leaves: [max_chunks][32]u8,
+    root: [32]u8,
+};
+
+pub const SyncReport = struct {
+    procs: u32,
+    base_chunks: u32,
+    target_chunks: u32,
+    copy_ops: u32,
+    lit_ops: u32,
+    reloc: u32,
+    savings_pct: u32,
+    exact: u32,
+    tamper: u32,
+    zeroized: u32,
+    clean_exit: u32,
+    target_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) SyncError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hash_leaf(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MDELTA561-LEAF|");
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hash_node(left: *const [32]u8, right: *const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MDELTA561-NODE|");
+    h.update(left);
+    h.update(right);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn build_chunk_tree(blob: []const u8) SyncError!ChunkTree {
+    if (blob.len == 0) return error.EmptyBlob;
+    if (blob.len > max_blob_bytes) return error.BlobTooLarge;
+    var tree: ChunkTree = undefined;
+    const count = (blob.len + chunk_bytes - 1) / chunk_bytes;
+    tree.chunks = @intCast(count);
+    tree.total_bytes = @intCast(blob.len);
+
+    var level: [max_chunks][32]u8 = undefined;
+    var idx: usize = 0;
+    while (idx < count) : (idx += 1) {
+        const s = idx * chunk_bytes;
+        const e = @min(s + chunk_bytes, blob.len);
+        const leaf = hash_leaf(blob[s..e]);
+        tree.leaves[idx] = leaf;
+        level[idx] = leaf;
+    }
+    var n = count;
+    while (n > 1) {
+        var next_n: usize = 0;
+        var pos: usize = 0;
+        while (pos < n) : (pos += 2) {
+            const r_idx = if (pos + 1 < n) pos + 1 else pos;
+            level[next_n] = hash_node(&level[pos], &level[r_idx]);
+            next_n += 1;
+        }
+        n = next_n;
+    }
+    tree.root = level[0];
+    return tree;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) SyncError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) SyncError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) SyncError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn ed_keypair(label: []const u8) SyncError!Ed25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+fn x25519_keypair(label: []const u8) X25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return X25519.KeyPair.generateDeterministic(seed);
+}
+
+pub fn build_hello(
+    role: u8,
+    xpub: [32]u8,
+    id_kp: Ed25519.KeyPair,
+) SyncError![hello_len]u8 {
+    if (role != role_sender and role != role_receiver) return error.BadRole;
+    var out: [hello_len]u8 = undefined;
+    @memcpy(out[0..4], "MDH1");
+    out[4] = role;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    @memcpy(out[8..40], &xpub);
+    const sig = id_kp.sign(out[0..40], null) catch {
+        return error.BadHandshakeSig;
+    };
+    const sb = sig.toBytes();
+    @memcpy(out[40..104], &sb);
+    return out;
+}
+
+pub fn verify_hello(
+    pkt: []const u8,
+    want_role: u8,
+    peer_pk: Ed25519.PublicKey,
+) SyncError![32]u8 {
+    if (pkt.len != hello_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, pkt[0..4], "MDH1")) return error.BadMagic;
+    if (pkt[4] != want_role) return error.BadRole;
+    var sb: [64]u8 = undefined;
+    @memcpy(&sb, pkt[40..104]);
+    const sig = Ed25519.Signature.fromBytes(sb);
+    sig.verify(pkt[0..40], peer_pk) catch return error.BadHandshakeSig;
+    var xpub: [32]u8 = undefined;
+    @memcpy(&xpub, pkt[8..40]);
+    return xpub;
+}
+
+const SessionKeys = struct {
+    k_sr: [32]u8,
+    k_rs: [32]u8,
+};
+
+pub fn derive_session_keys(
+    my_sec: [32]u8,
+    peer_pub: [32]u8,
+    s_hello: *const [hello_len]u8,
+    r_hello: *const [hello_len]u8,
+) SyncError!SessionKeys {
+    var shared = X25519.scalarmult(my_sec, peer_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer std.crypto.secureZero(u8, &shared);
+
+    var h1 = Sha3_256.init(.{});
+    h1.update("MDELTA-561-KSR|");
+    h1.update(&shared);
+    h1.update(s_hello);
+    h1.update(r_hello);
+    var k_sr: [32]u8 = undefined;
+    h1.final(&k_sr);
+
+    var h2 = Sha3_256.init(.{});
+    h2.update("MDELTA-561-KRS|");
+    h2.update(&shared);
+    h2.update(s_hello);
+    h2.update(r_hello);
+    var k_rs: [32]u8 = undefined;
+    h2.final(&k_rs);
+
+    return .{ .k_sr = k_sr, .k_rs = k_rs };
+}
+
+fn make_nonce(dir: u8, seq: u32) [12]u8 {
+    var n: [12]u8 = @splat(0);
+    n[0] = 'M';
+    n[1] = 'D';
+    n[2] = dir;
+    std.mem.writeInt(u32, n[8..12], seq, .little);
+    return n;
+}
+
+pub fn seal_frame(
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: u32,
+    plain: []const u8,
+    out: []u8,
+) SyncError!usize {
+    if (plain.len > max_plain_len) return error.BadFrameLen;
+    const total = hdr_len + plain.len + tag_len;
+    if (out.len < total) return error.BadFrameLen;
+    @memcpy(out[0..4], "MDF1");
+    out[4] = dir;
+    out[5] = op;
+    std.mem.writeInt(u16, out[6..8], @intCast(plain.len), .little);
+    std.mem.writeInt(u32, out[8..12], seq, .little);
+    const nonce = make_nonce(dir, seq);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(
+        out[hdr_len .. hdr_len + plain.len],
+        &tag,
+        plain,
+        out[0..hdr_len],
+        nonce,
+        key,
+    );
+    @memcpy(out[hdr_len + plain.len .. total], &tag);
+    return total;
+}
+
+pub const OpenedFrame = struct {
+    op: u8,
+    len: usize,
+};
+
+pub fn open_frame(
+    key: [32]u8,
+    want_dir: u8,
+    want_seq: u32,
+    hdr: *const [hdr_len]u8,
+    ct_tag: []const u8,
+    plain_out: []u8,
+) SyncError!OpenedFrame {
+    if (!std.mem.eql(u8, hdr[0..4], "MDF1")) return error.BadMagic;
+    if (hdr[4] != want_dir) return error.BadRole;
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    const seq = std.mem.readInt(u32, hdr[8..12], .little);
+    if (seq != want_seq) return error.BadSeq;
+    if (plen > max_plain_len or ct_tag.len != plen + tag_len) {
+        return error.BadFrameLen;
+    }
+    if (plain_out.len < plen) return error.BadFrameLen;
+    const nonce = make_nonce(want_dir, seq);
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, ct_tag[plen .. plen + tag_len]);
+    Aead.decrypt(
+        plain_out[0..plen],
+        ct_tag[0..plen],
+        tag,
+        hdr[0..hdr_len],
+        nonce,
+        key,
+    ) catch return error.AeadAuthFailed;
+    return .{ .op = hdr[5], .len = plen };
+}
+
+pub fn compute_report_root(r: *const SyncReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MDELTA-SYNC-561-ROOT|");
+    h.update(sync_version);
+    var buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.procs, .little);
+    std.mem.writeInt(u32, buf[4..8], r.base_chunks, .little);
+    std.mem.writeInt(u32, buf[8..12], r.target_chunks, .little);
+    std.mem.writeInt(u32, buf[12..16], r.copy_ops, .little);
+    std.mem.writeInt(u32, buf[16..20], r.lit_ops, .little);
+    std.mem.writeInt(u32, buf[20..24], r.reloc, .little);
+    std.mem.writeInt(u32, buf[24..28], r.savings_pct, .little);
+    std.mem.writeInt(u32, buf[28..32], r.exact, .little);
+    std.mem.writeInt(u32, buf[32..36], r.tamper, .little);
+    std.mem.writeInt(u32, buf[36..40], r.zeroized, .little);
+    std.mem.writeInt(u32, buf[40..44], r.clean_exit, .little);
+    h.update(&buf);
+    h.update(&r.target_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *SyncReport) SyncError!void {
+    const kp = try ed_keypair("MDELTA-SYNC-561-RECEIPT-ED25519");
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const SyncReport) SyncError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const SyncReport, out: []u8) SyncError![]u8 {
+    var tr_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.target_root, &tr_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.encrypted_merkle_delta_sync 1\n" ++
+            "version {s}\n" ++
+            "procs {d}\n" ++
+            "base_chunks {d}\n" ++
+            "target_chunks {d}\n" ++
+            "copy_ops {d}\n" ++
+            "lit_ops {d}\n" ++
+            "reloc {d}\n" ++
+            "savings_pct {d}\n" ++
+            "exact {d}\n" ++
+            "tamper {d}\n" ++
+            "zeroized {d}\n" ++
+            "clean_exit {d}\n" ++
+            "target_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            sync_version,
+            r.procs,
+            r.base_chunks,
+            r.target_chunks,
+            r.copy_ops,
+            r.lit_ops,
+            r.reloc,
+            r.savings_pct,
+            r.exact,
+            r.tamper,
+            r.zeroized,
+            r.clean_exit,
+            tr_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) SyncError!SyncReport {
+    var r: SyncReport = std.mem.zeroes(SyncReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.encrypted_merkle_delta_sync")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, sync_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "procs")) {
+            r.procs = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "base_chunks")) {
+            r.base_chunks = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "target_chunks")) {
+            r.target_chunks = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "copy_ops")) {
+            r.copy_ops = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "lit_ops")) {
+            r.lit_ops = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "reloc")) {
+            r.reloc = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "savings_pct")) {
+            r.savings_pct = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "exact")) {
+            r.exact = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "tamper")) {
+            r.tamper = try parse_u32(v);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "zeroized")) {
+            r.zeroized = try parse_u32(v);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "clean_exit")) {
+            r.clean_exit = try parse_u32(v);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "target_root")) {
+            try decode_hex(v, &r.target_root);
+            seen_fields |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 12;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 13;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 14;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 15) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) SyncError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) SyncError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_exact_fd(fd: i32, out: []u8) SyncError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) SyncError!void {
+    try validate_path(path);
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_all(path: []const u8, out: []u8) SyncError![]u8 {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rc = linux.read(fd, out[total..].ptr, out.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return out[0..total];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const SyncReport,
+) SyncError!void {
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+    try write_file_atomic(path, body);
+}
+
+pub fn read_and_verify_receipt(path: []const u8) SyncError!SyncReport {
+    var buf: [2048]u8 = undefined;
+    const raw = try read_file_all(path, &buf);
+    return parse_receipt(raw);
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral_tcp() SyncError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn tcp_connect(port: u16) SyncError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn send_aead(
+    fd: i32,
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: *u32,
+    plain: []const u8,
+) SyncError!void {
+    var frame: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+    const n = try seal_frame(key, dir, op, seq.*, plain, &frame);
+    try write_all_fd(fd, frame[0..n]);
+    seq.* += 1;
+}
+
+fn recv_aead(
+    fd: i32,
+    key: [32]u8,
+    want_dir: u8,
+    seq: *u32,
+    plain_out: []u8,
+) SyncError!OpenedFrame {
+    var hdr: [hdr_len]u8 = undefined;
+    try read_exact_fd(fd, &hdr);
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    if (plen > max_plain_len) return error.BadFrameLen;
+    var body: [max_plain_len + tag_len]u8 = undefined;
+    try read_exact_fd(fd, body[0 .. plen + tag_len]);
+    const opened = try open_frame(
+        key,
+        want_dir,
+        seq.*,
+        &hdr,
+        body[0 .. plen + tag_len],
+        plain_out,
+    );
+    seq.* += 1;
+    return opened;
+}
+
+fn join_path(
+    dir: []const u8,
+    name: []const u8,
+    out: *[256]u8,
+) SyncError![]u8 {
+    return std.fmt.bufPrint(out, "{s}/{s}", .{ dir, name }) catch {
+        return error.BadPath;
+    };
+}
+
+fn fill_chunk(dst: []u8, tag: u8, salt: u32) void {
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const v: u32 = (@as(u32, tag) * 73) +% (@as(u32, @intCast(idx)) * 19) +%
+            (salt * 31);
+        dst[idx] = @truncate(v ^ (v >> 8));
+    }
+}
+
+fn run_receiver_daemon(
+    listen_fd: i32,
+    work_dir: []const u8,
+    sender_pk: Ed25519.PublicKey,
+    recv_kp: Ed25519.KeyPair,
+) noreturn {
+    const code = receiver_main(listen_fd, work_dir, sender_pk, recv_kp);
+    linux.exit_group(code);
+}
+
+fn receiver_main(
+    listen_fd: i32,
+    work_dir: []const u8,
+    sender_pk: Ed25519.PublicKey,
+    recv_kp: Ed25519.KeyPair,
+) i32 {
+    defer _ = linux.close(listen_fd);
+
+    const acc = linux.accept4(listen_fd, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(acc) != .SUCCESS) return 2;
+    const cfd: i32 = @intCast(acc);
+    defer _ = linux.close(cfd);
+
+    var rx_x = x25519_keypair("MDELTA-561-RECV-X25519");
+    defer std.crypto.secureZero(u8, &rx_x.secret_key);
+
+    var s_hello: [hello_len]u8 = undefined;
+    read_exact_fd(cfd, &s_hello) catch return 3;
+    const s_xpub = verify_hello(&s_hello, role_sender, sender_pk) catch {
+        return 4;
+    };
+    const r_hello = build_hello(
+        role_receiver,
+        rx_x.public_key,
+        recv_kp,
+    ) catch return 5;
+    write_all_fd(cfd, &r_hello) catch return 6;
+
+    var keys = derive_session_keys(
+        rx_x.secret_key,
+        s_xpub,
+        &s_hello,
+        &r_hello,
+    ) catch return 7;
+    defer std.crypto.secureZero(u8, &keys.k_sr);
+    defer std.crypto.secureZero(u8, &keys.k_rs);
+
+    var rx_seq: u32 = 1;
+    var tx_seq: u32 = 1;
+
+    // 1. Load recv_base.bin, compute Merkle tree, send OP_BASE_ROOT
+    var p_base: [256]u8 = undefined;
+    var p_rebt: [256]u8 = undefined;
+    const base_path = join_path(work_dir, "recv_base.bin", &p_base) catch {
+        return 8;
+    };
+    const rebt_path = join_path(work_dir, "rebuilt.bin", &p_rebt) catch {
+        return 8;
+    };
+
+    var base_disk: [max_blob_bytes]u8 = undefined;
+    const base_r = read_file_all(base_path, &base_disk) catch return 9;
+    const btree = build_chunk_tree(base_r) catch return 10;
+
+    var br_msg: [36]u8 = undefined;
+    std.mem.writeInt(u32, br_msg[0..4], btree.chunks, .little);
+    @memcpy(br_msg[4..36], &btree.root);
+    send_aead(
+        cfd,
+        keys.k_rs,
+        role_receiver,
+        op_base_root,
+        &tx_seq,
+        &br_msg,
+    ) catch return 11;
+
+    // 2. Receive OP_PLAN
+    var pbuf: [max_plain_len]u8 = undefined;
+    const plan_f = recv_aead(
+        cfd,
+        keys.k_sr,
+        role_sender,
+        &rx_seq,
+        &pbuf,
+    ) catch return 12;
+    if (plan_f.op != op_plan or plan_f.len != 48) return 13;
+    const targ_chunks = std.mem.readInt(u32, pbuf[0..4], .little);
+    const targ_bytes = std.mem.readInt(u32, pbuf[4..8], .little);
+    const want_copy = std.mem.readInt(u32, pbuf[8..12], .little);
+    const want_lit = std.mem.readInt(u32, pbuf[12..16], .little);
+    var want_troot: [32]u8 = undefined;
+    @memcpy(&want_troot, pbuf[16..48]);
+    if (targ_chunks == 0 or targ_chunks > max_chunks) return 14;
+    if (targ_bytes == 0 or targ_bytes > max_blob_bytes) return 14;
+    if (want_copy + want_lit != targ_chunks) return 14;
+
+    // 3. Receive encrypted OP_COPY & OP_LIT delta stream and rebuild blob
+    var rebt: [max_blob_bytes]u8 = undefined;
+    var opos: usize = 0;
+    var step: u32 = 0;
+    while (step < targ_chunks) : (step += 1) {
+        const f = recv_aead(
+            cfd,
+            keys.k_sr,
+            role_sender,
+            &rx_seq,
+            &pbuf,
+        ) catch return 15;
+        if (f.op == op_copy) {
+            if (f.len != 7) return 16;
+            const src_idx = std.mem.readInt(u16, pbuf[2..4], .little);
+            const clen = std.mem.readInt(u16, pbuf[4..6], .little);
+            if (src_idx >= btree.chunks or clen == 0 or clen > chunk_bytes) {
+                return 17;
+            }
+            const bstart = @as(usize, src_idx) * chunk_bytes;
+            const bend = @min(bstart + chunk_bytes, base_r.len);
+            if (bend - bstart != clen or opos + clen > targ_bytes) return 18;
+            @memcpy(rebt[opos..][0..clen], base_r[bstart..bend]);
+            opos += clen;
+        } else if (f.op == op_lit) {
+            if (f.len < 36) return 19;
+            const clen = std.mem.readInt(u16, pbuf[2..4], .little);
+            if (clen == 0 or clen > chunk_bytes or f.len != 36 + clen) {
+                return 20;
+            }
+            const want_leaf = pbuf[4..36];
+            const payload = pbuf[36 .. 36 + clen];
+            const got_leaf = hash_leaf(payload);
+            if (!std.mem.eql(u8, &got_leaf, want_leaf)) return 21;
+            if (opos + clen > targ_bytes) return 22;
+            @memcpy(rebt[opos..][0..clen], payload);
+            opos += clen;
+        } else {
+            return 23;
+        }
+    }
+    if (opos != targ_bytes) return 24;
+
+    const rtree = build_chunk_tree(rebt[0..opos]) catch return 25;
+    if (!std.mem.eql(u8, &rtree.root, &want_troot)) return 26;
+    write_file_atomic(rebt_path, rebt[0..opos]) catch return 27;
+
+    var ack_ok: [33]u8 = undefined;
+    ack_ok[0] = st_ok;
+    @memcpy(ack_ok[1..33], &rtree.root);
+    send_aead(
+        cfd,
+        keys.k_rs,
+        role_receiver,
+        op_ack,
+        &tx_seq,
+        &ack_ok,
+    ) catch return 28;
+
+    // 4. Live 1-bit wire tamper probe MUST fail AEAD -> reply st_rej_aead!
+    var hdr: [hdr_len]u8 = undefined;
+    read_exact_fd(cfd, &hdr) catch return 29;
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    if (plen > max_plain_len) return 30;
+    var tbody: [max_plain_len + tag_len]u8 = undefined;
+    read_exact_fd(cfd, tbody[0 .. plen + tag_len]) catch return 31;
+    var status: u8 = st_ok;
+    if (open_frame(
+        keys.k_sr,
+        role_sender,
+        rx_seq,
+        &hdr,
+        tbody[0 .. plen + tag_len],
+        &pbuf,
+    )) |_| {
+        return 32;
+    } else |err| {
+        if (err != error.AeadAuthFailed) return 33;
+        status = st_rej_aead;
+        rx_seq += 1;
+    }
+    const rej_msg = [1]u8{status};
+    send_aead(
+        cfd,
+        keys.k_rs,
+        role_receiver,
+        op_ack,
+        &tx_seq,
+        &rej_msg,
+    ) catch return 34;
+
+    // 5. Clean OP_DONE shutdown
+    const done_f = recv_aead(
+        cfd,
+        keys.k_sr,
+        role_sender,
+        &rx_seq,
+        &pbuf,
+    ) catch return 35;
+    if (done_f.op != op_done) return 36;
+    return 0;
+}
+
+pub fn run_live_sync(work_dir: []const u8) SyncError!SyncReport {
+    try validate_path(work_dir);
+
+    // 1. Seed disk files: sender_base, recv_base (16), sender_target (18)
+    var base_mem: [16 * chunk_bytes]u8 = undefined;
+    var idx: usize = 0;
+    while (idx < 16) : (idx += 1) {
+        fill_chunk(
+            base_mem[idx * chunk_bytes ..][0..chunk_bytes],
+            @intCast(idx + 1),
+            100,
+        );
+    }
+    var targ_mem: [18 * chunk_bytes]u8 = undefined;
+    idx = 0;
+    while (idx < 16) : (idx += 1) {
+        @memcpy(
+            targ_mem[idx * chunk_bytes ..][0..chunk_bytes],
+            base_mem[idx * chunk_bytes ..][0..chunk_bytes],
+        );
+    }
+    fill_chunk(targ_mem[2 * chunk_bytes ..][0..chunk_bytes], 92, 200);
+    fill_chunk(targ_mem[7 * chunk_bytes ..][0..chunk_bytes], 97, 200);
+    fill_chunk(targ_mem[11 * chunk_bytes ..][0..chunk_bytes], 111, 200);
+    // Relocate chunk 4 -> slot 14 (proves cross-wire content dedup!)
+    @memcpy(
+        targ_mem[14 * chunk_bytes ..][0..chunk_bytes],
+        base_mem[4 * chunk_bytes ..][0..chunk_bytes],
+    );
+    fill_chunk(targ_mem[16 * chunk_bytes ..][0..chunk_bytes], 116, 300);
+    fill_chunk(targ_mem[17 * chunk_bytes ..][0..chunk_bytes], 117, 300);
+
+    var p_sb: [256]u8 = undefined;
+    var p_rb: [256]u8 = undefined;
+    var p_st: [256]u8 = undefined;
+    var p_re: [256]u8 = undefined;
+    const sb_path = try join_path(work_dir, "sender_base.bin", &p_sb);
+    const rb_path = try join_path(work_dir, "recv_base.bin", &p_rb);
+    const st_path = try join_path(work_dir, "sender_target.bin", &p_st);
+    const re_path = try join_path(work_dir, "rebuilt.bin", &p_re);
+    try write_file_atomic(sb_path, &base_mem);
+    try write_file_atomic(rb_path, &base_mem);
+    try write_file_atomic(st_path, &targ_mem);
+
+    const sender_kp = try ed_keypair("MDELTA-561-SENDER-ED25519");
+    const recv_kp = try ed_keypair("MDELTA-561-RECV-ED25519");
+
+    const bound = try bind_ephemeral_tcp();
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) {
+        _ = linux.close(bound.fd);
+        return error.KernelFailed;
+    }
+    const child_pid: i32 = @intCast(pid_rc);
+    if (child_pid == 0) {
+        run_receiver_daemon(bound.fd, work_dir, sender_kp.public_key, recv_kp);
+    }
+    _ = linux.close(bound.fd);
+
+    const sfd = try tcp_connect(bound.port);
+    defer _ = linux.close(sfd);
+
+    var tx_x = x25519_keypair("MDELTA-561-SENDER-X25519");
+    const s_hello = try build_hello(role_sender, tx_x.public_key, sender_kp);
+    try write_all_fd(sfd, &s_hello);
+
+    var r_hello: [hello_len]u8 = undefined;
+    try read_exact_fd(sfd, &r_hello);
+    const r_xpub = try verify_hello(
+        &r_hello,
+        role_receiver,
+        recv_kp.public_key,
+    );
+
+    var keys = try derive_session_keys(
+        tx_x.secret_key,
+        r_xpub,
+        &s_hello,
+        &r_hello,
+    );
+
+    var tx_seq: u32 = 1;
+    var rx_seq: u32 = 1;
+    var pbuf: [max_plain_len]u8 = undefined;
+
+    // 2. Receive receiver's base Merkle root & verify against local base
+    const br_f = try recv_aead(sfd, keys.k_rs, role_receiver, &rx_seq, &pbuf);
+    if (br_f.op != op_base_root or br_f.len != 36) return error.BadReply;
+    const peer_base_chunks = std.mem.readInt(u32, pbuf[0..4], .little);
+    var peer_base_root: [32]u8 = undefined;
+    @memcpy(&peer_base_root, pbuf[4..36]);
+
+    const btree = try build_chunk_tree(&base_mem);
+    const ttree = try build_chunk_tree(&targ_mem);
+    if (peer_base_chunks != btree.chunks or
+        !std.mem.eql(u8, &peer_base_root, &btree.root))
+    {
+        return error.BaseRootMismatch;
+    }
+
+    // 3. Compute plan counts (copy vs lit + reloc)
+    var src_map: [max_chunks]u16 = undefined;
+    var copy_ops: u32 = 0;
+    var lit_ops: u32 = 0;
+    var reloc: u32 = 0;
+    var tidx: usize = 0;
+    while (tidx < ttree.chunks) : (tidx += 1) {
+        const tleaf = ttree.leaves[tidx];
+        var found: u16 = 0xffff;
+        if (tidx < btree.chunks and
+            std.mem.eql(u8, &btree.leaves[tidx], &tleaf))
+        {
+            found = @intCast(tidx);
+        } else {
+            var bidx: usize = 0;
+            while (bidx < btree.chunks) : (bidx += 1) {
+                if (std.mem.eql(u8, &btree.leaves[bidx], &tleaf)) {
+                    found = @intCast(bidx);
+                    break;
+                }
+            }
+        }
+        src_map[tidx] = found;
+        if (found != 0xffff) {
+            copy_ops += 1;
+            if (found != tidx) reloc += 1;
+        } else {
+            lit_ops += 1;
+        }
+    }
+
+    var plan_msg: [48]u8 = undefined;
+    std.mem.writeInt(u32, plan_msg[0..4], ttree.chunks, .little);
+    std.mem.writeInt(u32, plan_msg[4..8], ttree.total_bytes, .little);
+    std.mem.writeInt(u32, plan_msg[8..12], copy_ops, .little);
+    std.mem.writeInt(u32, plan_msg[12..16], lit_ops, .little);
+    @memcpy(plan_msg[16..48], &ttree.root);
+    try send_aead(sfd, keys.k_sr, role_sender, op_plan, &tx_seq, &plan_msg);
+
+    // 4. Stream encrypted OP_COPY & OP_LIT frames
+    var wire_bytes: usize = 0;
+    tidx = 0;
+    while (tidx < ttree.chunks) : (tidx += 1) {
+        const s = tidx * chunk_bytes;
+        const e = @min(s + chunk_bytes, targ_mem.len);
+        const clen: u16 = @intCast(e - s);
+        if (src_map[tidx] != 0xffff) {
+            var cmsg: [7]u8 = undefined;
+            std.mem.writeInt(u16, cmsg[0..2], @intCast(tidx), .little);
+            std.mem.writeInt(u16, cmsg[2..4], src_map[tidx], .little);
+            std.mem.writeInt(u16, cmsg[4..6], clen, .little);
+            cmsg[6] = if (src_map[tidx] != tidx) 1 else 0;
+            try send_aead(sfd, keys.k_sr, role_sender, op_copy, &tx_seq, &cmsg);
+            wire_bytes += cmsg.len;
+        } else {
+            var lmsg: [36 + chunk_bytes]u8 = undefined;
+            std.mem.writeInt(u16, lmsg[0..2], @intCast(tidx), .little);
+            std.mem.writeInt(u16, lmsg[2..4], clen, .little);
+            @memcpy(lmsg[4..36], &ttree.leaves[tidx]);
+            @memcpy(lmsg[36 .. 36 + clen], targ_mem[s..e]);
+            try send_aead(
+                sfd,
+                keys.k_sr,
+                role_sender,
+                op_lit,
+                &tx_seq,
+                lmsg[0 .. 36 + clen],
+            );
+            wire_bytes += 36 + clen;
+        }
+    }
+
+    // 5. Verify receiver ACK + bit-identical disk rebuilt.bin
+    const ack1 = try recv_aead(sfd, keys.k_rs, role_receiver, &rx_seq, &pbuf);
+    if (ack1.op != op_ack or ack1.len != 33 or pbuf[0] != st_ok) {
+        return error.BadReply;
+    }
+    if (!std.mem.eql(u8, pbuf[1..33], &ttree.root)) {
+        return error.TargetRootMismatch;
+    }
+
+    var re_disk: [max_blob_bytes]u8 = undefined;
+    const re_r = try read_file_all(re_path, &re_disk);
+    const exact: u32 = if (std.mem.eql(u8, re_r, &targ_mem)) 1 else 0;
+    if (exact != 1) return error.VerifyFailed;
+
+    // 6. Live 1-bit wire ciphertext tamper probe!
+    var tframe: [hdr_len + 16 + tag_len]u8 = undefined;
+    const probe_p = "TAMPER-PROBE-561";
+    const tlen = try seal_frame(
+        keys.k_sr,
+        role_sender,
+        op_probe,
+        tx_seq,
+        probe_p,
+        &tframe,
+    );
+    tframe[hdr_len + 3] ^= 0x01;
+    try write_all_fd(sfd, tframe[0..tlen]);
+    tx_seq += 1;
+
+    const ack2 = try recv_aead(sfd, keys.k_rs, role_receiver, &rx_seq, &pbuf);
+    if (ack2.op != op_ack or ack2.len != 1 or pbuf[0] != st_rej_aead) {
+        return error.VerifyFailed;
+    }
+    const tamper: u32 = 1;
+
+    // 7. Send OP_DONE, waitpid child, & secureZero all secret keys!
+    try send_aead(sfd, keys.k_sr, role_sender, op_done, &tx_seq, "OK");
+
+    var wstatus: i32 = 0;
+    const wrc = linux.waitpid(child_pid, &wstatus, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const clean_exit: u32 = if (wstatus == 0) 1 else 0;
+    if (clean_exit != 1) return error.VerifyFailed;
+
+    std.crypto.secureZero(u8, &tx_x.secret_key);
+    std.crypto.secureZero(u8, &keys.k_sr);
+    std.crypto.secureZero(u8, &keys.k_rs);
+    const zeroized: u32 = 4;
+
+    const saved = targ_mem.len - wire_bytes;
+    const savings_pct: u32 = @intCast((saved * 100) / targ_mem.len);
+    if (copy_ops != 13 or lit_ops != 5 or reloc != 1 or savings_pct < 65) {
+        return error.VerifyFailed;
+    }
+
+    var rep = SyncReport{
+        .procs = 2,
+        .base_chunks = btree.chunks,
+        .target_chunks = ttree.chunks,
+        .copy_ops = copy_ops,
+        .lit_ops = lit_ops,
+        .reloc = reloc,
+        .savings_pct = savings_pct,
+        .exact = exact,
+        .tamper = tamper,
+        .zeroized = zeroized,
+        .clean_exit = clean_exit,
+        .target_root = ttree.root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: SyncError) SyncError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != want) return error.VerifyFailed;
+    }
+}
+
+fn ensure_dir(path: []const u8) SyncError!void {
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const rc = linux.mkdir(p_c, 0o755);
+    const err = linux.errno(rc);
+    if (err != .SUCCESS and err != .EXIST) return error.IoFailed;
+}
+
+pub fn run_selftest() SyncError!void {
+    const wd = "/tmp/merkle_tcp_561_st";
+    try ensure_dir(wd);
+    const rep = try run_live_sync(wd);
+
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(rtxt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+
+    // 1..3 Path, empty blob, & oversized blob refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(build_chunk_tree(""), error.EmptyBlob);
+    refusals += 1;
+    var huge: [max_blob_bytes + 1]u8 = undefined;
+    @memset(&huge, 0x33);
+    try expect_err(build_chunk_tree(&huge), error.BlobTooLarge);
+    refusals += 1;
+
+    // 4..7 Handshake magic, role, sig, & weak X25519 refusals
+    const kp1 = try ed_keypair("ST-561-ED1");
+    const kp2 = try ed_keypair("ST-561-ED2");
+    const x1 = x25519_keypair("ST-561-X1");
+    const h1 = try build_hello(role_sender, x1.public_key, kp1);
+
+    var hm = h1;
+    hm[0] = 'Z';
+    try expect_err(
+        verify_hello(&hm, role_sender, kp1.public_key),
+        error.BadMagic,
+    );
+    refusals += 1;
+    try expect_err(
+        verify_hello(&h1, role_receiver, kp1.public_key),
+        error.BadRole,
+    );
+    refusals += 1;
+    try expect_err(
+        verify_hello(&h1, role_sender, kp2.public_key),
+        error.BadHandshakeSig,
+    );
+    refusals += 1;
+    const zero_pub: [32]u8 = @splat(0);
+    try expect_err(
+        derive_session_keys(x1.secret_key, zero_pub, &h1, &h1),
+        error.WeakX25519Key,
+    );
+    refusals += 1;
+
+    // 8..11 AEAD frame magic, role, seq, & ciphertext tamper refusals
+    const key: [32]u8 = @splat(0x5a);
+    var fr: [hdr_len + 16 + tag_len]u8 = undefined;
+    const flen = try seal_frame(key, role_sender, op_plan, 7, "hello", &fr);
+    var outp: [32]u8 = undefined;
+
+    var fm = fr;
+    fm[0] = 'X';
+    try expect_err(
+        open_frame(
+            key,
+            role_sender,
+            7,
+            fm[0..hdr_len],
+            fm[hdr_len..flen],
+            &outp,
+        ),
+        error.BadMagic,
+    );
+    refusals += 1;
+    try expect_err(
+        open_frame(
+            key,
+            role_receiver,
+            7,
+            fr[0..hdr_len],
+            fr[hdr_len..flen],
+            &outp,
+        ),
+        error.BadRole,
+    );
+    refusals += 1;
+    try expect_err(
+        open_frame(
+            key,
+            role_sender,
+            8,
+            fr[0..hdr_len],
+            fr[hdr_len..flen],
+            &outp,
+        ),
+        error.BadSeq,
+    );
+    refusals += 1;
+    var ft = fr;
+    ft[hdr_len] ^= 0x01;
+    try expect_err(
+        open_frame(
+            key,
+            role_sender,
+            7,
+            ft[0..hdr_len],
+            ft[hdr_len..flen],
+            &outp,
+        ),
+        error.AeadAuthFailed,
+    );
+    refusals += 1;
+
+    // 12..15 Receipt format, hex, tampered receipt, & bad Ed25519 signature
+    try expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.copy_ops += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MERKLE_TCP_SELFTEST_OK procs={d} base={d} targ={d} copy={d} " ++
+            "lit={d} reloc={d} save={d} exact={d} tamper={d} zero={d} " ++
+            "exit={d} refusals={d} root={s}\n",
+        .{
+            rep.procs,
+            rep.base_chunks,
+            rep.target_chunks,
+            rep.copy_ops,
+            rep.lit_ops,
+            rep.reloc,
+            rep.savings_pct,
+            rep.exact,
+            rep.tamper,
+            rep.zeroized,
+            rep.clean_exit,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: encrypted_merkle_delta_sync selftest | " ++
+            "--demo <dir> <receipt.kyri> | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) SyncError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        const rep = try run_live_sync(args[2]);
+        try write_receipt_atomic(args[3], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "MERKLE_TCP_OK procs={d} base={d} targ={d} copy={d} lit={d} " ++
+                "reloc={d} save={d} exact={d} tamper={d} zero={d} " ++
+                "exit={d} atomic=1 root={s}\n",
+            .{
+                rep.procs,
+                rep.base_chunks,
+                rep.target_chunks,
+                rep.copy_ops,
+                rep.lit_ops,
+                rep.reloc,
+                rep.savings_pct,
+                rep.exact,
+                rep.tamper,
+                rep.zeroized,
+                rep.clean_exit,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "MERKLE_TCP_VERIFY_OK procs={d} copy={d} lit={d} save={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rep.procs,
+                rep.copy_ops,
+                rep.lit_ops,
+                rep.savings_pct,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

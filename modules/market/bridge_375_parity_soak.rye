@@ -1,0 +1,693 @@
+//! modules/market/bridge_375_parity_soak.rye -- 8-Core 375-Peer Mycelium
+//! Six-Token Paired Bridge Arbitrage-Free Parity Soak.
+//!
+//! Stamp: `20261206.012643`
+//! Ring 2 (`modules/market`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `375` peers (`15` galaxies x
+//! `25` peers) and `45` paired bridges (`NALA<->WOV`, `WOOD<->ORE`,
+//! `AEGE<->DAR`) inside a `131,072 B` Ring-0 Tally `Region` across `8` Oregon
+//! OS threads, proving strict six-token conservation (`270,000,000` total,
+//! `drift=0`), arbitrage-free round-trip fee parity (`out2 <= amount`),
+//! `fwd == rev` receipt fold convergence, `quorum=375/375`, `serial ==
+//! parallel` Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals
+//! (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.012643";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_tokens: usize = 6; // 0:NALA 1:WOOD 2:WOV 3:AEGE 4:DAR 5:ORE
+pub const num_pairs: usize = 3; // NALA<->WOV, WOOD<->ORE, AEGE<->DAR
+pub const init_peer_tok: u64 = 100_000;
+pub const init_pool_tok: u64 = 500_000;
+pub const max_swap_amount: u64 = 50_000;
+pub const galaxy_peer_supply: u64 =
+    peers_per_galaxy * num_tokens * init_peer_tok; // 15,000,000
+pub const galaxy_pool_supply: u64 =
+    num_tokens * init_pool_tok; // 3,000,000
+pub const galaxy_supply: u64 =
+    galaxy_peer_supply + galaxy_pool_supply; // 18,000,000
+pub const total_supply: u64 = num_galaxies * galaxy_supply; // 270,000,000
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const BridgeError = error{
+    UnpairedTokenBridge,
+    ZeroAmount,
+    InsufficientFunds,
+    PoolLiquidityShortfall,
+    SlippageCapExceeded,
+    ArbitrageDetected,
+    SupplyDrift,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const PairSpec = struct {
+    tok_a: u8,
+    tok_b: u8,
+};
+
+pub const canonical_pairs = [num_pairs]PairSpec{
+    .{ .tok_a = 0, .tok_b = 2 }, // NALA <-> WOV
+    .{ .tok_a = 1, .tok_b = 5 }, // WOOD <-> ORE
+    .{ .tok_a = 3, .tok_b = 4 }, // AEGE <-> DAR
+};
+
+pub const PeerVault = struct {
+    galaxy: u16,
+    peer_id: u16,
+    balances: [num_tokens]u64,
+    swaps_done: u32,
+    round_trips: u32,
+};
+
+pub const GalaxyBridge = struct {
+    galaxy: u16,
+    pool_reserves: [num_tokens]u64,
+    fee_treasury: [num_tokens]u64,
+    swaps_settled: u32,
+    round_trips_ok: u32,
+    fees_collected: u64,
+    supply_sum: u64,
+    receipt_fold: [32]u8,
+    galaxy_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn find_pair(tok_in: u8, tok_out: u8) BridgeError!usize {
+    if (tok_in >= num_tokens or tok_out >= num_tokens or tok_in == tok_out) {
+        return error.UnpairedTokenBridge;
+    }
+    var i: usize = 0;
+    while (i < num_pairs) : (i += 1) {
+        const p = canonical_pairs[i];
+        if ((p.tok_a == tok_in and p.tok_b == tok_out) or
+            (p.tok_b == tok_in and p.tok_a == tok_out))
+        {
+            return i;
+        }
+    }
+    return error.UnpairedTokenBridge;
+}
+
+pub fn validate_lanes(lanes: []const LaneSlice) BridgeError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+fn init_galaxy(
+    g: usize,
+    peers: []PeerVault,
+    gb: *GalaxyBridge,
+) void {
+    gb.galaxy = @intCast(g);
+    var t: usize = 0;
+    while (t < num_tokens) : (t += 1) {
+        gb.pool_reserves[t] = init_pool_tok;
+        gb.fee_treasury[t] = 0;
+    }
+    gb.swaps_settled = 0;
+    gb.round_trips_ok = 0;
+    gb.fees_collected = 0;
+    gb.supply_sum = galaxy_supply;
+    gb.receipt_fold = @splat(0);
+    gb.galaxy_root = @splat(0);
+
+    var p: usize = 0;
+    while (p < peers_per_galaxy) : (p += 1) {
+        peers[p].galaxy = @intCast(g);
+        peers[p].peer_id = @intCast(g * peers_per_galaxy + p);
+        var k: usize = 0;
+        while (k < num_tokens) : (k += 1) {
+            peers[p].balances[k] = init_peer_tok;
+        }
+        peers[p].swaps_done = 0;
+        peers[p].round_trips = 0;
+    }
+}
+
+fn compute_fee(amount: u64) u64 {
+    const f = amount / 100;
+    return if (f == 0) 1 else f;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn receipt_hash(
+    g: usize,
+    p: usize,
+    round: u32,
+    tok_in: u8,
+    tok_out: u8,
+    amount: u64,
+    out_amt: u64,
+    fee: u64,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("mycelium-bridge-375-v1:");
+    mix_u64_le(&h, g);
+    mix_u64_le(&h, p);
+    mix_u64_le(&h, round);
+    const pair_b = [2]u8{ tok_in, tok_out };
+    h.update(&pair_b);
+    mix_u64_le(&h, amount);
+    mix_u64_le(&h, out_amt);
+    mix_u64_le(&h, fee);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+pub fn execute_swap(
+    peer: *PeerVault,
+    gb: *GalaxyBridge,
+    tok_in: u8,
+    tok_out: u8,
+    amount: u64,
+) BridgeError!u64 {
+    _ = try find_pair(tok_in, tok_out);
+    if (amount == 0) return error.ZeroAmount;
+    if (amount > max_swap_amount) return error.SlippageCapExceeded;
+    if (peer.balances[tok_in] < amount) return error.InsufficientFunds;
+    const fee = compute_fee(amount);
+    const out_amt = amount - fee;
+    if (gb.pool_reserves[tok_out] < out_amt) {
+        return error.PoolLiquidityShortfall;
+    }
+
+    // Strict per-token conservation:
+    // tok_in:  peer(-amount) + pool(+out_amt) + treasury(+fee) == 0
+    // tok_out: peer(+out_amt) + pool(-out_amt) == 0
+    peer.balances[tok_in] -= amount;
+    gb.pool_reserves[tok_in] += out_amt;
+    gb.fee_treasury[tok_in] += fee;
+    gb.pool_reserves[tok_out] -= out_amt;
+    peer.balances[tok_out] += out_amt;
+
+    peer.swaps_done += 1;
+    gb.swaps_settled += 1;
+    gb.fees_collected += fee;
+    return out_amt;
+}
+
+pub fn verify_galaxy_conservation(
+    peers: []const PeerVault,
+    gb: *const GalaxyBridge,
+) BridgeError!u64 {
+    var sum: u64 = 0;
+    var t: usize = 0;
+    while (t < num_tokens) : (t += 1) {
+        sum += gb.pool_reserves[t] + gb.fee_treasury[t];
+    }
+    var p: usize = 0;
+    while (p < peers_per_galaxy) : (p += 1) {
+        var k: usize = 0;
+        while (k < num_tokens) : (k += 1) {
+            sum += peers[p].balances[k];
+        }
+    }
+    if (sum != galaxy_supply) return error.SupplyDrift;
+    return sum;
+}
+
+fn run_galaxy(
+    g: usize,
+    rounds: u32,
+    peers: []PeerVault,
+    gb: *GalaxyBridge,
+) BridgeError!void {
+    init_galaxy(g, peers, gb);
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var p: usize = 0;
+        while (p < peers_per_galaxy) : (p += 1) {
+            const pair_idx = (g + p + r) % num_pairs;
+            const spec = canonical_pairs[pair_idx];
+            const dir = ((p + r) & 1) == 0;
+            const tok_in = if (dir) spec.tok_a else spec.tok_b;
+            const tok_out = if (dir) spec.tok_b else spec.tok_a;
+            const amount: u64 =
+                200 + @as(u64, @intCast((p * 17 + r * 31) % 800));
+            const out_amt = try execute_swap(
+                &peers[p],
+                gb,
+                tok_in,
+                tok_out,
+                amount,
+            );
+            const fee = amount - out_amt;
+            const rec = receipt_hash(
+                g,
+                p,
+                r,
+                tok_in,
+                tok_out,
+                amount,
+                out_amt,
+                fee,
+            );
+            xor_fold(&fwd_fold, rec);
+
+            // Every 5th peer performs an immediate round-trip arbitrage audit.
+            if ((p % 5) == 0) {
+                const back_amt = try execute_swap(
+                    &peers[p],
+                    gb,
+                    tok_out,
+                    tok_in,
+                    out_amt,
+                );
+                if (back_amt > amount) return error.ArbitrageDetected;
+                const back_fee = out_amt - back_amt;
+                const brec = receipt_hash(
+                    g,
+                    p,
+                    r + 1000,
+                    tok_out,
+                    tok_in,
+                    out_amt,
+                    back_amt,
+                    back_fee,
+                );
+                xor_fold(&fwd_fold, brec);
+                peers[p].round_trips += 1;
+                gb.round_trips_ok += 1;
+            }
+        }
+    }
+
+    // Independent reverse-order receipt fold proves order independence.
+    var rr: u32 = rounds;
+    while (rr > 0) {
+        rr -= 1;
+        var rp: usize = peers_per_galaxy;
+        while (rp > 0) {
+            rp -= 1;
+            const pair_idx = (g + rp + rr) % num_pairs;
+            const spec = canonical_pairs[pair_idx];
+            const dir = ((rp + rr) & 1) == 0;
+            const tok_in = if (dir) spec.tok_a else spec.tok_b;
+            const tok_out = if (dir) spec.tok_b else spec.tok_a;
+            const amount: u64 =
+                200 + @as(u64, @intCast((rp * 17 + rr * 31) % 800));
+            const fee = compute_fee(amount);
+            const out_amt = amount - fee;
+            const rec = receipt_hash(
+                g,
+                rp,
+                rr,
+                tok_in,
+                tok_out,
+                amount,
+                out_amt,
+                fee,
+            );
+            xor_fold(&rev_fold, rec);
+            if ((rp % 5) == 0) {
+                const back_fee = compute_fee(out_amt);
+                const back_amt = out_amt - back_fee;
+                const brec = receipt_hash(
+                    g,
+                    rp,
+                    rr + 1000,
+                    tok_out,
+                    tok_in,
+                    out_amt,
+                    back_amt,
+                    back_fee,
+                );
+                xor_fold(&rev_fold, brec);
+            }
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+    gb.receipt_fold = fwd_fold;
+    gb.supply_sum = try verify_galaxy_conservation(peers, gb);
+
+    var gh = Sha3_256.init(.{});
+    gh.update("galaxy-bridge-375:");
+    mix_u64_le(&gh, g);
+    mix_u64_le(&gh, gb.swaps_settled);
+    mix_u64_le(&gh, gb.round_trips_ok);
+    mix_u64_le(&gh, gb.fees_collected);
+    mix_u64_le(&gh, gb.supply_sum);
+    gh.update(&gb.receipt_fold);
+    var t: usize = 0;
+    while (t < num_tokens) : (t += 1) {
+        mix_u64_le(&gh, gb.pool_reserves[t]);
+        mix_u64_le(&gh, gb.fee_treasury[t]);
+    }
+    gh.final(&gb.galaxy_root);
+}
+
+const WorkerCtx = struct {
+    lane: LaneSlice,
+    rounds: u32,
+    peers: []PeerVault,
+    galaxies: []GalaxyBridge,
+    err: ?BridgeError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var g = ctx.lane.g_start;
+    while (g < ctx.lane.g_end) : (g += 1) {
+        const p0 = g * peers_per_galaxy;
+        const p1 = p0 + peers_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.rounds,
+            ctx.peers[p0..p1],
+            &ctx.galaxies[g],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakResult = struct {
+    rounds: u32,
+    region_used: usize,
+    swaps_total: u64,
+    round_trips_total: u64,
+    fees_total: u64,
+    supply_sum: u64,
+    quorum_peers: u32,
+    summary_root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn deterministic_keypair() Ed25519.KeyPair {
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("mycelium-bridge-375-ed25519-seed-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn summarize(
+    rounds: u32,
+    region_used: usize,
+    peers: []const PeerVault,
+    galaxies: []const GalaxyBridge,
+) BridgeError!SoakResult {
+    var swaps: u64 = 0;
+    var rts: u64 = 0;
+    var fees: u64 = 0;
+    var supply: u64 = 0;
+    var quorum: u32 = 0;
+
+    var h = Sha3_256.init(.{});
+    h.update("mycelium-bridge-375-summary-v1:");
+    mix_u64_le(&h, rounds);
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        swaps += galaxies[g].swaps_settled;
+        rts += galaxies[g].round_trips_ok;
+        fees += galaxies[g].fees_collected;
+        supply += galaxies[g].supply_sum;
+        h.update(&galaxies[g].galaxy_root);
+    }
+    var p: usize = 0;
+    while (p < total_peers) : (p += 1) {
+        if (peers[p].swaps_done >= rounds) quorum += 1;
+    }
+    if (supply != total_supply) return error.SupplyDrift;
+    if (quorum != total_peers) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = deterministic_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    sig.verify(&root, kp.public_key) catch return error.InvalidSignature;
+
+    return .{
+        .rounds = rounds,
+        .region_used = region_used,
+        .swaps_total = swaps,
+        .round_trips_total = rts,
+        .fees_total = fees,
+        .supply_sum = supply,
+        .quorum_peers = quorum,
+        .summary_root = root,
+        .sig = sig,
+    };
+}
+
+pub fn run_soak(rounds: u32, parallel: bool) !SoakResult {
+    try validate_lanes(&canonical_lanes);
+    var raw: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&raw);
+
+    const peer_bytes = try reg.alloc(total_peers * @sizeOf(PeerVault));
+    const gal_bytes = try reg.alloc(num_galaxies * @sizeOf(GalaxyBridge));
+    const peers: []PeerVault = @alignCast(
+        std.mem.bytesAsSlice(PeerVault, peer_bytes),
+    );
+    const galaxies: []GalaxyBridge = @alignCast(
+        std.mem.bytesAsSlice(GalaxyBridge, gal_bytes),
+    );
+    assert(peers.len == total_peers and galaxies.len == num_galaxies);
+
+    if (!parallel) {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            const p0 = g * peers_per_galaxy;
+            try run_galaxy(
+                g,
+                rounds,
+                peers[p0 .. p0 + peers_per_galaxy],
+                &galaxies[g],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var i: usize = 0;
+        while (i < num_lanes) : (i += 1) {
+            ctxs[i] = .{
+                .lane = canonical_lanes[i],
+                .rounds = rounds,
+                .peers = peers,
+                .galaxies = galaxies,
+            };
+            threads[i] = try std.Thread.spawn(.{}, worker_main, .{&ctxs[i]});
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            threads[i].join();
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            if (ctxs[i].err) |e| return e;
+        }
+    }
+
+    return try summarize(rounds, reg.used(), peers, galaxies);
+}
+
+fn expect_err(res: anytype, want: anytype) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |err| {
+        if (err != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    var peers: [peers_per_galaxy]PeerVault = undefined;
+    var gb: GalaxyBridge = undefined;
+    init_galaxy(0, &peers, &gb);
+
+    // 1. Unpaired token bridge (NALA <-> WOOD) refused by name.
+    try expect_err(
+        execute_swap(&peers[0], &gb, 0, 1, 500),
+        error.UnpairedTokenBridge,
+    );
+    refusals += 1;
+
+    // 2. Zero amount swap refused by name.
+    try expect_err(
+        execute_swap(&peers[0], &gb, 0, 2, 0),
+        error.ZeroAmount,
+    );
+    refusals += 1;
+
+    // 3. Insufficient peer funds refused by name.
+    peers[0].balances[0] = 100;
+    try expect_err(
+        execute_swap(&peers[0], &gb, 0, 2, 500),
+        error.InsufficientFunds,
+    );
+    peers[0].balances[0] = init_peer_tok;
+    refusals += 1;
+
+    // 4. Pool liquidity shortfall refused by name.
+    gb.pool_reserves[2] = 50;
+    try expect_err(
+        execute_swap(&peers[0], &gb, 0, 2, 500),
+        error.PoolLiquidityShortfall,
+    );
+    gb.pool_reserves[2] = init_pool_tok;
+    refusals += 1;
+
+    // 5. Slippage / single-tx cap exceeded refused by name.
+    try expect_err(
+        execute_swap(&peers[0], &gb, 0, 2, max_swap_amount + 1),
+        error.SlippageCapExceeded,
+    );
+    refusals += 1;
+
+    // 6. Invalid lane partition refused by name.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[3].g_end = 7;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 7. Tampered Ed25519 bridge receipt refused by name.
+    const kp = deterministic_keypair();
+    var msg: [32]u8 = @splat(0x42);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: BridgeError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch break :blk error.InvalidSignature;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidSignature);
+    refusals += 1;
+
+    // 8. Unauthorized 1-unit mint detected immediately as SupplyDrift.
+    peers[0].balances[0] += 1;
+    try expect_err(
+        verify_galaxy_conservation(&peers, &gb),
+        error.SupplyDrift,
+    );
+    peers[0].balances[0] -= 1;
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.swaps_total != par.swaps_total or
+        ser.round_trips_total != par.round_trips_total or
+        ser.fees_total != par.fees_total or
+        ser.supply_sum != total_supply)
+    {
+        print("REFUSED SupplyDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: bridge_375_parity_soak -- 375 peers (15x25), {d} lanes, " ++
+            "{d} rounds, {d} swaps ({d} rt-audits, fees={d}), " ++
+            "supply={d} drift=0, region={d}/{d} B, fwd==rev, " ++
+            "quorum={d}/375, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.swaps_total,
+            par.round_trips_total,
+            par.fees_total,
+            par.supply_sum,
+            par.region_used,
+            region_cap,
+            par.quorum_peers,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

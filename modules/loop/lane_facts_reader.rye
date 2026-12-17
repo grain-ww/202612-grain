@@ -1,0 +1,565 @@
+//! modules/loop/lane_facts_reader.rye -- bounded Kyri lane-fact ledger reader.
+//!
+//! Reads `format lane-facts-v1` records (`bounds`, `path`, `red`, `lane-open`,
+//! `lease-grant`, `lease-renew`, `result-submit`, `merge-seal`), maps path
+//! names onto bitmasks of `lane_fold.PathTable`, maps open Standfast reds onto
+//! the `reds` bitmask, and replays the ledger through `lane_fold.Fold(20,128)`.
+//!
+//!   lane_facts_reader selftest
+//!   lane_facts_reader replay modules/loop/lane-facts.kyri
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Dir = std.Io.Dir;
+const lf = @import("lane_fold.rye");
+
+pub const version = "20261205.174100";
+const nl: u8 = 10;
+const max_source_bytes: u32 = 32768;
+const max_line_cols: u32 = 80;
+const max_paths: u32 = 64;
+const max_facts: u32 = 64;
+const max_tokens: u32 = 10;
+const RealFold = lf.Fold(20, 128);
+
+pub const ParseError = error{
+    MissingFormat,
+    BadFormat,
+    LineTooLong,
+    UnknownRecord,
+    BadArity,
+    BadNumber,
+    UnknownPathName,
+    BadLaneId,
+    TooManyPaths,
+    TooManyFacts,
+    EmptyLedger,
+    MissingBounds,
+    UnreadableFile,
+};
+
+pub const Ledger = struct {
+    bounds: lf.Bounds,
+    has_bounds: bool,
+    path_names: [max_paths][]const u8,
+    n_paths: u32,
+    reds: u64,
+    facts: [max_facts]lf.Fact,
+    n_facts: u32,
+};
+
+fn split_tokens(line: []const u8, out: *[max_tokens][]const u8) u32 {
+    assert(line.len <= max_source_bytes);
+    var n: u32 = 0;
+    var i: u32 = 0;
+    const len: u32 = @intCast(line.len);
+    while (i < len) {
+        while (i < len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+        if (i >= len) break;
+        const start = i;
+        while (i < len and line[i] != ' ' and line[i] != '\t') : (i += 1) {}
+        if (n < max_tokens) {
+            out[n] = line[start..i];
+            n += 1;
+        } else {
+            return max_tokens + 1;
+        }
+    }
+    assert(n <= max_tokens);
+    return n;
+}
+
+fn parse_u32(tok: []const u8) ParseError!u32 {
+    if (tok.len == 0) return error.BadNumber;
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadNumber;
+}
+
+fn parse_u8(tok: []const u8) ParseError!u8 {
+    if (tok.len == 0) return error.BadNumber;
+    return std.fmt.parseInt(u8, tok, 10) catch return error.BadNumber;
+}
+
+fn path_bit(led: *const Ledger, name: []const u8) ParseError!u64 {
+    assert(led.n_paths <= max_paths);
+    if (name.len == 0) return error.UnknownPathName;
+    var i: u32 = 0;
+    while (i < led.n_paths) : (i += 1) {
+        if (std.mem.eql(u8, led.path_names[i], name)) {
+            return @as(u64, 1) << @as(u6, @intCast(i));
+        }
+    }
+    return error.UnknownPathName;
+}
+
+fn parse_path_mask(led: *const Ledger, csv: []const u8) ParseError!u64 {
+    assert(led.n_paths <= max_paths);
+    if (csv.len == 0) return error.UnknownPathName;
+    var mask: u64 = 0;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |part| {
+        mask |= try path_bit(led, part);
+    }
+    assert(mask != 0);
+    return mask;
+}
+
+fn parse_lane_mask(csv: []const u8) ParseError!u32 {
+    if (csv.len == 0) return error.BadLaneId;
+    var mask: u32 = 0;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |part| {
+        const id = try parse_u8(part);
+        if (id == 0 or id >= 20) return error.BadLaneId;
+        mask |= @as(u32, 1) << @as(u5, @intCast(id));
+    }
+    assert(mask != 0);
+    return mask;
+}
+
+fn push_fact(led: *Ledger, f: lf.Fact) ParseError!void {
+    assert(led.n_facts <= max_facts);
+    if (led.n_facts >= max_facts) return error.TooManyFacts;
+    led.facts[led.n_facts] = f;
+    led.n_facts += 1;
+}
+
+fn handle_row(led: *Ledger, toks: []const []const u8) ParseError!void {
+    assert(toks.len >= 1);
+    const tag = toks[0];
+    if (std.mem.eql(u8, tag, "bounds")) {
+        if (toks.len != 8) return error.BadArity;
+        led.bounds = .{
+            .max_depth = try parse_u8(toks[1]),
+            .max_lanes = try parse_u8(toks[2]),
+            .max_fanout = try parse_u8(toks[3]),
+            .max_cards_per_lane = try parse_u8(toks[4]),
+            .max_paths_per_lane = try parse_u8(toks[5]),
+            .lease_ticks = try parse_u32(toks[6]),
+            .n_cards = try parse_u8(toks[7]),
+        };
+        led.has_bounds = true;
+        return;
+    }
+    if (std.mem.eql(u8, tag, "path")) {
+        if (toks.len != 2) return error.BadArity;
+        if (led.n_paths >= max_paths) return error.TooManyPaths;
+        led.path_names[led.n_paths] = toks[1];
+        led.n_paths += 1;
+        return;
+    }
+    if (std.mem.eql(u8, tag, "red")) {
+        if (toks.len != 2) return error.BadArity;
+        const is_clear = std.mem.eql(u8, toks[1], "clear") or
+            std.mem.eql(u8, toks[1], "none");
+        if (!is_clear) {
+            led.reds |= try path_bit(led, toks[1]);
+        }
+        return;
+    }
+    if (std.mem.eql(u8, tag, "need")) {
+        if (!led.has_bounds) return error.MissingBounds;
+        if (toks.len != 3) return error.BadArity;
+        const card = try parse_u8(toks[1]);
+        const dep = try parse_u8(toks[2]);
+        if (card >= led.bounds.n_cards or dep >= led.bounds.n_cards or
+            card == dep)
+        {
+            return error.BadNumber;
+        }
+        led.bounds.needs[card] |= @as(u128, 1) << @as(u7, @intCast(dep));
+        return;
+    }
+    if (std.mem.eql(u8, tag, "lane-open")) {
+        if (toks.len != 5) return error.BadArity;
+        var f = lf.mk_open(
+            try parse_u32(toks[1]),
+            try parse_u8(toks[3]),
+            try parse_u8(toks[4]),
+        );
+        f.writer = try parse_u8(toks[2]);
+        try push_fact(led, f);
+        return;
+    }
+    if (std.mem.eql(u8, tag, "lease-grant")) {
+        if (toks.len != 7) return error.BadArity;
+        var f = lf.mk_grant(
+            try parse_u32(toks[1]),
+            try parse_u8(toks[3]),
+            try parse_u8(toks[4]),
+            try parse_path_mask(led, toks[5]),
+            try parse_u32(toks[6]),
+        );
+        f.writer = try parse_u8(toks[2]);
+        try push_fact(led, f);
+        return;
+    }
+    if (std.mem.eql(u8, tag, "lease-renew")) {
+        if (toks.len != 6) return error.BadArity;
+        var f = lf.mk_renew(
+            try parse_u32(toks[1]),
+            try parse_u8(toks[3]),
+            try parse_u8(toks[4]),
+            try parse_u32(toks[5]),
+        );
+        f.writer = try parse_u8(toks[2]);
+        try push_fact(led, f);
+        return;
+    }
+    if (std.mem.eql(u8, tag, "result-submit")) {
+        if (toks.len != 5) return error.BadArity;
+        var f = lf.mk_submit(
+            try parse_u32(toks[1]),
+            try parse_u8(toks[3]),
+            try parse_u8(toks[4]),
+        );
+        f.writer = try parse_u8(toks[2]);
+        try push_fact(led, f);
+        return;
+    }
+    if (std.mem.eql(u8, tag, "merge-seal")) {
+        if (toks.len != 4) return error.BadArity;
+        const f = lf.mk_seal(
+            try parse_u32(toks[1]),
+            try parse_u8(toks[2]),
+            try parse_lane_mask(toks[3]),
+        );
+        try push_fact(led, f);
+        return;
+    }
+    return error.UnknownRecord;
+}
+
+pub fn parse_ledger(text: []const u8) ParseError!Ledger {
+    assert(text.len <= max_source_bytes);
+    var led = Ledger{
+        .bounds = undefined,
+        .has_bounds = false,
+        .path_names = undefined,
+        .n_paths = 0,
+        .reds = 0,
+        .facts = undefined,
+        .n_facts = 0,
+    };
+    var seen_fmt = false;
+    var toks: [max_tokens][]const u8 = undefined;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len > max_line_cols) return error.LineTooLong;
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        const nt = split_tokens(trimmed, &toks);
+        if (nt > max_tokens) return error.BadArity;
+        if (!seen_fmt) {
+            if (nt != 2 or !std.mem.eql(u8, toks[0], "format")) {
+                return error.MissingFormat;
+            }
+            if (!std.mem.eql(u8, toks[1], "lane-facts-v1")) {
+                return error.BadFormat;
+            }
+            seen_fmt = true;
+            continue;
+        }
+        try handle_row(&led, toks[0..nt]);
+    }
+    if (!seen_fmt) return error.MissingFormat;
+    if (!led.has_bounds) return error.MissingBounds;
+    if (led.n_paths == 0 or led.n_facts == 0) return error.EmptyLedger;
+    return led;
+}
+
+pub fn replay_ledger(led: *const Ledger) RealFold.Replay {
+    assert(led.has_bounds);
+    assert(led.n_paths >= 1 and led.n_facts >= 1);
+    const pt = lf.PathTable.build(led.path_names[0..led.n_paths]);
+    const rep = RealFold.replay(
+        &led.bounds,
+        &pt,
+        led.reds,
+        led.facts[0..led.n_facts],
+    );
+    assert(RealFold.check_laws(&rep.state, &led.bounds, &pt) == null);
+    return rep;
+}
+
+fn expect_err(text: []const u8, want: ParseError) !void {
+    if (parse_ledger(text)) |_| {
+        return error.UnexpectedAccept;
+    } else |err| if (err != want) {
+        return error.WrongRefusal;
+    }
+}
+
+fn prove_parity_and_order() !void {
+    const kyri_doc =
+        \\format lane-facts-v1
+        \\bounds 1 3 2 1 1 2 2
+        \\path a
+        \\path a/b
+        \\path c
+        \\red none
+        \\lane-open 1 1 1 0
+        \\lane-open 1 2 2 0
+        \\lease-grant 2 0 1 0 a 4
+        \\lease-grant 2 0 2 1 a/b 4
+        \\lease-grant 2 0 2 1 c 4
+        \\lease-renew 3 1 1 0 5
+        \\lease-renew 3 2 2 1 5
+        \\result-submit 3 1 1 0
+        \\result-submit 3 2 2 1
+        \\merge-seal 4 0 1,2
+    ;
+    const led = try parse_ledger(kyri_doc);
+    const rep_k = replay_ledger(&led);
+
+    // Build the exact same facts in memory and prove byte-for-byte digest eq.
+    const b = lf.Bounds{
+        .max_depth = 1,
+        .max_lanes = 3,
+        .max_fanout = 2,
+        .max_cards_per_lane = 1,
+        .max_paths_per_lane = 1,
+        .lease_ticks = 2,
+        .n_cards = 2,
+    };
+    const names = [_][]const u8{ "a", "a/b", "c" };
+    const pt = lf.PathTable.build(&names);
+    const mem_facts = [_]lf.Fact{
+        lf.mk_open(1, 1, 0),
+        lf.mk_open(1, 2, 0),
+        lf.mk_grant(2, 1, 0, 1, 4),
+        lf.mk_grant(2, 2, 1, 2, 4),
+        lf.mk_grant(2, 2, 1, 4, 4),
+        lf.mk_renew(3, 1, 0, 5),
+        lf.mk_renew(3, 2, 1, 5),
+        lf.mk_submit(3, 1, 0),
+        lf.mk_submit(3, 2, 1),
+        lf.mk_seal(4, 0, 6),
+    };
+    const rep_m = RealFold.replay(&b, &pt, 0, &mem_facts);
+    if (RealFold.state_digest(&rep_k.state) !=
+        RealFold.state_digest(&rep_m.state))
+    {
+        return error.DigestParityMismatch;
+    }
+    if (rep_k.rdigest != rep_m.rdigest) return error.RdigestParityMismatch;
+    if (rep_k.refused != 1 or rep_k.state.n_sealed != 2) {
+        return error.UnexpectedCounts;
+    }
+
+    // Permuted fact order folds to the exact same state digest.
+    const shuffled =
+        \\format lane-facts-v1
+        \\bounds 1 3 2 1 1 2 2
+        \\path a
+        \\path a/b
+        \\path c
+        \\red none
+        \\merge-seal 4 0 1,2
+        \\result-submit 3 2 2 1
+        \\lease-renew 3 2 2 1 5
+        \\lease-renew 3 1 1 0 5
+        \\lease-grant 2 0 2 1 c 4
+        \\lane-open 1 2 2 0
+        \\lease-grant 2 0 2 1 a/b 4
+        \\result-submit 3 1 1 0
+        \\lease-grant 2 0 1 0 a 4
+        \\lane-open 1 1 1 0
+    ;
+    const led_s = try parse_ledger(shuffled);
+    const rep_s = replay_ledger(&led_s);
+    if (RealFold.state_digest(&rep_s.state) !=
+        RealFold.state_digest(&rep_m.state))
+    {
+        return error.OrderIndependenceFailed;
+    }
+
+    // Standfast open red on `a` refuses the seal and leaves cards unsealed.
+    const red_doc =
+        \\format lane-facts-v1
+        \\bounds 1 3 2 1 1 2 2
+        \\path a
+        \\path a/b
+        \\path c
+        \\red a
+        \\lane-open 1 1 1 0
+        \\lease-grant 2 0 1 0 a 4
+        \\lease-renew 3 1 1 0 5
+        \\result-submit 3 1 1 0
+        \\merge-seal 4 0 1
+    ;
+    const led_r = try parse_ledger(red_doc);
+    const rep_r = replay_ledger(&led_r);
+    if (rep_r.refused != 1 or rep_r.state.n_sealed != 0) {
+        return error.StandfastRedIgnored;
+    }
+
+    // Card 1 needs card 0 sealed: early grant refuses OffFrontier; after seal
+    // card 1 enters the frontier and seals cleanly.
+    const need_doc =
+        \\format lane-facts-v1
+        \\bounds 1 3 2 1 1 2 2
+        \\path a
+        \\path c
+        \\red clear
+        \\need 1 0
+        \\lane-open 1 1 1 0
+        \\lease-grant 2 0 1 1 c 4
+        \\lease-grant 2 0 1 0 a 4
+        \\result-submit 2 1 1 0
+        \\merge-seal 3 0 1
+        \\lease-grant 4 0 1 1 c 6
+        \\result-submit 4 1 1 1
+        \\merge-seal 5 0 1
+    ;
+    const led_n = try parse_ledger(need_doc);
+    const rep_n = replay_ledger(&led_n);
+    if (rep_n.refused != 1 or rep_n.state.n_sealed != 2) {
+        return error.FrontierNeedsIgnored;
+    }
+}
+
+fn prove_refusals() !void {
+    try expect_err("bounds 1 3 2 1 1 2 2\n", error.MissingFormat);
+    try expect_err("format wrong-v1\n", error.BadFormat);
+    try expect_err(
+        "format lane-facts-v1\nbounds 1 3 2 1 1 2 2\npath a\nunknown 1\n",
+        error.UnknownRecord,
+    );
+    try expect_err(
+        "format lane-facts-v1\nbounds 1 3\n",
+        error.BadArity,
+    );
+    try expect_err(
+        "format lane-facts-v1\nbounds x 3 2 1 1 2 2\n",
+        error.BadNumber,
+    );
+    try expect_err(
+        "format lane-facts-v1\nbounds 1 3 2 1 1 2 2\npath a\n" ++
+            "lease-grant 1 0 1 0 nope 3\n",
+        error.UnknownPathName,
+    );
+    try expect_err(
+        "format lane-facts-v1\nbounds 1 3 2 1 1 2 2\npath a\n" ++
+            "merge-seal 3 0 0\n",
+        error.BadLaneId,
+    );
+    try expect_err(
+        "format lane-facts-v1\n" ++
+            "# 0123456789012345678901234567890123456789" ++
+            "01234567890123456789012345678901234567890\n",
+        error.LineTooLong,
+    );
+    try expect_err(
+        "format lane-facts-v1\nbounds 1 3 2 1 1 2 2\npath a\n",
+        error.EmptyLedger,
+    );
+}
+
+fn run_selftest() !u8 {
+    try prove_parity_and_order();
+    try prove_refusals();
+    print("GREEN: lane_facts_reader -- Kyri proof-universe digest equals " ++
+        "in-memory fold, order-independent, Standfast red blocks seal, " ++
+        "9 malformed-line refusals proven by name.{c}", .{nl});
+    return 0;
+}
+
+fn run_replay(io: std.Io, path: []const u8) u8 {
+    var buf: [max_source_bytes + 1]u8 = undefined;
+    const text = Dir.cwd().readFile(io, path, &buf) catch {
+        print("LANE_FACTS_REFUSED UnreadableFile{c}", .{nl});
+        return 1;
+    };
+    if (text.len > max_source_bytes) {
+        print("LANE_FACTS_REFUSED LineTooLong{c}", .{nl});
+        return 1;
+    }
+    const led = parse_ledger(text) catch |err| {
+        print("LANE_FACTS_REFUSED {s}{c}", .{ @errorName(err), nl });
+        return 1;
+    };
+    const rep = replay_ledger(&led);
+    const dig = RealFold.state_digest(&rep.state);
+    print("LANE_FACTS_OK digest=0x{x:0>16} rdigest=0x{x:0>16} " ++
+        "sealed={d} refused={d} laws=ok{c}", .{
+        dig,
+        rep.rdigest,
+        rep.state.n_sealed,
+        rep.refused,
+        nl,
+    });
+    return 0;
+}
+
+fn kind_label(k: lf.Kind) []const u8 {
+    return switch (k) {
+        .lane_open => "lane-open",
+        .lease_grant => "lease-grant",
+        .lease_renew => "lease-renew",
+        .result_submit => "result-submit",
+        .merge_seal => "merge-seal",
+    };
+}
+
+fn run_trace(io: std.Io, path: []const u8) u8 {
+    var buf: [max_source_bytes + 1]u8 = undefined;
+    const text = Dir.cwd().readFile(io, path, &buf) catch {
+        print("LANE_FACTS_REFUSED UnreadableFile{c}", .{nl});
+        return 1;
+    };
+    if (text.len > max_source_bytes) {
+        print("LANE_FACTS_REFUSED LineTooLong{c}", .{nl});
+        return 1;
+    }
+    const led = parse_ledger(text) catch |err| {
+        print("LANE_FACTS_REFUSED {s}{c}", .{ @errorName(err), nl });
+        return 1;
+    };
+    const pt = lf.PathTable.build(led.path_names[0..led.n_paths]);
+    var s = RealFold.init(led.bounds.n_cards);
+    print("TRACE start now=0 lanes=1 open={d} leased=0 sealed=0{c}", .{
+        s.n_open, nl,
+    });
+    for (led.facts[0..led.n_facts], 0..) |f, idx| {
+        const res = RealFold.step(&s, &led.bounds, &pt, led.reds, f);
+        assert(RealFold.check_laws(&s, &led.bounds, &pt) == null);
+        if (res) |ref| {
+            print("  step={d} t={d} {s} -> REFUSED {s} " ++
+                "(open={d} leased={d} sealed={d}){c}", .{
+                idx + 1,   f.stamp,    kind_label(f.kind), @tagName(ref),
+                s.n_open,  s.n_leased, s.n_sealed,         nl,
+            });
+        } else {
+            print("  step={d} t={d} {s} -> ACCEPTED " ++
+                "(lanes={d} open={d} leased={d} sealed={d}){c}", .{
+                idx + 1,   f.stamp,    kind_label(f.kind), s.n_lanes,
+                s.n_open,  s.n_leased, s.n_sealed,         nl,
+            });
+        }
+    }
+    print("TRACE done digest=0x{x:0>16} sealed={d} laws=ok{c}", .{
+        RealFold.state_digest(&s), s.n_sealed, nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1) return run_selftest();
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
+        return run_replay(init.io, args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "trace")) {
+        return run_trace(init.io, args[2]);
+    }
+    print("usage: lane_facts_reader [selftest | replay <p> | trace <p>]{c}", .{
+        nl,
+    });
+    return 1;
+}

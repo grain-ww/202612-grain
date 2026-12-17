@@ -1,0 +1,768 @@
+//! Vortex Multi-Process Loopback UDP 375-Watershed Telemetry + Atomic WAL.
+//!
+//! 20261206-183700-est | Aquarius 1226 | Milestone Bion #490
+//! Ring 3 -> Ring 0 (`modules/vortex/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Streams 180 SHA3-256 signed 48-byte hydrological telemetry frames across
+//! 15 basins x 12 seasons (`375` watersheds, conserving `13,500,000`
+//! `WOOD/DAR/NALA` at exact `drift == 0`) over Linux `AF_INET` `SOCK_DGRAM`
+//! loopback sockets (`127.0.0.1`) between spawned OS field-sensor and
+//! collector processes persisted atomically via Ring-0
+//! `vn_fractal_wal.save_disk_atomic` (`fsync` + `rename` + dir-`fsync`),
+//! surviving orphan `.tmp`, crash code 42 + 19 B torn tail, single-SB fault,
+//! and bad-basin/season/retention/tag refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const stream_version = "20261206.183700";
+pub const num_basins: usize = 15;
+pub const watersheds_per_basin: u32 = 25; // 15 * 25 = 375 watersheds!
+pub const num_seasons: usize = 12;
+pub const total_readings: u32 = num_basins * num_seasons; // 180
+pub const num_tokens: usize = 3; // WOOD, DAR, NALA
+pub const init_treasury: u64 = 300_000;
+pub const token_supply: u64 = num_basins * init_treasury; // 4,500,000
+pub const grand_supply: u64 = num_tokens * token_supply; // 13,500,000
+pub const frame_magic = "VXTM";
+pub const ack_magic = "VXAK";
+pub const disk_magic: [8]u8 = "VXTM0001".*;
+pub const frame_bytes: usize = 48; // exact Ring-0 Tier-0 cell payload!
+pub const ack_bytes: usize = 12;
+pub const key_prefix: u64 = 0x5658_544D_0000_0000; // "VXTM" << 32
+const nl: u8 = 0x0a;
+
+pub const StreamError = error{
+    ConservationDrift,
+    InsufficientTreasury,
+    InvalidBasin,
+    InvalidSeason,
+    InvalidToken,
+    RetainedExceedsRain,
+    BadFrameLen,
+    BadFrameMagic,
+    BadFrameTag,
+    BadAck,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    MissingReading,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const TelemetryFrame = struct {
+    reading_id: u32,
+    basin: u16,
+    season: u16,
+    rain_mm: u32,
+    retained_mm: u32,
+    token: u8,
+    dst_basin: u8,
+    transfer_amt: u64,
+    sensor_hash8: [8]u8,
+};
+
+pub const WatershedLedger = struct {
+    bal: [num_basins][num_tokens]u64,
+    retained_total_mm: u64,
+
+    pub fn init_genesis(self: *WatershedLedger) void {
+        var b: usize = 0;
+        while (b < num_basins) : (b += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                self.bal[b][t] = init_treasury;
+            }
+        }
+        self.retained_total_mm = 0;
+    }
+
+    pub fn check_conservation(self: *const WatershedLedger) StreamError!u64 {
+        var grand: u64 = 0;
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            var s: u64 = 0;
+            var b: usize = 0;
+            while (b < num_basins) : (b += 1) {
+                s += self.bal[b][t];
+            }
+            if (s != token_supply) return error.ConservationDrift;
+            grand += s;
+        }
+        if (grand != grand_supply) return error.ConservationDrift;
+        return grand;
+    }
+
+    pub fn apply(self: *WatershedLedger, f: TelemetryFrame) StreamError!void {
+        if (f.basin >= num_basins or f.dst_basin >= num_basins) {
+            return error.InvalidBasin;
+        }
+        if (f.season >= num_seasons) return error.InvalidSeason;
+        if (f.token >= num_tokens) return error.InvalidToken;
+        if (f.retained_mm > f.rain_mm) return error.RetainedExceedsRain;
+        if (self.bal[f.basin][f.token] < f.transfer_amt) {
+            return error.InsufficientTreasury;
+        }
+        self.bal[f.basin][f.token] -= f.transfer_amt;
+        self.bal[f.dst_basin][f.token] += f.transfer_amt;
+        self.retained_total_mm += @as(u64, f.retained_mm);
+        _ = try self.check_conservation();
+    }
+
+    pub fn digest(self: *const WatershedLedger) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("vortex-sock-watershed-v1|");
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, self.retained_total_mm, .little);
+        h.update(&b8);
+        var bi: usize = 0;
+        while (bi < num_basins) : (bi += 1) {
+            var ti: usize = 0;
+            while (ti < num_tokens) : (ti += 1) {
+                std.mem.writeInt(u64, &b8, self.bal[bi][ti], .little);
+                h.update(&b8);
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+fn frame_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("vortex-sock-frame-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("vortex-sock-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_reading(reading_id: u32) TelemetryFrame {
+    const season: u16 = @intCast(reading_id / num_basins);
+    const basin: u16 = @intCast(reading_id % num_basins);
+    const rain_mm: u32 = 1800 + ((reading_id * 137 + 41) % 1400);
+    const retained_mm: u32 = (rain_mm * (65 + (reading_id % 25))) / 100;
+    const token: u8 = @intCast(reading_id % num_tokens);
+    const dst_basin: u8 = @intCast((basin + 1 + (season % 7)) % num_basins);
+    const xfer: u64 = 120 + @as(u64, retained_mm) / 10;
+    var h = Sha3_256.init(.{});
+    h.update("vxtm-sensor|");
+    var rb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rb, reading_id, .little);
+    h.update(&rb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var s8: [8]u8 = undefined;
+    @memcpy(&s8, dig[0..8]);
+    return .{
+        .reading_id = reading_id,
+        .basin = basin,
+        .season = season,
+        .rain_mm = rain_mm,
+        .retained_mm = retained_mm,
+        .token = token,
+        .dst_basin = dst_basin,
+        .transfer_amt = xfer,
+        .sensor_hash8 = s8,
+    };
+}
+
+pub fn encode_frame(f: TelemetryFrame, out: *[frame_bytes]u8) void {
+    @memcpy(out[0..4], frame_magic);
+    std.mem.writeInt(u32, out[4..8], f.reading_id, .little);
+    std.mem.writeInt(u16, out[8..10], f.basin, .little);
+    std.mem.writeInt(u16, out[10..12], f.season, .little);
+    std.mem.writeInt(u32, out[12..16], f.rain_mm, .little);
+    std.mem.writeInt(u32, out[16..20], f.retained_mm, .little);
+    out[20] = f.token;
+    out[21] = f.dst_basin;
+    std.mem.writeInt(u16, out[22..24], 0, .little);
+    std.mem.writeInt(u64, out[24..32], f.transfer_amt, .little);
+    @memcpy(out[32..40], &f.sensor_hash8);
+    std.mem.writeInt(u32, out[40..44], 0x3750_0490, .little);
+    std.mem.writeInt(u32, out[44..48], frame_tag(out[0..44]), .little);
+}
+
+pub fn decode_frame(raw: []const u8) StreamError!TelemetryFrame {
+    if (raw.len != frame_bytes) return error.BadFrameLen;
+    if (!std.mem.eql(u8, raw[0..4], frame_magic)) return error.BadFrameMagic;
+    if (std.mem.readInt(u32, raw[44..48], .little) != frame_tag(raw[0..44])) {
+        return error.BadFrameTag;
+    }
+    var s8: [8]u8 = undefined;
+    @memcpy(&s8, raw[32..40]);
+    return .{
+        .reading_id = std.mem.readInt(u32, raw[4..8], .little),
+        .basin = std.mem.readInt(u16, raw[8..10], .little),
+        .season = std.mem.readInt(u16, raw[10..12], .little),
+        .rain_mm = std.mem.readInt(u32, raw[12..16], .little),
+        .retained_mm = std.mem.readInt(u32, raw[16..20], .little),
+        .token = raw[20],
+        .dst_basin = raw[21],
+        .transfer_amt = std.mem.readInt(u64, raw[24..32], .little),
+        .sensor_hash8 = s8,
+    };
+}
+
+pub fn encode_ack(rid: u32, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u32, out[4..8], rid, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) StreamError!u32 {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    if (std.mem.readInt(u32, raw[8..12], .little) != ack_tag(raw[0..8])) {
+        return error.BadAck;
+    }
+    return std.mem.readInt(u32, raw[4..8], .little);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_udp_loopback() StreamError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&bind_a), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    var actual: linux.sockaddr.in = undefined;
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &alen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn poll_readable(fd: std.posix.fd_t, timeout_ms: i32) StreamError!bool {
+    var pfd = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        return rc > 0;
+    }
+}
+
+fn run_sensor(port: u16, start_id: u32, count: u32) !u8 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const dst = loopback_addr(port);
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const rid = start_id + i;
+        var fbuf: [frame_bytes]u8 = undefined;
+        encode_frame(make_reading(rid), &fbuf);
+
+        var acked = false;
+        var tries: u32 = 0;
+        while (!acked and tries < 40) : (tries += 1) {
+            const wrc = linux.sendto(
+                sock.fd,
+                &fbuf,
+                frame_bytes,
+                0,
+                @ptrCast(&dst),
+                @sizeOf(linux.sockaddr.in),
+            );
+            if (linux.errno(wrc) != .SUCCESS or wrc != frame_bytes) {
+                return error.SocketFailed;
+            }
+            if (try poll_readable(sock.fd, 50)) {
+                var abuf: [ack_bytes]u8 = undefined;
+                const rrc = linux.recvfrom(
+                    sock.fd,
+                    &abuf,
+                    ack_bytes,
+                    0,
+                    null,
+                    null,
+                );
+                if (linux.errno(rrc) == .SUCCESS and rrc == ack_bytes) {
+                    const got = decode_ack(&abuf) catch continue;
+                    if (got == rid) acked = true;
+                }
+            }
+        }
+        if (!acked) return error.Timeout;
+    }
+    return 0;
+}
+
+const SensorBatch = struct {
+    start_id: u32,
+    count: u32,
+};
+
+fn collect_wave(
+    io: std.Io,
+    self_exe: []const u8,
+    vault: *wal.VnFractalVault,
+    ledger: *WatershedLedger,
+    batches: []const SensorBatch,
+) !u32 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+
+    var port_buf: [16]u8 = undefined;
+    const port_s = std.fmt.bufPrint(&port_buf, "{d}", .{sock.port}) catch
+        return error.BadArgs;
+
+    var children: [4]std.process.Child = undefined;
+    var arg_bufs: [4][2][16]u8 = undefined;
+    assert(batches.len <= children.len);
+    var total_want: u32 = 0;
+    for (batches, 0..) |b, idx| {
+        total_want += b.count;
+        const s_s = std.fmt.bufPrint(
+            &arg_bufs[idx][0],
+            "{d}",
+            .{b.start_id},
+        ) catch return error.BadArgs;
+        const c_s = std.fmt.bufPrint(
+            &arg_bufs[idx][1],
+            "{d}",
+            .{b.count},
+        ) catch return error.BadArgs;
+        const argv = [_][]const u8{ self_exe, "--sensor", port_s, s_s, c_s };
+        children[idx] = try std.process.spawn(io, .{ .argv = &argv });
+    }
+
+    var seen: [total_readings]bool = undefined;
+    @memset(&seen, false);
+    var got_n: u32 = 0;
+
+    while (got_n < total_want) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var fbuf: [frame_bytes]u8 = undefined;
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rrc = linux.recvfrom(
+            sock.fd,
+            &fbuf,
+            frame_bytes,
+            0,
+            @ptrCast(&peer),
+            &plen,
+        );
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+        const f = try decode_frame(fbuf[0..rrc]);
+        if (f.reading_id < total_readings and !seen[f.reading_id]) {
+            try ledger.apply(f);
+            seen[f.reading_id] = true;
+            _ = try vault.put(key_prefix | @as(u64, f.reading_id), &fbuf);
+            got_n += 1;
+        }
+        var abuf: [ack_bytes]u8 = undefined;
+        encode_ack(f.reading_id, &abuf);
+        const src = linux.sendto(
+            sock.fd,
+            &abuf,
+            ack_bytes,
+            0,
+            @ptrCast(&peer),
+            plen,
+        );
+        if (linux.errno(src) != .SUCCESS or src != ack_bytes) {
+            return error.SocketFailed;
+        }
+    }
+
+    for (batches, 0..) |_, idx| {
+        const term = try children[idx].wait(io);
+        switch (term) {
+            .exited => |c| if (c != 0) return error.ChildFailed,
+            else => return error.ChildFailed,
+        }
+    }
+    return got_n;
+}
+
+fn rebuild_watershed(
+    store: *const ram.RamFractalGarden,
+    expect_n: u32,
+) StreamError!WatershedLedger {
+    var by_id: [total_readings]?TelemetryFrame = undefined;
+    @memset(&by_id, null);
+    var count: u32 = 0;
+    var page: usize = 0;
+    while (page < ram.total_pages) : (page += 1) {
+        var mask = store.page_occ[page];
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const view = store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            }) catch return error.MissingReading;
+            const f = try decode_frame(view);
+            if (f.reading_id >= total_readings) return error.MissingReading;
+            by_id[f.reading_id] = f;
+            count += 1;
+        }
+    }
+    if (count != expect_n) return error.MissingReading;
+
+    var led: WatershedLedger = undefined;
+    led.init_genesis();
+    var i: u32 = 0;
+    while (i < expect_n) : (i += 1) {
+        const f = by_id[i] orelse return error.MissingReading;
+        try led.apply(f);
+    }
+    return led;
+}
+
+fn oracle_watershed() !WatershedLedger {
+    var led: WatershedLedger = undefined;
+    led.init_genesis();
+    var i: u32 = 0;
+    while (i < total_readings) : (i += 1) {
+        try led.apply(make_reading(i));
+    }
+    return led;
+}
+
+fn run_collect_crash(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    assert((try vault.recover_and_resume(store, true)) == 90);
+    var led = try rebuild_watershed(store, 90);
+
+    const w2 = [_]SensorBatch{.{ .start_id = 90, .count = 30 }};
+    assert((try collect_wave(io, self_exe, vault, &led, &w2)) == 30);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 19, garden);
+    return 42;
+}
+
+fn run_collect_recover(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+    }
+    try store.init(raw);
+    assert((try vault.recover_and_resume(store, false)) == 120);
+    var led = try rebuild_watershed(store, 120);
+    _ = try vault.demote_to_ram();
+    _ = try vault.promote_to_vn();
+
+    const w3 = [_]SensorBatch{.{ .start_id = 120, .count = 60 }};
+    assert((try collect_wave(io, self_exe, vault, &led, &w3)) == 60);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+    return 0;
+}
+
+fn run_stream(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        print("REFUSED PathTooLong{c}", .{nl});
+        return 1;
+    }
+
+    // Wave 1: 2 concurrent OS field-sensor processes stream seasons 0..5 (90).
+    const raw1 = try garden.alloc(u8, ram.garden_bytes);
+    const store1 = try garden.create(ram.RamFractalGarden);
+    try store1.init(raw1);
+    const wal1 = try garden.alloc(u8, wal.wal_buf_bytes);
+    const v1 = try garden.create(wal.VnFractalVault);
+    v1.init(store1, wal1, .vn_durable);
+    var led1: WatershedLedger = undefined;
+    led1.init_genesis();
+    const w1 = [_]SensorBatch{
+        .{ .start_id = 0, .count = 45 },
+        .{ .start_id = 45, .count = 45 },
+    };
+    assert((try collect_wave(io, self_exe, v1, &led1, &w1)) == 90);
+    _ = try v1.checkpoint();
+    _ = try v1.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+
+    // Plant pre-rename orphan `.tmp`.
+    var tmp_buf: [wal.max_disk_path_bytes + 4]u8 = undefined;
+    @memcpy(tmp_buf[0..wal_path.len], wal_path);
+    @memcpy(tmp_buf[wal_path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. wal_path.len + 4];
+    {
+        var tf = try std.Io.Dir.cwd().createFile(
+            io,
+            tmp_path,
+            .{ .truncate = true },
+        );
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN-VORTEX-TMP");
+    }
+
+    // Wave 2: Crashing collector child (cleans orphan, +30, exits 42).
+    const argv2 = [_][]const u8{ self_exe, "--collect-crash", wal_path };
+    var ch2 = try std.process.spawn(io, .{ .argv = &argv2 });
+    const t2 = try ch2.wait(io);
+    switch (t2) {
+        .exited => |c| if (c != 42) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Wave 3: Recovering collector child (TornFrame, compacts, +60 -> 180).
+    const argv3 = [_][]const u8{ self_exe, "--collect-recover", wal_path };
+    var ch3 = try std.process.spawn(io, .{ .argv = &argv3 });
+    const t3 = try ch3.wait(io);
+    switch (t3) {
+        .exited => |c| if (c != 0) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Final Audit: cold strict load + single-SB fault + oracle parity!
+    const raw_f = try garden.alloc(u8, ram.garden_bytes);
+    const store_f = try garden.create(ram.RamFractalGarden);
+    try store_f.init(raw_f);
+    const wal_f = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vf = try garden.create(wal.VnFractalVault);
+    const dbytes = try vf.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_f,
+        store_f,
+        garden,
+    );
+    assert((try vf.recover_and_resume(store_f, true)) == total_readings);
+
+    const saved_sb0 = vf.sb[0];
+    vf.sb[0].magic ^= 0xffff;
+    assert((try vf.active_superblock()).seq > 0);
+    vf.sb[0] = saved_sb0;
+
+    const got = try rebuild_watershed(store_f, total_readings);
+    const supply = try got.check_conservation();
+    assert(supply == grand_supply);
+    const got_sha = got.digest();
+    const want = try oracle_watershed();
+    const want_sha = want.digest();
+    if (got.retained_total_mm != want.retained_total_mm or
+        !std.mem.eql(u8, &got_sha, &want_sha))
+    {
+        return error.ParityMismatch;
+    }
+
+    const hex = std.fmt.bytesToHex(got_sha[0..8], .lower);
+    print(
+        "VORTEX_STREAM_OK procs=7 readings=180 watersheds=375 " ++
+            "retained_mm={d} supply={d} drift=0 disk_bytes={d} " ++
+            "crash=42 orphan_cleaned=1 sb_survived=1 sha3={s}{c}",
+        .{ got.retained_total_mm, supply, dbytes, hex, nl },
+    );
+    return 0;
+}
+
+fn run_selftest(io: std.Io, garden: std.mem.Allocator) !u8 {
+    var refusals: u32 = 0;
+
+    // 1. Wire telemetry & ACK refusals (4).
+    var fbuf: [frame_bytes]u8 = undefined;
+    const f0 = make_reading(0);
+    encode_frame(f0, &fbuf);
+    const df = try decode_frame(&fbuf);
+    assert(df.reading_id == 0 and df.retained_mm == f0.retained_mm);
+
+    if (decode_frame(fbuf[0..40])) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadFrameLen);
+        refusals += 1;
+    }
+    fbuf[0] ^= 0x01;
+    if (decode_frame(&fbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadFrameMagic);
+        refusals += 1;
+    }
+    fbuf[0] ^= 0x01;
+    fbuf[20] ^= 0x80;
+    if (decode_frame(&fbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadFrameTag);
+        refusals += 1;
+    }
+    var abuf: [ack_bytes]u8 = undefined;
+    encode_ack(0, &abuf);
+    assert((try decode_ack(&abuf)) == 0);
+    abuf[10] ^= 0x04;
+    if (decode_ack(&abuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+
+    // 2. Hydrology & treasury refusals (3).
+    var led: WatershedLedger = undefined;
+    led.init_genesis();
+    var bad = f0;
+    bad.basin = 99;
+    if (led.apply(bad)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.InvalidBasin);
+        refusals += 1;
+    }
+    bad = f0;
+    bad.season = 20;
+    if (led.apply(bad)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.InvalidSeason);
+        refusals += 1;
+    }
+    bad = f0;
+    bad.retained_mm = bad.rain_mm + 1;
+    if (led.apply(bad)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.RetainedExceedsRain);
+        refusals += 1;
+    }
+
+    // 3. Ring-0 WAL torn tail + dual-SB refusals (2 -> 9 total).
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    encode_frame(f0, &fbuf);
+    _ = try vault.put(key_prefix, &fbuf);
+    _ = try vault.checkpoint();
+    const st_wal = "/tmp/vortex_sock_st.wal";
+    _ = try vault.save_disk_atomic(io, st_wal, &disk_magic, 17, garden);
+    defer std.Io.Dir.cwd().deleteFile(io, st_wal) catch {};
+    _ = try vault.load_disk_verified(
+        io,
+        st_wal,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    try store.init(raw);
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+        refusals += 1;
+    }
+    vault.sb[0].magic ^= 0xffff;
+    vault.sb[1].magic ^= 0xffff;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        return run_selftest(io, garden);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--stream")) {
+        return run_stream(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--collect-crash")) {
+        return run_collect_crash(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--collect-recover")) {
+        return run_collect_recover(io, garden, args[0], args[2]);
+    }
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--sensor")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const st = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const ct = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        if (port == 0 or ct == 0 or st + ct > total_readings) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        return run_sensor(port, st, ct);
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

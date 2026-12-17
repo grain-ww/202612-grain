@@ -1,0 +1,249 @@
+//! terrarium/src/conifer_con.rye -- Conifer (`con`) freestanding RV32/RV64
+//! bare-metal stage: Tally Region + Kakoune multi-selection + Caravan rollback.
+//!
+//! Stamp: `20261205.203812`
+//! Zero std, zero heap, zero OS, zero ncurses. Proves Conifer's bounded
+//! Kakoune selection->action edit, Tally Region conservation (`2048 B`),
+//! Caravan checkpoint rollback (`1/5` restarts), `BufferFull` refusal, and
+//! Vantage status line live on bare-metal RISC-V QEMU (`0x5555` pass,
+//! `0x0001_3333` fail-stop).
+
+const uart_tx: *volatile u8 = @ptrFromInt(0x1000_0000);
+const test_finisher: *volatile u32 = @ptrFromInt(0x0010_0000);
+const finisher_pass: u32 = 0x5555;
+const finisher_fail: u32 = 0x0001_3333;
+
+export fn _start() linksection(".text.init") callconv(.naked) noreturn {
+    asm volatile (
+        \\ li sp, 0x80100000
+        \\ j kmain
+    );
+}
+
+fn uart_print(msg: []const u8) void {
+    for (msg) |b| uart_tx.* = b;
+}
+
+fn print_u32(val: u32) void {
+    if (val == 0) {
+        uart_tx.* = '0';
+        return;
+    }
+    var buf: [10]u8 = undefined;
+    var n = val;
+    var i: u32 = 0;
+    while (n > 0) : (i += 1) {
+        buf[i] = @intCast((n % 10) + '0');
+        n = n / 10;
+    }
+    while (i > 0) {
+        i -= 1;
+        uart_tx.* = buf[i];
+    }
+}
+
+fn print_hex32(val: u32) void {
+    const hex = "0123456789abcdef";
+    uart_print("0x");
+    var shift: u5 = 28;
+    var k: u32 = 0;
+    while (k < 8) : (k += 1) {
+        const nib: usize = @intCast((val >> shift) & 0xf);
+        uart_tx.* = hex[nib];
+        if (shift >= 4) shift -= 4;
+    }
+}
+
+fn halt_error(msg: []const u8) noreturn {
+    uart_print(msg);
+    test_finisher.* = finisher_fail;
+    while (true) {}
+}
+
+fn assert(cond: bool) void {
+    if (!cond) halt_error("ASSERTION FAILED\n");
+}
+
+fn bytes_eql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+fn djb2(data: []const u8) u32 {
+    var h: u32 = 5381;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        h = ((h << 5) +% h) +% data[i];
+    }
+    return h;
+}
+
+const Region = struct {
+    ptr: [*]u8,
+    cap: u32,
+    pos: u32,
+
+    fn init(p: [*]u8, sz: u32) Region {
+        assert(sz > 0);
+        return .{ .ptr = p, .cap = sz, .pos = 0 };
+    }
+
+    fn alloc(self: *Region, n: u32) error{OutOfBounds}![]u8 {
+        assert(self.pos <= self.cap);
+        if (n > self.cap - self.pos) return error.OutOfBounds;
+        const start = self.pos;
+        self.pos += n;
+        assert(self.pos <= self.cap);
+        return self.ptr[start..self.pos];
+    }
+
+    fn remaining(self: *const Region) u32 {
+        return self.cap - self.pos;
+    }
+};
+
+const Sel = struct {
+    lo: u32,
+    hi: u32,
+};
+
+const max_buf: u32 = 512;
+const max_sels: u32 = 16;
+const max_restarts: u32 = 5;
+
+var heap_backing: [2048]u8 = undefined;
+
+fn find_matches(
+    buf: []const u8,
+    pat: []const u8,
+    out: *[max_sels]Sel,
+) u32 {
+    var count: u32 = 0;
+    var p: usize = 0;
+    while (p + pat.len <= buf.len and count < max_sels) {
+        if (bytes_eql(buf[p .. p + pat.len], pat)) {
+            out[count] = .{
+                .lo = @intCast(p),
+                .hi = @intCast(p + pat.len - 1),
+            };
+            count += 1;
+            p += pat.len;
+        } else {
+            p += 1;
+        }
+    }
+    return count;
+}
+
+fn replace_all(
+    buf: []u8,
+    len_ptr: *u32,
+    sels: []const Sel,
+    rep: []const u8,
+) error{BufferFull}!void {
+    var i: usize = sels.len;
+    while (i > 0) {
+        i -= 1;
+        const lo = sels[i].lo;
+        const hi_ex = sels[i].hi + 1;
+        const old_n = hi_ex - lo;
+        const new_n: u32 = @intCast(rep.len);
+        const cur_len = len_ptr.*;
+        if (cur_len - old_n + new_n > max_buf) return error.BufferFull;
+        const tail = cur_len - hi_ex;
+        if (new_n > old_n) {
+            const diff = new_n - old_n;
+            var k: u32 = tail;
+            while (k > 0) : (k -= 1) {
+                buf[hi_ex + diff + k - 1] = buf[hi_ex + k - 1];
+            }
+        } else if (old_n > new_n) {
+            var k: u32 = 0;
+            while (k < tail) : (k += 1) {
+                buf[lo + new_n + k] = buf[hi_ex + k];
+            }
+        }
+        var r: u32 = 0;
+        while (r < new_n) : (r += 1) buf[lo + r] = rep[r];
+        len_ptr.* = cur_len - old_n + new_n;
+    }
+}
+
+export fn kmain() noreturn {
+    uart_print("CONIFER CON -- freestanding RISC-V bare-metal\n");
+
+    // 1. Tally Region conservation (2048 B -> 512 B text + 512 B checkpoint).
+    var reg = Region.init(&heap_backing, 2048);
+    const text = reg.alloc(max_buf) catch halt_error("TALLY TEXT FAILED\n");
+    const ckpt = reg.alloc(max_buf) catch halt_error("TALLY CKPT FAILED\n");
+    assert(reg.pos + reg.remaining() == reg.cap);
+    assert(reg.pos == 1024);
+
+    // 2. Load initial buffer: "grain and grain\n" (16 bytes).
+    const init_s = "grain and grain\n";
+    var len: u32 = @intCast(init_s.len);
+    var k: u32 = 0;
+    while (k < len) : (k += 1) text[k] = init_s[k];
+
+    // 3. Kakoune `%sgrain<ret>` -> 2 disjoint selections!
+    var sels: [max_sels]Sel = undefined;
+    const sc = find_matches(text[0..len], "grain", &sels);
+    assert(sc == 2);
+    assert(sels[0].lo == 0 and sels[0].hi == 4);
+    assert(sels[1].lo == 10 and sels[1].hi == 14);
+
+    // 4. Simultaneous Kakoune `crye<esc>` right-to-left replace!
+    replace_all(text, &len, sels[0..sc], "rye") catch
+        halt_error("REPLACE FAILED\n");
+    const want = "rye and rye\n";
+    if (!bytes_eql(text[0..len], want)) {
+        halt_error("ERROR: multi-cursor edit mismatch\n");
+    }
+
+    // 5. Caravan checkpoint + BufferFull refusal + clean rollback (`1/5`).
+    const ck_len = len;
+    k = 0;
+    while (k < len) : (k += 1) ckpt[k] = text[k];
+    var restarts: u32 = 0;
+    var big_rep: [600]u8 = undefined;
+    var bi: usize = 0;
+    while (bi < big_rep.len) : (bi += 1) big_rep[bi] = 'x';
+    const one_sel = [_]Sel{.{ .lo = 0, .hi = 0 }};
+    if (replace_all(text, &len, &one_sel, &big_rep)) |_| {
+        halt_error("ERROR: BufferFull should be refused\n");
+    } else |_| {
+        // Restore Caravan checkpoint cleanly.
+        len = ck_len;
+        k = 0;
+        while (k < ck_len) : (k += 1) text[k] = ckpt[k];
+        restarts += 1;
+    }
+    assert(restarts == 1 and restarts < max_restarts);
+    assert(bytes_eql(text[0..len], want));
+
+    // 6. Report deterministic Vantage status + djb2 checksum on UART.
+    const digest = djb2(text[0..len]);
+    uart_print("con | bare.rye | NORMAL | ");
+    print_u32(sc);
+    uart_print(" sel | ");
+    print_u32(len);
+    uart_print("/");
+    print_u32(max_buf);
+    uart_print(" B | restarts=");
+    print_u32(restarts);
+    uart_print(" | djb2=");
+    print_hex32(digest);
+    uart_print("\ntally used: ");
+    print_u32(reg.pos);
+    uart_print(" of ");
+    print_u32(reg.cap);
+    uart_print(" bytes\n");
+    uart_print("conifer_con: ALL PROOFS PASSED\n");
+
+    test_finisher.* = finisher_pass;
+    while (true) {}
+}

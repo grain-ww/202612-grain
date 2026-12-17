@@ -1,0 +1,261 @@
+//! 20261214.140900-est -- Whackatool-Style Glow Compiler Fuzzer (#637).
+//!
+//! Zero-`-lc`, zero-heap, `<= 80`-col deterministic SplitMix64 fuzzer that
+//! generates `N` (default `1,024`) `.glow` programs (half valid multi-arm
+//! structs/enums/loops/slices/bitwise, half fault-injected across `7` error
+//! classes), runs `glowc.compile_glow` in-process, folds every emitted byte
+//! and refusal code into one SHA3-256 digest, seals an Ed25519 receipt, and
+//! emits a live standalone `.glow` sample for end-to-end native execution!
+
+const std = @import("std");
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const glowc = @import("glowc.rye");
+const mio = @import("../../../modules/tally/metal_io.rye");
+const rsign = @import("../../../modules/tally/receipt_sign.rye");
+
+const receipt_domain = "grain-glow-fuzzer-bion-637-v1";
+
+const FuzzError = error{
+    BadArgs,
+    UnexpectedAccept,
+    UnexpectedRefusal,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Rng = struct {
+    s: u64,
+
+    fn next(self: *Rng) u64 {
+        self.s +%= 0x9e3779b97f4a7c15;
+        var z = self.s;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+};
+
+fn gen_valid(rng: *Rng, buf: []u8) FuzzError![]const u8 {
+    const budget: u32 = 4096 + @as(u32, @intCast((rng.next() % 8) * 4096));
+    const lim: u32 = 1 + @as(u32, @intCast(rng.next() % 32));
+    const k1: u32 = 1 + @as(u32, @intCast(rng.next() % 97));
+    const k2: u32 = 1 + @as(u32, @intCast(rng.next() % 53));
+    const ops = [_][]const u8{ "add", "sub", "mul", "bxor", "bor" };
+    const op = ops[@intCast(rng.next() % ops.len)];
+    return std.fmt.bufPrint(
+        buf,
+        "/! {d}\n" ++
+            "+$ pkt [a=@ud b=@ud]\n" ++
+            "$% lane [push pull]\n" ++
+            "|%\n" ++
+            "++ route\n" ++
+            "  |= [l=lane]\n" ++
+            "  ^- @ud\n" ++
+            "  ?- l [push={d} pull={d}]\n" ++
+            "++ fold-step\n" ++
+            "  |= [n=@ud base=@ud]\n" ++
+            "  ^- @ud\n" ++
+            "  ~| 'too-big'\n" ++
+            "  ?> (lte n {d})\n" ++
+            "  =/ i=@ud 0\n" ++
+            "  =/ acc=@ud base\n" ++
+            "  |- {d} (lth i n)\n" ++
+            "    =. acc ({s} acc i)\n" ++
+            "    =. i (add i 1)\n" ++
+            "  |.\n" ++
+            "  acc\n" ++
+            "--\n",
+        .{ budget, k1, k2, lim, lim, op },
+    ) catch error.IoFailed;
+}
+
+fn gen_fault(kind: u64, buf: []u8) FuzzError![]const u8 {
+    return switch (kind % 7) {
+        0 => std.fmt.bufPrint(
+            buf,
+            "/! 1024\n" ++
+                ":: 1234567890123456789012345678901234567890" ++
+                "1234567890123456789012345678901234567890X\n" ++
+                "|%\n++ f\n|= [x=@ud]\n^- @ud\nx\n--\n",
+            .{},
+        ) catch error.IoFailed,
+        1 => "|%\n++ f\n|= [x=@ud]\n^- @ud\nx\n--\n",
+        2 => "/! 1024\n|%\n++ f\n|= [x=@ud]\n^- @ud\n" ++
+            "|- 0 (lth x 1)\n|.\nx\n--\n",
+        3 => "/! 1024\n+$ broken_type\n|%\n++ f\n|= [x=@ud]\n^- @ud\nx\n--\n",
+        4 => "/! 1024\n|%\n++ f\n|= [x=@ud]\n^- @ud\n|.\nx\n--\n",
+        5 => "/! 1024\n|%\n++ f\n|= [x=@ud]\n^- @ud\n?- x\n--\n",
+        else => "/! 1024\n|%\n--\n",
+    };
+}
+
+var g_out: glowc.OutBuf = .{};
+
+const FuzzSummary = struct {
+    ok_count: u32,
+    refused_count: u32,
+    dig_hex: [64]u8,
+};
+
+fn run_fuzz(seed: u64, count: u32) FuzzError!FuzzSummary {
+    var rng = Rng{ .s = seed };
+    var h = Sha3.init(.{});
+    h.update("grain-glow-fuzz-v1|");
+    var src_buf: [2048]u8 = undefined;
+    var ok_c: u32 = 0;
+    var ref_c: u32 = 0;
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        g_out.len = 0;
+        if ((i & 1) == 0) {
+            const src = try gen_valid(&rng, &src_buf);
+            const st = glowc.compile_glow(src, &g_out) catch
+                return error.UnexpectedRefusal;
+            if (st.arms != 2 or st.loops != 1) return error.UnexpectedRefusal;
+            h.update("V|");
+            h.update(g_out.buf[0..g_out.len]);
+            ok_c += 1;
+        } else {
+            const src = try gen_fault(rng.next(), &src_buf);
+            if (glowc.compile_glow(src, &g_out)) |_| {
+                return error.UnexpectedAccept;
+            } else |e| {
+                h.update("R|");
+                h.update(@errorName(e));
+                ref_c += 1;
+            }
+        }
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var res = FuzzSummary{
+        .ok_count = ok_c,
+        .refused_count = ref_c,
+        .dig_hex = undefined,
+    };
+    _ = mio.hex_encode(&dig, &res.dig_hex);
+    return res;
+}
+
+fn emit_sample(seed: u64, path: []const u8) FuzzError!void {
+    var rng = Rng{ .s = seed };
+    const k1: u32 = 10 + @as(u32, @intCast(rng.next() % 50));
+    const lim: u32 = 4;
+    var buf: [2048]u8 = undefined;
+    const src = std.fmt.bufPrint(
+        &buf,
+        "/- mio=../../../modules/tally/metal_io\n" ++
+            "/! 32768\n" ++
+            "|%\n" ++
+            "++ sum-loop\n" ++
+            "  |= [n=@ud]\n" ++
+            "  ^- @ud\n" ++
+            "  =/ i=@ud 0\n" ++
+            "  =/ acc=@ud {d}\n" ++
+            "  |- {d} (lth i n)\n" ++
+            "    =. acc (add acc i)\n" ++
+            "    =. i (add i 1)\n" ++
+            "  |.\n" ++
+            "  acc\n" ++
+            "++ glow-main\n" ++
+            "  |= []\n" ++
+            "  ^- @ud\n" ++
+            "  =/ r=@ud (call1 sum-loop {d})\n" ++
+            "  ~| 'bad-sum'\n" ++
+            "  ?> (eql r {d})\n" ++
+            "  ~% mio.write_stdout 1 'GLOW_FUZZ_SAMPLE_OK\\n'\n" ++
+            "  0\n" ++
+            "--\n",
+        .{ k1, lim, lim, k1 + 6 },
+    ) catch return error.IoFailed;
+    mio.write_atomic(path, src) catch return error.IoFailed;
+}
+
+fn verify_receipt(path: []const u8) FuzzError!void {
+    var buf: [1024]u8 = undefined;
+    const raw = mio.read_all(path, &buf) catch return error.IoFailed;
+    const pub_pos = std.mem.indexOf(u8, raw, "\npub ") orelse
+        return error.TamperedReceipt;
+    const body = raw[0 .. pub_pos + 1];
+    const tail = raw[pub_pos + 1 ..];
+    var pk: []const u8 = "";
+    var sg: []const u8 = "";
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "pub ")) pk = line[4..];
+        if (std.mem.startsWith(u8, line, "sig ")) sg = line[4..];
+    }
+    const ok = std.mem.startsWith(u8, body, "schema glow-fuzz-v1\n") and
+        std.mem.indexOf(u8, body, "\ndig ") != null;
+    if (pk.len != 64 or sg.len != 128) return error.TamperedReceipt;
+    rsign.verify_signed_receipt(body, pk, sg, receipt_domain, ok) catch |e| {
+        return switch (e) {
+            error.IoFailed => error.IoFailed,
+            error.TamperedReceipt => error.TamperedReceipt,
+            error.BadSignature => error.BadSignature,
+        };
+    };
+}
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    var argv: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var it = init.args.iterate();
+    while (it.next()) |a| {
+        if (argc >= argv.len) break;
+        argv[argc] = a;
+        argc += 1;
+    }
+    const cmd = if (argc >= 2) argv[1] else "--selftest";
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        const s1 = run_fuzz(1511, 256) catch return 1;
+        const s2 = run_fuzz(1511, 256) catch return 1;
+        if (!std.mem.eql(u8, &s1.dig_hex, &s2.dig_hex)) return 2;
+        if (s1.ok_count != 128 or s1.refused_count != 128) return 3;
+        mio.write_stdout("GLOW_FUZZ_SELFTEST_OK n=256 ok=128 ref=128\n");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--fuzz")) {
+        if (argc < 4) return 2;
+        const seed = std.fmt.parseInt(u64, argv[2], 10) catch return 2;
+        const n = std.fmt.parseInt(u32, argv[3], 10) catch return 2;
+        const sum = run_fuzz(seed, n) catch return 1;
+        if (argc >= 5) {
+            var bbuf: [512]u8 = undefined;
+            const body = std.fmt.bufPrint(
+                &bbuf,
+                "schema glow-fuzz-v1\nseed {d}\nok {d}\nref {d}\ndig {s}\n",
+                .{ seed, sum.ok_count, sum.refused_count, sum.dig_hex },
+            ) catch return 1;
+            rsign.write_signed_receipt(argv[4], body, receipt_domain) catch
+                return 1;
+        }
+        var ob: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &ob,
+            "GLOW_FUZZ_OK seed={d} ok={d} ref={d} dig={s}\n",
+            .{ seed, sum.ok_count, sum.refused_count, sum.dig_hex[0..16] },
+        ) catch return 1;
+        mio.write_stdout(msg);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--emit-sample")) {
+        if (argc != 4) return 2;
+        const seed = std.fmt.parseInt(u64, argv[2], 10) catch return 2;
+        emit_sample(seed, argv[3]) catch return 1;
+        mio.write_stdout("GLOW_FUZZ_SAMPLE_WRITTEN\n");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (argc != 3) return 2;
+        verify_receipt(argv[2]) catch {
+            mio.write_stderr("REFUSED TamperedReceipt\n");
+            return 1;
+        };
+        mio.write_stdout("GLOW_FUZZ_VERIFY_OK\n");
+        return 0;
+    }
+    return 2;
+}

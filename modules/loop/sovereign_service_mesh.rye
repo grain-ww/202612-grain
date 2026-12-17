@@ -1,0 +1,1448 @@
+//! Loop Composed Sovereign Linux Service Mesh -- pidfd+inotify+flock+epoll.
+//!
+//! 20261206-214242-est | Aries 1261 | Orbit 35 Dawn | Bion #508
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine production composition uniting FOUR Linux kernel subsystems LIVE in
+//! ONE multi-process service mesh:
+//!   1. `pidfd_open(2)` + `pidfd_send_signal(2)` crash recovery & clean drain.
+//!   2. `inotify_init1` + `IN.MOVED_TO | IN.CLOSE_WRITE` atomic config reload
+//!      with invalid-config rollback preserving the active generation.
+//!   3. `flock(2)` (`LOCK_EX` / `LOCK_SH`) atomic `fsync`+`rename` `.kyri` KV
+//!      state persistence across crash restarts and live config generations.
+//!   4. `epoll` single-threaded `AF_INET` HTTP/1.1 `/health` + `/metrics.kyri`
+//!      telemetry serving live KV rev, config gen, & SHA3-256 `ETag` + 14 refs!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const mesh_version = "20261206.214242";
+pub const max_path_len: usize = 200;
+pub const min_lanes: u32 = 1;
+pub const max_lanes: u32 = 16;
+
+const lock_sh: i32 = 1;
+const lock_ex: i32 = 2;
+const lock_un: i32 = 8;
+
+const tag_pidfd: u64 = 1;
+const tag_inotify: u64 = 2;
+const tag_http: u64 = 3;
+const tag_signal: u64 = 4;
+
+pub const MeshError = error{
+    BadArgs,
+    BadPath,
+    BadConfig,
+    BadLanes,
+    BadMode,
+    BadHttpRequest,
+    NotFound,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    KernelFailed,
+    SocketFailed,
+    SpawnFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const MeshMode = enum {
+    warm,
+    turbo,
+    calm,
+
+    pub fn name(self: MeshMode) []const u8 {
+        return switch (self) {
+            .warm => "warm",
+            .turbo => "turbo",
+            .calm => "calm",
+        };
+    }
+
+    pub fn parse(s: []const u8) MeshError!MeshMode {
+        if (std.mem.eql(u8, s, "warm")) return .warm;
+        if (std.mem.eql(u8, s, "turbo")) return .turbo;
+        if (std.mem.eql(u8, s, "calm")) return .calm;
+        return error.BadMode;
+    }
+};
+
+pub const MeshConfig = struct {
+    mode: MeshMode,
+    lanes: u32,
+};
+
+pub const MeshState = struct {
+    rev: u32,
+    attempts: u32,
+    cfg_gen: u32,
+    lanes: u32,
+    mode: MeshMode,
+    drained: u8,
+    sha3: [32]u8,
+};
+
+pub const MeshReceipt = struct {
+    restarts: u32,
+    pids_distinct: u8,
+    cfg_gen: u32,
+    reloads: u32,
+    rejected: u32,
+    http_ok: u32,
+    kv_rev: u32,
+    drained: u8,
+    sha3: [32]u8,
+};
+
+pub fn validate_path(path: []const u8) MeshError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn parse_config_kyri(text: []const u8) MeshError!MeshConfig {
+    var got_fmt = false;
+    var mode_opt: ?MeshMode = null;
+    var lanes_opt: ?u32 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadConfig;
+        };
+        const k = line[0..sp];
+        const v = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "mesh-config-v1")) return error.BadConfig;
+            got_fmt = true;
+        } else if (std.mem.eql(u8, k, "mode")) {
+            mode_opt = try MeshMode.parse(v);
+        } else if (std.mem.eql(u8, k, "lanes")) {
+            const l = std.fmt.parseInt(u32, v, 10) catch return error.BadLanes;
+            if (l < min_lanes or l > max_lanes) return error.BadLanes;
+            lanes_opt = l;
+        }
+    }
+    if (!got_fmt or mode_opt == null or lanes_opt == null) {
+        return error.BadConfig;
+    }
+    return MeshConfig{ .mode = mode_opt.?, .lanes = lanes_opt.? };
+}
+
+pub fn compute_state_sha3(
+    rev: u32,
+    attempts: u32,
+    cfg_gen: u32,
+    lanes: u32,
+    mode: MeshMode,
+    drained: u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("sovereign-mesh-kv-v1|");
+    var buf: [17]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], rev, .little);
+    std.mem.writeInt(u32, buf[4..8], attempts, .little);
+    std.mem.writeInt(u32, buf[8..12], cfg_gen, .little);
+    std.mem.writeInt(u32, buf[12..16], lanes, .little);
+    buf[16] = drained;
+    h.update(&buf);
+    h.update(mode.name());
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_receipt_sha3(
+    restarts: u32,
+    pids_distinct: u8,
+    cfg_gen: u32,
+    reloads: u32,
+    rejected: u32,
+    http_ok: u32,
+    kv_rev: u32,
+    drained: u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("sovereign-mesh-receipt-v1|");
+    var buf: [26]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], restarts, .little);
+    buf[4] = pids_distinct;
+    std.mem.writeInt(u32, buf[5..9], cfg_gen, .little);
+    std.mem.writeInt(u32, buf[9..13], reloads, .little);
+    std.mem.writeInt(u32, buf[13..17], rejected, .little);
+    std.mem.writeInt(u32, buf[17..21], http_ok, .little);
+    std.mem.writeInt(u32, buf[21..25], kv_rev, .little);
+    buf[25] = drained;
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hex_nibble(c: u8) MeshError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex32(hex: []const u8) MeshError![32]u8 {
+    if (hex.len != 64) return error.BadHexLength;
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+pub fn format_state_kyri(st: MeshState, out: []u8) MeshError![]const u8 {
+    var hbuf: [64]u8 = undefined;
+    const hex = encode_hex(&st.sha3, &hbuf);
+    return std.fmt.bufPrint(
+        out,
+        "format sovereign-mesh-kv-v1\n" ++
+            "rev {d}\nattempts {d}\ncfg_gen {d}\n" ++
+            "lanes {d}\nmode {s}\ndrained {d}\nsha3 {s}\n",
+        .{
+            st.rev,
+            st.attempts,
+            st.cfg_gen,
+            st.lanes,
+            st.mode.name(),
+            st.drained,
+            hex,
+        },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_state_kyri(text: []const u8) MeshError!MeshState {
+    var got_fmt = false;
+    var rev: ?u32 = null;
+    var attempts: ?u32 = null;
+    var cfg_gen: ?u32 = null;
+    var lanes: ?u32 = null;
+    var mode: ?MeshMode = null;
+    var drained: ?u8 = null;
+    var sha3_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "sovereign-mesh-kv-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, k, "rev")) {
+            rev = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "attempts")) {
+            attempts = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "cfg_gen")) {
+            cfg_gen = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "lanes")) {
+            lanes = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "mode")) {
+            mode = try MeshMode.parse(v);
+        } else if (std.mem.eql(u8, k, "drained")) {
+            drained = std.fmt.parseInt(u8, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            sha3_opt = try decode_hex32(v);
+        }
+    }
+    if (!got_fmt or rev == null or attempts == null or cfg_gen == null or
+        lanes == null or mode == null or drained == null or sha3_opt == null)
+    {
+        return error.MissingField;
+    }
+    const exp = compute_state_sha3(
+        rev.?,
+        attempts.?,
+        cfg_gen.?,
+        lanes.?,
+        mode.?,
+        drained.?,
+    );
+    if (!std.mem.eql(u8, &exp, &sha3_opt.?)) return error.DigestMismatch;
+    return MeshState{
+        .rev = rev.?,
+        .attempts = attempts.?,
+        .cfg_gen = cfg_gen.?,
+        .lanes = lanes.?,
+        .mode = mode.?,
+        .drained = drained.?,
+        .sha3 = sha3_opt.?,
+    };
+}
+
+pub fn format_receipt_kyri(r: MeshReceipt, out: []u8) MeshError![]const u8 {
+    var hbuf: [64]u8 = undefined;
+    const hex = encode_hex(&r.sha3, &hbuf);
+    return std.fmt.bufPrint(
+        out,
+        "format sovereign-mesh-receipt-v1\n" ++
+            "restarts {d}\npids_distinct {d}\ncfg_gen {d}\n" ++
+            "reloads {d}\nrejected {d}\nhttp_ok {d}\n" ++
+            "kv_rev {d}\ndrained {d}\nsha3 {s}\n",
+        .{
+            r.restarts,
+            r.pids_distinct,
+            r.cfg_gen,
+            r.reloads,
+            r.rejected,
+            r.http_ok,
+            r.kv_rev,
+            r.drained,
+            hex,
+        },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_receipt_kyri(text: []const u8) MeshError!MeshReceipt {
+    var got_fmt = false;
+    var restarts: ?u32 = null;
+    var pids_distinct: ?u8 = null;
+    var cfg_gen: ?u32 = null;
+    var reloads: ?u32 = null;
+    var rejected: ?u32 = null;
+    var http_ok: ?u32 = null;
+    var kv_rev: ?u32 = null;
+    var drained: ?u8 = null;
+    var sha3_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "sovereign-mesh-receipt-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, k, "restarts")) {
+            restarts = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "pids_distinct")) {
+            pids_distinct = std.fmt.parseInt(u8, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "cfg_gen")) {
+            cfg_gen = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "reloads")) {
+            reloads = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "rejected")) {
+            rejected = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "http_ok")) {
+            http_ok = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "kv_rev")) {
+            kv_rev = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "drained")) {
+            drained = std.fmt.parseInt(u8, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            sha3_opt = try decode_hex32(v);
+        }
+    }
+    if (!got_fmt or restarts == null or pids_distinct == null or
+        cfg_gen == null or reloads == null or rejected == null or
+        http_ok == null or kv_rev == null or drained == null or
+        sha3_opt == null)
+    {
+        return error.MissingField;
+    }
+    const exp = compute_receipt_sha3(
+        restarts.?,
+        pids_distinct.?,
+        cfg_gen.?,
+        reloads.?,
+        rejected.?,
+        http_ok.?,
+        kv_rev.?,
+        drained.?,
+    );
+    if (!std.mem.eql(u8, &exp, &sha3_opt.?)) return error.DigestMismatch;
+    return MeshReceipt{
+        .restarts = restarts.?,
+        .pids_distinct = pids_distinct.?,
+        .cfg_gen = cfg_gen.?,
+        .reloads = reloads.?,
+        .rejected = rejected.?,
+        .http_ok = http_ok.?,
+        .kv_rev = kv_rev.?,
+        .drained = drained.?,
+        .sha3 = sha3_opt.?,
+    };
+}
+
+pub fn parse_http_route(raw: []const u8) MeshError![]const u8 {
+    const end = std.mem.indexOf(u8, raw, "\r\n") orelse {
+        return error.BadHttpRequest;
+    };
+    const line = raw[0..end];
+    if (!std.mem.startsWith(u8, line, "GET ")) return error.BadHttpRequest;
+    const rest = line[4..];
+    const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse {
+        return error.BadHttpRequest;
+    };
+    const path = rest[0..sp];
+    const ver = rest[sp + 1 ..];
+    if (!std.mem.eql(u8, ver, "HTTP/1.1")) return error.BadHttpRequest;
+    if (std.mem.eql(u8, path, "/health") or
+        std.mem.eql(u8, path, "/metrics.kyri"))
+    {
+        return path;
+    }
+    return error.NotFound;
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) MeshError![:0]const u8 {
+    if (path.len == 0 or path.len >= 240) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) MeshError!void {
+    try validate_path(path);
+    const pid = linux.getpid();
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tb, "{s}.tmp.{d}", .{ path, pid }) catch {
+        return error.BadPath;
+    };
+    tb[ts.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tb[0..ts.len :0]);
+    var db: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &db);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const werr = linux.errno(wrc);
+        if (werr == .INTR) continue;
+        if (werr != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) MeshError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const rerr = linux.errno(rrc);
+        if (rerr == .INTR) continue;
+        if (rerr != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn acquire_flock(kv_path: []const u8, op: i32) MeshError!i32 {
+    var lb: [256]u8 = undefined;
+    const ls = std.fmt.bufPrint(&lb, "{s}.lock", .{kv_path}) catch {
+        return error.BadPath;
+    };
+    lb[ls.len] = 0;
+    const zl: [:0]const u8 = @ptrCast(lb[0..ls.len :0]);
+    const orc = linux.open(
+        zl,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.KernelFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    while (true) {
+        const frc = linux.flock(fd, op);
+        const fe = linux.errno(frc);
+        if (fe == .INTR) continue;
+        if (fe != .SUCCESS) return error.KernelFailed;
+        return fd;
+    }
+}
+
+fn release_flock(fd: i32) void {
+    _ = linux.flock(fd, lock_un);
+    _ = linux.close(fd);
+}
+
+fn kv_load_locked(
+    kv_path: []const u8,
+    default_if_missing: bool,
+) MeshError!MeshState {
+    const lfd = try acquire_flock(kv_path, lock_sh);
+    defer release_flock(lfd);
+    var buf: [1024]u8 = undefined;
+    const txt = read_file_small(kv_path, &buf) catch |e| {
+        if (default_if_missing and e == error.IoReadFailed) {
+            return MeshState{
+                .rev = 0,
+                .attempts = 0,
+                .cfg_gen = 0,
+                .lanes = 4,
+                .mode = .warm,
+                .drained = 0,
+                .sha3 = compute_state_sha3(0, 0, 0, 4, .warm, 0),
+            };
+        }
+        return e;
+    };
+    return parse_state_kyri(txt);
+}
+
+fn kv_commit_locked(
+    kv_path: []const u8,
+    attempts: ?u32,
+    cfg_gen: ?u32,
+    lanes: ?u32,
+    mode: ?MeshMode,
+    drained: ?u8,
+) MeshError!MeshState {
+    const lfd = try acquire_flock(kv_path, lock_ex);
+    defer release_flock(lfd);
+    var cur = MeshState{
+        .rev = 0,
+        .attempts = 0,
+        .cfg_gen = 0,
+        .lanes = 4,
+        .mode = .warm,
+        .drained = 0,
+        .sha3 = compute_state_sha3(0, 0, 0, 4, .warm, 0),
+    };
+    var rbuf: [1024]u8 = undefined;
+    if (read_file_small(kv_path, &rbuf)) |txt| {
+        cur = try parse_state_kyri(txt);
+    } else |_| {}
+
+    cur.rev += 1;
+    if (attempts) |a| cur.attempts = a;
+    if (cfg_gen) |g| cur.cfg_gen = g;
+    if (lanes) |l| cur.lanes = l;
+    if (mode) |m| cur.mode = m;
+    if (drained) |d| cur.drained = d;
+    cur.sha3 = compute_state_sha3(
+        cur.rev,
+        cur.attempts,
+        cur.cfg_gen,
+        cur.lanes,
+        cur.mode,
+        cur.drained,
+    );
+    var wbuf: [1024]u8 = undefined;
+    const wtxt = try format_state_kyri(cur, &wbuf);
+    try write_atomic_file(kv_path, wtxt);
+    return cur;
+}
+
+fn create_signalfd() MeshError!i32 {
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .TERM);
+    linux.sigaddset(&mask, .INT);
+    const pm = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    if (linux.errno(pm) != .SUCCESS) return error.KernelFailed;
+    const rc = linux.signalfd(
+        -1,
+        &mask,
+        linux.SFD.CLOEXEC | linux.SFD.NONBLOCK,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+    return @intCast(rc);
+}
+
+fn epoll_add(epfd: i32, fd: i32, tag: u64) MeshError!void {
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag },
+    };
+    if (linux.errno(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev)) !=
+        .SUCCESS)
+    {
+        return error.KernelFailed;
+    }
+}
+
+fn sleep_ms(ms: u64) void {
+    const ts = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn send_all(fd: i32, data: []const u8) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.sendto(
+            fd,
+            data[off..].ptr,
+            data.len - off,
+            0x4000,
+            null,
+            0,
+        );
+        const err = linux.errno(rc);
+        if (err == .INTR or err == .AGAIN) continue;
+        if (err != .SUCCESS) return;
+        off += rc;
+    }
+}
+
+fn handle_http_conn(
+    cfd: i32,
+    kv_path: []const u8,
+    reloads: u32,
+    rejected: u32,
+) void {
+    defer _ = linux.close(cfd);
+    var req_buf: [1024]u8 = undefined;
+    var got: usize = 0;
+    var tries: usize = 0;
+    while (got < req_buf.len and tries < 40) : (tries += 1) {
+        const rc = linux.recvfrom(
+            cfd,
+            req_buf[got..].ptr,
+            req_buf.len - got,
+            0,
+            null,
+            null,
+        );
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            if (std.mem.indexOf(u8, req_buf[0..got], "\r\n\r\n") != null) break;
+            sleep_ms(2);
+            continue;
+        }
+        if (err != .SUCCESS or rc == 0) break;
+        got += rc;
+        if (std.mem.indexOf(u8, req_buf[0..got], "\r\n\r\n") != null) break;
+    }
+
+    const route = parse_http_route(req_buf[0..got]) catch |e| {
+        if (e == error.NotFound) {
+            send_all(cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" ++
+                "Connection: close\r\n\r\nnot found");
+        } else {
+            send_all(
+                cfd,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n" ++
+                    "Connection: close\r\n\r\nbad request",
+            );
+        }
+        return;
+    };
+
+    if (std.mem.eql(u8, route, "/health")) {
+        send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" ++
+            "Connection: close\r\n\r\nok");
+        return;
+    }
+
+    const st = kv_load_locked(kv_path, false) catch {
+        send_all(cfd, "HTTP/1.1 500 Error\r\nContent-Length: 5\r\n" ++
+            "Connection: close\r\n\r\nerror");
+        return;
+    };
+    var body_buf: [512]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "format mesh-metrics-v1\npid {d}\nkv_rev {d}\nattempts {d}\n" ++
+            "cfg_gen {d}\nmode {s}\nlanes {d}\nreloads {d}\nrejected {d}\n",
+        .{
+            linux.getpid(),
+            st.rev,
+            st.attempts,
+            st.cfg_gen,
+            st.mode.name(),
+            st.lanes,
+            reloads,
+            rejected,
+        },
+    ) catch return;
+    var dh = Sha3_256.init(.{});
+    dh.update(body);
+    var dig: [32]u8 = undefined;
+    dh.final(&dig);
+    var ebuf: [64]u8 = undefined;
+    const etag = encode_hex(&dig, &ebuf);
+
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" ++
+            "ETag: \"{s}\"\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ etag[0..16], body.len },
+    ) catch return;
+    send_all(cfd, hdr);
+    send_all(cfd, body);
+}
+
+fn run_worker(workdir: []const u8, crash_first: u32) u8 {
+    validate_path(workdir) catch return 2;
+    var kv_buf: [230]u8 = undefined;
+    const kv_path = std.fmt.bufPrint(
+        &kv_buf,
+        "{s}/state.kv",
+        .{workdir},
+    ) catch return 2;
+    var cfg_dir_buf: [230]u8 = undefined;
+    const cfg_dir = std.fmt.bufPrint(
+        &cfg_dir_buf,
+        "{s}/cfg",
+        .{workdir},
+    ) catch return 2;
+    var cfg_buf: [240]u8 = undefined;
+    const cfg_path = std.fmt.bufPrint(
+        &cfg_buf,
+        "{s}/cfg/service.kyri",
+        .{workdir},
+    ) catch return 2;
+    var port_buf: [230]u8 = undefined;
+    const port_path = std.fmt.bufPrint(
+        &port_buf,
+        "{s}/http.port",
+        .{workdir},
+    ) catch return 2;
+
+    const prev = kv_load_locked(kv_path, true) catch return 3;
+    const cur_attempt = prev.attempts + 1;
+    if (cur_attempt <= crash_first) {
+        _ = kv_commit_locked(
+            kv_path,
+            cur_attempt,
+            null,
+            null,
+            null,
+            null,
+        ) catch return 3;
+        return 42;
+    }
+
+    // Load initial valid config & commit boot state under flock(2) LOCK_EX
+    var cbuf: [1024]u8 = undefined;
+    const ctxt = read_file_small(cfg_path, &cbuf) catch return 4;
+    var active_cfg = parse_config_kyri(ctxt) catch return 4;
+    var cfg_gen: u32 = 1;
+    var reloads: u32 = 0;
+    var rejected: u32 = 0;
+    _ = kv_commit_locked(
+        kv_path,
+        cur_attempt,
+        cfg_gen,
+        active_cfg.lanes,
+        active_cfg.mode,
+        0,
+    ) catch return 4;
+
+    // 1. signalfd(SIGINT | SIGTERM)
+    const sfd = create_signalfd() catch return 5;
+    defer _ = linux.close(sfd);
+
+    // 2. inotify watching cfg_dir for atomic rename/write
+    const ifd_rc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+    if (linux.errno(ifd_rc) != .SUCCESS) return 5;
+    const ifd: i32 = @intCast(ifd_rc);
+    defer _ = linux.close(ifd);
+    var zdir_buf: [256]u8 = undefined;
+    const zdir = cstr_path(cfg_dir, &zdir_buf) catch return 5;
+    const wrc = linux.inotify_add_watch(
+        ifd,
+        zdir,
+        linux.IN.MOVED_TO | linux.IN.CLOSE_WRITE,
+    );
+    if (linux.errno(wrc) != .SUCCESS) return 5;
+
+    // 3. AF_INET non-blocking HTTP/1.1 listener
+    const lfd_rc = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(lfd_rc) != .SUCCESS) return 6;
+    const lfd: i32 = @intCast(lfd_rc);
+    defer _ = linux.close(lfd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        lfd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    var sa = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(@TypeOf(sa)))) !=
+        .SUCCESS)
+    {
+        return 6;
+    }
+    if (linux.errno(linux.listen(lfd, 16)) != .SUCCESS) return 6;
+    var bound: linux.sockaddr.in = undefined;
+    var blen: linux.socklen_t = @sizeOf(@TypeOf(bound));
+    if (linux.errno(linux.getsockname(lfd, @ptrCast(&bound), &blen)) !=
+        .SUCCESS)
+    {
+        return 6;
+    }
+    const port = std.mem.bigToNative(u16, bound.port);
+
+    // 4. Multiplex all 3 kernel fds inside ONE epoll loop
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return 7;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+    epoll_add(epfd, ifd, tag_inotify) catch return 7;
+    epoll_add(epfd, lfd, tag_http) catch return 7;
+    epoll_add(epfd, sfd, tag_signal) catch return 7;
+
+    var ptxt_buf: [32]u8 = undefined;
+    const ptxt = std.fmt.bufPrint(&ptxt_buf, "{d}\n", .{port}) catch return 7;
+    write_atomic_file(port_path, ptxt) catch return 7;
+
+    var events: [8]linux.epoll_event = undefined;
+    while (true) {
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 5_000);
+        const ne = linux.errno(nrc);
+        if (ne == .INTR) continue;
+        if (ne != .SUCCESS or nrc == 0) return 8;
+
+        var i: usize = 0;
+        while (i < nrc) : (i += 1) {
+            const tag = events[i].data.u64;
+            if (tag == tag_signal) {
+                var sinfo: linux.signalfd_siginfo = undefined;
+                _ = linux.read(
+                    sfd,
+                    std.mem.asBytes(&sinfo).ptr,
+                    @sizeOf(@TypeOf(sinfo)),
+                );
+                _ = kv_commit_locked(kv_path, null, null, null, null, 1) catch {
+                    return 9;
+                };
+                return 0;
+            } else if (tag == tag_inotify) {
+                const ev_align = @alignOf(linux.inotify_event);
+                var ibuf: [2048]u8 align(ev_align) = undefined;
+                const rrc = linux.read(ifd, &ibuf, ibuf.len);
+                if (linux.errno(rrc) != .SUCCESS or rrc == 0) continue;
+                var off: usize = 0;
+                var saw_cfg = false;
+                while (off + @sizeOf(linux.inotify_event) <= rrc) {
+                    const ev: *const linux.inotify_event = @ptrCast(
+                        @alignCast(ibuf[off..].ptr),
+                    );
+                    if (ev.getName()) |nm| {
+                        if (std.mem.eql(u8, nm, "service.kyri")) saw_cfg = true;
+                    }
+                    off += @sizeOf(linux.inotify_event) + ev.len;
+                }
+                if (saw_cfg) {
+                    var nbuf: [1024]u8 = undefined;
+                    if (read_file_small(cfg_path, &nbuf)) |ntxt| {
+                        if (parse_config_kyri(ntxt)) |ncfg| {
+                            active_cfg = ncfg;
+                            cfg_gen += 1;
+                            reloads += 1;
+                            _ = kv_commit_locked(
+                                kv_path,
+                                null,
+                                cfg_gen,
+                                active_cfg.lanes,
+                                active_cfg.mode,
+                                null,
+                            ) catch {};
+                        } else |_| {
+                            rejected += 1;
+                        }
+                    } else |_| {
+                        rejected += 1;
+                    }
+                }
+            } else if (tag == tag_http) {
+                while (true) {
+                    const arc = linux.accept4(
+                        lfd,
+                        null,
+                        null,
+                        linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+                    );
+                    const ae = linux.errno(arc);
+                    if (ae == .AGAIN) break;
+                    if (ae == .INTR) continue;
+                    if (ae != .SUCCESS) break;
+                    handle_http_conn(@intCast(arc), kv_path, reloads, rejected);
+                }
+            }
+        }
+    }
+}
+
+fn http_get(port: u16, path: []const u8, out: []u8) MeshError![]const u8 {
+    const fd_rc = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var sa = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(@TypeOf(sa)))) !=
+        .SUCCESS)
+    {
+        return error.SocketFailed;
+    }
+    var qbuf: [256]u8 = undefined;
+    const req = std.fmt.bufPrint(
+        &qbuf,
+        "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        .{path},
+    ) catch return error.BadHttpRequest;
+    send_all(fd, req);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rc = linux.recvfrom(
+            fd,
+            out[total..].ptr,
+            out.len - total,
+            0,
+            null,
+            null,
+        );
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) break;
+        total += rc;
+    }
+    return out[0..total];
+}
+
+fn run_demo(
+    io: std.Io,
+    exe_path: []const u8,
+    workdir: []const u8,
+) MeshError!void {
+    try validate_path(workdir);
+    var cfg_dir_buf: [230]u8 = undefined;
+    const cfg_dir = std.fmt.bufPrint(
+        &cfg_dir_buf,
+        "{s}/cfg",
+        .{workdir},
+    ) catch return error.BadPath;
+    var zwd: [256]u8 = undefined;
+    var zcd: [256]u8 = undefined;
+    _ = linux.mkdir(try cstr_path(workdir, &zwd), 0o755);
+    _ = linux.mkdir(try cstr_path(cfg_dir, &zcd), 0o755);
+
+    var cfg_buf: [240]u8 = undefined;
+    const cfg_path = std.fmt.bufPrint(
+        &cfg_buf,
+        "{s}/cfg/service.kyri",
+        .{workdir},
+    ) catch return error.BadPath;
+    var kv_buf: [230]u8 = undefined;
+    const kv_path = std.fmt.bufPrint(
+        &kv_buf,
+        "{s}/state.kv",
+        .{workdir},
+    ) catch return error.BadPath;
+    var port_buf: [230]u8 = undefined;
+    const port_path = std.fmt.bufPrint(
+        &port_buf,
+        "{s}/http.port",
+        .{workdir},
+    ) catch return error.BadPath;
+    var rec_buf: [230]u8 = undefined;
+    const rec_path = std.fmt.bufPrint(
+        &rec_buf,
+        "{s}/mesh_receipt.kyri",
+        .{workdir},
+    ) catch return error.BadPath;
+
+    var zu: [256]u8 = undefined;
+    _ = linux.unlink(try cstr_path(kv_path, &zu));
+    _ = linux.unlink(try cstr_path(port_path, &zu));
+    _ = linux.unlink(try cstr_path(rec_path, &zu));
+
+    // Write valid initial config (gen 1: warm, lanes=4)
+    try write_atomic_file(
+        cfg_path,
+        "format mesh-config-v1\nmode warm\nlanes 4\n",
+    );
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    // 1. Spawn worker attempt 1 -> crashes exit 42 -> caught via pidfd_open!
+    const argv = [_][]const u8{ exe_path, "--worker", workdir, "1" };
+    var ch1 = std.process.spawn(io, .{ .argv = &argv }) catch {
+        return error.SpawnFailed;
+    };
+    const pid1 = ch1.id orelse return error.SpawnFailed;
+    const pfd1_rc = linux.pidfd_open(pid1, 0);
+    if (linux.errno(pfd1_rc) != .SUCCESS) {
+        _ = ch1.wait(io) catch {};
+        return error.KernelFailed;
+    }
+    const pfd1: i32 = @intCast(pfd1_rc);
+    try epoll_add(epfd, pfd1, tag_pidfd);
+    var evs: [4]linux.epoll_event = undefined;
+    const w1 = linux.epoll_wait(epfd, &evs, evs.len, 3_000);
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, pfd1, null);
+    _ = linux.close(pfd1);
+    const term1 = ch1.wait(io) catch return error.KernelFailed;
+    const ec1: u8 = switch (term1) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (linux.errno(w1) != .SUCCESS or w1 == 0 or ec1 != 42) {
+        return error.VerifyFailed;
+    }
+
+    // 2. Restart worker attempt 2 under pidfd_open!
+    var ch2 = std.process.spawn(io, .{ .argv = &argv }) catch {
+        return error.SpawnFailed;
+    };
+    const pid2 = ch2.id orelse return error.SpawnFailed;
+    const pfd2_rc = linux.pidfd_open(pid2, 0);
+    if (linux.errno(pfd2_rc) != .SUCCESS) {
+        _ = linux.kill(pid2, .KILL);
+        _ = ch2.wait(io) catch {};
+        return error.KernelFailed;
+    }
+    const pfd2: i32 = @intCast(pfd2_rc);
+    defer {
+        if (pfd2 >= 0) _ = linux.close(pfd2);
+    }
+    errdefer {
+        _ = linux.pidfd_send_signal(pfd2, .KILL, null, 0);
+        _ = ch2.wait(io) catch {};
+    }
+
+    // Wait for worker 2 to publish ephemeral HTTP port
+    var port: u16 = 0;
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        var pb: [32]u8 = undefined;
+        if (read_file_small(port_path, &pb)) |pt| {
+            const tr = std.mem.trim(u8, pt, " \t\r\n");
+            if (tr.len > 0) {
+                port = std.fmt.parseInt(u16, tr, 10) catch 0;
+                if (port > 0) break;
+            }
+        } else |_| {}
+        sleep_ms(10);
+    }
+    if (port == 0) return error.VerifyFailed;
+
+    var http_ok: u32 = 0;
+    var rbuf: [2048]u8 = undefined;
+
+    // 3. HTTP GET #1 (/metrics.kyri): verify gen=1, warm, lanes=4
+    const h1 = try http_get(port, "/metrics.kyri", &rbuf);
+    if (std.mem.indexOf(u8, h1, "200 OK") == null or
+        std.mem.indexOf(u8, h1, "cfg_gen 1") == null or
+        std.mem.indexOf(u8, h1, "mode warm") == null or
+        std.mem.indexOf(u8, h1, "ETag: \"") == null)
+    {
+        return error.VerifyFailed;
+    }
+    http_ok += 1;
+
+    // 4. Push INVALID config (lanes=99) -> inotify rejects & preserves gen 1!
+    try write_atomic_file(
+        cfg_path,
+        "format mesh-config-v1\nmode warm\nlanes 99\n",
+    );
+    var saw_rej = false;
+    tries = 0;
+    while (tries < 40) : (tries += 1) {
+        const h_rej = try http_get(port, "/metrics.kyri", &rbuf);
+        if (std.mem.indexOf(u8, h_rej, "rejected 1") != null and
+            std.mem.indexOf(u8, h_rej, "cfg_gen 1") != null)
+        {
+            saw_rej = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    if (!saw_rej) return error.VerifyFailed;
+    http_ok += 1;
+
+    // 5. Push VALID config (gen 2: turbo, lanes=8) -> hot-reload + flock KV!
+    try write_atomic_file(
+        cfg_path,
+        "format mesh-config-v1\nmode turbo\nlanes 8\n",
+    );
+    var saw_gen2 = false;
+    tries = 0;
+    while (tries < 40) : (tries += 1) {
+        const h2 = try http_get(port, "/metrics.kyri", &rbuf);
+        if (std.mem.indexOf(u8, h2, "cfg_gen 2") != null and
+            std.mem.indexOf(u8, h2, "mode turbo") != null and
+            std.mem.indexOf(u8, h2, "lanes 8") != null and
+            std.mem.indexOf(u8, h2, "reloads 1") != null and
+            std.mem.indexOf(u8, h2, "rejected 1") != null)
+        {
+            saw_gen2 = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    if (!saw_gen2) return error.VerifyFailed;
+    http_ok += 1;
+
+    // 6. Race-free pidfd_send_signal(SIGTERM) -> wait via epoll -> exit 0!
+    try epoll_add(epfd, pfd2, tag_pidfd);
+    const src = linux.pidfd_send_signal(pfd2, .TERM, null, 0);
+    if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+    const w2 = linux.epoll_wait(epfd, &evs, evs.len, 3_000);
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, pfd2, null);
+    const term2 = ch2.wait(io) catch return error.KernelFailed;
+    const ec2: u8 = switch (term2) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (linux.errno(w2) != .SUCCESS or w2 == 0 or ec2 != 0) {
+        return error.VerifyFailed;
+    }
+
+    // 7. Verify persisted flock(2) KV state on disk + emit atomic receipt!
+    const final_kv = try kv_load_locked(kv_path, false);
+    if (final_kv.attempts != 2 or final_kv.cfg_gen != 2 or
+        final_kv.lanes != 8 or final_kv.mode != .turbo or
+        final_kv.drained != 1)
+    {
+        return error.VerifyFailed;
+    }
+
+    const distinct: u8 = if (pid1 != pid2) 1 else 0;
+    if (distinct != 1) return error.VerifyFailed;
+    const rsha = compute_receipt_sha3(
+        1,
+        distinct,
+        final_kv.cfg_gen,
+        1,
+        1,
+        http_ok,
+        final_kv.rev,
+        final_kv.drained,
+    );
+    const rec = MeshReceipt{
+        .restarts = 1,
+        .pids_distinct = distinct,
+        .cfg_gen = final_kv.cfg_gen,
+        .reloads = 1,
+        .rejected = 1,
+        .http_ok = http_ok,
+        .kv_rev = final_kv.rev,
+        .drained = final_kv.drained,
+        .sha3 = rsha,
+    };
+    var rtxt_buf: [512]u8 = undefined;
+    const rtxt = try format_receipt_kyri(rec, &rtxt_buf);
+    try write_atomic_file(rec_path, rtxt);
+
+    // Verify receipt back from disk
+    var disk_buf: [512]u8 = undefined;
+    const dtxt = try read_file_small(rec_path, &disk_buf);
+    const drec = try parse_receipt_kyri(dtxt);
+    if (!std.mem.eql(u8, &drec.sha3, &rec.sha3)) return error.DigestMismatch;
+
+    var hex_buf: [64]u8 = undefined;
+    const hex = encode_hex(&rec.sha3, &hex_buf);
+    print(
+        "SOVEREIGN_MESH_OK procs=3 restarts={d} pids_distinct={d} " ++
+            "cfg_gen={d} reloads={d} rejected={d} http_ok={d} " ++
+            "kv_rev={d} drained={d} sha3={s}\n",
+        .{
+            rec.restarts,
+            rec.pids_distinct,
+            rec.cfg_gen,
+            rec.reloads,
+            rec.rejected,
+            rec.http_ok,
+            rec.kv_rev,
+            rec.drained,
+            hex[0..16],
+        },
+    );
+}
+
+fn run_selftest() MeshError!void {
+    var refusals: u32 = 0;
+
+    // 1. BadPath
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 2. BadConfig (missing lanes)
+    if (parse_config_kyri("format mesh-config-v1\nmode warm\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadConfig);
+        refusals += 1;
+    }
+    // 3. BadLanes (99 > 16)
+    const bad_l = "format mesh-config-v1\nmode warm\nlanes 99\n";
+    if (parse_config_kyri(bad_l)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadLanes);
+        refusals += 1;
+    }
+    // 4. BadMode
+    const bad_m = "format mesh-config-v1\nmode bogus\nlanes 4\n";
+    if (parse_config_kyri(bad_m)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadMode);
+        refusals += 1;
+    }
+    // 5. BadHttpRequest
+    if (parse_http_route("POST /health HTTP/1.1\r\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadHttpRequest);
+        refusals += 1;
+    }
+    // 6. NotFound
+    if (parse_http_route("GET /nope HTTP/1.1\r\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.NotFound);
+        refusals += 1;
+    }
+    // 7. MissingField (receipt)
+    const trunc = "format sovereign-mesh-receipt-v1\nrestarts 1\n";
+    if (parse_receipt_kyri(trunc)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+    // 8. BadHexLength
+    if (decode_hex32("abcd")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexLength);
+        refusals += 1;
+    }
+
+    // State & receipt round-trips + 9, 10 DigestMismatch
+    const st = MeshState{
+        .rev = 4,
+        .attempts = 2,
+        .cfg_gen = 2,
+        .lanes = 8,
+        .mode = .turbo,
+        .drained = 1,
+        .sha3 = compute_state_sha3(4, 2, 2, 8, .turbo, 1),
+    };
+    var sbuf: [512]u8 = undefined;
+    const stxt = try format_state_kyri(st, &sbuf);
+    const sp = try parse_state_kyri(stxt);
+    assert(sp.rev == 4 and sp.lanes == 8);
+
+    // 9. DigestMismatch (KV state tamper)
+    var stam: [512]u8 = undefined;
+    @memcpy(stam[0..stxt.len], stxt);
+    const si = std.mem.indexOf(u8, stam[0..stxt.len], "lanes 8").?;
+    stam[si + 6] = '9';
+    if (parse_state_kyri(stam[0..stxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    const rec = MeshReceipt{
+        .restarts = 1,
+        .pids_distinct = 1,
+        .cfg_gen = 2,
+        .reloads = 1,
+        .rejected = 1,
+        .http_ok = 3,
+        .kv_rev = 4,
+        .drained = 1,
+        .sha3 = compute_receipt_sha3(1, 1, 2, 1, 1, 3, 4, 1),
+    };
+    var rbuf: [512]u8 = undefined;
+    const rtxt = try format_receipt_kyri(rec, &rbuf);
+    const rp = try parse_receipt_kyri(rtxt);
+    assert(rp.cfg_gen == 2 and rp.http_ok == 3);
+
+    // 10. DigestMismatch (receipt tamper)
+    var rtam: [512]u8 = undefined;
+    @memcpy(rtam[0..rtxt.len], rtxt);
+    const ri = std.mem.indexOf(u8, rtam[0..rtxt.len], "http_ok 3").?;
+    rtam[ri + 8] = '9';
+    if (parse_receipt_kyri(rtam[0..rtxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    assert(refusals == 10);
+    print("SOVEREIGN_MESH_SELFTEST_OK refusals={d}\n", .{refusals});
+}
+
+fn print_refusal(err: MeshError) void {
+    print("REFUSED {s}\n", .{@errorName(err)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--worker")) {
+        if (args.len != 4 or args[2].len == 0) {
+            print_refusal(error.BadPath);
+            std.process.exit(1);
+        }
+        const cf = std.fmt.parseInt(u32, args[3], 10) catch {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        };
+        std.process.exit(run_worker(args[2], cf));
+    }
+
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        run_demo(init.io, args[0], args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [512]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = parse_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var hbuf: [64]u8 = undefined;
+        const hex = encode_hex(&rec.sha3, &hbuf);
+        print(
+            "SOVEREIGN_MESH_VERIFY_OK restarts={d} cfg_gen={d} " ++
+                "reloads={d} rejected={d} kv_rev={d} drained={d} sha3={s}\n",
+            .{
+                rec.restarts,
+                rec.cfg_gen,
+                rec.reloads,
+                rec.rejected,
+                rec.kv_rev,
+                rec.drained,
+                hex[0..16],
+            },
+        );
+        return;
+    }
+
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

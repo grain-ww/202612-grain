@@ -1,0 +1,692 @@
+//! 20261214.031745-est -- Amphora Content-Addressed Merkle Chunk Store (R2).
+//!
+//! Zero-`-lc`, zero-heap content-addressed 1 KiB chunk store with SHA3-256
+//! deduplication, reference-counted release, binary Merkle root authentication,
+//! and atomic `fsync` + `rename` NVMe pack-file compaction & reload parity:
+//!   1. `8` puts (`6` unique 1 KiB chunks + `2` exact duplicates -> `dedup=2`).
+//!   2. Release `2` chunks (`dead=2`, `live=4`, `reclaimed=2048 B`).
+//!   3. Compact live chunks into atomic `pack.bin` (`4,272 B`) on disk, reload
+//!      into a fresh zeroed store, and verify bit-exact SHA3-256 Merkle root.
+//!   4. Atomic Ed25519 `.kyri` receipt (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_chunks: usize = 32;
+const chunk_size: usize = 1024;
+const pack_magic = "AMPHCH01";
+const pack_hdr_len: usize = 16; // 8B magic + 4B live + 4B chunk_size
+const rec_len: usize = 32 + chunk_size; // 32B cid + 1024B payload
+const max_pack_bytes: usize = pack_hdr_len + max_chunks * rec_len + 32;
+
+const demo_puts: u32 = 8;
+const demo_unique: u32 = 6;
+const demo_dedup: u32 = 2;
+const demo_released: u32 = 2;
+const demo_live: u32 = 4;
+const demo_live_bytes: u32 = demo_live * chunk_size;
+const demo_pack_bytes: u32 = pack_hdr_len + demo_live * rec_len + 32;
+
+const StoreError = error{
+    BadArgs,
+    EmptyChunk,
+    OversizeChunk,
+    StoreFull,
+    MissingChunk,
+    CorruptChunk,
+    EmptyTree,
+    BadPackMagic,
+    RootMismatch,
+    HexLength,
+    HexChar,
+    IoFailed,
+    KernelFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+fn compute_cid(data: []const u8) [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("amphora-chunk-v1|");
+    var lb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lb, @intCast(data.len), .big);
+    h.update(&lb);
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+const Slot = struct {
+    live: bool,
+    refs: u32,
+    len: u32,
+    cid: [32]u8,
+    data: [chunk_size]u8,
+};
+
+const ChunkStore = struct {
+    slots: [max_chunks]Slot,
+    live_count: u32,
+    dedup_hits: u32,
+
+    fn init() ChunkStore {
+        var s: ChunkStore = undefined;
+        s.live_count = 0;
+        s.dedup_hits = 0;
+        var i: usize = 0;
+        while (i < max_chunks) : (i += 1) {
+            s.slots[i].live = false;
+            s.slots[i].refs = 0;
+            s.slots[i].len = 0;
+            @memset(&s.slots[i].cid, 0);
+            @memset(&s.slots[i].data, 0);
+        }
+        return s;
+    }
+
+    fn find_cid(self: *const ChunkStore, cid: *const [32]u8) ?usize {
+        var i: usize = 0;
+        while (i < max_chunks) : (i += 1) {
+            if (self.slots[i].live and
+                std.mem.eql(u8, &self.slots[i].cid, cid))
+            {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    fn put(self: *ChunkStore, data: []const u8) StoreError![32]u8 {
+        if (data.len == 0) return error.EmptyChunk;
+        if (data.len > chunk_size) return error.OversizeChunk;
+        const cid = compute_cid(data);
+        if (self.find_cid(&cid)) |idx| {
+            self.slots[idx].refs += 1;
+            self.dedup_hits += 1;
+            return cid;
+        }
+        var i: usize = 0;
+        while (i < max_chunks) : (i += 1) {
+            if (!self.slots[i].live) {
+                self.slots[i].live = true;
+                self.slots[i].refs = 1;
+                self.slots[i].len = @intCast(data.len);
+                self.slots[i].cid = cid;
+                @memset(&self.slots[i].data, 0);
+                @memcpy(self.slots[i].data[0..data.len], data);
+                self.live_count += 1;
+                return cid;
+            }
+        }
+        return error.StoreFull;
+    }
+
+    fn get(self: *const ChunkStore, cid: *const [32]u8) StoreError![]const u8 {
+        const idx = self.find_cid(cid) orelse return error.MissingChunk;
+        const sl = &self.slots[idx];
+        const check = compute_cid(sl.data[0..sl.len]);
+        if (!std.mem.eql(u8, &check, &sl.cid)) return error.CorruptChunk;
+        return sl.data[0..sl.len];
+    }
+
+    fn release(self: *ChunkStore, cid: *const [32]u8) StoreError!void {
+        const idx = self.find_cid(cid) orelse return error.MissingChunk;
+        if (self.slots[idx].refs > 1) {
+            self.slots[idx].refs -= 1;
+            return;
+        }
+        self.slots[idx].live = false;
+        self.slots[idx].refs = 0;
+        self.slots[idx].len = 0;
+        self.live_count -= 1;
+    }
+
+    fn merkle_root(self: *const ChunkStore) StoreError![32]u8 {
+        var level: [max_chunks][32]u8 = undefined;
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < max_chunks) : (i += 1) {
+            if (self.slots[i].live) {
+                var h = Sha3.init(.{});
+                h.update("amphora-leaf-v1|");
+                h.update(&self.slots[i].cid);
+                h.final(&level[count]);
+                count += 1;
+            }
+        }
+        if (count == 0) return error.EmptyTree;
+        while (count > 1) {
+            var next_count: usize = 0;
+            var j: usize = 0;
+            while (j < count) : (j += 2) {
+                const r = if (j + 1 < count) j + 1 else j;
+                var h = Sha3.init(.{});
+                h.update("amphora-node-v1|");
+                h.update(&level[j]);
+                h.update(&level[r]);
+                h.final(&level[next_count]);
+                next_count += 1;
+            }
+            count = next_count;
+        }
+        return level[0];
+    }
+
+    fn serialize_pack(
+        self: *const ChunkStore,
+        out: []u8,
+    ) StoreError!usize {
+        const root = try self.merkle_root();
+        const need = pack_hdr_len +
+            @as(usize, self.live_count) * rec_len + 32;
+        if (need > out.len) return error.IoFailed;
+
+        @memcpy(out[0..8], pack_magic);
+        std.mem.writeInt(u32, out[8..12], self.live_count, .big);
+        std.mem.writeInt(u32, out[12..16], chunk_size, .big);
+
+        var off: usize = pack_hdr_len;
+        var i: usize = 0;
+        while (i < max_chunks) : (i += 1) {
+            if (!self.slots[i].live) continue;
+            if (self.slots[i].len != chunk_size) return error.OversizeChunk;
+            @memcpy(out[off .. off + 32], &self.slots[i].cid);
+            off += 32;
+            @memcpy(out[off .. off + chunk_size], &self.slots[i].data);
+            off += chunk_size;
+        }
+        @memcpy(out[off .. off + 32], &root);
+        off += 32;
+        return off;
+    }
+
+    fn load_pack(raw: []const u8, dst: *ChunkStore) StoreError![32]u8 {
+        if (raw.len < pack_hdr_len + 32) return error.BadPackMagic;
+        if (!std.mem.eql(u8, raw[0..8], pack_magic)) {
+            return error.BadPackMagic;
+        }
+        const n = std.mem.readInt(u32, raw[8..12], .big);
+        const csz = std.mem.readInt(u32, raw[12..16], .big);
+        if (n == 0 or n > max_chunks or csz != chunk_size) {
+            return error.BadPackMagic;
+        }
+        const expect = pack_hdr_len + @as(usize, n) * rec_len + 32;
+        if (raw.len != expect) return error.BadPackMagic;
+
+        dst.* = ChunkStore.init();
+        var off: usize = pack_hdr_len;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const cid_slice = raw[off .. off + 32];
+            off += 32;
+            const pay = raw[off .. off + chunk_size];
+            off += chunk_size;
+            const calc = compute_cid(pay);
+            if (!std.mem.eql(u8, &calc, cid_slice)) return error.CorruptChunk;
+            _ = try dst.put(pay);
+        }
+        const stored_root = raw[off .. off + 32];
+        const calc_root = try dst.merkle_root();
+        if (!std.mem.eql(u8, &calc_root, stored_root)) {
+            return error.RootMismatch;
+        }
+        return calc_root;
+    }
+};
+
+fn fill_chunk(id: u32, buf: *[chunk_size]u8) void {
+    var h = Sha3.init(.{});
+    h.update("amphora-mcs-seed-v1|");
+    var ib: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ib, id, .big);
+    h.update(&ib);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    var off: usize = 0;
+    while (off < chunk_size) : (off += 32) {
+        var k: usize = 0;
+        while (k < 32) : (k += 1) {
+            buf[off + k] = seed[k] ^ @as(u8, @truncate(off >> 5));
+        }
+    }
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-amphora-merkle-chunk-store-bion-618-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = digits[src[i] >> 4];
+        dst[i * 2 + 1] = digits[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) StoreError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = hex_nibble(src[i * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[i * 2 + 1]) orelse return error.HexChar;
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) StoreError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) StoreError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    puts: u32,
+    unique: u32,
+    dedup: u32,
+    released: u32,
+    live: u32,
+    live_bytes: u32,
+    pack_bytes: u32,
+    root_hex: []const u8,
+    buf: []u8,
+) StoreError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format amphora-merkle-chunk-v1\n" ++
+            "counts {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "root {s}\n",
+        .{
+            puts,
+            unique,
+            dedup,
+            released,
+            live,
+            live_bytes,
+            pack_bytes,
+            root_hex,
+        },
+    ) catch error.IoFailed;
+}
+
+fn parse_u32_tok(it: *std.mem.SplitIterator(u8, .scalar)) StoreError!u32 {
+    return std.fmt.parseInt(u32, it.next() orelse "", 10) catch
+        error.TamperedReceipt;
+}
+
+fn verify_receipt(path: []const u8) StoreError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var puts: u32 = 0;
+    var unique: u32 = 0;
+    var dedup: u32 = 0;
+    var released: u32 = 0;
+    var live: u32 = 0;
+    var live_bytes: u32 = 0;
+    var pack_bytes: u32 = 0;
+    var rt_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format amphora-merkle-chunk-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            puts = try parse_u32_tok(&p);
+            unique = try parse_u32_tok(&p);
+            dedup = try parse_u32_tok(&p);
+            released = try parse_u32_tok(&p);
+            live = try parse_u32_tok(&p);
+            live_bytes = try parse_u32_tok(&p);
+            pack_bytes = try parse_u32_tok(&p);
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            rt_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or rt_s.len != 64) return error.TamperedReceipt;
+
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        puts,
+        unique,
+        dedup,
+        released,
+        live,
+        live_bytes,
+        pack_bytes,
+        rt_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    const ok_cnt = (puts == demo_puts and unique == demo_unique and
+        dedup == demo_dedup and released == demo_released and
+        live == demo_live and live_bytes == demo_live_bytes and
+        pack_bytes == demo_pack_bytes);
+    sig.verify(body, pubk) catch {
+        if (!ok_cnt) return error.TamperedReceipt;
+        return error.BadSignature;
+    };
+    if (!ok_cnt) return error.TamperedReceipt;
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "MCS_VERIFY_OK puts={d} dedup={d} live={d} pack_b={d} ed25519=1\n",
+        .{ puts, dedup, live, pack_bytes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+var g_store_a: ChunkStore = undefined;
+var g_store_b: ChunkStore = undefined;
+var g_pack_w: [max_pack_bytes]u8 = undefined;
+var g_pack_r: [max_pack_bytes]u8 = undefined;
+
+fn run_selftest() StoreError!void {
+    var refused: u32 = 0;
+    g_store_a = ChunkStore.init();
+
+    // 1. EmptyChunk
+    if (g_store_a.put("")) |_| return error.KernelFailed else |e| {
+        if (e != error.EmptyChunk) return e;
+        refused += 1;
+    }
+    // 2. OversizeChunk
+    var big: [chunk_size + 1]u8 = @splat(0x41);
+    if (g_store_a.put(&big)) |_| return error.KernelFailed else |e| {
+        if (e != error.OversizeChunk) return e;
+        refused += 1;
+    }
+    // 3. EmptyTree
+    if (g_store_a.merkle_root()) |_| return error.KernelFailed else |e| {
+        if (e != error.EmptyTree) return e;
+        refused += 1;
+    }
+    // 4. MissingChunk
+    const zcid: [32]u8 = @splat(0xee);
+    if (g_store_a.get(&zcid)) |_| return error.KernelFailed else |e| {
+        if (e != error.MissingChunk) return e;
+        refused += 1;
+    }
+    // 5. StoreFull (fill all 32 slots, 33rd refused)
+    var buf: [chunk_size]u8 = undefined;
+    var i: u32 = 0;
+    while (i < max_chunks) : (i += 1) {
+        fill_chunk(100 + i, &buf);
+        _ = try g_store_a.put(&buf);
+    }
+    fill_chunk(999, &buf);
+    if (g_store_a.put(&buf)) |_| return error.KernelFailed else |e| {
+        if (e != error.StoreFull) return e;
+        refused += 1;
+    }
+    // 6. CorruptChunk (flip 1 bit in slot 0)
+    const cid0 = g_store_a.slots[0].cid;
+    g_store_a.slots[0].data[0] ^= 0x01;
+    if (g_store_a.get(&cid0)) |_| return error.KernelFailed else |e| {
+        if (e != error.CorruptChunk) return e;
+        refused += 1;
+    }
+    g_store_a.slots[0].data[0] ^= 0x01;
+
+    // 7. BadPackMagic
+    const plen = try g_store_a.serialize_pack(&g_pack_w);
+    g_pack_w[0] = 'X';
+    if (ChunkStore.load_pack(g_pack_w[0..plen], &g_store_b)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BadPackMagic) return e;
+        refused += 1;
+    }
+    g_pack_w[0] = 'A';
+
+    // 8. RootMismatch (flip 1 bit in trailer root)
+    g_pack_w[plen - 1] ^= 0x80;
+    if (ChunkStore.load_pack(g_pack_w[0..plen], &g_store_b)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.RootMismatch) return e;
+        refused += 1;
+    }
+    g_pack_w[plen - 1] ^= 0x80;
+
+    // 9. HexLength + 10. HexChar
+    var hb: [2]u8 = undefined;
+    if (hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    if (hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("MCS_SELFTEST_OK cap=32 chunk_b=1024 refusals=10\n");
+}
+
+fn run_demo(dir: []const u8, rpath: []const u8) StoreError!void {
+    g_store_a = ChunkStore.init();
+    var cids: [demo_unique][32]u8 = undefined;
+    var buf: [chunk_size]u8 = undefined;
+
+    // Put 6 unique 1 KiB chunks + 2 duplicates (chunks 0 and 1).
+    var i: u32 = 0;
+    while (i < demo_unique) : (i += 1) {
+        fill_chunk(i, &buf);
+        cids[i] = try g_store_a.put(&buf);
+    }
+    fill_chunk(0, &buf);
+    _ = try g_store_a.put(&buf);
+    fill_chunk(1, &buf);
+    _ = try g_store_a.put(&buf);
+
+    if (g_store_a.dedup_hits != demo_dedup) return error.KernelFailed;
+
+    // Release unique chunks 4 and 5 (refs 1 -> 0 -> tombstoned).
+    try g_store_a.release(&cids[4]);
+    try g_store_a.release(&cids[5]);
+    if (g_store_a.live_count != demo_live) return error.KernelFailed;
+    if (g_store_a.get(&cids[4])) |_| return error.KernelFailed else |e| {
+        if (e != error.MissingChunk) return e;
+    }
+
+    // Compact live chunks atomically to <dir>/pack.bin and reload fresh.
+    var pbuf: [256]u8 = undefined;
+    const pack_path = std.fmt.bufPrint(
+        &pbuf,
+        "{s}/pack.bin",
+        .{dir},
+    ) catch return error.IoFailed;
+
+    const plen = try g_store_a.serialize_pack(&g_pack_w);
+    if (plen != demo_pack_bytes) return error.KernelFailed;
+    try write_atomic(pack_path, g_pack_w[0..plen]);
+
+    const raw = try read_all(pack_path, &g_pack_r);
+    const root_reloaded = try ChunkStore.load_pack(raw, &g_store_b);
+    const root_live = try g_store_a.merkle_root();
+    if (!std.mem.eql(u8, &root_live, &root_reloaded)) {
+        return error.RootMismatch;
+    }
+    var k: usize = 0;
+    while (k < 4) : (k += 1) {
+        const p = try g_store_b.get(&cids[k]);
+        if (p.len != chunk_size) return error.CorruptChunk;
+    }
+
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&root_reloaded, &rh);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        demo_puts,
+        demo_unique,
+        demo_dedup,
+        demo_released,
+        demo_live,
+        demo_live_bytes,
+        demo_pack_bytes,
+        rs,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(rpath, out);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "MCS_OK puts={d} unique={d} dedup={d} rel={d} live={d} " ++
+            "pack_b={d} root={s}\n",
+        .{
+            demo_puts,
+            demo_unique,
+            demo_dedup,
+            demo_released,
+            demo_live,
+            demo_pack_bytes,
+            rs[0..16],
+        },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) StoreError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const dir = iter.next() orelse return error.BadArgs;
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(dir, rpath);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rpath);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "MCS_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "MCS_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

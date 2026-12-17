@@ -1,0 +1,1054 @@
+//! modules/loop/hardened_worker_daemon.rye -- Pure Zero-`-lc` Composed 4-Layer
+//! Linux Hardened Worker (`mlock` + `prlimit64` + `landlock` + `seccomp`)!
+//!
+//! Stamp: `20261207.015800` | Leo 1310 | Orbit 38 | Bion #532
+//! Ring 3 (`modules/loop/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Unites ALL FOUR Linux `6.18.52` kernel security defenses simultaneously
+//! inside ONE live forked child worker communicating over `AF_UNIX` socketpair:
+//!   1. Layer 1 (`mlock` + `PROT_NONE` + `MADV_DONTDUMP`/`WIPEONFORK`): 3-page
+//!      MMU secret vault holding the Ed25519 signing seed (`PROT_READ`).
+//!   2. Layer 2 (`prlimit64`): `RLIMIT_CORE=0` (+ `-EPERM` raise refusal),
+//!      `RLIMIT_NOFILE=32`, and `RLIMIT_FSIZE=4096`.
+//!   3. Layer 3 (`landlock(7)`): ABI v1+ FS jail allowing only `jail/rw/` while
+//!      blocking `/etc/hostname` with real kernel `-EACCES`.
+//!   4. Layer 4 (`seccomp-bpf`): 15-insn cBPF syscall allowlist blocking
+//!      `socket()` and `mkdir()` with real kernel `-EPERM`!
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const page_size: usize = 4096;
+pub const max_path_len: usize = 200;
+pub const max_allowed_syscalls: usize = 24;
+pub const max_bpf_insns: usize = 48;
+
+const landlock_create_ruleset_version: u32 = 1 << 0;
+const landlock_rule_path_beneath: u32 = 1;
+const fs_all_v1: u64 = (@as(u64, 1) << 13) - 1;
+const fs_rw_access: u64 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8);
+
+const bpf_ld_w_abs: u16 = 0x20;
+const bpf_jmp_jeq_k: u16 = 0x15;
+const bpf_ret_k: u16 = 0x06;
+
+const audit_arch_native: u32 = switch (builtin.cpu.arch) {
+    .x86_64 => 0xc000_003e,
+    .aarch64 => 0xc000_00b7,
+    .riscv64 => 0xc000_00f3,
+    else => @compileError("unsupported arch"),
+};
+
+const ret_allow: u32 = linux.SECCOMP.RET.ALLOW;
+const ret_kill_process: u32 = linux.SECCOMP.RET.KILL_PROCESS;
+const ret_errno_eperm: u32 =
+    linux.SECCOMP.RET.ERRNO | @as(u32, @intFromEnum(linux.E.PERM));
+
+const RulesetAttr = extern struct {
+    handled_access_fs: u64,
+};
+
+const PathBeneathAttr = extern struct {
+    allowed_access: u64 align(1),
+    parent_fd: i32 align(1),
+};
+
+const SockFilter = extern struct {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+};
+
+const SockFprog = extern struct {
+    len: u16,
+    filter: [*]const SockFilter,
+};
+
+pub const WorkerError = error{
+    CoreNotZero,
+    NofileOutOfRange,
+    FsizeOutOfRange,
+    EmptyAllowlist,
+    TooManySyscalls,
+    DuplicateSyscall,
+    BadPath,
+    BadArgs,
+    SocketPairFailed,
+    ForkFailed,
+    ChildFailed,
+    IpcFailed,
+    IoFailed,
+    ShieldNotActive,
+    InvalidWorkerSig,
+    BadReceipt,
+    TamperedReceipt,
+    VerifyFailed,
+};
+
+pub const HardeningConfig = struct {
+    core_cap: u64,
+    nofile_cap: u64,
+    fsize_cap: u64,
+
+    pub fn canonical() HardeningConfig {
+        return HardeningConfig{
+            .core_cap = 0,
+            .nofile_cap = 32,
+            .fsize_cap = 4096,
+        };
+    }
+
+    pub fn validate(self: *const HardeningConfig) WorkerError!void {
+        if (self.core_cap != 0) return error.CoreNotZero;
+        if (self.nofile_cap < 16 or self.nofile_cap > 4096) {
+            return error.NofileOutOfRange;
+        }
+        if (self.fsize_cap < 4096 or self.fsize_cap > 64 * 1024 * 1024) {
+            return error.FsizeOutOfRange;
+        }
+    }
+};
+
+pub const WorkerStats = struct {
+    layers_active: u8,
+    mlock_ok: u8,
+    rlimit_core0_ok: u8,
+    landlock_eacces: u8,
+    seccomp_eperm: u8,
+    ipc_sig_ok: u8,
+    root: [32]u8,
+};
+
+pub const VerifiedReceipt = struct {
+    stats: WorkerStats,
+    pub_key: [32]u8,
+};
+
+fn close_fd(fd: i32) void {
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+fn unlink_z(path: [:0]const u8) void {
+    _ = linux.unlink(path.ptr);
+}
+
+fn rmdir_z(path: [:0]const u8) void {
+    _ = linux.rmdir(path.ptr);
+}
+
+fn mkdir_z(path: [:0]const u8) WorkerError!void {
+    const r = linux.mkdir(path.ptr, 0o700);
+    const e = linux.errno(r);
+    if (e != .SUCCESS and e != .EXIST) return error.IoFailed;
+}
+
+fn validate_path(p: []const u8) WorkerError!void {
+    if (p.len == 0 or p.len > max_path_len) return error.BadPath;
+    for (p) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn fmt_z(
+    buf: []u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) WorkerError![:0]const u8 {
+    @memset(buf, 0);
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch {
+        return error.BadPath;
+    };
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+pub fn compile_worker_bpf(
+    allowed: []const u32,
+    out: []SockFilter,
+) WorkerError![]const SockFilter {
+    if (allowed.len == 0) return error.EmptyAllowlist;
+    if (allowed.len > max_allowed_syscalls) return error.TooManySyscalls;
+    var i: usize = 0;
+    while (i < allowed.len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < allowed.len) : (j += 1) {
+            if (allowed[i] == allowed[j]) return error.DuplicateSyscall;
+        }
+    }
+    const needed = 4 + allowed.len + 2;
+    assert(out.len >= needed);
+    var pos: usize = 0;
+    out[pos] = .{
+        .code = bpf_ld_w_abs,
+        .jt = 0,
+        .jf = 0,
+        .k = @offsetOf(linux.SECCOMP.data, "arch"),
+    };
+    pos += 1;
+    out[pos] = .{
+        .code = bpf_jmp_jeq_k,
+        .jt = 1,
+        .jf = 0,
+        .k = audit_arch_native,
+    };
+    pos += 1;
+    out[pos] = .{ .code = bpf_ret_k, .jt = 0, .jf = 0, .k = ret_kill_process };
+    pos += 1;
+    out[pos] = .{
+        .code = bpf_ld_w_abs,
+        .jt = 0,
+        .jf = 0,
+        .k = @offsetOf(linux.SECCOMP.data, "nr"),
+    };
+    pos += 1;
+    const allow_idx: usize = 4 + allowed.len + 1;
+    for (allowed) |nr| {
+        const jump: u8 = @intCast(allow_idx - pos - 1);
+        out[pos] = .{ .code = bpf_jmp_jeq_k, .jt = jump, .jf = 0, .k = nr };
+        pos += 1;
+    }
+    out[pos] = .{ .code = bpf_ret_k, .jt = 0, .jf = 0, .k = ret_errno_eperm };
+    pos += 1;
+    out[pos] = .{ .code = bpf_ret_k, .jt = 0, .jf = 0, .k = ret_allow };
+    pos += 1;
+    return out[0..pos];
+}
+
+fn write_exact_file_z(path: [:0]const u8, data: []const u8) WorkerError!void {
+    const fl = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const r = linux.openat(linux.AT.FDCWD, path.ptr, fl, 0o600);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) return error.IoFailed;
+        off += w;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) return false;
+        off += w;
+    }
+    return true;
+}
+
+fn read_exact_fd(fd: i32, out: []u8) bool {
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = linux.read(fd, out.ptr + off, out.len - off);
+        if (linux.errno(n) != .SUCCESS or n == 0) return false;
+        off += n;
+    }
+    return true;
+}
+
+fn canonical_worker_seed() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-HARDENED-WORKER-SEED-532");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn canonical_challenge() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-HARDENED-WORKER-CHALLENGE-532");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+const canonical_job_text = "orbit38-leo1310-4layer-hardened-job";
+
+fn compute_job_msg(challenge: *const [32]u8, job: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-HARDENED-WORKER-MSG-532|");
+    h.update(challenge);
+    h.update("|");
+    h.update(job);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_daemon_root(
+    worker_pk: *const [32]u8,
+    worker_sig: *const [64]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-HARDENED-WORKER-ROOT-532|4|1|1|1|2|1|");
+    h.update(worker_pk);
+    h.update(worker_sig);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn worker_child_main(
+    sock_fd: i32,
+    rw_dir: [:0]const u8,
+    job_path: [:0]const u8,
+    cfg: HardeningConfig,
+) noreturn {
+    // --- LAYER 1: 3-page MMU secret vault (PROT_NONE + mlock + WIPEONFORK) ---
+    const total_len = page_size * 3;
+    const m = linux.mmap(
+        null,
+        total_len,
+        linux.PROT{ .READ = true, .WRITE = true },
+        linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (linux.errno(m) != .SUCCESS) linux.exit_group(11);
+    const base: [*]align(page_size) u8 = @ptrFromInt(m);
+    const mid: [*]align(page_size) u8 = @alignCast(base + page_size);
+    const trail: [*]align(page_size) u8 = @alignCast(base + page_size * 2);
+
+    const p_none = linux.PROT{};
+    if (linux.errno(linux.mprotect(base, page_size, p_none)) != .SUCCESS) {
+        linux.exit_group(12);
+    }
+    if (linux.errno(linux.mprotect(trail, page_size, p_none)) != .SUCCESS) {
+        linux.exit_group(13);
+    }
+    if (linux.errno(linux.mlock(mid, page_size)) != .SUCCESS) {
+        linux.exit_group(14);
+    }
+    if (linux.errno(linux.madvise(mid, page_size, linux.MADV.DONTDUMP)) !=
+        .SUCCESS)
+    {
+        linux.exit_group(15);
+    }
+    if (linux.errno(linux.madvise(mid, page_size, linux.MADV.WIPEONFORK)) !=
+        .SUCCESS)
+    {
+        linux.exit_group(16);
+    }
+    const seed = canonical_worker_seed();
+    @memcpy(mid[0..32], &seed);
+    if (linux.errno(linux.mprotect(
+        mid,
+        page_size,
+        linux.PROT{ .READ = true },
+    )) != .SUCCESS) {
+        linux.exit_group(17);
+    }
+
+    // --- LAYER 2: prlimit64 (CORE=0 + raise -EPERM, NOFILE, FSIZE) ---
+    const lim_core = linux.rlimit{ .cur = cfg.core_cap, .max = cfg.core_cap };
+    if (linux.errno(linux.prlimit(0, .CORE, &lim_core, null)) != .SUCCESS) {
+        linux.exit_group(21);
+    }
+    var got_core = linux.rlimit{ .cur = 99, .max = 99 };
+    if (linux.errno(linux.prlimit(0, .CORE, null, &got_core)) != .SUCCESS) {
+        linux.exit_group(22);
+    }
+    if (got_core.cur != 0 or got_core.max != 0) linux.exit_group(23);
+    const hi_core = linux.rlimit{ .cur = 4096, .max = 4096 };
+    if (linux.errno(linux.prlimit(0, .CORE, &hi_core, null)) != .PERM) {
+        linux.exit_group(24);
+    }
+    const lim_nf = linux.rlimit{ .cur = cfg.nofile_cap, .max = cfg.nofile_cap };
+    if (linux.errno(linux.prlimit(0, .NOFILE, &lim_nf, null)) != .SUCCESS) {
+        linux.exit_group(25);
+    }
+    const lim_fs = linux.rlimit{ .cur = cfg.fsize_cap, .max = cfg.fsize_cap };
+    if (linux.errno(linux.prlimit(0, .FSIZE, &lim_fs, null)) != .SUCCESS) {
+        linux.exit_group(26);
+    }
+
+    // --- LAYER 3: Linux landlock(7) FS jail (only jail/rw/ permitted!) ---
+    const abi = linux.syscall3(
+        .landlock_create_ruleset,
+        0,
+        0,
+        landlock_create_ruleset_version,
+    );
+    if (linux.errno(abi) != .SUCCESS or abi == 0) linux.exit_group(31);
+    const rattr = RulesetAttr{ .handled_access_fs = fs_all_v1 };
+    const rfd_u = linux.syscall3(
+        .landlock_create_ruleset,
+        @intFromPtr(&rattr),
+        @sizeOf(RulesetAttr),
+        0,
+    );
+    if (linux.errno(rfd_u) != .SUCCESS) linux.exit_group(32);
+    const rfd: i32 = @intCast(rfd_u);
+
+    const dfd_u = linux.openat(
+        linux.AT.FDCWD,
+        rw_dir.ptr,
+        linux.O{ .PATH = true, .CLOEXEC = true },
+        0,
+    );
+    if (linux.errno(dfd_u) != .SUCCESS) linux.exit_group(33);
+    const dfd: i32 = @intCast(dfd_u);
+    const pattr = PathBeneathAttr{
+        .allowed_access = fs_rw_access,
+        .parent_fd = dfd,
+    };
+    const ar = linux.syscall4(
+        .landlock_add_rule,
+        @as(usize, @bitCast(@as(isize, rfd))),
+        landlock_rule_path_beneath,
+        @intFromPtr(&pattr),
+        0,
+    );
+    close_fd(dfd);
+    if (linux.errno(ar) != .SUCCESS) linux.exit_group(34);
+    if (linux.errno(linux.prctl(
+        @intFromEnum(linux.PR.SET_NO_NEW_PRIVS),
+        1,
+        0,
+        0,
+        0,
+    )) != .SUCCESS) {
+        linux.exit_group(35);
+    }
+    const lr = linux.syscall2(
+        .landlock_restrict_self,
+        @as(usize, @bitCast(@as(isize, rfd))),
+        0,
+    );
+    close_fd(rfd);
+    if (linux.errno(lr) != .SUCCESS) linux.exit_group(36);
+
+    // --- LAYER 4: Linux seccomp-bpf allowlist (socket/mkdir -> -EPERM!) ---
+    const allowed = [_]u32{
+        @intFromEnum(linux.SYS.read),
+        @intFromEnum(linux.SYS.write),
+        @intFromEnum(linux.SYS.openat),
+        @intFromEnum(linux.SYS.close),
+        @intFromEnum(linux.SYS.mprotect),
+        @intFromEnum(linux.SYS.munlock),
+        @intFromEnum(linux.SYS.munmap),
+        @intFromEnum(linux.SYS.exit_group),
+        @intFromEnum(linux.SYS.rt_sigreturn),
+    };
+    var bpf_buf: [max_bpf_insns]SockFilter = undefined;
+    const insns = compile_worker_bpf(&allowed, &bpf_buf) catch {
+        linux.exit_group(41);
+    };
+    const prog = SockFprog{
+        .len = @intCast(insns.len),
+        .filter = insns.ptr,
+    };
+    const sr = linux.seccomp(
+        linux.SECCOMP.SET_MODE_FILTER,
+        0,
+        @ptrCast(&prog),
+    );
+    if (linux.errno(sr) != .SUCCESS) linux.exit_group(42);
+
+    // === ALL FOUR KERNEL SHIELDS ARE NOW LIVE SIMULTANEOUSLY! ===
+    // 1. Receive 32-byte challenge from parent over AF_UNIX socketpair.
+    var chal: [32]u8 = undefined;
+    if (!read_exact_fd(sock_fd, &chal)) linux.exit_group(51);
+
+    // 2. Allowed under Landlock + seccomp: read in-jail job.dat.
+    const jfd_u = linux.openat(
+        linux.AT.FDCWD,
+        job_path.ptr,
+        linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    if (linux.errno(jfd_u) != .SUCCESS) linux.exit_group(52);
+    const jfd: i32 = @intCast(jfd_u);
+    var jbuf: [64]u8 = undefined;
+    const jn = linux.read(jfd, &jbuf, jbuf.len);
+    close_fd(jfd);
+    if (linux.errno(jn) != .SUCCESS or jn == 0) linux.exit_group(53);
+
+    // 3. Probe Layer 3 (Landlock): outside read /etc/hostname -> -EACCES!
+    const esc_u = linux.openat(
+        linux.AT.FDCWD,
+        "/etc/hostname",
+        linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    const ll_eacces: u8 = if (linux.errno(esc_u) == .ACCES) 1 else 0;
+    if (linux.errno(esc_u) == .SUCCESS) close_fd(@intCast(esc_u));
+
+    // 4. Probe Layer 4 (seccomp-bpf): socket() & mkdir() -> -EPERM!
+    var sc_eperm: u8 = 0;
+    const sk_u = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(sk_u) == .PERM) sc_eperm += 1;
+    if (linux.errno(sk_u) == .SUCCESS) close_fd(@intCast(sk_u));
+    const mk_u = linux.mkdir("/tmp/seccomp_532_nope", 0o700);
+    if (linux.errno(mk_u) == .PERM) sc_eperm += 1;
+
+    // 5. Sign challenge + job data using Layer 1 mlock'd PROT_READ key!
+    var seed_copy: [32]u8 = undefined;
+    @memcpy(&seed_copy, mid[0..32]);
+    const kp = Ed25519.KeyPair.generateDeterministic(seed_copy) catch {
+        linux.exit_group(54);
+    };
+    std.crypto.secureZero(u8, &seed_copy);
+    const msg = compute_job_msg(&chal, jbuf[0..jn]);
+    const sig = kp.sign(&msg, null) catch linux.exit_group(55);
+
+    // 6. Send 100-byte report back over AF_UNIX socketpair.
+    var pkt: [100]u8 = undefined;
+    pkt[0] = 1; // mlock_ok
+    pkt[1] = 1; // rlimit_core0_ok
+    pkt[2] = ll_eacces;
+    pkt[3] = sc_eperm;
+    @memcpy(pkt[4..36], &kp.public_key.bytes);
+    @memcpy(pkt[36..100], &sig.toBytes());
+    if (!write_all_fd(sock_fd, &pkt)) linux.exit_group(56);
+    close_fd(sock_fd);
+
+    // 7. Wipe Layer 1 vault cleanly before exit!
+    if (linux.errno(linux.mprotect(
+        mid,
+        page_size,
+        linux.PROT{ .READ = true, .WRITE = true },
+    )) == .SUCCESS) {
+        std.crypto.secureZero(u8, mid[0..page_size]);
+    }
+    _ = linux.munlock(mid, page_size);
+    _ = linux.munmap(base, total_len);
+    linux.exit_group(0);
+}
+
+pub fn run_live_hardened_worker() WorkerError!WorkerStats {
+    const cfg = HardeningConfig.canonical();
+    try cfg.validate();
+
+    const pid_val: u32 = @intCast(linux.getpid());
+    var b_root: [96]u8 = undefined;
+    var b_rw: [112]u8 = undefined;
+    var b_job: [128]u8 = undefined;
+    const p_root = try fmt_z(&b_root, "/tmp/hw_532_{d}", .{pid_val});
+    const p_rw = try fmt_z(&b_rw, "{s}/rw", .{p_root});
+    const p_job = try fmt_z(&b_job, "{s}/job.dat", .{p_rw});
+
+    try mkdir_z(p_root);
+    try mkdir_z(p_rw);
+    defer {
+        unlink_z(p_job);
+        rmdir_z(p_rw);
+        rmdir_z(p_root);
+    }
+    try write_exact_file_z(p_job, canonical_job_text);
+
+    var sv: [2]i32 = .{ -1, -1 };
+    const sp = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+        &sv,
+    );
+    if (linux.errno(sp) != .SUCCESS) return error.SocketPairFailed;
+
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) {
+        close_fd(sv[0]);
+        close_fd(sv[1]);
+        return error.ForkFailed;
+    }
+    const cpid: i32 = @intCast(fk);
+    if (cpid == 0) {
+        close_fd(sv[0]);
+        worker_child_main(sv[1], p_rw, p_job, cfg);
+    }
+
+    close_fd(sv[1]);
+    const chal = canonical_challenge();
+    if (!write_all_fd(sv[0], &chal)) {
+        close_fd(sv[0]);
+        var st0: i32 = 0;
+        _ = linux.waitpid(cpid, &st0, 0);
+        return error.IpcFailed;
+    }
+    var pkt: [100]u8 = undefined;
+    const got_ok = read_exact_fd(sv[0], &pkt);
+    close_fd(sv[0]);
+
+    var st: i32 = 0;
+    const wp = linux.waitpid(cpid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if (!got_ok or (stu & 0x7f) != 0 or ((stu >> 8) & 0xff) != 0) {
+        return error.ChildFailed;
+    }
+
+    if (pkt[0] != 1 or pkt[1] != 1 or pkt[2] != 1 or pkt[3] != 2) {
+        return error.ShieldNotActive;
+    }
+
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    @memcpy(&pk_bytes, pkt[4..36]);
+    @memcpy(&sig_bytes, pkt[36..100]);
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch {
+        return error.InvalidWorkerSig;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    const msg = compute_job_msg(&chal, canonical_job_text);
+    sig.verify(&msg, pk) catch return error.InvalidWorkerSig;
+
+    return WorkerStats{
+        .layers_active = 4,
+        .mlock_ok = pkt[0],
+        .rlimit_core0_ok = pkt[1],
+        .landlock_eacces = pkt[2],
+        .seccomp_eperm = pkt[3],
+        .ipc_sig_ok = 1,
+        .root = compute_daemon_root(&pk_bytes, &sig_bytes),
+    };
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    assert(dst.len >= src.len * 2);
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) WorkerError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) WorkerError!void {
+    if (src.len != dst.len * 2) return error.BadReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn daemon_signer_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-HARDENED-DAEMON-SIGNER-532");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn format_receipt_kyri(st: WorkerStats, out: []u8) WorkerError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    var body_buf: [320]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "hardened_worker_receipt 20261207.015800\n" ++
+            "layers_active {d}\n" ++
+            "mlock_ok {d}\n" ++
+            "rlimit_core0_ok {d}\n" ++
+            "landlock_eacces {d}\n" ++
+            "seccomp_eperm {d}\n" ++
+            "ipc_sig_ok {d}\n" ++
+            "root {s}\n",
+        .{
+            st.layers_active,
+            st.mlock_ok,
+            st.rlimit_core0_ok,
+            st.landlock_eacces,
+            st.seccomp_eperm,
+            st.ipc_sig_ok,
+            rs,
+        },
+    ) catch return error.IoFailed;
+
+    const kp = daemon_signer_keypair();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+
+    return std.fmt.bufPrint(
+        out,
+        "{s}pk {s}\nsig {s}\n",
+        .{ body, pks, sigs },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u8_field(line: []const u8, key: []const u8) WorkerError!u8 {
+    if (!std.mem.startsWith(u8, line, key)) return error.BadReceipt;
+    return std.fmt.parseInt(u8, line[key.len..], 10) catch {
+        return error.BadReceipt;
+    };
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) WorkerError!VerifiedReceipt {
+    const pk_mark = "\npk ";
+    const pk_pos = std.mem.indexOf(u8, txt, pk_mark) orelse {
+        return error.BadReceipt;
+    };
+    const body = txt[0 .. pk_pos + 1];
+    const tail = txt[pk_pos + 1 ..];
+
+    var it = std.mem.splitScalar(u8, body, '\n');
+    const hdr = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, hdr, "hardened_worker_receipt ")) {
+        return error.BadReceipt;
+    }
+    const layers = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "layers_active ",
+    );
+    const ml = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "mlock_ok ",
+    );
+    const rl = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "rlimit_core0_ok ",
+    );
+    const ll = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "landlock_eacces ",
+    );
+    const sc = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "seccomp_eperm ",
+    );
+    const ipc = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "ipc_sig_ok ",
+    );
+    const rline = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, rline, "root ")) return error.BadReceipt;
+    var root: [32]u8 = undefined;
+    try hex_decode(rline["root ".len..], &root);
+
+    var tit = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = tit.next() orelse return error.BadReceipt;
+    const sig_line = tit.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, pk_line, "pk ")) return error.BadReceipt;
+    if (!std.mem.startsWith(u8, sig_line, "sig ")) return error.BadReceipt;
+
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    try hex_decode(pk_line["pk ".len..], &pk_bytes);
+    try hex_decode(sig_line["sig ".len..], &sig_bytes);
+
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch {
+        return error.TamperedReceipt;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(body, pk) catch return error.TamperedReceipt;
+
+    if (layers != 4 or ml != 1 or rl != 1 or ll != 1 or sc != 2 or ipc != 1) {
+        return error.VerifyFailed;
+    }
+    return VerifiedReceipt{
+        .stats = .{
+            .layers_active = layers,
+            .mlock_ok = ml,
+            .rlimit_core0_ok = rl,
+            .landlock_eacces = ll,
+            .seccomp_eperm = sc,
+            .ipc_sig_ok = ipc,
+            .root = root,
+        },
+        .pub_key = pk_bytes,
+    };
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) WorkerError!void {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    var tbuf: [240]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const tz = try fmt_z(&tbuf, "{s}.tmp.{d}", .{ path, linux.getpid() });
+
+    const fl = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const r = linux.openat(linux.AT.FDCWD, tz.ptr, fl, 0o644);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) {
+            close_fd(fd);
+            unlink_z(tz);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    _ = linux.fsync(fd);
+    close_fd(fd);
+    const rn = linux.rename(tz.ptr, pz.ptr);
+    if (linux.errno(rn) != .SUCCESS) {
+        unlink_z(tz);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) WorkerError![]const u8 {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const fl = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, pz.ptr, fl, 0);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = linux.read(fd, out.ptr + off, out.len - off);
+        if (linux.errno(n) != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        off += n;
+    }
+    return out[0..off];
+}
+
+fn expect_err(comptime T: type, res: WorkerError!T, want: WorkerError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest() WorkerError!void {
+    const st = try run_live_hardened_worker();
+    assert(st.layers_active == 4 and st.mlock_ok == 1);
+    assert(st.rlimit_core0_ok == 1 and st.landlock_eacces == 1);
+    assert(st.seccomp_eperm == 2 and st.ipc_sig_ok == 1);
+
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(st, &kbuf);
+    const vr = try verify_receipt_kyri(ktxt);
+    assert(std.mem.eql(u8, &vr.stats.root, &st.root));
+
+    var refusals: u32 = 0;
+    var bpf_buf: [max_bpf_insns]SockFilter = undefined;
+
+    // R1: Non-zero core cap
+    var c1 = HardeningConfig.canonical();
+    c1.core_cap = 1;
+    expect_err(void, c1.validate(), error.CoreNotZero);
+    refusals += 1;
+
+    // R2: NOFILE below floor
+    var c2 = HardeningConfig.canonical();
+    c2.nofile_cap = 8;
+    expect_err(void, c2.validate(), error.NofileOutOfRange);
+    refusals += 1;
+
+    // R3: NOFILE above ceiling
+    var c3 = HardeningConfig.canonical();
+    c3.nofile_cap = 9999;
+    expect_err(void, c3.validate(), error.NofileOutOfRange);
+    refusals += 1;
+
+    // R4: FSIZE below floor
+    var c4 = HardeningConfig.canonical();
+    c4.fsize_cap = 512;
+    expect_err(void, c4.validate(), error.FsizeOutOfRange);
+    refusals += 1;
+
+    // R5: FSIZE above ceiling
+    var c5 = HardeningConfig.canonical();
+    c5.fsize_cap = 128 * 1024 * 1024;
+    expect_err(void, c5.validate(), error.FsizeOutOfRange);
+    refusals += 1;
+
+    // R6: Empty seccomp allowlist
+    const empty_nr = [_]u32{};
+    expect_err(
+        []const SockFilter,
+        compile_worker_bpf(&empty_nr, &bpf_buf),
+        error.EmptyAllowlist,
+    );
+    refusals += 1;
+
+    // R7: Too many syscalls (> 24)
+    var many: [25]u32 = undefined;
+    for (&many, 0..) |*slot, idx| slot.* = @intCast(idx);
+    expect_err(
+        []const SockFilter,
+        compile_worker_bpf(&many, &bpf_buf),
+        error.TooManySyscalls,
+    );
+    refusals += 1;
+
+    // R8: Duplicate syscall in allowlist
+    const dup_nr = [_]u32{ 0, 1, 0 };
+    expect_err(
+        []const SockFilter,
+        compile_worker_bpf(&dup_nr, &bpf_buf),
+        error.DuplicateSyscall,
+    );
+    refusals += 1;
+
+    // R9: Empty path
+    expect_err(void, validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // R10: Path with newline
+    expect_err(void, validate_path("/tmp/w\nx"), error.BadPath);
+    refusals += 1;
+
+    // R11: Overlong path (> 200)
+    const long_p: [205]u8 = @splat('a');
+    expect_err(void, validate_path(&long_p), error.BadPath);
+    refusals += 1;
+
+    // R12: Receipt missing pk marker
+    expect_err(VerifiedReceipt, verify_receipt_kyri("nope"), error.BadReceipt);
+    refusals += 1;
+
+    // R13: Receipt bad hex char
+    var b_hex: [640]u8 = undefined;
+    @memcpy(b_hex[0..ktxt.len], ktxt);
+    if (std.mem.indexOf(u8, b_hex[0..ktxt.len], "root ")) |pos| {
+        b_hex[pos + 5] = 'Z';
+    }
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(b_hex[0..ktxt.len]),
+        error.BadReceipt,
+    );
+    refusals += 1;
+
+    // R14: Receipt tampered header
+    var bad: [640]u8 = undefined;
+    @memcpy(bad[0..ktxt.len], ktxt);
+    bad[0] = 'X';
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.BadReceipt,
+    );
+    refusals += 1;
+
+    // R15: Receipt tampered field -> Ed25519 TamperedReceipt
+    @memcpy(bad[0..ktxt.len], ktxt);
+    if (std.mem.indexOf(u8, bad[0..ktxt.len], "seccomp_eperm 2")) |pos| {
+        bad[pos + "seccomp_eperm ".len] = '1';
+    }
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.TamperedReceipt,
+    );
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    print(
+        "HARDENED_WORKER_SELFTEST_OK layers=4 mlock=1 rlimit=1 ll_eacces=1 " ++
+            "sc_eperm=2 sig=1 refusals={d} root={s}\n",
+        .{ refusals, rs[0..16] },
+    );
+}
+
+fn print_refusal(e: WorkerError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const st = run_live_hardened_worker() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [640]u8 = undefined;
+        const ktxt = format_receipt_kyri(st, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&st.root, &rh);
+        print(
+            "HARDENED_WORKER_OK layers=4 mlock=1 rlimit=1 ll_eacces=1 " ++
+                "sc_eperm=2 sig=1 atomic=1 root={s}\n",
+            .{rs[0..16]},
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&rec.stats.root, &rh);
+        print(
+            "HARDENED_WORKER_VERIFY_OK layers=4 ll_eacces=1 sc_eperm=2 " ++
+                "ed25519=1 root={s}\n",
+            .{rs[0..16]},
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

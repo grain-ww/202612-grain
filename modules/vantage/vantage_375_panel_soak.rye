@@ -1,0 +1,605 @@
+//! modules/vantage/vantage_375_panel_soak.rye -- BION #391!
+//! 8-Core 375-Panel Ring-4 Vantage Terminal Viewport & Cell-Grid Soak!
+//!
+//! Stamp: `20261206.073622`
+//! Ring 4 (`modules/vantage`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Studios x `25` Panels
+//! (`375` viewport panels) inside a `131,072 B` Ring-0 Tally `Region` across
+//! `8` Oregon OS threads, proving:
+//!   - Exact panel magic (`0xFA47`), panel kind (`1..5`: Wheel, Gates,
+//!     Ledgers, Seed, Peers), bounded 24x80 cell grid (`80..1920` cells),
+//!     studio-boundary isolation, monotonic frame epoch, & SHA3-256 seals,
+//!   - Exact conservation across frame pool (`52,500,000`) + redraw reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.073622";
+const nl: u8 = 10;
+
+pub const num_studios: usize = 15;
+pub const panels_per_studio: usize = 25;
+pub const total_panels: usize = num_studios * panels_per_studio; // 375
+pub const panel_magic: u16 = 0xFA47;
+pub const init_studio_frame: u64 = 1_000_000;
+pub const init_studio_redraw: u64 = 500_000;
+pub const init_panel_frame: u64 = 100_000;
+pub const init_panel_redraw: u64 = 50_000;
+pub const expected_frame: u64 = 52_500_000;
+pub const expected_redraw: u64 = 26_250_000;
+pub const total_supply: u64 = expected_frame + expected_redraw; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const VantagePanelError = error{
+    StudioBoundaryViolation,
+    PanelMagicMismatch,
+    PanelKindOutOfBounds,
+    CellGridOutOfBounds,
+    FrameEpochRegression,
+    InsufficientFramePool,
+    PanelSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const PanelDrawOp = struct {
+    studio_id: u16,
+    panel_id: u16,
+    magic: u16,
+    panel_kind: u16,
+    frame_epoch: u32,
+    cell_count: u32,
+    frame_grant: u64,
+    redraw_dues: u64,
+    panel_seal: [32]u8,
+};
+
+pub const StudioDesk = struct {
+    studio_id: u16,
+    pad: [2]u8,
+    draws_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_cells: u64,
+    frame_pool: u64,
+    redraw_reserve: u64,
+    panel_fold: [32]u8,
+    studio_root: [32]u8,
+};
+
+pub const PanelState = struct {
+    frame_bal: u64,
+    redraw_bal: u64,
+    last_epoch: u32,
+    draws_ok: u32,
+    guard_hits: u32,
+    studio_id: u16,
+    panel_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) VantagePanelError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].s_start != next or
+            slices[idx].s_end <= slices[idx].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].s_end;
+    }
+    if (next != num_studios) return error.InvalidLanePartition;
+}
+
+fn compute_panel_seal(op: *const PanelDrawOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.studio_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.panel_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.panel_kind, .little);
+    std.mem.writeInt(u32, buf[8..12], op.frame_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.cell_count, .little);
+    std.mem.writeInt(u64, buf[16..24], op.frame_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.redraw_dues, .little);
+    h.update("VANTAGE.375.PANEL.DRAW.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_draw_op(
+    s_idx: usize,
+    p_idx: usize,
+    round: u32,
+) PanelDrawOp {
+    const kind: u16 = @intCast(1 + ((s_idx + p_idx + round) % 5));
+    const cells: u32 = @intCast(
+        160 + ((s_idx * 131 + p_idx * 73 + round * 37) % 1760),
+    );
+    const grant: u64 = 180 +
+        ((s_idx * 17 + p_idx * 11 + round * 5) % 344);
+    const dues: u64 = 90 +
+        ((s_idx * 11 + p_idx * 7 + round * 3) % 173);
+    var op: PanelDrawOp = .{
+        .studio_id = @intCast(s_idx),
+        .panel_id = @intCast(p_idx),
+        .magic = panel_magic,
+        .panel_kind = kind,
+        .frame_epoch = round + 1,
+        .cell_count = cells,
+        .frame_grant = grant,
+        .redraw_dues = dues,
+        .panel_seal = @splat(0),
+    };
+    op.panel_seal = compute_panel_seal(&op);
+    return op;
+}
+
+pub fn admit_draw_op(
+    desk: *StudioDesk,
+    st: *PanelState,
+    op: *const PanelDrawOp,
+) VantagePanelError!void {
+    if (op.studio_id != desk.studio_id or op.studio_id != st.studio_id) {
+        return error.StudioBoundaryViolation;
+    }
+    if (op.magic != panel_magic) {
+        return error.PanelMagicMismatch;
+    }
+    if (op.panel_kind == 0 or op.panel_kind > 5) {
+        return error.PanelKindOutOfBounds;
+    }
+    if (op.cell_count < 80 or op.cell_count > 1_920) {
+        return error.CellGridOutOfBounds;
+    }
+    if (op.frame_epoch <= st.last_epoch) {
+        return error.FrameEpochRegression;
+    }
+    if (desk.frame_pool < op.frame_grant or st.redraw_bal < op.redraw_dues) {
+        return error.InsufficientFramePool;
+    }
+
+    const expected = compute_panel_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.panel_seal)) {
+        return error.PanelSealMismatch;
+    }
+
+    desk.frame_pool -= op.frame_grant;
+    st.frame_bal += op.frame_grant;
+    st.redraw_bal -= op.redraw_dues;
+    desk.redraw_reserve += op.redraw_dues;
+
+    // Commutative XOR-of-SHA3-256 panel fold into StudioDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.studio_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.panel_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.frame_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.cell_count, .little);
+    h.update("VANTAGE.375.PANEL.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.panel_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    st.last_epoch = op.frame_epoch;
+    st.draws_ok += 1;
+    st.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.draws_ok += 1;
+    desk.total_cells += op.cell_count;
+}
+
+pub fn run_studio(
+    desk: *StudioDesk,
+    panels: []PanelState,
+    s_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < panels_per_studio) : (step += 1) {
+            const p = if (reverse) panels_per_studio - 1 - step else step;
+            const op = make_draw_op(s_idx, p, r);
+            if ((p + r) % 5 == 0) {
+                var bad = op;
+                const mode = (s_idx + p + r) % 4;
+                if (mode == 0) {
+                    bad.magic = 0x0404;
+                } else if (mode == 1) {
+                    bad.panel_kind = 9;
+                } else if (mode == 2) {
+                    bad.cell_count = 40;
+                } else {
+                    bad.panel_seal[0] ^= 0x66;
+                }
+                const res = admit_draw_op(desk, &panels[p], &bad);
+                assert(res == error.PanelMagicMismatch or
+                    res == error.PanelKindOutOfBounds or
+                    res == error.CellGridOutOfBounds or
+                    res == error.PanelSealMismatch);
+                desk.guard_refusals += 1;
+                panels[p].guard_hits += 1;
+            }
+            admit_draw_op(desk, &panels[p], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.studio_id, .little);
+    std.mem.writeInt(u16, buf[2..4], panel_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.draws_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_cells, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.frame_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.redraw_reserve, .little);
+    h.update("VANTAGE.375.PANEL.STUDIO.V1:");
+    h.update(&buf);
+    h.update(&desk.panel_fold);
+    h.final(&desk.studio_root);
+}
+
+const WorkerCtx = struct {
+    desks: []StudioDesk,
+    panels: []PanelState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * panels_per_studio;
+        run_studio(
+            &ctx.desks[s],
+            ctx.panels[base .. base + panels_per_studio],
+            s,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    draws_ok: u64,
+    guard_refusals: u64,
+    total_cells: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []StudioDesk, panels: []PanelState } {
+    const d_bytes = region.alloc(
+        @intCast(num_studios * @sizeOf(StudioDesk)),
+    ) catch unreachable;
+    const p_bytes = region.alloc(
+        @intCast(total_panels * @sizeOf(PanelState)),
+    ) catch unreachable;
+    const desks: []StudioDesk = @alignCast(
+        std.mem.bytesAsSlice(StudioDesk, d_bytes),
+    );
+    const panels: []PanelState = @alignCast(
+        std.mem.bytesAsSlice(PanelState, p_bytes),
+    );
+
+    var s: usize = 0;
+    while (s < num_studios) : (s += 1) {
+        desks[s] = .{
+            .studio_id = @intCast(s),
+            .pad = .{ 0, 0 },
+            .draws_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_cells = 0,
+            .frame_pool = init_studio_frame,
+            .redraw_reserve = init_studio_redraw,
+            .panel_fold = @splat(0),
+            .studio_root = @splat(0),
+        };
+        var p: usize = 0;
+        while (p < panels_per_studio) : (p += 1) {
+            panels[s * panels_per_studio + p] = .{
+                .frame_bal = init_panel_frame,
+                .redraw_bal = init_panel_redraw,
+                .last_epoch = 0,
+                .draws_ok = 0,
+                .guard_hits = 0,
+                .studio_id = @intCast(s),
+                .panel_id = @intCast(p),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .panels = panels };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) VantagePanelError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .panels = world.panels,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var s: usize = 0;
+        while (s < num_studios) : (s += 1) {
+            const base = s * panels_per_studio;
+            run_studio(
+                &world.desks[s],
+                world.panels[base .. base + panels_per_studio],
+                s,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var draws_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var cells_sum: u64 = 0;
+    var frame_sum: u64 = 0;
+    var redraw_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("VANTAGE.375.PANEL.ROOT.V1:");
+    for (world.desks) |dk| {
+        draws_ok += dk.draws_ok;
+        guard_ref += dk.guard_refusals;
+        cells_sum += dk.total_cells;
+        frame_sum += dk.frame_pool;
+        redraw_sum += dk.redraw_reserve;
+        gh.update(&dk.studio_root);
+    }
+    for (world.panels) |st| {
+        if (st.draws_ok == rounds) quorum += 1;
+        frame_sum += st.frame_bal;
+        redraw_sum += st.redraw_bal;
+    }
+
+    if (quorum != total_panels) return error.QuorumShortfall;
+    const supply_sum = frame_sum + redraw_sum;
+    if (frame_sum != expected_frame or redraw_sum != expected_redraw or
+        supply_sum != total_supply or draws_ok != total_panels * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .draws_ok = draws_ok,
+        .guard_refusals = guard_ref,
+        .total_cells = cells_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: VantagePanelError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. StudioBoundaryViolation
+    var w1 = make_draw_op(0, 0, 0);
+    w1.studio_id = 3;
+    expect_err(
+        admit_draw_op(&world.desks[0], &world.panels[0], &w1),
+        error.StudioBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. PanelMagicMismatch
+    var w2 = make_draw_op(0, 0, 0);
+    w2.magic = 0x9999;
+    expect_err(
+        admit_draw_op(&world.desks[0], &world.panels[0], &w2),
+        error.PanelMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. PanelKindOutOfBounds
+    var w3 = make_draw_op(0, 0, 0);
+    w3.panel_kind = 0;
+    expect_err(
+        admit_draw_op(&world.desks[0], &world.panels[0], &w3),
+        error.PanelKindOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientFramePool
+    var w4 = make_draw_op(0, 0, 0);
+    w4.frame_grant = init_studio_frame + 1;
+    expect_err(
+        admit_draw_op(&world.desks[0], &world.panels[0], &w4),
+        error.InsufficientFramePool,
+    );
+    ref += 1;
+
+    // 5. PanelSealMismatch
+    var w5 = make_draw_op(0, 0, 0);
+    w5.panel_seal[0] ^= 0xff;
+    expect_err(
+        admit_draw_op(&world.desks[0], &world.panels[0], &w5),
+        error.PanelSealMismatch,
+    );
+    ref += 1;
+
+    // 6. FrameEpochRegression
+    const w6 = make_draw_op(0, 0, 0);
+    admit_draw_op(&world.desks[0], &world.panels[0], &w6) catch unreachable;
+    expect_err(
+        admit_draw_op(&world.desks[0], &world.panels[0], &w6),
+        error.FrameEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].s_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "VANTAGE.375.PANEL.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: VantagePanelError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("VANTAGE.375.PANEL.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: vantage_375_panel_soak -- 375 panels (15x25), 8 " ++
+            "workers, {d} rounds, {d} draws ({d} cells, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.draws_ok,
+            par_fwd.total_cells,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

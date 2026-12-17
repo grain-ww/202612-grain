@@ -1,0 +1,632 @@
+//! modules/blaze/blaze_375_query_soak.rye -- 8-Core 375-Peer Blaze Incremental
+//! EAV Fact Query & Purposeful Tombstone-Compaction Soak (Bion #346!).
+//!
+//! Stamp: `20261206.033705`
+//! Ring 3 (`modules/blaze`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Shards x `25` Peers
+//! (`375` peers total) inside a `131,072 B` Ring-0 Tally `Region` across `8`
+//! Oregon OS threads, proving Blaze EAV query & forgetting invariants:
+//!   - Strict monotonic epochs & conflict refusal on `(entity, attr, epoch)`,
+//!   - Purposeful forgetting tombstones (`retract`) refusing double-retract,
+//!   - Lossless tombstone compaction preserving exact live query SHA3-256,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.033705";
+const nl: u8 = 10;
+
+pub const num_shards: usize = 15;
+pub const peers_per_shard: usize = 25;
+pub const total_peers: usize = num_shards * peers_per_shard; // 375
+pub const max_facts: usize = 16;
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const BlazeSoakError = error{
+    ZeroEntityRefused,
+    EpochRegression,
+    EntityAttrConflict,
+    FactNotFound,
+    AlreadyRetracted,
+    StoreFull,
+    CompactionDigestDrift,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const Fact = struct {
+    entity: u32,
+    attr: u16,
+    retracted: bool,
+    pad: u8,
+    value: u64,
+    epoch: u32,
+    pad2: u32,
+};
+
+pub const FactStore = struct {
+    items: [max_facts]Fact,
+    count: usize,
+    last_epoch: u32,
+
+    pub fn init() FactStore {
+        return .{
+            .items = undefined,
+            .count = 0,
+            .last_epoch = 0,
+        };
+    }
+
+    pub fn assert_fact(
+        self: *FactStore,
+        entity: u32,
+        attr: u16,
+        value: u64,
+        epoch: u32,
+    ) BlazeSoakError!void {
+        if (entity == 0) return error.ZeroEntityRefused;
+        if (epoch < self.last_epoch) return error.EpochRegression;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            const f = &self.items[i];
+            if (!f.retracted and f.entity == entity and
+                f.attr == attr and f.epoch == epoch)
+            {
+                if (f.value != value) return error.EntityAttrConflict;
+                return;
+            }
+        }
+        if (self.count >= max_facts) return error.StoreFull;
+        self.items[self.count] = .{
+            .entity = entity,
+            .attr = attr,
+            .retracted = false,
+            .pad = 0,
+            .value = value,
+            .epoch = epoch,
+            .pad2 = 0,
+        };
+        self.count += 1;
+        self.last_epoch = epoch;
+    }
+
+    pub fn retract(
+        self: *FactStore,
+        entity: u32,
+        attr: u16,
+    ) BlazeSoakError!void {
+        if (entity == 0) return error.ZeroEntityRefused;
+        var found_idx: ?usize = null;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (self.items[i].entity == entity and
+                self.items[i].attr == attr)
+            {
+                found_idx = i;
+                break;
+            }
+        }
+        const idx = found_idx orelse return error.FactNotFound;
+        if (self.items[idx].retracted) return error.AlreadyRetracted;
+        self.items[idx].retracted = true;
+    }
+
+    pub fn query_digest(self: *const FactStore, entity: u32) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("blaze375-query-v1");
+        mix_u32_le(&h, entity);
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            const f = &self.items[i];
+            if (!f.retracted and f.entity == entity) {
+                mix_u32_le(&h, f.attr);
+                mix_u64_le(&h, f.value);
+                mix_u32_le(&h, f.epoch);
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn compact(self: *FactStore) u32 {
+        var dst: usize = 0;
+        var dropped: u32 = 0;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (self.items[i].retracted) {
+                dropped += 1;
+                continue;
+            }
+            if (dst != i) self.items[dst] = self.items[i];
+            dst += 1;
+        }
+        self.count = dst;
+        return dropped;
+    }
+};
+
+pub const ShardBook = struct {
+    shard_id: u16,
+    pad: [2]u8,
+    facts_asserted: u32,
+    tombstones_compacted: u32,
+    queries_sealed: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    query_fold: [32]u8,
+    shard_root: [32]u8,
+};
+
+pub const QueryPeer = struct {
+    last_digest: [32]u8,
+    queries: u32,
+    guard_hits: u32,
+    shard_id: u16,
+    peer_id: u16,
+    pad: u32,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) BlazeSoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].s_start != next or
+            slices[i].s_end <= slices[i].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].s_end;
+    }
+    if (next != num_shards) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn mix_u32_le(h: *Sha3_256, v: u32) void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor32(dst: *[32]u8, src: *const [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        dst[i] ^= src[i];
+    }
+}
+
+fn seal_shard_root(book: *ShardBook) void {
+    var h = Sha3_256.init(.{});
+    h.update("blaze375-shard-v1");
+    mix_u32_le(&h, book.shard_id);
+    mix_u32_le(&h, book.facts_asserted);
+    mix_u32_le(&h, book.tombstones_compacted);
+    mix_u32_le(&h, book.queries_sealed);
+    mix_u32_le(&h, book.guard_refusals);
+    h.update(&book.query_fold);
+    h.final(&book.shard_root);
+}
+
+fn run_shard(
+    book: *ShardBook,
+    peers: []QueryPeer,
+    shard_id: usize,
+    rounds: u32,
+    reverse_order: bool,
+) BlazeSoakError!void {
+    book.* = .{
+        .shard_id = @intCast(shard_id),
+        .pad = .{ 0, 0 },
+        .facts_asserted = 0,
+        .tombstones_compacted = 0,
+        .queries_sealed = 0,
+        .guard_refusals = 0,
+        .pad2 = 0,
+        .query_fold = @splat(0),
+        .shard_root = @splat(0),
+    };
+
+    var p_init: usize = 0;
+    while (p_init < peers_per_shard) : (p_init += 1) {
+        peers[p_init] = .{
+            .last_digest = @splat(0),
+            .queries = 0,
+            .guard_hits = 0,
+            .shard_id = @intCast(shard_id),
+            .peer_id = @intCast(p_init),
+            .pad = 0,
+        };
+    }
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < peers_per_shard) : (step += 1) {
+            const p = if (reverse_order)
+                peers_per_shard - 1 - step
+            else
+                step;
+
+            var store = FactStore.init();
+            const ent: u32 = @intCast(shard_id * 100 + p + 1);
+            const ep: u32 = r + 1;
+            const v1: u64 = @as(u64, ent) * 1000 + ep;
+            const v2: u64 = v1 ^ 0x375a_0001;
+            const v_tmp: u64 = v1 + 99;
+
+            try store.assert_fact(ent, 1, v1, ep);
+            try store.assert_fact(ent, 2, v2, ep);
+            try store.assert_fact(ent, 3, v_tmp, ep);
+            book.facts_asserted += 3;
+
+            // Purposeful forgetting of transient attr 3 + compaction check.
+            try store.retract(ent, 3);
+            const dig_pre = store.query_digest(ent);
+
+            if ((shard_id + p + r) % 5 == 0) {
+                const dup_ret = store.retract(ent, 3);
+                if (dup_ret) |_| {
+                    return error.AlreadyRetracted;
+                } else |err| {
+                    if (err != error.AlreadyRetracted) return err;
+                    peers[p].guard_hits += 1;
+                    book.guard_refusals += 1;
+                }
+            }
+
+            const dropped = store.compact();
+            if (dropped != 1) return error.AccountingDrift;
+            book.tombstones_compacted += dropped;
+
+            const dig_post = store.query_digest(ent);
+            if (!std.mem.eql(u8, &dig_pre, &dig_post)) {
+                return error.CompactionDigestDrift;
+            }
+
+            xor32(&book.query_fold, &dig_post);
+            book.queries_sealed += 1;
+            peers[p].last_digest = dig_post;
+            peers[p].queries += 1;
+        }
+    }
+
+    seal_shard_root(book);
+}
+
+const WorkerCtx = struct {
+    books: []ShardBook,
+    peers: []QueryPeer,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse_order: bool,
+    err: ?BlazeSoakError,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * peers_per_shard;
+        run_shard(
+            &ctx.books[s],
+            ctx.peers[base .. base + peers_per_shard],
+            s,
+            ctx.rounds,
+            ctx.reverse_order,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const RunResult = struct {
+    facts_asserted: u32,
+    tombstones_compacted: u32,
+    queries_sealed: u32,
+    guard_refusals: u32,
+    quorum: u32,
+    region_used: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+    pk: Ed25519.PublicKey,
+};
+
+fn derive_soak_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("blaze375-query-signer-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn run_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse_order: bool,
+) BlazeSoakError!RunResult {
+    try validate_slices(&canonical_slices);
+
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    // Allocate 8-byte aligned ShardBook FIRST, QueryPeer SECOND.
+    const book_bytes = reg.alloc(
+        @intCast(num_shards * @sizeOf(ShardBook)),
+    ) catch return error.AccountingDrift;
+    const peer_bytes = reg.alloc(
+        @intCast(total_peers * @sizeOf(QueryPeer)),
+    ) catch return error.AccountingDrift;
+
+    const books: []ShardBook = @alignCast(
+        std.mem.bytesAsSlice(ShardBook, book_bytes),
+    );
+    const peers: []QueryPeer = @alignCast(
+        std.mem.bytesAsSlice(QueryPeer, peer_bytes),
+    );
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var spawned: usize = 0;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = books,
+                .peers = peers,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse_order = reverse_order,
+                .err = null,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch {
+                var j: usize = 0;
+                while (j < spawned) : (j += 1) threads[j].join();
+                return error.InvalidLanePartition;
+            };
+            spawned += 1;
+        }
+        var j: usize = 0;
+        while (j < spawned) : (j += 1) threads[j].join();
+        var k: usize = 0;
+        while (k < num_workers) : (k += 1) {
+            if (ctxs[k].err) |e| return e;
+        }
+    } else {
+        var s: usize = 0;
+        while (s < num_shards) : (s += 1) {
+            const base = s * peers_per_shard;
+            try run_shard(
+                &books[s],
+                peers[base .. base + peers_per_shard],
+                s,
+                rounds,
+                reverse_order,
+            );
+        }
+    }
+
+    var total_facts: u32 = 0;
+    var total_tomb: u32 = 0;
+    var total_queries: u32 = 0;
+    var total_guard: u32 = 0;
+    var quorum: u32 = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("blaze375-global-v1");
+    mix_u32_le(&gh, rounds);
+    var s: usize = 0;
+    while (s < num_shards) : (s += 1) {
+        total_facts += books[s].facts_asserted;
+        total_tomb += books[s].tombstones_compacted;
+        total_queries += books[s].queries_sealed;
+        total_guard += books[s].guard_refusals;
+        gh.update(&books[s].shard_root);
+    }
+
+    var p_idx: usize = 0;
+    while (p_idx < total_peers) : (p_idx += 1) {
+        if (peers[p_idx].queries == rounds) quorum += 1;
+    }
+    if (quorum != total_peers) return error.QuorumShortfall;
+
+    const exp_q: u32 = @intCast(total_peers * rounds);
+    if (total_queries != exp_q or total_facts != exp_q * 3 or
+        total_tomb != exp_q)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+
+    const kp = derive_soak_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidReceiptSig;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .facts_asserted = total_facts,
+        .tombstones_compacted = total_tomb,
+        .queries_sealed = total_queries,
+        .guard_refusals = total_guard,
+        .quorum = quorum,
+        .region_used = reg.used(),
+        .root = root,
+        .sig = sig,
+        .pk = kp.public_key,
+    };
+}
+
+fn expect_err(res: anytype, expected: BlazeSoakError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |err| {
+        if (err != expected) return error.WrongError;
+    }
+}
+
+fn run_refusals() !u32 {
+    var count: u32 = 0;
+
+    // 1. ZeroEntityRefused
+    var fs = FactStore.init();
+    try expect_err(fs.assert_fact(0, 1, 42, 1), error.ZeroEntityRefused);
+    count += 1;
+
+    // 2. EpochRegression
+    try fs.assert_fact(1, 1, 42, 5);
+    try expect_err(fs.assert_fact(1, 2, 99, 4), error.EpochRegression);
+    count += 1;
+
+    // 3. EntityAttrConflict
+    try expect_err(fs.assert_fact(1, 1, 77, 5), error.EntityAttrConflict);
+    count += 1;
+
+    // 4. FactNotFound
+    try expect_err(fs.retract(99, 1), error.FactNotFound);
+    count += 1;
+
+    // 5. AlreadyRetracted
+    try fs.retract(1, 1);
+    try expect_err(fs.retract(1, 1), error.AlreadyRetracted);
+    count += 1;
+
+    // 6. StoreFull
+    var full = FactStore.init();
+    var idx: u32 = 0;
+    while (idx < max_facts) : (idx += 1) {
+        try full.assert_fact(idx + 1, 1, idx, 1);
+    }
+    try expect_err(full.assert_fact(999, 1, 1, 1), error.StoreFull);
+    count += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[1].s_start = 1;
+    try expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    count += 1;
+
+    // 8. InvalidReceiptSig
+    const kp = derive_soak_keypair();
+    const msg: [32]u8 = @splat(0x22);
+    var bad_sig = kp.sign(&msg, null) catch unreachable;
+    var raw_sig = bad_sig.toBytes();
+    raw_sig[0] ^= 0xff;
+    bad_sig = Ed25519.Signature.fromBytes(raw_sig);
+    const ver_res: BlazeSoakError!void = if (bad_sig.verify(
+        &msg,
+        kp.public_key,
+    )) |_| {} else |_| error.InvalidReceiptSig;
+    try expect_err(ver_res, error.InvalidReceiptSig);
+    count += 1;
+
+    assert(count == 8);
+    return count;
+}
+
+fn hex_prefix8(digest: [32]u8) [16]u8 {
+    const lut = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = lut[digest[i] >> 4];
+        out[i * 2 + 1] = lut[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser_fwd = try run_soak(rounds, false, false);
+    const par_fwd = try run_soak(rounds, true, false);
+    const par_rev = try run_soak(rounds, true, true);
+
+    if (!std.mem.eql(u8, &ser_fwd.root, &par_fwd.root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root)) {
+        print("REFUSED OrderConvergenceDrift{c}", .{nl});
+        return 1;
+    }
+
+    const refs = try run_refusals();
+    const hex = hex_prefix8(par_fwd.root);
+    print(
+        "GREEN: blaze_375_query_soak -- 375 peers (15x25), {d} workers, " ++
+            "{d} rounds, {d} facts ({d} compacted, {d} queries, " ++
+            "{d} guard-ref), fwd==rev, quorum={d}/{d}, " ++
+            "Tally Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_workers,
+            rounds,
+            par_fwd.facts_asserted,
+            par_fwd.tombstones_compacted,
+            par_fwd.queries_sealed,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            total_peers,
+            par_fwd.region_used,
+            region_cap,
+            hex,
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

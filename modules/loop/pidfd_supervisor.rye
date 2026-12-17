@@ -1,0 +1,1085 @@
+//! Loop Linux pidfd Process Supervisor -- pidfd_open + pidfd_send_signal.
+//!
+//! 20261206-205623-est | Libra 1252 | Orbit 34 | Bion #504
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel process supervisor multiplexing THREE kernel event
+//! sources inside ONE single-threaded `epoll_wait` loop:
+//!   1. `pidfd_open(child_pid, 0)` for race-free, zero-polling child exit
+//!      notifications inside `epoll` (zero `SIGCHLD` races, zero PID reuse).
+//!   2. `timerfd_create(.MONOTONIC)` for bounded exponential restart backoff
+//!      and worker stability confirmation windows.
+//!   3. `signalfd(SIGINT | SIGTERM)` for graceful supervisor shutdown, plus
+//!      race-free `pidfd_send_signal(pidfd, .TERM, null, 0)` child drain.
+//! Proves real multi-process crash recovery (`3` attempts, `2` crashes, `2`
+//! restarts, distinct PIDs, healthy stabilization, race-free `pidfd` SIGTERM
+//! exit `0`, SHA3-256 atomic `.kyri` receipt) + crash-loop refusal + 14 refs!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const supervisor_version = "20261206.205623";
+pub const max_path_len: usize = 200;
+pub const max_restarts_limit: u32 = 16;
+pub const max_fail_count_limit: u32 = 100;
+pub const min_backoff_ms: u64 = 5;
+pub const max_backoff_ms: u64 = 2_000;
+pub const max_cap_ms: u64 = 10_000;
+pub const min_stable_ms: u64 = 10;
+pub const max_stable_ms: u64 = 30_000;
+
+const tag_pidfd: u64 = 1;
+const tag_signal: u64 = 2;
+const tag_timer: u64 = 3;
+
+pub const SupError = error{
+    BadArgs,
+    BadPath,
+    BadRestarts,
+    BadBackoff,
+    BadStableMs,
+    BadFailCount,
+    CrashLoopExceeded,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    KernelFailed,
+    SpawnFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const SupPolicy = struct {
+    fail_count: u32,
+    max_restarts: u32,
+    base_backoff_ms: u64,
+    cap_backoff_ms: u64,
+    stable_ms: u64,
+};
+
+pub const SupAction = enum {
+    restart,
+    give_up,
+};
+
+pub const SupReceipt = struct {
+    attempts: u32,
+    crashes: u32,
+    restarts: u32,
+    pids_distinct: u8,
+    stabilized: u8,
+    pidfd_sig_ok: u8,
+    final_exit: u8,
+    sha3: [32]u8,
+};
+
+pub fn validate_path(path: []const u8) SupError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_policy(p: SupPolicy) SupError!void {
+    if (p.fail_count > max_fail_count_limit) return error.BadFailCount;
+    if (p.max_restarts == 0 or p.max_restarts > max_restarts_limit) {
+        return error.BadRestarts;
+    }
+    if (p.base_backoff_ms < min_backoff_ms or
+        p.base_backoff_ms > max_backoff_ms)
+    {
+        return error.BadBackoff;
+    }
+    if (p.cap_backoff_ms < p.base_backoff_ms or
+        p.cap_backoff_ms > max_cap_ms)
+    {
+        return error.BadBackoff;
+    }
+    if (p.stable_ms < min_stable_ms or p.stable_ms > max_stable_ms) {
+        return error.BadStableMs;
+    }
+}
+
+pub fn compute_backoff_ms(base_ms: u64, cap_ms: u64, restart_idx: u32) u64 {
+    var delay = base_ms;
+    var step: u32 = 0;
+    while (step < restart_idx) : (step += 1) {
+        if (delay >= cap_ms) return cap_ms;
+        const doubled = delay *| 2;
+        delay = if (doubled > cap_ms) cap_ms else doubled;
+    }
+    return if (delay > cap_ms) cap_ms else delay;
+}
+
+pub fn decide_after_crash(
+    restarts_done: u32,
+    max_restarts: u32,
+) SupError!SupAction {
+    if (restarts_done >= max_restarts) return error.CrashLoopExceeded;
+    return .restart;
+}
+
+pub fn compute_receipt_sha3(
+    attempts: u32,
+    crashes: u32,
+    restarts: u32,
+    pids_distinct: u8,
+    stabilized: u8,
+    pidfd_sig_ok: u8,
+    final_exit: u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("pidfd-supervisor-receipt-v1|");
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], attempts, .little);
+    std.mem.writeInt(u32, buf[4..8], crashes, .little);
+    std.mem.writeInt(u32, buf[8..12], restarts, .little);
+    buf[12] = pids_distinct;
+    buf[13] = stabilized;
+    buf[14] = pidfd_sig_ok;
+    buf[15] = final_exit;
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hex_nibble(c: u8) SupError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex32(hex: []const u8) SupError![32]u8 {
+    if (hex.len != 64) return error.BadHexLength;
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+pub fn format_receipt_kyri(r: SupReceipt, out: []u8) SupError![]const u8 {
+    var hex_buf: [64]u8 = undefined;
+    const hex = encode_hex(&r.sha3, &hex_buf);
+    return std.fmt.bufPrint(
+        out,
+        "format pidfd-supervisor-receipt-v1\n" ++
+            "attempts {d}\n" ++
+            "crashes {d}\n" ++
+            "restarts {d}\n" ++
+            "pids_distinct {d}\n" ++
+            "stabilized {d}\n" ++
+            "pidfd_sig_ok {d}\n" ++
+            "final_exit {d}\n" ++
+            "sha3 {s}\n",
+        .{
+            r.attempts,
+            r.crashes,
+            r.restarts,
+            r.pids_distinct,
+            r.stabilized,
+            r.pidfd_sig_ok,
+            r.final_exit,
+            hex,
+        },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_receipt_kyri(text: []const u8) SupError!SupReceipt {
+    var got_fmt = false;
+    var attempts: ?u32 = null;
+    var crashes: ?u32 = null;
+    var restarts: ?u32 = null;
+    var pids_distinct: ?u8 = null;
+    var stabilized: ?u8 = null;
+    var pidfd_sig_ok: ?u8 = null;
+    var final_exit: ?u8 = null;
+    var sha3_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const key = line[0..sp];
+        const val = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, key, "format")) {
+            if (!std.mem.eql(u8, val, "pidfd-supervisor-receipt-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, key, "attempts")) {
+            attempts = std.fmt.parseInt(u32, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "crashes")) {
+            crashes = std.fmt.parseInt(u32, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "restarts")) {
+            restarts = std.fmt.parseInt(u32, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "pids_distinct")) {
+            pids_distinct = std.fmt.parseInt(u8, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "stabilized")) {
+            stabilized = std.fmt.parseInt(u8, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "pidfd_sig_ok")) {
+            pidfd_sig_ok = std.fmt.parseInt(u8, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "final_exit")) {
+            final_exit = std.fmt.parseInt(u8, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "sha3")) {
+            sha3_opt = try decode_hex32(val);
+        }
+    }
+
+    if (!got_fmt or attempts == null or crashes == null or restarts == null or
+        pids_distinct == null or stabilized == null or pidfd_sig_ok == null or
+        final_exit == null or sha3_opt == null)
+    {
+        return error.MissingField;
+    }
+
+    const expected = compute_receipt_sha3(
+        attempts.?,
+        crashes.?,
+        restarts.?,
+        pids_distinct.?,
+        stabilized.?,
+        pidfd_sig_ok.?,
+        final_exit.?,
+    );
+    if (!std.mem.eql(u8, &expected, &sha3_opt.?)) {
+        return error.DigestMismatch;
+    }
+
+    return SupReceipt{
+        .attempts = attempts.?,
+        .crashes = crashes.?,
+        .restarts = restarts.?,
+        .pids_distinct = pids_distinct.?,
+        .stabilized = stabilized.?,
+        .pidfd_sig_ok = pidfd_sig_ok.?,
+        .final_exit = final_exit.?,
+        .sha3 = sha3_opt.?,
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) SupError![:0]const u8 {
+    if (path.len == 0 or path.len >= 240) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn unlink_quiet(path: []const u8) void {
+    var zb: [256]u8 = undefined;
+    const zp = cstr_path(path, &zb) catch return;
+    _ = linux.unlink(zp);
+}
+
+fn path_exists(path: []const u8) bool {
+    var zb: [256]u8 = undefined;
+    const zp = cstr_path(path, &zb) catch return false;
+    return linux.errno(linux.access(zp, 0)) == .SUCCESS;
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) SupError!void {
+    try validate_path(path);
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_slice = std.fmt.bufPrint(
+        &tmp_buf,
+        "{s}.tmp",
+        .{path},
+    ) catch return error.BadPath;
+    tmp_buf[tmp_slice.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tmp_buf[0..tmp_slice.len :0]);
+
+    var dst_buf: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &dst_buf);
+
+    const open_rc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(open_rc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(open_rc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const werr = linux.errno(wrc);
+        if (werr == .INTR) continue;
+        if (werr != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) SupError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const rerr = linux.errno(rrc);
+        if (rerr == .INTR) continue;
+        if (rerr != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn create_signalfd() SupError!i32 {
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .TERM);
+    linux.sigaddset(&mask, .INT);
+    const pm = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    if (linux.errno(pm) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    const sfd_rc = linux.signalfd(
+        -1,
+        &mask,
+        linux.SFD.CLOEXEC | linux.SFD.NONBLOCK,
+    );
+    if (linux.errno(sfd_rc) != .SUCCESS) return error.KernelFailed;
+    return @intCast(sfd_rc);
+}
+
+fn create_timerfd() SupError!i32 {
+    const tfd_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(tfd_rc) != .SUCCESS) return error.KernelFailed;
+    return @intCast(tfd_rc);
+}
+
+fn arm_oneshot_timer(tfd: i32, ms: u64) SupError!void {
+    const secs: isize = @intCast(ms / 1000);
+    const nsecs: isize = @intCast((ms % 1000) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 0 },
+        .it_value = .{ .sec = secs, .nsec = nsecs },
+    };
+    if (linux.errno(linux.timerfd_settime(tfd, .{}, &spec, null)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+}
+
+fn disarm_timer(tfd: i32) void {
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 0 },
+        .it_value = .{ .sec = 0, .nsec = 0 },
+    };
+    _ = linux.timerfd_settime(tfd, .{}, &spec, null);
+}
+
+fn drain_timerfd(tfd: i32) void {
+    var exp: u64 = 0;
+    _ = linux.read(tfd, std.mem.asBytes(&exp).ptr, @sizeOf(u64));
+}
+
+fn epoll_add(epfd: i32, fd: i32, tag: u64) SupError!void {
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag },
+    };
+    if (linux.errno(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev)) !=
+        .SUCCESS)
+    {
+        return error.KernelFailed;
+    }
+}
+
+fn epoll_del(epfd: i32, fd: i32) void {
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, fd, null);
+}
+
+fn run_worker(state_file: []const u8, fail_count: u32) u8 {
+    validate_path(state_file) catch return 2;
+
+    var prev: u32 = 0;
+    var rbuf: [64]u8 = undefined;
+    if (read_file_small(state_file, &rbuf)) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            prev = std.fmt.parseInt(u32, trimmed, 10) catch 0;
+        }
+    } else |_| {}
+
+    const attempt = prev + 1;
+    var wbuf: [32]u8 = undefined;
+    const wtxt = std.fmt.bufPrint(&wbuf, "{d}\n", .{attempt}) catch return 2;
+    write_atomic_file(state_file, wtxt) catch return 2;
+
+    if (attempt <= fail_count) {
+        return 42;
+    }
+
+    // Healthy worker: install signalfd, publish READY file, wait for SIGTERM!
+    const sfd = create_signalfd() catch return 3;
+    defer _ = linux.close(sfd);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return 3;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+    epoll_add(epfd, sfd, tag_signal) catch return 3;
+
+    const my_pid: i32 = linux.getpid();
+    var ready_path_buf: [230]u8 = undefined;
+    const ready_path = std.fmt.bufPrint(
+        &ready_path_buf,
+        "{s}.ready",
+        .{state_file},
+    ) catch return 3;
+    var ready_txt_buf: [64]u8 = undefined;
+    const ready_txt = std.fmt.bufPrint(
+        &ready_txt_buf,
+        "READY attempt={d} pid={d}\n",
+        .{ attempt, my_pid },
+    ) catch return 3;
+    write_atomic_file(ready_path, ready_txt) catch return 3;
+
+    var events: [4]linux.epoll_event = undefined;
+    const wrc = linux.epoll_wait(epfd, &events, events.len, 5_000);
+    if (linux.errno(wrc) != .SUCCESS or wrc == 0) return 4;
+
+    var info: linux.signalfd_siginfo = undefined;
+    const sig_sz = @sizeOf(@TypeOf(info));
+    const rrc = linux.read(sfd, std.mem.asBytes(&info).ptr, sig_sz);
+    if (linux.errno(rrc) != .SUCCESS or rrc != sig_sz) return 4;
+
+    var drain_path_buf: [230]u8 = undefined;
+    const drain_path = std.fmt.bufPrint(
+        &drain_path_buf,
+        "{s}.drained",
+        .{state_file},
+    ) catch return 5;
+    var drain_txt_buf: [64]u8 = undefined;
+    const drain_txt = std.fmt.bufPrint(
+        &drain_txt_buf,
+        "DRAINED pid={d} sig={d}\n",
+        .{ my_pid, info.signo },
+    ) catch return 5;
+    write_atomic_file(drain_path, drain_txt) catch return 5;
+    return 0;
+}
+
+const TimerMode = enum {
+    idle,
+    backoff,
+    stability,
+    stop_timeout,
+};
+
+fn pids_all_distinct(pids: []const i32) bool {
+    if (pids.len < 2) return false;
+    var i: usize = 0;
+    while (i < pids.len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < pids.len) : (j += 1) {
+            if (pids[i] == pids[j]) return false;
+        }
+    }
+    return true;
+}
+
+pub fn run_supervisor(
+    io: std.Io,
+    exe_path: []const u8,
+    state_file: []const u8,
+    receipt_path: []const u8,
+    policy: SupPolicy,
+) SupError!SupReceipt {
+    try validate_path(state_file);
+    try validate_path(receipt_path);
+    try validate_policy(policy);
+
+    var ready_path_buf: [230]u8 = undefined;
+    const ready_path = std.fmt.bufPrint(
+        &ready_path_buf,
+        "{s}.ready",
+        .{state_file},
+    ) catch return error.BadPath;
+    var drain_path_buf: [230]u8 = undefined;
+    const drain_path = std.fmt.bufPrint(
+        &drain_path_buf,
+        "{s}.drained",
+        .{state_file},
+    ) catch return error.BadPath;
+
+    unlink_quiet(state_file);
+    unlink_quiet(ready_path);
+    unlink_quiet(drain_path);
+    unlink_quiet(receipt_path);
+
+    const sfd = try create_signalfd();
+    defer _ = linux.close(sfd);
+    const tfd = try create_timerfd();
+    defer _ = linux.close(tfd);
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    try epoll_add(epfd, sfd, tag_signal);
+    try epoll_add(epfd, tfd, tag_timer);
+
+    var fail_str_buf: [16]u8 = undefined;
+    const fail_str = std.fmt.bufPrint(
+        &fail_str_buf,
+        "{d}",
+        .{policy.fail_count},
+    ) catch return error.BadFailCount;
+
+    var child_opt: ?std.process.Child = null;
+    var child_pidfd: i32 = -1;
+    defer {
+        if (child_pidfd >= 0) {
+            _ = linux.pidfd_send_signal(child_pidfd, .KILL, null, 0);
+            _ = linux.close(child_pidfd);
+        }
+        if (child_opt) |*c| {
+            _ = c.wait(io) catch {};
+        }
+    }
+
+    var seen_pids: [32]i32 = undefined;
+    var seen_count: usize = 0;
+    var attempts: u32 = 0;
+    var crashes: u32 = 0;
+    var restarts: u32 = 0;
+    var stabilized: u8 = 0;
+    var pidfd_sig_ok: u8 = 0;
+    var final_exit: u8 = 255;
+    var tmode: TimerMode = .idle;
+    var need_spawn = true;
+
+    while (true) {
+        if (need_spawn) {
+            need_spawn = false;
+            const argv = [_][]const u8{
+                exe_path,
+                "--worker",
+                state_file,
+                fail_str,
+            };
+            const ch = std.process.spawn(io, .{ .argv = &argv }) catch {
+                return error.SpawnFailed;
+            };
+            const cpid = ch.id orelse return error.SpawnFailed;
+            const pfd_rc = linux.pidfd_open(cpid, 0);
+            if (linux.errno(pfd_rc) != .SUCCESS) {
+                var tmp_ch = ch;
+                _ = linux.kill(cpid, .KILL);
+                _ = tmp_ch.wait(io) catch {};
+                return error.KernelFailed;
+            }
+            child_pidfd = @intCast(pfd_rc);
+            child_opt = ch;
+            try epoll_add(epfd, child_pidfd, tag_pidfd);
+
+            attempts += 1;
+            if (seen_count < seen_pids.len) {
+                seen_pids[seen_count] = cpid;
+                seen_count += 1;
+            }
+            tmode = .stability;
+            try arm_oneshot_timer(tfd, policy.stable_ms);
+        }
+
+        var events: [8]linux.epoll_event = undefined;
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 5_000);
+        const nerr = linux.errno(nrc);
+        if (nerr == .INTR) continue;
+        if (nerr != .SUCCESS or nrc == 0) return error.KernelFailed;
+
+        var i: usize = 0;
+        while (i < nrc) : (i += 1) {
+            const tag = events[i].data.u64;
+            if (tag == tag_signal) {
+                if (child_pidfd >= 0) {
+                    _ = linux.pidfd_send_signal(child_pidfd, .TERM, null, 0);
+                }
+                return error.KernelFailed;
+            } else if (tag == tag_pidfd) {
+                disarm_timer(tfd);
+                epoll_del(epfd, child_pidfd);
+                _ = linux.close(child_pidfd);
+                child_pidfd = -1;
+
+                var ch = child_opt.?;
+                child_opt = null;
+                const term = ch.wait(io) catch return error.KernelFailed;
+                const ec: u8 = switch (term) {
+                    .exited => |c| c,
+                    else => 255,
+                };
+
+                if (tmode == .stop_timeout) {
+                    final_exit = ec;
+                    if (ec != 0) return error.VerifyFailed;
+                    // Verify child received race-free SIGTERM (15)
+                    var dbuf: [128]u8 = undefined;
+                    const dtxt = try read_file_small(drain_path, &dbuf);
+                    if (std.mem.indexOf(u8, dtxt, "sig=15") == null) {
+                        return error.VerifyFailed;
+                    }
+                    pidfd_sig_ok = 1;
+                    const distinct: u8 = if (pids_all_distinct(
+                        seen_pids[0..seen_count],
+                    )) 1 else 0;
+                    const sha3 = compute_receipt_sha3(
+                        attempts,
+                        crashes,
+                        restarts,
+                        distinct,
+                        stabilized,
+                        pidfd_sig_ok,
+                        final_exit,
+                    );
+                    const rec = SupReceipt{
+                        .attempts = attempts,
+                        .crashes = crashes,
+                        .restarts = restarts,
+                        .pids_distinct = distinct,
+                        .stabilized = stabilized,
+                        .pidfd_sig_ok = pidfd_sig_ok,
+                        .final_exit = final_exit,
+                        .sha3 = sha3,
+                    };
+                    var kbuf: [512]u8 = undefined;
+                    const ktxt = try format_receipt_kyri(rec, &kbuf);
+                    try write_atomic_file(receipt_path, ktxt);
+                    return rec;
+                }
+
+                // Unexpected crash before stabilization
+                crashes += 1;
+                _ = try decide_after_crash(restarts, policy.max_restarts);
+                const delay = compute_backoff_ms(
+                    policy.base_backoff_ms,
+                    policy.cap_backoff_ms,
+                    restarts,
+                );
+                restarts += 1;
+                tmode = .backoff;
+                try arm_oneshot_timer(tfd, delay);
+            } else if (tag == tag_timer) {
+                drain_timerfd(tfd);
+                if (tmode == .backoff) {
+                    tmode = .idle;
+                    need_spawn = true;
+                } else if (tmode == .stability) {
+                    if (!path_exists(ready_path)) {
+                        // Give worker one extra stability slice while booting
+                        try arm_oneshot_timer(tfd, policy.stable_ms);
+                        continue;
+                    }
+                    stabilized = 1;
+                    // Race-free pidfd_send_signal(pidfd, .TERM, null, 0)!
+                    const src = linux.pidfd_send_signal(
+                        child_pidfd,
+                        .TERM,
+                        null,
+                        0,
+                    );
+                    if (linux.errno(src) != .SUCCESS) {
+                        return error.KernelFailed;
+                    }
+                    tmode = .stop_timeout;
+                    try arm_oneshot_timer(tfd, 2_000);
+                } else if (tmode == .stop_timeout) {
+                    return error.VerifyFailed;
+                }
+            }
+        }
+    }
+}
+
+fn run_selftest() SupError!void {
+    var refusals: u32 = 0;
+
+    // 1. BadRestarts (zero)
+    const p1 = SupPolicy{
+        .fail_count = 1,
+        .max_restarts = 0,
+        .base_backoff_ms = 10,
+        .cap_backoff_ms = 50,
+        .stable_ms = 30,
+    };
+    if (validate_policy(p1)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadRestarts);
+        refusals += 1;
+    }
+
+    // 2. BadRestarts (above limit)
+    const p2 = SupPolicy{
+        .fail_count = 1,
+        .max_restarts = 99,
+        .base_backoff_ms = 10,
+        .cap_backoff_ms = 50,
+        .stable_ms = 30,
+    };
+    if (validate_policy(p2)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadRestarts);
+        refusals += 1;
+    }
+
+    // 3. BadBackoff (cap < base)
+    const p3 = SupPolicy{
+        .fail_count = 1,
+        .max_restarts = 3,
+        .base_backoff_ms = 80,
+        .cap_backoff_ms = 40,
+        .stable_ms = 30,
+    };
+    if (validate_policy(p3)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadBackoff);
+        refusals += 1;
+    }
+
+    // 4. BadStableMs (below minimum)
+    const p4 = SupPolicy{
+        .fail_count = 1,
+        .max_restarts = 3,
+        .base_backoff_ms = 10,
+        .cap_backoff_ms = 50,
+        .stable_ms = 2,
+    };
+    if (validate_policy(p4)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadStableMs);
+        refusals += 1;
+    }
+
+    // 5. BadFailCount
+    const p5 = SupPolicy{
+        .fail_count = 500,
+        .max_restarts = 3,
+        .base_backoff_ms = 10,
+        .cap_backoff_ms = 50,
+        .stable_ms = 30,
+    };
+    if (validate_policy(p5)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadFailCount);
+        refusals += 1;
+    }
+
+    // 6. BadPath
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+
+    // 7. CrashLoopExceeded
+    if (decide_after_crash(3, 3)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.CrashLoopExceeded);
+        refusals += 1;
+    }
+
+    // Backoff schedule proof: 10 -> 20 -> 40 -> 50 -> 50
+    assert(compute_backoff_ms(10, 50, 0) == 10);
+    assert(compute_backoff_ms(10, 50, 1) == 20);
+    assert(compute_backoff_ms(10, 50, 2) == 40);
+    assert(compute_backoff_ms(10, 50, 3) == 50);
+    assert(compute_backoff_ms(10, 50, 4) == 50);
+
+    // Receipt codec round-trip + 3 codec/integrity refusals (8, 9, 10)
+    const sha = compute_receipt_sha3(3, 2, 2, 1, 1, 1, 0);
+    const rec = SupReceipt{
+        .attempts = 3,
+        .crashes = 2,
+        .restarts = 2,
+        .pids_distinct = 1,
+        .stabilized = 1,
+        .pidfd_sig_ok = 1,
+        .final_exit = 0,
+        .sha3 = sha,
+    };
+    var kbuf: [512]u8 = undefined;
+    const ktxt = try format_receipt_kyri(rec, &kbuf);
+    const parsed = try parse_receipt_kyri(ktxt);
+    assert(parsed.attempts == 3 and parsed.crashes == 2);
+    assert(std.mem.eql(u8, &parsed.sha3, &sha));
+
+    // 8. MissingField
+    const trunc = "format pidfd-supervisor-receipt-v1\nattempts 3\n";
+    if (parse_receipt_kyri(trunc)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+
+    // 9. BadHexLength
+    if (decode_hex32("deadbeef")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexLength);
+        refusals += 1;
+    }
+
+    // 10. DigestMismatch (tamper crashes 2 -> 9)
+    var tampered: [512]u8 = undefined;
+    @memcpy(tampered[0..ktxt.len], ktxt);
+    const idx = std.mem.indexOf(u8, tampered[0..ktxt.len], "crashes 2").?;
+    tampered[idx + 8] = '9';
+    if (parse_receipt_kyri(tampered[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    assert(refusals == 10);
+    print("PIDFD_SUPERVISOR_SELFTEST_OK refusals={d}\n", .{refusals});
+}
+
+fn verify_receipt_file(path: []const u8) SupError!void {
+    try validate_path(path);
+    var rbuf: [1024]u8 = undefined;
+    const txt = try read_file_small(path, &rbuf);
+    const rec = try parse_receipt_kyri(txt);
+    var hex_buf: [64]u8 = undefined;
+    const hex = encode_hex(&rec.sha3, &hex_buf);
+    print(
+        "PIDFD_RECEIPT_OK attempts={d} crashes={d} restarts={d} " ++
+            "pids_distinct={d} stabilized={d} pidfd_sig_ok={d} " ++
+            "exit={d} sha3={s}\n",
+        .{
+            rec.attempts,
+            rec.crashes,
+            rec.restarts,
+            rec.pids_distinct,
+            rec.stabilized,
+            rec.pidfd_sig_ok,
+            rec.final_exit,
+            hex[0..16],
+        },
+    );
+}
+
+fn print_refusal(err: SupError) void {
+    print("REFUSED {s}\n", .{@errorName(err)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--worker")) {
+        if (args.len != 4) std.process.exit(2);
+        const fc = std.fmt.parseInt(u32, args[3], 10) catch {
+            std.process.exit(2);
+        };
+        std.process.exit(run_worker(args[2], fc));
+    }
+
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const pol = SupPolicy{
+            .fail_count = 2,
+            .max_restarts = 4,
+            .base_backoff_ms = 10,
+            .cap_backoff_ms = 40,
+            .stable_ms = 35,
+        };
+        const rec = run_supervisor(
+            init.io,
+            args[0],
+            args[2],
+            args[3],
+            pol,
+        ) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        // Read receipt back from disk & verify cryptographic SHA3-256!
+        var rbuf: [1024]u8 = undefined;
+        const disk_txt = read_file_small(args[3], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const disk_rec = parse_receipt_kyri(disk_txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        if (disk_rec.attempts != 3 or disk_rec.crashes != 2 or
+            disk_rec.restarts != 2 or disk_rec.pids_distinct != 1 or
+            disk_rec.stabilized != 1 or disk_rec.pidfd_sig_ok != 1 or
+            disk_rec.final_exit != 0)
+        {
+            print_refusal(error.VerifyFailed);
+            std.process.exit(1);
+        }
+        var hex_buf: [64]u8 = undefined;
+        const hex = encode_hex(&rec.sha3, &hex_buf);
+        print(
+            "PIDFD_SUPERVISOR_OK procs={d} attempts={d} crashes={d} " ++
+                "restarts={d} pids_distinct={d} stabilized={d} " ++
+                "pidfd_sig_ok={d} exit={d} sha3={s}\n",
+            .{
+                rec.attempts + 1,
+                rec.attempts,
+                rec.crashes,
+                rec.restarts,
+                rec.pids_distinct,
+                rec.stabilized,
+                rec.pidfd_sig_ok,
+                rec.final_exit,
+                hex[0..16],
+            },
+        );
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--demo-crashloop")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const pol = SupPolicy{
+            .fail_count = 99,
+            .max_restarts = 2,
+            .base_backoff_ms = 10,
+            .cap_backoff_ms = 20,
+            .stable_ms = 30,
+        };
+        _ = run_supervisor(init.io, args[0], args[2], args[3], pol) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        std.process.exit(0);
+    }
+
+    if (std.mem.eql(u8, cmd, "--supervise")) {
+        if (args.len != 9) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const pol = SupPolicy{
+            .fail_count = std.fmt.parseInt(u32, args[4], 10) catch {
+                print_refusal(error.BadFailCount);
+                std.process.exit(1);
+            },
+            .max_restarts = std.fmt.parseInt(u32, args[5], 10) catch {
+                print_refusal(error.BadRestarts);
+                std.process.exit(1);
+            },
+            .base_backoff_ms = std.fmt.parseInt(u64, args[6], 10) catch {
+                print_refusal(error.BadBackoff);
+                std.process.exit(1);
+            },
+            .cap_backoff_ms = std.fmt.parseInt(u64, args[7], 10) catch {
+                print_refusal(error.BadBackoff);
+                std.process.exit(1);
+            },
+            .stable_ms = std.fmt.parseInt(u64, args[8], 10) catch {
+                print_refusal(error.BadStableMs);
+                std.process.exit(1);
+            },
+        };
+        const rec = run_supervisor(
+            init.io,
+            args[0],
+            args[2],
+            args[3],
+            pol,
+        ) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var hex_buf: [64]u8 = undefined;
+        const hex = encode_hex(&rec.sha3, &hex_buf);
+        print(
+            "PIDFD_SUPERVISOR_OK procs={d} attempts={d} crashes={d} " ++
+                "restarts={d} pids_distinct={d} stabilized={d} " ++
+                "pidfd_sig_ok={d} exit={d} sha3={s}\n",
+            .{
+                rec.attempts + 1,
+                rec.attempts,
+                rec.crashes,
+                rec.restarts,
+                rec.pids_distinct,
+                rec.stabilized,
+                rec.pidfd_sig_ok,
+                rec.final_exit,
+                hex[0..16],
+            },
+        );
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        verify_receipt_file(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

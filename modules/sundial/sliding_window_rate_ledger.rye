@@ -1,0 +1,683 @@
+//! 20261214.010958-est -- Sundial Sliding-Window Rate Ledger (Ring 4).
+//!
+//! Zero-libc, zero-heap bounded ring-bucket sliding-window rate limiter &
+//! P50/P95/P99 latency percentile ledger backed by real Linux CLOCK_MONOTONIC:
+//!   1. 16-bucket fixed ring (`bucket_ms` configurable) with O(1) incremental
+//!      eviction, full-ring jump reset, and running-vs-ring `audit_ring` check.
+//!   2. Strict non-decreasing clock guard (`ClockRewind`), burst shedding
+//!      (`RateLimitExceeded`) with automatic post-eviction recovery, and 32-bin
+//!      piecewise latency histogram (`0..10s`) proving P50 <= P95 <= P99.
+//!   3. Live kernel `clock_gettime(.MONOTONIC)` monotonicity probe on metal.
+//!   4. Deterministic SHA3-256 transition chain + atomic Ed25519 `.kyri`
+//!      receipt (`--selftest`, `--demo <receipt>`, `--verify <receipt>`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const num_buckets: usize = 16;
+const num_bins: usize = 32;
+const max_lat_us: u32 = 10_000_000;
+const max_bucket_ms: u32 = 60_000;
+
+const bin_upper: [num_bins]u32 = .{
+    50,     100,    150,    200,    300,    400,    500,    750,
+    1_000,  1_500,  2_000,  3_000,  4_000,  5_000,  7_500,  10_000,
+    15_000, 20_000, 30_000, 40_000, 50_000, 75_000, 100_000, 150_000,
+    200_000, 300_000, 400_000, 500_000, 1_000_000, 2_000_000,
+    5_000_000, 10_000_000,
+};
+
+const RateError = error{
+    BadArgs,
+    BadBucketWidth,
+    BadWindowCap,
+    ClockRewind,
+    ZeroCost,
+    CostTooLarge,
+    LatencyOverflow,
+    RateLimitExceeded,
+    EmptyWindow,
+    BadPercentile,
+    AuditMismatch,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Bucket = struct {
+    active: bool = false,
+    epoch: u64 = 0,
+    admitted: u32 = 0,
+    cost_sum: u32 = 0,
+    shed: u32 = 0,
+    lat_sum_us: u64 = 0,
+    lat_max_us: u32 = 0,
+    hist: [num_bins]u32 = @splat(0),
+
+    fn clear(self: *Bucket) void {
+        self.active = false;
+        self.epoch = 0;
+        self.admitted = 0;
+        self.cost_sum = 0;
+        self.shed = 0;
+        self.lat_sum_us = 0;
+        self.lat_max_us = 0;
+        self.hist = @splat(0);
+    }
+};
+
+fn lat_to_bin(lat_us: u32) usize {
+    var idx: usize = 0;
+    while (idx < num_bins) : (idx += 1) {
+        if (lat_us <= bin_upper[idx]) return idx;
+    }
+    return num_bins - 1;
+}
+
+const Ledger = struct {
+    bucket_ms: u32 = 100,
+    window_cap: u32 = 32,
+    started: bool = false,
+    last_ts_ms: u64 = 0,
+    cur_epoch: u64 = 0,
+    buckets: [num_buckets]Bucket = @splat(.{}),
+    active_admitted: u32 = 0,
+    active_cost: u32 = 0,
+    active_hist: [num_bins]u32 = @splat(0),
+    total_admitted: u32 = 0,
+    total_shed: u32 = 0,
+    total_evicted: u32 = 0,
+    chain: [32]u8 = @splat(0),
+
+    fn init(bucket_ms: u32, window_cap: u32) RateError!Ledger {
+        if (bucket_ms < 10 or bucket_ms > max_bucket_ms) {
+            return error.BadBucketWidth;
+        }
+        if (window_cap == 0) return error.BadWindowCap;
+        return Ledger{
+            .bucket_ms = bucket_ms,
+            .window_cap = window_cap,
+        };
+    }
+
+    fn fold_event(
+        self: *Ledger,
+        kind: []const u8,
+        ts_ms: u64,
+        lat_us: u32,
+        cost: u32,
+    ) void {
+        var h = Sha3.init(.{});
+        h.update("swrl-event-v1|");
+        h.update(&self.chain);
+        h.update("|");
+        h.update(kind);
+        h.update("|");
+        var b: [16]u8 = undefined;
+        std.mem.writeInt(u64, b[0..8], ts_ms, .big);
+        std.mem.writeInt(u32, b[8..12], lat_us, .big);
+        std.mem.writeInt(u32, b[12..16], cost, .big);
+        h.update(&b);
+        h.final(&self.chain);
+    }
+
+    fn evict_slot(self: *Ledger, idx: usize) void {
+        const b = &self.buckets[idx];
+        if (!b.active) return;
+        self.active_admitted -= b.admitted;
+        self.active_cost -= b.cost_sum;
+        self.total_evicted += b.admitted;
+        var k: usize = 0;
+        while (k < num_bins) : (k += 1) {
+            self.active_hist[k] -= b.hist[k];
+        }
+        b.clear();
+    }
+
+    fn advance_clock(self: *Ledger, ts_ms: u64) RateError!void {
+        if (self.started and ts_ms < self.last_ts_ms) {
+            return error.ClockRewind;
+        }
+        const ep = ts_ms / @as(u64, self.bucket_ms);
+        if (!self.started) {
+            self.started = true;
+            self.last_ts_ms = ts_ms;
+            self.cur_epoch = ep;
+            return;
+        }
+        self.last_ts_ms = ts_ms;
+        if (ep == self.cur_epoch) return;
+        const delta = ep - self.cur_epoch;
+        if (delta >= num_buckets) {
+            var idx: usize = 0;
+            while (idx < num_buckets) : (idx += 1) {
+                self.evict_slot(idx);
+            }
+        } else {
+            var step: u64 = 1;
+            while (step <= delta) : (step += 1) {
+                const target_ep = self.cur_epoch + step;
+                const slot: usize = @intCast(target_ep % num_buckets);
+                if (self.buckets[slot].active and
+                    self.buckets[slot].epoch != target_ep)
+                {
+                    self.evict_slot(slot);
+                }
+            }
+        }
+        self.cur_epoch = ep;
+    }
+
+    fn record(
+        self: *Ledger,
+        ts_ms: u64,
+        lat_us: u32,
+        cost: u32,
+    ) RateError!u32 {
+        if (cost == 0) return error.ZeroCost;
+        if (cost > self.window_cap) return error.CostTooLarge;
+        if (lat_us > max_lat_us) return error.LatencyOverflow;
+        try self.advance_clock(ts_ms);
+
+        const slot: usize = @intCast(self.cur_epoch % num_buckets);
+        const b = &self.buckets[slot];
+        if (!b.active or b.epoch != self.cur_epoch) {
+            if (b.active) self.evict_slot(slot);
+            b.active = true;
+            b.epoch = self.cur_epoch;
+        }
+
+        if (self.active_cost + cost > self.window_cap) {
+            b.shed += 1;
+            self.total_shed += 1;
+            self.fold_event("shed", ts_ms, lat_us, cost);
+            return error.RateLimitExceeded;
+        }
+
+        const bin = lat_to_bin(lat_us);
+        b.admitted += 1;
+        b.cost_sum += cost;
+        b.lat_sum_us += lat_us;
+        if (lat_us > b.lat_max_us) b.lat_max_us = lat_us;
+        b.hist[bin] += 1;
+
+        self.active_admitted += 1;
+        self.active_cost += cost;
+        self.active_hist[bin] += 1;
+        self.total_admitted += 1;
+        self.fold_event("admit", ts_ms, lat_us, cost);
+        return self.active_cost;
+    }
+
+    fn percentile(self: *const Ledger, pct: u32) RateError!u32 {
+        if (pct == 0 or pct > 99) return error.BadPercentile;
+        if (self.active_admitted == 0) return error.EmptyWindow;
+        const tot: u64 = self.active_admitted;
+        const rank: u64 = (tot * @as(u64, pct) + 99) / 100;
+        var seen: u64 = 0;
+        var idx: usize = 0;
+        while (idx < num_bins) : (idx += 1) {
+            seen += self.active_hist[idx];
+            if (seen >= rank) return bin_upper[idx];
+        }
+        return bin_upper[num_bins - 1];
+    }
+
+    fn audit_ring(self: *const Ledger) RateError!void {
+        var sum_adm: u32 = 0;
+        var sum_cost: u32 = 0;
+        var hist_chk: [num_bins]u32 = @splat(0);
+        var idx: usize = 0;
+        while (idx < num_buckets) : (idx += 1) {
+            const b = &self.buckets[idx];
+            if (!b.active) continue;
+            if (b.epoch > self.cur_epoch) return error.AuditMismatch;
+            if (self.cur_epoch - b.epoch >= num_buckets) {
+                return error.AuditMismatch;
+            }
+            sum_adm += b.admitted;
+            sum_cost += b.cost_sum;
+            var k: usize = 0;
+            while (k < num_bins) : (k += 1) {
+                hist_chk[k] += b.hist[k];
+            }
+        }
+        if (sum_adm != self.active_admitted) return error.AuditMismatch;
+        if (sum_cost != self.active_cost) return error.AuditMismatch;
+        if (self.active_cost > self.window_cap) return error.AuditMismatch;
+        if (self.total_evicted + self.active_admitted != self.total_admitted) {
+            return error.AuditMismatch;
+        }
+        var k: usize = 0;
+        while (k < num_bins) : (k += 1) {
+            if (hist_chk[k] != self.active_hist[k]) {
+                return error.AuditMismatch;
+            }
+        }
+    }
+};
+
+fn monotonic_ns() RateError!u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = linux.clock_gettime(.MONOTONIC, &ts);
+    if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+    if (ts.sec < 0 or ts.nsec < 0) return error.KernelFailed;
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 +
+        @as(u64, @intCast(ts.nsec));
+}
+
+fn probe_live_monotonic() RateError!u64 {
+    const t0 = try monotonic_ns();
+    var live = try Ledger.init(10, 64);
+    var acc: u64 = 0;
+    var step: u32 = 0;
+    while (step < 16) : (step += 1) {
+        const now = try monotonic_ns();
+        if (now < t0) return error.ClockRewind;
+        const rel_ms = (now - t0) / 1_000_000;
+        const lat: u32 = 120 + step * 40;
+        _ = try live.record(rel_ms, lat, 1);
+        acc += rel_ms + lat;
+    }
+    try live.audit_ring();
+    const p50 = try live.percentile(50);
+    const p95 = try live.percentile(95);
+    const p99 = try live.percentile(99);
+    if (p50 > p95 or p95 > p99) return error.AuditMismatch;
+    const t1 = try monotonic_ns();
+    if (t1 < t0) return error.ClockRewind;
+    return (t1 - t0) + (acc & 1);
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-sundial-sliding-window-rate-ledger-v1-seed");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) RateError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) RateError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg.ptr + off, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) return;
+        if (rc == 0) return;
+        off += rc;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) RateError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) RateError!void {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(tmp_buf[0..255], "{s}.tmp", .{path}) catch
+        return error.IoFailed;
+    tmp_buf[tmp_s.len] = 0;
+    const tmp: [*:0]const u8 = tmp_buf[0..tmp_s.len :0].ptr;
+    var dst_buf: [256]u8 = undefined;
+    const dst_s = std.fmt.bufPrint(dst_buf[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    dst_buf[dst_s.len] = 0;
+    const dst: [*:0]const u8 = dst_buf[0..dst_s.len :0].ptr;
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    };
+    const rc = linux.open(tmp, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    const rrc = linux.rename(tmp, dst);
+    if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bounded(path: []const u8, buf: []u8) RateError![]const u8 {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    const ps = std.fmt.bufPrint(pbuf[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    pbuf[ps.len] = 0;
+    const pz: [*:0]const u8 = pbuf[0..ps.len :0].ptr;
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        off += rrc;
+    }
+    return buf[0..off];
+}
+
+const DemoSummary = struct {
+    buckets: u32,
+    cap: u32,
+    admitted: u32,
+    shed: u32,
+    evicted: u32,
+    active: u32,
+    p50: u32,
+    p95: u32,
+    p99: u32,
+    chain: [32]u8,
+};
+
+fn run_demo_scenario() RateError!DemoSummary {
+    _ = try probe_live_monotonic();
+    var l = try Ledger.init(100, 32);
+
+    // Wave 1: 32 requests across buckets 0..15 (2 per bucket, 0..1550 ms)
+    const lat_pat = [_]u32{
+        120, 180, 250, 320, 410, 620, 900, 1_400,
+        1_800, 2_400, 3_600, 4_800, 6_500, 9_200, 14_000, 24_000,
+    };
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const ts: u64 = @as(u64, i / 2) * 100 + @as(u64, i % 2) * 35;
+        const lat = lat_pat[i % lat_pat.len];
+        _ = try l.record(ts, lat, 1);
+    }
+    try l.audit_ring();
+
+    // Burst: 8 excess requests at ts=1570 ms -> all 8 shed by window_cap=32
+    var b: u32 = 0;
+    while (b < 8) : (b += 1) {
+        const r = l.record(1570 + b, 3_500, 1);
+        if (r) |_| return error.AuditMismatch else |e| {
+            if (e != error.RateLimitExceeded) return e;
+        }
+    }
+    try l.audit_ring();
+
+    // Wave 2: advance clock by 800 ms (epochs 16..23) -> evicts buckets 0..7
+    // (16 old requests evicted!), then admits 8 new lower-latency requests.
+    var w2: usize = 0;
+    while (w2 < 8) : (w2 += 1) {
+        const ts: u64 = 1600 + @as(u64, w2) * 100 + 25;
+        const lat = lat_pat[(w2 * 2) % lat_pat.len];
+        _ = try l.record(ts, lat, 1);
+    }
+    try l.audit_ring();
+
+    const p50 = try l.percentile(50);
+    const p95 = try l.percentile(95);
+    const p99 = try l.percentile(99);
+    if (p50 > p95 or p95 > p99) return error.AuditMismatch;
+
+    return DemoSummary{
+        .buckets = num_buckets,
+        .cap = l.window_cap,
+        .admitted = l.total_admitted,
+        .shed = l.total_shed,
+        .evicted = l.total_evicted,
+        .active = l.active_admitted,
+        .p50 = p50,
+        .p95 = p95,
+        .p99 = p99,
+        .chain = l.chain,
+    };
+}
+
+fn format_body(s: DemoSummary, out: []u8) RateError![]const u8 {
+    var ch_hex: [64]u8 = undefined;
+    _ = hex_encode(&s.chain, &ch_hex);
+    return std.fmt.bufPrint(
+        out,
+        "format sliding-window-rate-ledger-v1\n" ++
+            "stamp 20261214.010958\n" ++
+            "window {d} {d}\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "percentiles {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{
+            s.buckets,  s.cap,
+            s.admitted, s.shed,
+            s.evicted,  s.active,
+            s.p50,      s.p95,
+            s.p99,      ch_hex[0..64],
+        },
+    ) catch return error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: DemoSummary) RateError!void {
+    var body_buf: [512]u8 = undefined;
+    const body = try format_body(s, &body_buf);
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    const sig_b = sig.toBytes();
+    const pk_b = kp.public_key.toBytes();
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    _ = hex_encode(&pk_b, &pk_hex);
+    _ = hex_encode(&sig_b, &sig_hex);
+
+    var full: [1024]u8 = undefined;
+    const txt = std.fmt.bufPrint(
+        &full,
+        "{s}pubkey {s}\nsig {s}\n",
+        .{ body, pk_hex[0..64], sig_hex[0..128] },
+    ) catch return error.IoFailed;
+    try write_file_atomic(path, txt);
+}
+
+fn verify_receipt(path: []const u8) RateError!DemoSummary {
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try read_file_bounded(path, &raw_buf);
+
+    const pk_tag = "pubkey ";
+    const sig_tag = "sig ";
+    const pk_pos = std.mem.indexOf(u8, raw, pk_tag) orelse
+        return error.TamperedReceipt;
+    const body = raw[0..pk_pos];
+    const tail = raw[pk_pos..];
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = it.next() orelse return error.TamperedReceipt;
+    const sig_line = it.next() orelse return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, pk_line, pk_tag)) {
+        return error.TamperedReceipt;
+    }
+    if (!std.mem.startsWith(u8, sig_line, sig_tag)) {
+        return error.TamperedReceipt;
+    }
+
+    const exp = try run_demo_scenario();
+    var exp_buf: [512]u8 = undefined;
+    const exp_body = try format_body(exp, &exp_buf);
+    if (!std.mem.eql(u8, body, exp_body)) return error.TamperedReceipt;
+
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    try hex_decode(pk_line[pk_tag.len..], &pk_bytes);
+    try hex_decode(sig_line[sig_tag.len..], &sig_bytes);
+
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_bytes, &kp.public_key.toBytes())) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return exp;
+}
+
+fn run_selftest() RateError!void {
+    var refused: u32 = 0;
+
+    // 1. BadBucketWidth
+    if (Ledger.init(5, 16)) |_| return error.AuditMismatch else |e| {
+        if (e == error.BadBucketWidth) refused += 1 else return e;
+    }
+    // 2. BadWindowCap
+    if (Ledger.init(100, 0)) |_| return error.AuditMismatch else |e| {
+        if (e == error.BadWindowCap) refused += 1 else return e;
+    }
+
+    var l = try Ledger.init(100, 4);
+    // 3. EmptyWindow
+    if (l.percentile(50)) |_| return error.AuditMismatch else |e| {
+        if (e == error.EmptyWindow) refused += 1 else return e;
+    }
+    // 4. BadPercentile
+    if (l.percentile(100)) |_| return error.AuditMismatch else |e| {
+        if (e == error.BadPercentile) refused += 1 else return e;
+    }
+    // 5. ZeroCost
+    if (l.record(100, 500, 0)) |_| return error.AuditMismatch else |e| {
+        if (e == error.ZeroCost) refused += 1 else return e;
+    }
+    // 6. CostTooLarge
+    if (l.record(100, 500, 5)) |_| return error.AuditMismatch else |e| {
+        if (e == error.CostTooLarge) refused += 1 else return e;
+    }
+    // 7. LatencyOverflow
+    if (l.record(100, max_lat_us + 1, 1)) |_| {
+        return error.AuditMismatch;
+    } else |e| {
+        if (e == error.LatencyOverflow) refused += 1 else return e;
+    }
+
+    // Admit 4 requests to saturate cap=4
+    _ = try l.record(1000, 200, 1);
+    _ = try l.record(1050, 800, 1);
+    _ = try l.record(1100, 2_000, 1);
+    _ = try l.record(1200, 9_000, 1);
+    try l.audit_ring();
+
+    // 8. ClockRewind
+    if (l.record(1199, 200, 1)) |_| return error.AuditMismatch else |e| {
+        if (e == error.ClockRewind) refused += 1 else return e;
+    }
+    // 9. RateLimitExceeded
+    if (l.record(1250, 200, 1)) |_| return error.AuditMismatch else |e| {
+        if (e == error.RateLimitExceeded) refused += 1 else return e;
+    }
+
+    // Full-window jump (> 16 buckets = 1600 ms) evicts all 4 and recovers!
+    _ = try l.record(4000, 300, 1);
+    if (l.active_admitted != 1 or l.total_evicted != 4) {
+        return error.AuditMismatch;
+    }
+    try l.audit_ring();
+
+    // 10. AuditMismatch (corrupt running count caught by audit_ring)
+    l.active_admitted += 1;
+    if (l.audit_ring()) |_| return error.AuditMismatch else |e| {
+        if (e == error.AuditMismatch) refused += 1 else return e;
+    }
+    l.active_admitted -= 1;
+    try l.audit_ring();
+
+    // Real kernel CLOCK_MONOTONIC live probe
+    _ = try probe_live_monotonic();
+
+    if (refused != 10) return error.AuditMismatch;
+    var msg: [128]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &msg,
+        "SWRL_SELFTEST_OK buckets={d} bins={d} refusals={d} mono=1\n",
+        .{ num_buckets, num_bins, refused },
+    ) catch return error.IoFailed;
+    write_stderr(s);
+}
+
+fn print_err(e: RateError) u8 {
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "SWRL_REFUSED {s}\n", .{@errorName(e)})
+        catch "SWRL_REFUSED Unknown\n";
+    write_stderr(s);
+    return 1;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return print_err(error.BadArgs);
+
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return print_err(error.BadArgs);
+        run_selftest() catch |e| return print_err(e);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = run_demo_scenario() catch |e| return print_err(e);
+        write_receipt(path, s) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "SWRL_OK buckets={d} admitted={d} shed={d} evicted={d} " ++
+                "active={d} p50={d} p95={d} p99={d}\n",
+            .{
+                s.buckets, s.admitted, s.shed, s.evicted,
+                s.active,  s.p50,      s.p95,  s.p99,
+            },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = verify_receipt(path) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "SWRL_VERIFY_OK admitted={d} shed={d} evicted={d} " ++
+                "p50={d} p95={d} p99={d} ed25519=1\n",
+            .{ s.admitted, s.shed, s.evicted, s.p50, s.p95, s.p99 },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    return print_err(error.BadArgs);
+}

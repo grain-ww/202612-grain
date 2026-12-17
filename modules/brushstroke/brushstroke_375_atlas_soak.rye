@@ -1,0 +1,785 @@
+//! modules/brushstroke/brushstroke_375_atlas_soak.rye -- BION #351:
+//! 8-Core 375-Tile Brushstroke Tile-Atlas & Lossless QOI Compositor Soak!
+//!
+//! Stamp: `20261206.041610`
+//! Ring 4 (`modules/brushstroke`, walled 80-col room) reaching downward to
+//! Ring 0 (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15`
+//! Studios x `25` Atlas Tiles (`375` tiles total) inside a `131,072 B` Ring-0
+//! Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Live lossless QOI encode -> decode round-trip on every accepted `8x8`
+//!     RGBA8888 tile (`64` pixels = `256 B`, exact SHA3-256 pixel parity),
+//!   - Strict atlas bounds (`256x256`), premultiplied alpha invariant,
+//!     monotonic frame sequence, and QOI magic/payload integrity guards,
+//!   - `fwd == rev` commutative atlas fold convergence, `quorum=375/375`,
+//!     `serial == parallel` Ed25519 + SHA3-256 receipts, and `8 + 3` named
+//!     refusals (zero `-lc`, `<= 80` cols walled room, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.041610";
+const nl: u8 = 10;
+
+pub const num_studios: usize = 15;
+pub const tiles_per_studio: usize = 25;
+pub const total_tiles: usize = num_studios * tiles_per_studio; // 375
+pub const tile_dim: usize = 8;
+pub const tile_pixels: usize = tile_dim * tile_dim; // 64
+pub const tile_bytes: usize = tile_pixels * 4; // 256
+pub const atlas_dim: u16 = 256;
+pub const max_qoi_bytes: usize = 14 + tile_pixels * 5 + 8; // 342
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const AtlasSoakError = error{
+    InvalidTileDimensions,
+    AtlasOutOfBounds,
+    NonPremultipliedAlpha,
+    QoiMagicMismatch,
+    QoiDigestDrift,
+    TileSeqRegression,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const Rgba = struct {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+};
+
+pub const twilight_palette = [8]Rgba{
+    .{ .r = 24, .g = 20, .b = 37, .a = 255 },
+    .{ .r = 62, .g = 39, .b = 88, .a = 255 },
+    .{ .r = 122, .g = 68, .b = 149, .a = 255 },
+    .{ .r = 217, .g = 118, .b = 66, .a = 255 },
+    .{ .r = 245, .g = 185, .b = 98, .a = 255 },
+    .{ .r = 142, .g = 202, .b = 165, .a = 255 },
+    .{ .r = 76, .g = 148, .b = 172, .a = 255 },
+    .{ .r = 120, .g = 100, .b = 130, .a = 180 },
+};
+
+pub const TileFrame = struct {
+    studio_id: u16,
+    tile_id: u16,
+    atlas_x: u16,
+    atlas_y: u16,
+    width: u16,
+    height: u16,
+    seq: u32,
+    pixels: [tile_bytes]u8,
+};
+
+pub const StudioBook = struct {
+    studio_id: u16,
+    pad: [2]u8,
+    tiles_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_pixels: u64,
+    total_raw_bytes: u64,
+    total_qoi_bytes: u64,
+    atlas_fold: [32]u8,
+    studio_root: [32]u8,
+};
+
+pub const TileState = struct {
+    last_seq: u32,
+    frames_ok: u32,
+    guard_hits: u32,
+    qoi_bytes: u32,
+    studio_id: u16,
+    tile_id: u16,
+    last_digest_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) AtlasSoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].s_start != next or
+            slices[i].s_end <= slices[i].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].s_end;
+    }
+    if (next != num_studios) return error.InvalidLanePartition;
+}
+
+fn qoi_index(px: Rgba) usize {
+    const h: u32 = @as(u32, px.r) * 3 + @as(u32, px.g) * 5 +
+        @as(u32, px.b) * 7 + @as(u32, px.a) * 11;
+    return @intCast(h & 63);
+}
+
+fn rgba_eq(a: Rgba, b: Rgba) bool {
+    return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
+}
+
+pub fn encode_qoi(
+    pixels: *const [tile_bytes]u8,
+    out: *[max_qoi_bytes]u8,
+) usize {
+    out[0] = 'q';
+    out[1] = 'o';
+    out[2] = 'i';
+    out[3] = 'f';
+    std.mem.writeInt(u32, out[4..8], @intCast(tile_dim), .big);
+    std.mem.writeInt(u32, out[8..12], @intCast(tile_dim), .big);
+    out[12] = 4;
+    out[13] = 1;
+    var pos: usize = 14;
+
+    var index: [64]Rgba = @splat(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    var prev = Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    var run: u8 = 0;
+
+    var i: usize = 0;
+    while (i < tile_pixels) : (i += 1) {
+        const off = i * 4;
+        const px = Rgba{
+            .r = pixels[off],
+            .g = pixels[off + 1],
+            .b = pixels[off + 2],
+            .a = pixels[off + 3],
+        };
+        if (rgba_eq(px, prev)) {
+            run += 1;
+            if (run == 62 or i + 1 == tile_pixels) {
+                out[pos] = 0xc0 | (run - 1);
+                pos += 1;
+                run = 0;
+            }
+            continue;
+        }
+        if (run > 0) {
+            out[pos] = 0xc0 | (run - 1);
+            pos += 1;
+            run = 0;
+        }
+        const idx = qoi_index(px);
+        if (rgba_eq(index[idx], px)) {
+            out[pos] = @intCast(idx);
+            pos += 1;
+        } else {
+            index[idx] = px;
+            if (px.a == prev.a) {
+                const dr: i16 = @as(i16, px.r) - @as(i16, prev.r);
+                const dg: i16 = @as(i16, px.g) - @as(i16, prev.g);
+                const db: i16 = @as(i16, px.b) - @as(i16, prev.b);
+                if (dr >= -2 and dr <= 1 and dg >= -2 and dg <= 1 and
+                    db >= -2 and db <= 1)
+                {
+                    const ur: u8 = @intCast(dr + 2);
+                    const ug: u8 = @intCast(dg + 2);
+                    const ub: u8 = @intCast(db + 2);
+                    out[pos] = 0x40 | (ur << 4) | (ug << 2) | ub;
+                    pos += 1;
+                } else {
+                    out[pos] = 0xfe;
+                    out[pos + 1] = px.r;
+                    out[pos + 2] = px.g;
+                    out[pos + 3] = px.b;
+                    pos += 4;
+                }
+            } else {
+                out[pos] = 0xff;
+                out[pos + 1] = px.r;
+                out[pos + 2] = px.g;
+                out[pos + 3] = px.b;
+                out[pos + 4] = px.a;
+                pos += 5;
+            }
+        }
+        prev = px;
+    }
+    var m: usize = 0;
+    while (m < 7) : (m += 1) {
+        out[pos + m] = 0;
+    }
+    out[pos + 7] = 1;
+    return pos + 8;
+}
+
+pub fn decode_qoi(
+    encoded: []const u8,
+    out: *[tile_bytes]u8,
+) AtlasSoakError!void {
+    if (encoded.len < 22) return error.QoiMagicMismatch;
+    if (encoded[0] != 'q' or encoded[1] != 'o' or
+        encoded[2] != 'i' or encoded[3] != 'f')
+    {
+        return error.QoiMagicMismatch;
+    }
+    const w = std.mem.readInt(u32, encoded[4..8], .big);
+    const h = std.mem.readInt(u32, encoded[8..12], .big);
+    if (w != tile_dim or h != tile_dim or encoded[12] != 4) {
+        return error.InvalidTileDimensions;
+    }
+    const limit = encoded.len - 8;
+    var index: [64]Rgba = @splat(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    var px = Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    var p: usize = 14;
+    var run: u8 = 0;
+
+    var i: usize = 0;
+    while (i < tile_pixels) : (i += 1) {
+        if (run > 0) {
+            run -= 1;
+        } else {
+            if (p >= limit) return error.QoiDigestDrift;
+            const b1 = encoded[p];
+            p += 1;
+            if (b1 == 0xfe) {
+                if (p + 3 > limit) return error.QoiDigestDrift;
+                px.r = encoded[p];
+                px.g = encoded[p + 1];
+                px.b = encoded[p + 2];
+                p += 3;
+            } else if (b1 == 0xff) {
+                if (p + 4 > limit) return error.QoiDigestDrift;
+                px.r = encoded[p];
+                px.g = encoded[p + 1];
+                px.b = encoded[p + 2];
+                px.a = encoded[p + 3];
+                p += 4;
+            } else if ((b1 & 0xc0) == 0x00) {
+                px = index[b1 & 63];
+            } else if ((b1 & 0xc0) == 0x40) {
+                const dr: i16 = @as(i16, (b1 >> 4) & 3) - 2;
+                const dg: i16 = @as(i16, (b1 >> 2) & 3) - 2;
+                const db: i16 = @as(i16, b1 & 3) - 2;
+                px.r = @truncate(@as(u16, @bitCast(@as(i16, px.r) + dr)));
+                px.g = @truncate(@as(u16, @bitCast(@as(i16, px.g) + dg)));
+                px.b = @truncate(@as(u16, @bitCast(@as(i16, px.b) + db)));
+            } else if ((b1 & 0xc0) == 0xc0) {
+                run = b1 & 63;
+            } else {
+                return error.QoiDigestDrift;
+            }
+            index[qoi_index(px)] = px;
+        }
+        const off = i * 4;
+        out[off] = px.r;
+        out[off + 1] = px.g;
+        out[off + 2] = px.b;
+        out[off + 3] = px.a;
+    }
+}
+
+pub fn make_tile_frame(
+    studio: usize,
+    tile: usize,
+    round: u32,
+) TileFrame {
+    var fr: TileFrame = .{
+        .studio_id = @intCast(studio),
+        .tile_id = @intCast(tile),
+        .atlas_x = @intCast((tile % 5) * tile_dim),
+        .atlas_y = @intCast((tile / 5) * tile_dim),
+        .width = @intCast(tile_dim),
+        .height = @intCast(tile_dim),
+        .seq = round + 1,
+        .pixels = @splat(0),
+    };
+    const base_c: usize = (studio + tile + round) % twilight_palette.len;
+    const alt_c: usize = (base_c + 3) % twilight_palette.len;
+    var py: usize = 0;
+    while (py < tile_dim) : (py += 1) {
+        var px_i: usize = 0;
+        while (px_i < tile_dim) : (px_i += 1) {
+            const band = ((py / 2) + (px_i / 4) + round) & 1;
+            const c = if (band == 0)
+                twilight_palette[base_c]
+            else
+                twilight_palette[alt_c];
+            const off = (py * tile_dim + px_i) * 4;
+            fr.pixels[off] = c.r;
+            fr.pixels[off + 1] = c.g;
+            fr.pixels[off + 2] = c.b;
+            fr.pixels[off + 3] = c.a;
+        }
+    }
+    return fr;
+}
+
+pub fn compose_and_verify_tile(
+    book: *StudioBook,
+    state: *TileState,
+    fr: *const TileFrame,
+    tamper_qoi: bool,
+) AtlasSoakError!void {
+    if (fr.width != tile_dim or fr.height != tile_dim) {
+        return error.InvalidTileDimensions;
+    }
+    if (fr.atlas_x + fr.width > atlas_dim or
+        fr.atlas_y + fr.height > atlas_dim)
+    {
+        return error.AtlasOutOfBounds;
+    }
+    if (fr.seq <= state.last_seq) return error.TileSeqRegression;
+
+    // Enforce premultiplied alpha invariant (r, g, b <= a).
+    var i: usize = 0;
+    while (i < tile_pixels) : (i += 1) {
+        const off = i * 4;
+        const a = fr.pixels[off + 3];
+        if (fr.pixels[off] > a or fr.pixels[off + 1] > a or
+            fr.pixels[off + 2] > a)
+        {
+            return error.NonPremultipliedAlpha;
+        }
+    }
+
+    var raw_hash: [32]u8 = undefined;
+    Sha3_256.hash(&fr.pixels, &raw_hash, .{});
+
+    var qoi_buf: [max_qoi_bytes]u8 = undefined;
+    const qoi_len = encode_qoi(&fr.pixels, &qoi_buf);
+    if (tamper_qoi) qoi_buf[14] ^= 0x5a;
+
+    var dec_buf: [tile_bytes]u8 = undefined;
+    try decode_qoi(qoi_buf[0..qoi_len], &dec_buf);
+
+    var dec_hash: [32]u8 = undefined;
+    Sha3_256.hash(&dec_buf, &dec_hash, .{});
+    if (!std.mem.eql(u8, &raw_hash, &dec_hash)) {
+        return error.QoiDigestDrift;
+    }
+
+    // Commutative fold of verified tile digest + metadata into StudioBook.
+    var h = Sha3_256.init(.{});
+    var hdr: [16]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], fr.studio_id, .little);
+    std.mem.writeInt(u16, hdr[2..4], fr.tile_id, .little);
+    std.mem.writeInt(u16, hdr[4..6], fr.atlas_x, .little);
+    std.mem.writeInt(u16, hdr[6..8], fr.atlas_y, .little);
+    std.mem.writeInt(u32, hdr[8..12], fr.seq, .little);
+    std.mem.writeInt(u32, hdr[12..16], @intCast(qoi_len), .little);
+    h.update("BRUSH375.TILE.V1:");
+    h.update(&hdr);
+    h.update(&dec_hash);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&book.atlas_fold, leaf) |*slot, b| slot.* ^= b;
+
+    state.last_seq = fr.seq;
+    state.frames_ok += 1;
+    state.qoi_bytes += @intCast(qoi_len);
+    state.last_digest_hi = std.mem.readInt(u64, dec_hash[0..8], .little);
+    book.tiles_ok += 1;
+    book.total_pixels += tile_pixels;
+    book.total_raw_bytes += tile_bytes;
+    book.total_qoi_bytes += qoi_len;
+}
+
+pub fn run_studio(
+    book: *StudioBook,
+    tiles: []TileState,
+    studio: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < tiles_per_studio) : (step += 1) {
+            const t = if (reverse) tiles_per_studio - 1 - step else step;
+            const fr = make_tile_frame(studio, t, r);
+            if ((t + r) % 5 == 0) {
+                // Planted atlas/alpha/dimension/QOI guard probe (1 of 5).
+                var bad = fr;
+                const mode = (studio + t + r) % 4;
+                if (mode == 0) {
+                    bad.atlas_x = atlas_dim;
+                } else if (mode == 1) {
+                    bad.pixels[0] = 250;
+                    bad.pixels[3] = 100;
+                } else if (mode == 2) {
+                    bad.width = 0;
+                }
+                const res = compose_and_verify_tile(
+                    book,
+                    &tiles[t],
+                    &bad,
+                    mode == 3,
+                );
+                assert(res == error.AtlasOutOfBounds or
+                    res == error.NonPremultipliedAlpha or
+                    res == error.InvalidTileDimensions or
+                    res == error.QoiDigestDrift);
+                book.guard_refusals += 1;
+                tiles[t].guard_hits += 1;
+            }
+            compose_and_verify_tile(book, &tiles[t], &fr, false) catch {
+                unreachable;
+            };
+        }
+    }
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], book.studio_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], book.tiles_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], book.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], book.total_pixels, .little);
+    std.mem.writeInt(u64, buf[20..28], book.total_raw_bytes, .little);
+    std.mem.writeInt(u64, buf[28..36], book.total_qoi_bytes, .little);
+    h.update("BRUSH375.STUDIO.V1:");
+    h.update(&buf);
+    h.update(&book.atlas_fold);
+    h.final(&book.studio_root);
+}
+
+const WorkerCtx = struct {
+    books: []StudioBook,
+    tiles: []TileState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * tiles_per_studio;
+        run_studio(
+            &ctx.books[s],
+            ctx.tiles[base .. base + tiles_per_studio],
+            s,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    tiles_ok: u64,
+    guard_refusals: u64,
+    total_pixels: u64,
+    total_raw_bytes: u64,
+    total_qoi_bytes: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { books: []StudioBook, tiles: []TileState } {
+    const book_bytes = region.alloc(
+        @intCast(num_studios * @sizeOf(StudioBook)),
+    ) catch unreachable;
+    const tile_bytes_reg = region.alloc(
+        @intCast(total_tiles * @sizeOf(TileState)),
+    ) catch unreachable;
+    const books: []StudioBook = @alignCast(
+        std.mem.bytesAsSlice(StudioBook, book_bytes),
+    );
+    const tiles: []TileState = @alignCast(
+        std.mem.bytesAsSlice(TileState, tile_bytes_reg),
+    );
+    var s: usize = 0;
+    while (s < num_studios) : (s += 1) {
+        books[s] = .{
+            .studio_id = @intCast(s),
+            .pad = .{ 0, 0 },
+            .tiles_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_pixels = 0,
+            .total_raw_bytes = 0,
+            .total_qoi_bytes = 0,
+            .atlas_fold = @splat(0),
+            .studio_root = @splat(0),
+        };
+        var t: usize = 0;
+        while (t < tiles_per_studio) : (t += 1) {
+            tiles[s * tiles_per_studio + t] = .{
+                .last_seq = 0,
+                .frames_ok = 0,
+                .guard_hits = 0,
+                .qoi_bytes = 0,
+                .studio_id = @intCast(s),
+                .tile_id = @intCast(t),
+                .last_digest_hi = 0,
+            };
+        }
+    }
+    return .{ .books = books, .tiles = tiles };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) AtlasSoakError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = world.books,
+                .tiles = world.tiles,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var s: usize = 0;
+        while (s < num_studios) : (s += 1) {
+            const base = s * tiles_per_studio;
+            run_studio(
+                &world.books[s],
+                world.tiles[base .. base + tiles_per_studio],
+                s,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var tiles_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var tot_px: u64 = 0;
+    var tot_raw: u64 = 0;
+    var tot_qoi: u64 = 0;
+    var quorum: usize = 0;
+
+    var h = Sha3_256.init(.{});
+    h.update("BRUSH375.ROOT.V1:");
+    for (world.books) |b| {
+        tiles_ok += b.tiles_ok;
+        guard_ref += b.guard_refusals;
+        tot_px += b.total_pixels;
+        tot_raw += b.total_raw_bytes;
+        tot_qoi += b.total_qoi_bytes;
+        h.update(&b.studio_root);
+    }
+    for (world.tiles) |ts| {
+        if (ts.frames_ok == rounds) quorum += 1;
+    }
+    if (quorum != total_tiles) return error.QuorumShortfall;
+    if (tot_px != tiles_ok * tile_pixels or
+        tot_raw != tiles_ok * tile_bytes or
+        tot_qoi == 0)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .tiles_ok = tiles_ok,
+        .guard_refusals = guard_ref,
+        .total_pixels = tot_px,
+        .total_raw_bytes = tot_raw,
+        .total_qoi_bytes = tot_qoi,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: AtlasSoakError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. InvalidTileDimensions
+    var f1 = make_tile_frame(0, 0, 0);
+    f1.width = 16;
+    expect_err(
+        compose_and_verify_tile(&world.books[0], &world.tiles[0], &f1, false),
+        error.InvalidTileDimensions,
+    );
+    ref += 1;
+
+    // 2. AtlasOutOfBounds
+    var f2 = make_tile_frame(0, 0, 0);
+    f2.atlas_y = atlas_dim - 4;
+    expect_err(
+        compose_and_verify_tile(&world.books[0], &world.tiles[0], &f2, false),
+        error.AtlasOutOfBounds,
+    );
+    ref += 1;
+
+    // 3. NonPremultipliedAlpha
+    var f3 = make_tile_frame(0, 0, 0);
+    f3.pixels[1] = 200;
+    f3.pixels[3] = 100;
+    expect_err(
+        compose_and_verify_tile(&world.books[0], &world.tiles[0], &f3, false),
+        error.NonPremultipliedAlpha,
+    );
+    ref += 1;
+
+    // 4. QoiMagicMismatch
+    var bad_qoi: [32]u8 = @splat(0);
+    bad_qoi[0] = 'x';
+    var dec_out: [tile_bytes]u8 = undefined;
+    expect_err(decode_qoi(&bad_qoi, &dec_out), error.QoiMagicMismatch);
+    ref += 1;
+
+    // 5. QoiDigestDrift
+    const f5 = make_tile_frame(0, 0, 0);
+    expect_err(
+        compose_and_verify_tile(&world.books[0], &world.tiles[0], &f5, true),
+        error.QoiDigestDrift,
+    );
+    ref += 1;
+
+    // 6. TileSeqRegression
+    const f6 = make_tile_frame(0, 0, 0);
+    compose_and_verify_tile(&world.books[0], &world.tiles[0], &f6, false) catch
+        unreachable;
+    expect_err(
+        compose_and_verify_tile(&world.books[0], &world.tiles[0], &f6, false),
+        error.TileSeqRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[3].s_end = 7;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "BRUSH375.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: AtlasSoakError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("BRUSH375.ATLAS.QOI.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: brushstroke_375_atlas_soak -- 375 tiles (15x25), " ++
+            "8 workers, {d} rounds, {d} tiles ({d} px, {d}->{d} B QOI, " ++
+            "{d} guard-ref), fwd==rev, quorum={d}/375, Tally Region " ++
+            "{d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.tiles_ok,
+            par_fwd.total_pixels,
+            par_fwd.total_raw_bytes,
+            par_fwd.total_qoi_bytes,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

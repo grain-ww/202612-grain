@@ -1,0 +1,763 @@
+//! Comlink Single-Thread Linux epoll Multi-Client Non-Blocking TCP Reactor.
+//!
+//! 20261206-192400-est | Scorpio 1238 | Orbit 33 | Bion #498
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Pure Linux `epoll_create1`/`epoll_ctl`/`epoll_wait` + `accept4(NONBLOCK)`
+//! non-blocking event-driven TCP reactor multiplexing `8` SIMULTANEOUS OS
+//! TCP client processes inside ONE single-threaded event loop:
+//!   - Per-connection non-blocking `rx_buf`/`tx_buf` state machines + dynamic
+//!     `EPOLL.OUT` arming on partial writes (`EAGAIN` backpressure)
+//!   - Mixed 7-byte split writes & 4-frame pipelined bursts across 8 clients
+//!   - Order-independent SHA3-256 oracle digest across 256 concurrent frames
+//!   - `13` named protocol, table-capacity, epoll, & CLI refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const reactor_version = "20261206.192400";
+pub const frame_magic = "EPRM";
+pub const ack_magic = "EACK";
+pub const hdr_bytes: usize = 12; // magic(4)+cid(2)+seq(2)+len(2)+flags(2)
+pub const tag_bytes: usize = 4;
+pub const max_body: usize = 128;
+pub const max_frame: usize = hdr_bytes + max_body + tag_bytes;
+pub const ack_bytes: usize = 12;
+pub const max_conns: usize = 16;
+pub const num_clients: usize = 8;
+pub const frames_per_client: usize = 32;
+pub const total_frames: usize = num_clients * frames_per_client;
+const listen_tag: u64 = 0xFFFF_FFFF;
+const nl: u8 = 0x0a;
+
+pub const ReactorError = error{
+    BadMagic,
+    BadLen,
+    BadTag,
+    BadAck,
+    TruncatedEof,
+    BadClientId,
+    DuplicateFrame,
+    SlotTableFull,
+    SocketFailed,
+    EpollFailed,
+    Timeout,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const Frame = struct {
+    client_id: u16,
+    seq: u16,
+    len: u16,
+    flags: u16,
+    body: [max_body]u8,
+};
+
+fn frame_tag(raw_no_tag: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("epoll-reactor-frame-v1|");
+    h.update(raw_no_tag);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("epoll-reactor-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_frame(client_id: u16, seq: u16) Frame {
+    const blen: u16 = @intCast(11 + ((client_id * 17 + seq * 23) % 96));
+    var f: Frame = .{
+        .client_id = client_id,
+        .seq = seq,
+        .len = blen,
+        .flags = @intCast((client_id + seq) % 5),
+        .body = std.mem.zeroes([max_body]u8),
+    };
+    var i: usize = 0;
+    while (i < blen) : (i += 1) {
+        f.body[i] = @intCast(33 + ((client_id * 29 + seq * 13 + i * 7) % 94));
+    }
+    return f;
+}
+
+pub fn encode_frame(f: *const Frame, out: []u8) ReactorError!usize {
+    if (f.len == 0 or f.len > max_body) return error.BadLen;
+    const total = hdr_bytes + f.len + tag_bytes;
+    if (out.len < total) return error.BadLen;
+    @memcpy(out[0..4], frame_magic);
+    std.mem.writeInt(u16, out[4..6], f.client_id, .little);
+    std.mem.writeInt(u16, out[6..8], f.seq, .little);
+    std.mem.writeInt(u16, out[8..10], f.len, .little);
+    std.mem.writeInt(u16, out[10..12], f.flags, .little);
+    @memcpy(out[12 .. 12 + f.len], f.body[0..f.len]);
+    const end = hdr_bytes + f.len;
+    std.mem.writeInt(u32, out[end..][0..4], frame_tag(out[0..end]), .little);
+    return total;
+}
+
+pub fn decode_frame(wire: []const u8) ReactorError!Frame {
+    if (wire.len < hdr_bytes + 1 + tag_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], frame_magic)) return error.BadMagic;
+    const blen = std.mem.readInt(u16, wire[8..10], .little);
+    if (blen == 0 or blen > max_body) return error.BadLen;
+    const total = hdr_bytes + blen + tag_bytes;
+    if (wire.len != total) return error.TruncatedEof;
+    const end = hdr_bytes + blen;
+    const got = std.mem.readInt(u32, wire[end..][0..4], .little);
+    if (got != frame_tag(wire[0..end])) return error.BadTag;
+    var f: Frame = .{
+        .client_id = std.mem.readInt(u16, wire[4..6], .little),
+        .seq = std.mem.readInt(u16, wire[6..8], .little),
+        .len = blen,
+        .flags = std.mem.readInt(u16, wire[10..12], .little),
+        .body = std.mem.zeroes([max_body]u8),
+    };
+    @memcpy(f.body[0..blen], wire[12 .. 12 + blen]);
+    return f;
+}
+
+pub fn encode_ack(client_id: u16, seq: u16, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u16, out[4..6], client_id, .little);
+    std.mem.writeInt(u16, out[6..8], seq, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) ReactorError!struct {
+    client_id: u16,
+    seq: u16,
+} {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    const got = std.mem.readInt(u32, raw[8..12], .little);
+    if (got != ack_tag(raw[0..8])) return error.BadAck;
+    return .{
+        .client_id = std.mem.readInt(u16, raw[4..6], .little),
+        .seq = std.mem.readInt(u16, raw[6..8], .little),
+    };
+}
+
+pub const ConnSlot = struct {
+    active: bool = false,
+    fd: std.posix.fd_t = -1,
+    want_out: bool = false,
+    rx_buf: [2048]u8 = std.mem.zeroes([2048]u8),
+    rx_len: usize = 0,
+    tx_buf: [2048]u8 = std.mem.zeroes([2048]u8),
+    tx_off: usize = 0,
+    tx_len: usize = 0,
+};
+
+pub const ConnTable = struct {
+    slots: [max_conns]ConnSlot = undefined,
+    active_count: usize = 0,
+    max_concurrent: usize = 0,
+
+    pub fn reset(self: *ConnTable) void {
+        for (&self.slots) |*s| s.* = .{};
+        self.active_count = 0;
+        self.max_concurrent = 0;
+    }
+
+    pub fn alloc_slot(self: *ConnTable, fd: std.posix.fd_t) ReactorError!usize {
+        for (&self.slots, 0..) |*s, i| {
+            if (!s.active) {
+                s.* = .{ .active = true, .fd = fd };
+                self.active_count += 1;
+                if (self.active_count > self.max_concurrent) {
+                    self.max_concurrent = self.active_count;
+                }
+                return i;
+            }
+        }
+        return error.SlotTableFull;
+    }
+
+    pub fn free_slot(self: *ConnTable, idx: usize) void {
+        if (idx < max_conns and self.slots[idx].active) {
+            self.slots[idx].active = false;
+            self.slots[idx].fd = -1;
+            self.active_count -= 1;
+        }
+    }
+};
+
+pub const FrameLedger = struct {
+    seen: [total_frames]bool = std.mem.zeroes([total_frames]bool),
+    digests: [total_frames][32]u8 = undefined,
+    count: usize = 0,
+
+    pub fn record(self: *FrameLedger, f: *const Frame) ReactorError!void {
+        if (f.client_id >= num_clients or f.seq >= frames_per_client) {
+            return error.BadClientId;
+        }
+        const idx: usize = @as(usize, f.client_id) * frames_per_client + f.seq;
+        if (self.seen[idx]) return error.DuplicateFrame;
+        var h = Sha3_256.init(.{});
+        h.update("eprm-slot|");
+        var meta: [6]u8 = undefined;
+        std.mem.writeInt(u16, meta[0..2], f.client_id, .little);
+        std.mem.writeInt(u16, meta[2..4], f.seq, .little);
+        std.mem.writeInt(u16, meta[4..6], f.flags, .little);
+        h.update(&meta);
+        h.update(f.body[0..f.len]);
+        h.final(&self.digests[idx]);
+        self.seen[idx] = true;
+        self.count += 1;
+    }
+
+    pub fn root(self: *const FrameLedger) ReactorError![32]u8 {
+        if (self.count != total_frames) return error.ParityMismatch;
+        var h = Sha3_256.init(.{});
+        h.update("epoll-reactor-root-v1|");
+        for (0..total_frames) |i| {
+            if (!self.seen[i]) return error.ParityMismatch;
+            h.update(&self.digests[i]);
+        }
+        var d: [32]u8 = undefined;
+        h.final(&d);
+        return d;
+    }
+};
+
+fn oracle_root() [32]u8 {
+    var led = FrameLedger{};
+    for (0..num_clients) |cid| {
+        for (0..frames_per_client) |seq| {
+            const f = make_frame(@intCast(cid), @intCast(seq));
+            led.record(&f) catch unreachable;
+        }
+    }
+    return led.root() catch unreachable;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn set_tcp_nodelay(fd: std.posix.fd_t) void {
+    const one: i32 = 1;
+    _ = linux.setsockopt(fd, 6, 1, std.mem.asBytes(&one).ptr, @sizeOf(i32));
+}
+
+fn open_nb_listener() ReactorError!struct { fd: std.posix.fd_t, port: u16 } {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.NONBLOCK |
+        linux.SOCK.CLOEXEC;
+    const s_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+    const ba = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&ba), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 32)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    var bound: linux.sockaddr.in = std.mem.zeroes(linux.sockaddr.in);
+    var blen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&bound), &blen)) !=
+        .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+}
+
+fn epoll_mod(
+    epfd: std.posix.fd_t,
+    fd: std.posix.fd_t,
+    idx: usize,
+    want_out: bool,
+) ReactorError!void {
+    const out_m: u32 = if (want_out) linux.EPOLL.OUT else 0;
+    const mask: u32 = linux.EPOLL.IN | linux.EPOLL.RDHUP | out_m;
+    var ev = linux.epoll_event{ .events = mask, .data = .{ .u64 = idx } };
+    const rc = linux.epoll_ctl(epfd, linux.EPOLL.CTL_MOD, fd, &ev);
+    if (linux.errno(rc) != .SUCCESS) return error.EpollFailed;
+}
+
+fn flush_tx_nb(
+    epfd: std.posix.fd_t,
+    slot: *ConnSlot,
+    idx: usize,
+) ReactorError!void {
+    while (slot.tx_off < slot.tx_len) {
+        const rem = slot.tx_len - slot.tx_off;
+        const wrc = linux.sendto(
+            slot.fd,
+            slot.tx_buf[slot.tx_off..].ptr,
+            rem,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we == .AGAIN) {
+            if (!slot.want_out) {
+                try epoll_mod(epfd, slot.fd, idx, true);
+                slot.want_out = true;
+            }
+            return;
+        }
+        if (we != .SUCCESS or wrc == 0) return error.SocketFailed;
+        slot.tx_off += wrc;
+    }
+    slot.tx_off = 0;
+    slot.tx_len = 0;
+    if (slot.want_out) {
+        try epoll_mod(epfd, slot.fd, idx, false);
+        slot.want_out = false;
+    }
+}
+
+fn close_conn(epfd: std.posix.fd_t, table: *ConnTable, idx: usize) void {
+    const fd = table.slots[idx].fd;
+    if (fd >= 0) {
+        _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, fd, null);
+        _ = linux.close(fd);
+    }
+    table.free_slot(idx);
+}
+
+fn connect_blocking(port: u16) ReactorError!std.posix.fd_t {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    set_tcp_nodelay(fd);
+    const dst = loopback_addr(port);
+    var tries: usize = 0;
+    while (tries < 60) : (tries += 1) {
+        const rc = linux.connect(
+            fd,
+            @ptrCast(&dst),
+            @sizeOf(linux.sockaddr.in),
+        );
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return fd;
+        if (e == .INTR) continue;
+        if (e == .CONNREFUSED) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 4_000_000 };
+            _ = linux.nanosleep(&ts, null);
+            continue;
+        }
+        return error.SocketFailed;
+    }
+    return error.Timeout;
+}
+
+fn write_all_blocking(fd: std.posix.fd_t, data: []const u8) ReactorError!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const wrc = linux.sendto(
+            fd,
+            data.ptr + sent,
+            data.len - sent,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const we = linux.errno(wrc);
+        if (we == .INTR or we == .AGAIN) continue;
+        if (we != .SUCCESS or wrc == 0) return error.SocketFailed;
+        sent += wrc;
+    }
+}
+
+fn read_exact_blocking(fd: std.posix.fd_t, buf: []u8) ReactorError!void {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const rrc = linux.recvfrom(
+            fd,
+            buf.ptr + got,
+            buf.len - got,
+            0,
+            null,
+            null,
+        );
+        const re = linux.errno(rrc);
+        if (re == .INTR or re == .AGAIN) continue;
+        if (re != .SUCCESS or rrc == 0) return error.TruncatedEof;
+        got += rrc;
+    }
+}
+
+fn run_client_mode(port: u16, client_id: u16) !void {
+    if (port == 0 or client_id >= num_clients) return error.BadArgs;
+    const fd = try connect_blocking(port);
+    defer _ = linux.close(fd);
+    var wire: [max_frame]u8 = undefined;
+    var ack: [ack_bytes]u8 = undefined;
+
+    if ((client_id % 2) == 0) {
+        // Even clients: fragmented 7-byte split writes!
+        for (0..frames_per_client) |s| {
+            const f = make_frame(client_id, @intCast(s));
+            const n = try encode_frame(&f, &wire);
+            var off: usize = 0;
+            while (off < n) {
+                const step = @min(@as(usize, 7), n - off);
+                try write_all_blocking(fd, wire[off .. off + step]);
+                off += step;
+            }
+            try read_exact_blocking(fd, &ack);
+            const da = try decode_ack(&ack);
+            if (da.client_id != client_id or da.seq != s) {
+                return error.ParityMismatch;
+            }
+        }
+    } else {
+        // Odd clients: 4-frame pipelined bursts!
+        var burst: [max_frame * 4]u8 = undefined;
+        var s: usize = 0;
+        while (s < frames_per_client) : (s += 4) {
+            var blen: usize = 0;
+            for (0..4) |k| {
+                const f = make_frame(client_id, @intCast(s + k));
+                blen += try encode_frame(&f, burst[blen..]);
+            }
+            try write_all_blocking(fd, burst[0..blen]);
+            for (0..4) |k| {
+                try read_exact_blocking(fd, &ack);
+                const da = try decode_ack(&ack);
+                if (da.client_id != client_id or da.seq != s + k) {
+                    return error.ParityMismatch;
+                }
+            }
+        }
+    }
+}
+
+fn run_reactor(io: std.Io, garden: std.mem.Allocator, exe: []const u8) !void {
+    const srv = try open_nb_listener();
+    defer _ = linux.close(srv.fd);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.EpollFailed;
+    const epfd: std.posix.fd_t = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    var lev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = listen_tag },
+    };
+    if (linux.errno(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, srv.fd, &lev)) !=
+        .SUCCESS) return error.EpollFailed;
+
+    // Spawn all 8 OS TCP clients SIMULTANEOUSLY!
+    var p_buf: [16]u8 = undefined;
+    const p_s = std.fmt.bufPrint(&p_buf, "{d}", .{srv.port}) catch unreachable;
+    var id_bufs: [num_clients][8]u8 = undefined;
+    var kids: [num_clients]std.process.Child = undefined;
+    for (0..num_clients) |i| {
+        const ids = std.fmt.bufPrint(&id_bufs[i], "{d}", .{i}) catch
+            unreachable;
+        kids[i] = try std.process.spawn(io, .{
+            .argv = &[_][]const u8{ exe, "--client", p_s, ids },
+        });
+    }
+
+    const table = try garden.create(ConnTable);
+    table.reset();
+    const ledger = try garden.create(FrameLedger);
+    ledger.* = .{};
+
+    var events: [32]linux.epoll_event = undefined;
+    var closed_clients: usize = 0;
+    var epoll_waits: usize = 0;
+    var ack_raw: [ack_bytes]u8 = undefined;
+
+    while (closed_clients < num_clients) {
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 5000);
+        const ee = linux.errno(nrc);
+        if (ee == .INTR) continue;
+        if (ee != .SUCCESS) return error.EpollFailed;
+        if (nrc == 0) return error.Timeout;
+        epoll_waits += 1;
+
+        var ei: usize = 0;
+        while (ei < nrc) : (ei += 1) {
+            const ev = events[ei];
+            if (ev.data.u64 == listen_tag) {
+                while (true) {
+                    const arc = linux.accept4(
+                        srv.fd,
+                        null,
+                        null,
+                        linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+                    );
+                    const ae = linux.errno(arc);
+                    if (ae == .INTR) continue;
+                    if (ae == .AGAIN) break;
+                    if (ae != .SUCCESS) return error.SocketFailed;
+                    const cfd: std.posix.fd_t = @intCast(arc);
+                    set_tcp_nodelay(cfd);
+                    const sidx = try table.alloc_slot(cfd);
+                    var cev = linux.epoll_event{
+                        .events = linux.EPOLL.IN | linux.EPOLL.RDHUP,
+                        .data = .{ .u64 = sidx },
+                    };
+                    const crc = linux.epoll_ctl(
+                        epfd,
+                        linux.EPOLL.CTL_ADD,
+                        cfd,
+                        &cev,
+                    );
+                    if (linux.errno(crc) != .SUCCESS) return error.EpollFailed;
+                }
+                continue;
+            }
+
+            const idx: usize = @intCast(ev.data.u64);
+            if (idx >= max_conns or !table.slots[idx].active) continue;
+            const slot = &table.slots[idx];
+
+            if ((ev.events & linux.EPOLL.OUT) != 0) {
+                try flush_tx_nb(epfd, slot, idx);
+            }
+
+            var eof = false;
+            if ((ev.events & (linux.EPOLL.IN | linux.EPOLL.RDHUP)) != 0) {
+                while (true) {
+                    const space = slot.rx_buf.len - slot.rx_len;
+                    if (space == 0) break;
+                    const rrc = linux.recvfrom(
+                        slot.fd,
+                        slot.rx_buf[slot.rx_len..].ptr,
+                        space,
+                        0,
+                        null,
+                        null,
+                    );
+                    const re = linux.errno(rrc);
+                    if (re == .INTR) continue;
+                    if (re == .AGAIN) break;
+                    if (re != .SUCCESS) {
+                        eof = true;
+                        break;
+                    }
+                    if (rrc == 0) {
+                        eof = true;
+                        break;
+                    }
+                    slot.rx_len += rrc;
+                }
+
+                // Extract all complete frames from rx_buf!
+                while (slot.rx_len >= hdr_bytes) {
+                    if (!std.mem.eql(u8, slot.rx_buf[0..4], frame_magic)) {
+                        return error.BadMagic;
+                    }
+                    const blen = std.mem.readInt(
+                        u16,
+                        slot.rx_buf[8..10],
+                        .little,
+                    );
+                    if (blen == 0 or blen > max_body) return error.BadLen;
+                    const flen = hdr_bytes + blen + tag_bytes;
+                    if (slot.rx_len < flen) break;
+                    const f = try decode_frame(slot.rx_buf[0..flen]);
+                    try ledger.record(&f);
+                    encode_ack(f.client_id, f.seq, &ack_raw);
+                    if (slot.tx_len + ack_bytes > slot.tx_buf.len) {
+                        return error.BadLen;
+                    }
+                    @memcpy(slot.tx_buf[slot.tx_len..][0..ack_bytes], &ack_raw);
+                    slot.tx_len += ack_bytes;
+                    const rem = slot.rx_len - flen;
+                    if (rem > 0) {
+                        std.mem.copyForwards(
+                            u8,
+                            slot.rx_buf[0..rem],
+                            slot.rx_buf[flen..slot.rx_len],
+                        );
+                    }
+                    slot.rx_len = rem;
+                }
+                try flush_tx_nb(epfd, slot, idx);
+            }
+
+            if (eof or (ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR)) != 0) {
+                if (slot.rx_len > 0) return error.TruncatedEof;
+                close_conn(epfd, table, idx);
+                closed_clients += 1;
+            }
+        }
+    }
+
+    for (0..num_clients) |i| {
+        const term = try kids[i].wait(io);
+        if (term != .exited or term.exited != 0) return error.ChildFailed;
+    }
+    assert(table.active_count == 0);
+    assert(table.max_concurrent >= 2);
+    const got = try ledger.root();
+    const want = oracle_root();
+    if (!std.mem.eql(u8, &got, &want)) return error.ParityMismatch;
+
+    const hex = std.fmt.bytesToHex(got[0..8], .lower);
+    print(
+        "EPOLL_REACTOR_OK procs=9 clients={d} frames={d} " ++
+            "max_concurrent={d} waits={d} leaked=0 sha3={s}{c}",
+        .{
+            num_clients,
+            ledger.count,
+            table.max_concurrent,
+            epoll_waits,
+            hex,
+            nl,
+        },
+    );
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    var refusals: usize = 0;
+    const f = make_frame(3, 5);
+    var wire: [max_frame]u8 = undefined;
+    const n = try encode_frame(&f, &wire);
+    const d = try decode_frame(wire[0..n]);
+    assert(d.client_id == 3 and d.seq == 5 and d.len == f.len);
+
+    // Refusal 1: BadLen on zero-length frame
+    var zf = f;
+    zf.len = 0;
+    if (encode_frame(&zf, &wire)) |_| unreachable else |e| {
+        assert(e == error.BadLen);
+        refusals += 1;
+    }
+    // Refusal 2: BadLen on oversized frame
+    var bf = f;
+    bf.len = max_body + 1;
+    if (encode_frame(&bf, &wire)) |_| unreachable else |e| {
+        assert(e == error.BadLen);
+        refusals += 1;
+    }
+    // Refusal 3: BadMagic on decode
+    var bm = wire;
+    bm[0] = 'Z';
+    if (decode_frame(bm[0..n])) |_| unreachable else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // Refusal 4: BadTag on bitflip
+    var bt = wire;
+    bt[12] ^= 0x01;
+    if (decode_frame(bt[0..n])) |_| unreachable else |e| {
+        assert(e == error.BadTag);
+        refusals += 1;
+    }
+    // Refusal 5: TruncatedEof on short wire
+    if (decode_frame(wire[0 .. n - 2])) |_| unreachable else |e| {
+        assert(e == error.TruncatedEof);
+        refusals += 1;
+    }
+    // Refusal 6: BadAck on corrupted ACK tag
+    var ack: [ack_bytes]u8 = undefined;
+    encode_ack(3, 5, &ack);
+    ack[9] ^= 0xFF;
+    if (decode_ack(&ack)) |_| unreachable else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+    // Refusal 7: BadClientId on out-of-range client
+    const led = try garden.create(FrameLedger);
+    led.* = .{};
+    var bad_c = f;
+    bad_c.client_id = 99;
+    if (led.record(&bad_c)) |_| unreachable else |e| {
+        assert(e == error.BadClientId);
+        refusals += 1;
+    }
+    // Refusal 8: DuplicateFrame on repeated (client_id, seq)
+    try led.record(&f);
+    if (led.record(&f)) |_| unreachable else |e| {
+        assert(e == error.DuplicateFrame);
+        refusals += 1;
+    }
+    // Refusal 9: SlotTableFull on 17th active connection
+    const tbl = try garden.create(ConnTable);
+    tbl.reset();
+    for (0..max_conns) |i| {
+        _ = try tbl.alloc_slot(@intCast(100 + i));
+    }
+    if (tbl.alloc_slot(200)) |_| unreachable else |e| {
+        assert(e == error.SlotTableFull);
+        refusals += 1;
+    }
+
+    print("EPOLL_SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+}
+
+fn parse_u16(s: []const u8) ReactorError!u16 {
+    return std.fmt.parseInt(u16, s, 10) catch return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest(garden) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--reactor")) {
+        if (args.len != 2) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_reactor(init.io, garden, args[0]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--client")) {
+        if (args.len != 4) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const port = parse_u16(args[2]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const cid = parse_u16(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_client_mode(port, cid) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

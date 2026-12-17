@@ -1,0 +1,929 @@
+//! Loop Zero-`-lc` `pidfd` Rolling Canary & Auto-Rollback Pool (BION #588)
+//!
+//! Stamp: `20261213.164600` | Leo 1415 | Orbit 45 | Bion #588
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine multi-process Linux `pidfd_open` + `pidfd_send_signal` + `AF_UNIX`
+//! rolling canary worker pool & automatic rollback controller (`3` slots):
+//!   1. Boots `3` baseline `v1` forked OS workers supervised via `pidfd_open`
+//!      and `AF_UNIX` sockets (`v1` probes & work all healthy).
+//!   2. Deploys faulty Canary `v2` into Slot 2: `3` live canary probes hit
+//!      `100%` error rate (> `20%` budget), tripping automatic `pidfd`
+//!      termination (`kills=1`) and rollback to `v1` (`rollbacks=1`,
+//!      `v1_rec=3`).
+//!   3. Deploys healthy Canary `v3` into Slot 2: `3/3` canary probes pass
+//!      (`promotes=1`), driving sequential one-at-a-time rolling upgrades of
+//!      Slots 0 & 1 (`rolls=2`, `v3_active=3`, `work=9`, `exits=3`).
+//!   4. Deterministic atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const ctrl_version = "20261213.164600";
+pub const req_magic = "CN5Q";
+pub const rsp_magic = "CN5P";
+pub const req_len: usize = 16;
+pub const rsp_len: usize = 40;
+pub const pool_size: usize = 3;
+pub const canary_probes: u32 = 3;
+pub const max_err_pct: u32 = 20;
+pub const max_release: u32 = 1024;
+pub const max_path_len: usize = 200;
+
+pub const op_probe: u8 = 1;
+pub const op_work: u8 = 2;
+pub const op_stop: u8 = 3;
+
+pub const st_ok: u8 = 0;
+pub const st_fault: u8 = 1;
+
+pub const CanaryError = error{
+    BadArgs,
+    BadPath,
+    BadRelease,
+    ReleaseNotAdvancing,
+    BadSlot,
+    BadProbeCount,
+    BadErrorPct,
+    CanaryRejected,
+    BadMagic,
+    BadOp,
+    KernelFailed,
+    IoFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    VerifyFailed,
+};
+
+pub const GateDecision = enum(u8) {
+    promote = 1,
+    rollback = 2,
+};
+
+pub const RolloutPolicy = struct {
+    min_probes: u32,
+    max_err_percent: u32,
+
+    pub fn validate(self: RolloutPolicy) CanaryError!void {
+        if (self.min_probes == 0 or self.min_probes > 64) {
+            return error.BadProbeCount;
+        }
+        if (self.max_err_percent > 100) return error.BadErrorPct;
+    }
+
+    pub fn evaluate(
+        self: RolloutPolicy,
+        total_probes: u32,
+        failed_probes: u32,
+    ) CanaryError!GateDecision {
+        try self.validate();
+        if (total_probes < self.min_probes or failed_probes > total_probes) {
+            return error.BadProbeCount;
+        }
+        const err_pct = (failed_probes * 100) / total_probes;
+        return if (err_pct <= self.max_err_percent) .promote else .rollback;
+    }
+};
+
+pub const RolloutState = struct {
+    baseline: u32,
+    slots: [pool_size]u32,
+    rollbacks: u32,
+    promotes: u32,
+
+    pub fn init(base_ver: u32) CanaryError!RolloutState {
+        if (base_ver == 0 or base_ver > max_release) return error.BadRelease;
+        return .{
+            .baseline = base_ver,
+            .slots = @splat(base_ver),
+            .rollbacks = 0,
+            .promotes = 0,
+        };
+    }
+
+    pub fn begin_canary(
+        self: *RolloutState,
+        slot: usize,
+        cand_ver: u32,
+    ) CanaryError!void {
+        if (slot >= pool_size) return error.BadSlot;
+        if (cand_ver == 0 or cand_ver > max_release) return error.BadRelease;
+        if (cand_ver <= self.baseline) return error.ReleaseNotAdvancing;
+        self.slots[slot] = cand_ver;
+    }
+
+    pub fn finish_rollback(self: *RolloutState, slot: usize) CanaryError!void {
+        if (slot >= pool_size) return error.BadSlot;
+        self.slots[slot] = self.baseline;
+        self.rollbacks += 1;
+    }
+
+    pub fn finish_promote(
+        self: *RolloutState,
+        new_ver: u32,
+    ) CanaryError!void {
+        if (new_ver == 0 or new_ver > max_release) return error.BadRelease;
+        if (new_ver <= self.baseline) return error.ReleaseNotAdvancing;
+        self.baseline = new_ver;
+        self.slots = @splat(new_ver);
+        self.promotes += 1;
+    }
+};
+
+pub const CanaryReceipt = struct {
+    pool: u32,
+    spawns: u32,
+    probes: u32,
+    work_ok: u32,
+    kills: u32,
+    rollbacks: u32,
+    promotes: u32,
+    rolls: u32,
+    v1_rec: u32,
+    v3_active: u32,
+    exits: u32,
+    transcript_sha3: [32]u8,
+    root: [32]u8,
+};
+
+const WireReq = struct {
+    op: u8,
+    seq: u32,
+};
+
+const WireRsp = struct {
+    status: u8,
+    version: u32,
+    digest: [32]u8,
+};
+
+fn work_digest(version: u32, slot: u32, seq: u32) [32]u8 {
+    var b: [12]u8 = undefined;
+    std.mem.writeInt(u32, b[0..4], version, .little);
+    std.mem.writeInt(u32, b[4..8], slot, .little);
+    std.mem.writeInt(u32, b[8..12], seq, .little);
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-CANARY-588-WORK|");
+    h.update(&b);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encode_req(r: WireReq) [req_len]u8 {
+    var b: [req_len]u8 = @splat(0);
+    @memcpy(b[0..4], req_magic);
+    b[4] = r.op;
+    std.mem.writeInt(u32, b[8..12], r.seq, .little);
+    return b;
+}
+
+fn decode_req(b: *const [req_len]u8) CanaryError!WireReq {
+    if (!std.mem.eql(u8, b[0..4], req_magic)) return error.BadMagic;
+    const op = b[4];
+    if (op < op_probe or op > op_stop) return error.BadOp;
+    return .{
+        .op = op,
+        .seq = std.mem.readInt(u32, b[8..12], .little),
+    };
+}
+
+fn encode_rsp_clean(r: WireRsp) [rsp_len]u8 {
+    var b: [rsp_len]u8 = @splat(0);
+    @memcpy(b[0..4], rsp_magic);
+    b[4] = r.status;
+    b[5] = @intCast(r.version & 0xff);
+    b[6] = @intCast((r.version >> 8) & 0xff);
+    b[7] = @intCast((r.version >> 16) & 0xff);
+    @memcpy(b[8..40], &r.digest);
+    return b;
+}
+
+fn decode_rsp_clean(b: *const [rsp_len]u8) CanaryError!WireRsp {
+    if (!std.mem.eql(u8, b[0..4], rsp_magic)) return error.BadMagic;
+    const ver: u32 = @as(u32, b[5]) |
+        (@as(u32, b[6]) << 8) |
+        (@as(u32, b[7]) << 16);
+    var r = WireRsp{
+        .status = b[4],
+        .version = ver,
+        .digest = undefined,
+    };
+    @memcpy(&r.digest, b[8..40]);
+    return r;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) CanaryError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn read_exact_fd(fd: i32, dst: []u8) CanaryError!void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const n = linux.read(fd, dst[off..].ptr, dst.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn worker_loop(fd: i32, slot: u32, version: u32, faulty: bool) noreturn {
+    while (true) {
+        var rbuf: [req_len]u8 = undefined;
+        read_exact_fd(fd, &rbuf) catch linux.exit_group(0);
+        const req = decode_req(&rbuf) catch linux.exit_group(2);
+        if (req.op == op_stop) {
+            const ack = encode_rsp_clean(.{
+                .status = st_ok,
+                .version = version,
+                .digest = @splat(0),
+            });
+            write_all_fd(fd, &ack) catch linux.exit_group(3);
+            _ = linux.close(fd);
+            linux.exit_group(0);
+        }
+        const status: u8 = if (faulty) st_fault else st_ok;
+        const dig = if (faulty)
+            @as([32]u8, @splat(0))
+        else
+            work_digest(version, slot, req.seq);
+        const out = encode_rsp_clean(.{
+            .status = status,
+            .version = version,
+            .digest = dig,
+        });
+        write_all_fd(fd, &out) catch linux.exit_group(4);
+    }
+}
+
+const WorkerProc = struct {
+    pid: linux.pid_t,
+    pidfd: i32,
+    sock_fd: i32,
+    version: u32,
+    alive: bool,
+};
+
+fn spawn_worker(
+    slot: u32,
+    version: u32,
+    faulty: bool,
+) CanaryError!WorkerProc {
+    var sp: [2]i32 = undefined;
+    const src = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+        &sp,
+    );
+    if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.close(sp[0]);
+        _ = linux.close(sp[1]);
+        return error.KernelFailed;
+    }
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        _ = linux.close(sp[0]);
+        worker_loop(sp[1], slot, version, faulty);
+    }
+    _ = linux.close(sp[1]);
+    const pfd_rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(pfd_rc) != .SUCCESS) {
+        var st: i32 = 0;
+        _ = linux.kill(pid, .KILL);
+        _ = linux.waitpid(pid, &st, 0);
+        _ = linux.close(sp[0]);
+        return error.KernelFailed;
+    }
+    return .{
+        .pid = pid,
+        .pidfd = @intCast(pfd_rc),
+        .sock_fd = sp[0],
+        .version = version,
+        .alive = true,
+    };
+}
+
+fn call_worker(w: *const WorkerProc, req: WireReq) CanaryError!WireRsp {
+    const wire = encode_req(req);
+    try write_all_fd(w.sock_fd, &wire);
+    var rbuf: [rsp_len]u8 = undefined;
+    try read_exact_fd(w.sock_fd, &rbuf);
+    return decode_rsp_clean(&rbuf);
+}
+
+fn kill_worker_pidfd(w: *WorkerProc) CanaryError!void {
+    if (!w.alive) return;
+    if (linux.errno(linux.pidfd_send_signal(
+        w.pidfd,
+        .KILL,
+        null,
+        0,
+    )) != .SUCCESS) return error.KernelFailed;
+    var wstat: i32 = 0;
+    _ = linux.waitpid(w.pid, &wstat, 0);
+    _ = linux.close(w.pidfd);
+    _ = linux.close(w.sock_fd);
+    w.alive = false;
+}
+
+fn stop_worker_clean(w: *WorkerProc) CanaryError!bool {
+    if (!w.alive) return false;
+    _ = try call_worker(w, .{ .op = op_stop, .seq = 0 });
+    var wstat: i32 = 0;
+    const wrc = linux.waitpid(w.pid, &wstat, 0);
+    _ = linux.close(w.pidfd);
+    _ = linux.close(w.sock_fd);
+    w.alive = false;
+    return (linux.errno(wrc) == .SUCCESS and wstat == 0);
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-loop-rolling-canary-588-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) CanaryError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) CanaryError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const CanaryReceipt) [32]u8 {
+    var thex: [64]u8 = undefined;
+    const ts = hex_encode(&rec.transcript_sha3, &thex);
+    var buf: [384]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "rcn588|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            ctrl_version,
+            rec.pool,
+            rec.spawns,
+            rec.probes,
+            rec.work_ok,
+            rec.kills,
+            rec.rollbacks,
+            rec.promotes,
+            rec.rolls,
+            rec.v1_rec,
+            rec.v3_active,
+            rec.exits,
+            ts,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const CanaryReceipt, out: []u8) CanaryError![]const u8 {
+    var thex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    const ts = hex_encode(&rec.transcript_sha3, &thex);
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format rolling-canary-588-v1\n" ++
+            "version {s}\n" ++
+            "pool {d} {d} {d} {d}\n" ++
+            "rollout {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "transcript_sha3 {s}\n" ++
+            "root {s}\n",
+        .{
+            ctrl_version,
+            rec.pool,
+            rec.spawns,
+            rec.probes,
+            rec.work_ok,
+            rec.kills,
+            rec.rollbacks,
+            rec.promotes,
+            rec.rolls,
+            rec.v1_rec,
+            rec.v3_active,
+            rec.exits,
+            ts,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(
+    rec: *const CanaryReceipt,
+    out: []u8,
+) CanaryError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) CanaryError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o600,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) CanaryError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) CanaryError!u32 {
+    const t = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, t, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) CanaryError!CanaryReceipt {
+    var rec = CanaryReceipt{
+        .pool = 0,
+        .spawns = 0,
+        .probes = 0,
+        .work_ok = 0,
+        .kills = 0,
+        .rollbacks = 0,
+        .promotes = 0,
+        .rolls = 0,
+        .v1_rec = 0,
+        .v3_active = 0,
+        .exits = 0,
+        .transcript_sha3 = @splat(0),
+        .root = @splat(0),
+    };
+    var seen: u8 = 0;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "rolling-canary-588-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, ctrl_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "pool")) {
+            rec.pool = try parse_u32_tok(&it);
+            rec.spawns = try parse_u32_tok(&it);
+            rec.probes = try parse_u32_tok(&it);
+            rec.work_ok = try parse_u32_tok(&it);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "rollout")) {
+            rec.kills = try parse_u32_tok(&it);
+            rec.rollbacks = try parse_u32_tok(&it);
+            rec.promotes = try parse_u32_tok(&it);
+            rec.rolls = try parse_u32_tok(&it);
+            rec.v1_rec = try parse_u32_tok(&it);
+            rec.v3_active = try parse_u32_tok(&it);
+            rec.exits = try parse_u32_tok(&it);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "transcript_sha3")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.transcript_sha3);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen |= 1 << 6;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != 0x7f) return error.MissingField;
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn run_demo(receipt_path: []const u8) CanaryError!CanaryReceipt {
+    const policy = RolloutPolicy{
+        .min_probes = canary_probes,
+        .max_err_percent = max_err_pct,
+    };
+    var state = try RolloutState.init(1);
+    var procs: [pool_size]WorkerProc = undefined;
+    for (0..pool_size) |i| {
+        procs[i] = .{
+            .pid = 0,
+            .pidfd = -1,
+            .sock_fd = -1,
+            .version = 0,
+            .alive = false,
+        };
+    }
+    defer {
+        for (0..pool_size) |i| {
+            if (procs[i].alive) {
+                kill_worker_pidfd(&procs[i]) catch {};
+            }
+        }
+    }
+
+    var th = Sha3_256.init(.{});
+    th.update("CANARY-588-TRANSCRIPT|");
+    var spawns: u32 = 0;
+    var probes: u32 = 0;
+    var work_ok: u32 = 0;
+    var kills: u32 = 0;
+    var rolls: u32 = 0;
+
+    // Phase 1: Boot 3 baseline v1 workers & verify health + work.
+    for (0..pool_size) |i| {
+        procs[i] = try spawn_worker(@intCast(i), 1, false);
+        spawns += 1;
+        const pr = try call_worker(&procs[i], .{ .op = op_probe, .seq = 1 });
+        if (pr.status != st_ok or pr.version != 1) return error.VerifyFailed;
+        probes += 1;
+        const wr = try call_worker(&procs[i], .{ .op = op_work, .seq = 10 });
+        const want = work_digest(1, @intCast(i), 10);
+        if (wr.status != st_ok or !std.mem.eql(u8, &wr.digest, &want)) {
+            return error.VerifyFailed;
+        }
+        work_ok += 1;
+        th.update(&wr.digest);
+    }
+
+    // Phase 2: Deploy faulty Canary v2 into Slot 2 -> probe fail -> kill &
+    // automatic rollback to v1!
+    try state.begin_canary(2, 2);
+    _ = try stop_worker_clean(&procs[2]);
+    procs[2] = try spawn_worker(2, 2, true);
+    spawns += 1;
+
+    var v2_fails: u32 = 0;
+    for (0..canary_probes) |p| {
+        const pr = try call_worker(
+            &procs[2],
+            .{ .op = op_probe, .seq = @intCast(20 + p) },
+        );
+        probes += 1;
+        if (pr.status != st_ok) v2_fails += 1;
+    }
+    const d2 = try policy.evaluate(canary_probes, v2_fails);
+    if (d2 != .rollback) return error.VerifyFailed;
+
+    try kill_worker_pidfd(&procs[2]);
+    kills += 1;
+    procs[2] = try spawn_worker(2, 1, false);
+    spawns += 1;
+    try state.finish_rollback(2);
+
+    var v1_rec: u32 = 0;
+    for (0..pool_size) |i| {
+        const wr = try call_worker(&procs[i], .{ .op = op_work, .seq = 30 });
+        const want = work_digest(1, @intCast(i), 30);
+        if (wr.status != st_ok or wr.version != 1 or
+            !std.mem.eql(u8, &wr.digest, &want))
+        {
+            return error.VerifyFailed;
+        }
+        v1_rec += 1;
+        work_ok += 1;
+        th.update(&wr.digest);
+    }
+
+    // Phase 3: Deploy healthy Canary v3 into Slot 2 -> promote -> sequential
+    // rolling upgrade of Slots 0 and 1!
+    try state.begin_canary(2, 3);
+    _ = try stop_worker_clean(&procs[2]);
+    procs[2] = try spawn_worker(2, 3, false);
+    spawns += 1;
+
+    var v3_fails: u32 = 0;
+    for (0..canary_probes) |p| {
+        const pr = try call_worker(
+            &procs[2],
+            .{ .op = op_probe, .seq = @intCast(40 + p) },
+        );
+        probes += 1;
+        if (pr.status != st_ok or pr.version != 3) v3_fails += 1;
+    }
+    const d3 = try policy.evaluate(canary_probes, v3_fails);
+    if (d3 != .promote) return error.VerifyFailed;
+
+    for (0..2) |i| {
+        _ = try stop_worker_clean(&procs[i]);
+        procs[i] = try spawn_worker(@intCast(i), 3, false);
+        spawns += 1;
+        rolls += 1;
+    }
+    try state.finish_promote(3);
+
+    var v3_active: u32 = 0;
+    for (0..pool_size) |i| {
+        const wr = try call_worker(&procs[i], .{ .op = op_work, .seq = 50 });
+        const want = work_digest(3, @intCast(i), 50);
+        if (wr.status != st_ok or wr.version != 3 or
+            !std.mem.eql(u8, &wr.digest, &want))
+        {
+            return error.VerifyFailed;
+        }
+        v3_active += 1;
+        work_ok += 1;
+        th.update(&wr.digest);
+    }
+
+    var exits: u32 = 0;
+    for (0..pool_size) |i| {
+        if (try stop_worker_clean(&procs[i])) exits += 1;
+    }
+
+    var tsha: [32]u8 = undefined;
+    th.final(&tsha);
+    var rec = CanaryReceipt{
+        .pool = pool_size,
+        .spawns = spawns,
+        .probes = probes,
+        .work_ok = work_ok,
+        .kills = kills,
+        .rollbacks = state.rollbacks,
+        .promotes = state.promotes,
+        .rolls = rolls,
+        .v1_rec = v1_rec,
+        .v3_active = v3_active,
+        .exits = exits,
+        .transcript_sha3 = tsha,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var rbuf: [1024]u8 = undefined;
+    const rendered = try sign_and_render(&rec, &rbuf);
+    try write_file_atomic(receipt_path, rendered);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: CanaryError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() CanaryError!void {
+    const pol = RolloutPolicy{ .min_probes = 3, .max_err_percent = 20 };
+    assert(try pol.evaluate(5, 1) == .promote);
+    assert(try pol.evaluate(5, 2) == .rollback);
+    var st = try RolloutState.init(1);
+    try st.begin_canary(2, 2);
+    try st.finish_rollback(2);
+    assert(st.rollbacks == 1 and st.slots[2] == 1);
+    try st.begin_canary(2, 3);
+    try st.finish_promote(3);
+    assert(st.promotes == 1 and st.baseline == 3);
+
+    // 15 explicit named internal refusals!
+    const bad_p0 = RolloutPolicy{ .min_probes = 0, .max_err_percent = 20 };
+    expect_err(bad_p0.validate(), error.BadProbeCount);
+    const bad_p1 = RolloutPolicy{ .min_probes = 3, .max_err_percent = 101 };
+    expect_err(bad_p1.validate(), error.BadErrorPct);
+    expect_err(pol.evaluate(2, 0), error.BadProbeCount);
+    expect_err(pol.evaluate(3, 5), error.BadProbeCount);
+    expect_err(RolloutState.init(0), error.BadRelease);
+    expect_err(RolloutState.init(max_release + 1), error.BadRelease);
+    expect_err(st.begin_canary(9, 4), error.BadSlot);
+    expect_err(st.begin_canary(0, 3), error.ReleaseNotAdvancing);
+    expect_err(st.finish_rollback(9), error.BadSlot);
+    expect_err(st.finish_promote(2), error.ReleaseNotAdvancing);
+
+    var bad_req: [req_len]u8 = @splat('X');
+    expect_err(decode_req(&bad_req), error.BadMagic);
+    var bad_op = encode_req(.{ .op = op_probe, .seq = 1 });
+    bad_op[4] = 99;
+    expect_err(decode_req(&bad_op), error.BadOp);
+    var bad_rsp: [rsp_len]u8 = @splat('Z');
+    expect_err(decode_rsp_clean(&bad_rsp), error.BadMagic);
+
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+
+    var rec = CanaryReceipt{
+        .pool = 3,
+        .spawns = 8,
+        .probes = 9,
+        .work_ok = 9,
+        .kills = 1,
+        .rollbacks = 1,
+        .promotes = 1,
+        .rolls = 2,
+        .v1_rec = 3,
+        .v3_active = 3,
+        .exits = 3,
+        .transcript_sha3 = @splat(0x6c),
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "CANARY_SELFTEST_OK pool={d} probes={d} refusals=15 root={s}\n",
+        .{ pool_size, canary_probes, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("CANARY_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("CANARY_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2]) catch |e| {
+            print("CANARY_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "CANARY_OK pool={d} spawns={d} probes={d} work={d} kills={d} " ++
+                "rb={d} prom={d} rolls={d} v1_rec={d} v3_act={d} " ++
+                "exits={d} root={s}\n",
+            .{
+                rec.pool,
+                rec.spawns,
+                rec.probes,
+                rec.work_ok,
+                rec.kills,
+                rec.rollbacks,
+                rec.promotes,
+                rec.rolls,
+                rec.v1_rec,
+                rec.v3_active,
+                rec.exits,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("CANARY_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("CANARY_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "CANARY_VERIFY_OK pool={d} spawns={d} kills={d} rb={d} " ++
+                "prom={d} v3_act={d} ed25519=1 root={s}\n",
+            .{
+                rec.pool,
+                rec.spawns,
+                rec.kills,
+                rec.rollbacks,
+                rec.promotes,
+                rec.v3_active,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("CANARY_REFUSED BadArgs\n", .{});
+    return 1;
+}

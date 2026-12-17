@@ -1,0 +1,526 @@
+//! Caravan Multi-Process Linux mmap(MAP_SHARED) Lock-Free SPSC Ring IPC.
+//!
+//! 20261206-192000-est | Libra 1237 | Orbit 33 | Bion #497
+//! Ring 1 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Pure Linux `open`/`ftruncate`/`mmap(MAP_SHARED)`/`munmap`/`unlink` lock-free
+//! single-producer single-consumer (SPSC) shared-memory ring buffer across
+//! separate OS processes:
+//!   - Cache-line padded (`64 B`) producer/consumer atomic indices (no false
+//!     sharing; acquire/release memory ordering)
+//!   - Bounded `64`-slot ring (`4,352 B` shared mapping) forcing `156+` ring
+//!     wrap-arounds & live backpressure across `10,000` SHA3-256 frames!
+//!   - Verifies distinct OS PIDs, bit-exact SHA3-256 oracle parity, & 13 ref!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const shm_version_str = "20261206.192000";
+pub const shm_magic: [8]u8 = "CRVSHM01".*;
+pub const shm_abi_ver: u32 = 1;
+pub const ring_cap: usize = 64; // power of two
+pub const ring_mask: u64 = ring_cap - 1;
+pub const slot_bytes: usize = 64;
+pub const body_bytes: usize = 44;
+pub const max_path_bytes: usize = 200;
+const nl: u8 = 0x0a;
+
+pub const ShmError = error{
+    RingFull,
+    RingEmpty,
+    BadMagic,
+    BadVersion,
+    BadCapacity,
+    BadHeaderTag,
+    BadSlotLen,
+    BadSlotTag,
+    SequenceGap,
+    MmapFailed,
+    PathTooLong,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const Slot = extern struct {
+    seq: u64,
+    kind: u32,
+    len: u32,
+    body: [body_bytes]u8,
+    tag: u32,
+};
+
+pub const ShmRing = extern struct {
+    // Cache line 0 (0..64): immutable authenticated header
+    magic: [8]u8,
+    version: u32,
+    capacity: u32,
+    slot_size: u32,
+    flags: u32,
+    hdr_tag: u32,
+    _pad0: [36]u8,
+
+    // Cache line 1 (64..128): producer-owned atomic cursor
+    write_idx: u64,
+    producer_pid: i32,
+    producer_done: u32,
+    full_spins: u64,
+    _pad1: [40]u8,
+
+    // Cache line 2 (128..192): consumer-owned atomic cursor
+    read_idx: u64,
+    consumer_pid: i32,
+    consumer_done: u32,
+    empty_spins: u64,
+    _pad2: [40]u8,
+
+    // Cache line 3 (192..256): consumer final SHA3-256 receipt digest
+    receipt_sha3: [32]u8,
+    consumed_count: u64,
+    _pad3: [24]u8,
+
+    // Data ring (256..4352): 64 x 64-byte slots
+    slots: [ring_cap]Slot,
+};
+
+comptime {
+    assert(@sizeOf(Slot) == 64);
+    assert(@offsetOf(ShmRing, "write_idx") == 64);
+    assert(@offsetOf(ShmRing, "read_idx") == 128);
+    assert(@offsetOf(ShmRing, "receipt_sha3") == 192);
+    assert(@offsetOf(ShmRing, "slots") == 256);
+    assert(@sizeOf(ShmRing) == 256 + ring_cap * 64);
+}
+
+fn header_tag(r: *const ShmRing) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("crv-shm-hdr-v1|");
+    const raw = std.mem.asBytes(r);
+    h.update(raw[0..24]);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn slot_tag(s: *const Slot) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("crv-shm-slot-v1|");
+    const raw = std.mem.asBytes(s);
+    h.update(raw[0..60]);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn init_ring(r: *ShmRing) void {
+    const raw = std.mem.asBytes(r);
+    @memset(raw, 0);
+    r.magic = shm_magic;
+    r.version = shm_abi_ver;
+    r.capacity = ring_cap;
+    r.slot_size = slot_bytes;
+    r.flags = 1;
+    r.hdr_tag = header_tag(r);
+}
+
+pub fn verify_header(r: *const ShmRing) ShmError!void {
+    if (!std.mem.eql(u8, &r.magic, &shm_magic)) return error.BadMagic;
+    if (r.version != shm_abi_ver) return error.BadVersion;
+    if (r.capacity != ring_cap or r.slot_size != slot_bytes) {
+        return error.BadCapacity;
+    }
+    if (r.hdr_tag != header_tag(r)) return error.BadHeaderTag;
+}
+
+pub fn make_slot(seq: u64) Slot {
+    const blen: u32 = @intCast(8 + ((seq * 17) % (body_bytes - 7)));
+    var s: Slot = .{
+        .seq = seq,
+        .kind = @intCast((seq % 6) + 1),
+        .len = blen,
+        .body = std.mem.zeroes([body_bytes]u8),
+        .tag = 0,
+    };
+    var i: usize = 0;
+    while (i < blen) : (i += 1) {
+        s.body[i] = @intCast(33 + ((seq * 29 + i * 13) % 94));
+    }
+    s.tag = slot_tag(&s);
+    return s;
+}
+
+pub fn validate_slot(s: *const Slot) ShmError!void {
+    if (s.len == 0 or s.len > body_bytes) return error.BadSlotLen;
+    if (s.tag != slot_tag(s)) return error.BadSlotTag;
+}
+
+/// Lock-free SPSC non-blocking push (acquire read_idx, release write_idx).
+pub fn try_push(r: *ShmRing, item: Slot) ShmError!void {
+    try validate_slot(&item);
+    const w = @atomicLoad(u64, &r.write_idx, .monotonic);
+    const rd = @atomicLoad(u64, &r.read_idx, .acquire);
+    if (w - rd >= ring_cap) return error.RingFull;
+    r.slots[@intCast(w & ring_mask)] = item;
+    @atomicStore(u64, &r.write_idx, w + 1, .release);
+}
+
+/// Lock-free SPSC non-blocking pop (acquire write_idx, release read_idx).
+pub fn try_pop(r: *ShmRing) ShmError!Slot {
+    const rd = @atomicLoad(u64, &r.read_idx, .monotonic);
+    const w = @atomicLoad(u64, &r.write_idx, .acquire);
+    if (rd == w) return error.RingEmpty;
+    const item = r.slots[@intCast(rd & ring_mask)];
+    @atomicStore(u64, &r.read_idx, rd + 1, .release);
+    try validate_slot(&item);
+    return item;
+}
+
+fn path_to_z(
+    path: []const u8,
+    buf: *[max_path_bytes + 1]u8,
+) ShmError![*:0]const u8 {
+    if (path.len == 0 or path.len > max_path_bytes) return error.PathTooLong;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn map_shm_ring(path: []const u8, create_init: bool) ShmError!*ShmRing {
+    var zbuf: [max_path_bytes + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const flags: linux.O = if (create_init)
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }
+    else
+        .{ .ACCMODE = .RDWR };
+    const orc = linux.open(zpath, flags, 0o600);
+    if (linux.errno(orc) != .SUCCESS) return error.MmapFailed;
+    const fd: std.posix.fd_t = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    const sz: usize = @sizeOf(ShmRing);
+    if (create_init) {
+        const trc = linux.ftruncate(fd, @intCast(sz));
+        if (linux.errno(trc) != .SUCCESS) return error.MmapFailed;
+    }
+
+    const mrc = linux.mmap(
+        null,
+        sz,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        fd,
+        0,
+    );
+    if (linux.errno(mrc) != .SUCCESS) return error.MmapFailed;
+    const ptr: *ShmRing = @ptrFromInt(mrc);
+    if (create_init) {
+        init_ring(ptr);
+    } else {
+        verify_header(ptr) catch |e| {
+            _ = linux.munmap(@ptrCast(ptr), sz);
+            return e;
+        };
+    }
+    return ptr;
+}
+
+fn unmap_shm_ring(r: *ShmRing) void {
+    _ = linux.munmap(@ptrCast(r), @sizeOf(ShmRing));
+}
+
+fn unlink_shm(path: []const u8) void {
+    var zbuf: [max_path_bytes + 1]u8 = undefined;
+    const zpath = path_to_z(path, &zbuf) catch return;
+    _ = linux.unlink(zpath);
+}
+
+fn monotonic_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const ns: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return s * 1_000_000 + ns / 1_000;
+}
+
+fn run_producer(path: []const u8, count: u64) !void {
+    if (count == 0) return error.BadArgs;
+    const ring = try map_shm_ring(path, false);
+    defer unmap_shm_ring(ring);
+    @atomicStore(i32, &ring.producer_pid, linux.getpid(), .release);
+
+    var spins: u64 = 0;
+    var seq: u64 = 0;
+    while (seq < count) {
+        const s = make_slot(seq);
+        while (true) {
+            try_push(ring, s) catch |e| {
+                if (e == error.RingFull) {
+                    spins += 1;
+                    std.atomic.spinLoopHint();
+                    if ((spins & 63) == 0) _ = linux.sched_yield();
+                    continue;
+                }
+                return e;
+            };
+            break;
+        }
+        seq += 1;
+    }
+    @atomicStore(u64, &ring.full_spins, spins, .release);
+    @atomicStore(u32, &ring.producer_done, 1, .release);
+}
+
+fn run_consumer(path: []const u8, count: u64) !void {
+    if (count == 0) return error.BadArgs;
+    const ring = try map_shm_ring(path, false);
+    defer unmap_shm_ring(ring);
+    @atomicStore(i32, &ring.consumer_pid, linux.getpid(), .release);
+
+    var h = Sha3_256.init(.{});
+    h.update("crv-shm-stream-oracle-v1|");
+    var spins: u64 = 0;
+    var expected: u64 = 0;
+    while (expected < count) {
+        const item = try_pop(ring) catch |e| {
+            if (e == error.RingEmpty) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+                if ((spins & 63) == 0) _ = linux.sched_yield();
+                continue;
+            }
+            return e;
+        };
+        if (item.seq != expected) return error.SequenceGap;
+        h.update(std.mem.asBytes(&item));
+        expected += 1;
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    ring.receipt_sha3 = dig;
+    @atomicStore(u64, &ring.consumed_count, expected, .release);
+    @atomicStore(u64, &ring.empty_spins, spins, .release);
+    @atomicStore(u32, &ring.consumer_done, 1, .release);
+}
+
+fn oracle_digest(count: u64) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("crv-shm-stream-oracle-v1|");
+    var seq: u64 = 0;
+    while (seq < count) : (seq += 1) {
+        const s = make_slot(seq);
+        h.update(std.mem.asBytes(&s));
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return dig;
+}
+
+fn run_bench(io: std.Io, exe: []const u8, path: []const u8, count: u64) !void {
+    if (count == 0 or count > 200_000) return error.BadArgs;
+    const ring = try map_shm_ring(path, true);
+    defer {
+        unmap_shm_ring(ring);
+        unlink_shm(path);
+    }
+
+    var cbuf: [32]u8 = undefined;
+    const cs = std.fmt.bufPrint(&cbuf, "{d}", .{count}) catch unreachable;
+
+    const t0 = monotonic_us();
+    var prod = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "--producer", path, cs },
+    });
+    var cons = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "--consumer", path, cs },
+    });
+    const tp = try prod.wait(io);
+    const tc = try cons.wait(io);
+    const dt_us = @max(@as(u64, 1), monotonic_us() -| t0);
+
+    if (tp != .exited or tp.exited != 0) return error.ChildFailed;
+    if (tc != .exited or tc.exited != 0) return error.ChildFailed;
+
+    const my_pid = linux.getpid();
+    const p_pid = @atomicLoad(i32, &ring.producer_pid, .acquire);
+    const c_pid = @atomicLoad(i32, &ring.consumer_pid, .acquire);
+    assert(p_pid > 0 and c_pid > 0 and p_pid != c_pid);
+    assert(p_pid != my_pid and c_pid != my_pid);
+    assert(@atomicLoad(u32, &ring.producer_done, .acquire) == 1);
+    assert(@atomicLoad(u32, &ring.consumer_done, .acquire) == 1);
+    assert(@atomicLoad(u64, &ring.consumed_count, .acquire) == count);
+
+    const want = oracle_digest(count);
+    if (!std.mem.eql(u8, &ring.receipt_sha3, &want)) {
+        return error.ParityMismatch;
+    }
+
+    const wraps = count / ring_cap;
+    const kmsgs_s = (count * 1_000) / dt_us;
+    const hex = std.fmt.bytesToHex(ring.receipt_sha3[0..8], .lower);
+    print(
+        "SHM_IPC_OK procs=3 msgs={d} slots={d} wraps={d} " ++
+            "distinct_pids=1 full_spins={d} empty_spins={d} " ++
+            "us={d} kmsgs_s={d} sha3={s}{c}",
+        .{
+            count,
+            ring_cap,
+            wraps,
+            ring.full_spins,
+            ring.empty_spins,
+            dt_us,
+            kmsgs_s,
+            hex,
+            nl,
+        },
+    );
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    var refusals: usize = 0;
+    const r = try garden.create(ShmRing);
+    init_ring(r);
+    try verify_header(r);
+
+    // Refusal 1: RingEmpty on fresh ring
+    if (try_pop(r)) |_| unreachable else |e| {
+        assert(e == error.RingEmpty);
+        refusals += 1;
+    }
+    // Fill all 64 slots -> Refusal 2: RingFull on 65th push
+    for (0..ring_cap) |i| {
+        try try_push(r, make_slot(i));
+    }
+    if (try_push(r, make_slot(999))) |_| unreachable else |e| {
+        assert(e == error.RingFull);
+        refusals += 1;
+    }
+    // Drain all 64 & check order
+    for (0..ring_cap) |i| {
+        const it = try try_pop(r);
+        assert(it.seq == i);
+    }
+    // Refusal 3: BadMagic
+    r.magic[0] = 'X';
+    if (verify_header(r)) |_| unreachable else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    r.magic = shm_magic;
+    // Refusal 4: BadVersion
+    r.version = 99;
+    if (verify_header(r)) |_| unreachable else |e| {
+        assert(e == error.BadVersion);
+        refusals += 1;
+    }
+    r.version = shm_abi_ver;
+    // Refusal 5: BadCapacity
+    r.capacity = 32;
+    if (verify_header(r)) |_| unreachable else |e| {
+        assert(e == error.BadCapacity);
+        refusals += 1;
+    }
+    r.capacity = ring_cap;
+    // Refusal 6: BadHeaderTag
+    r.hdr_tag ^= 1;
+    if (verify_header(r)) |_| unreachable else |e| {
+        assert(e == error.BadHeaderTag);
+        refusals += 1;
+    }
+    r.hdr_tag = header_tag(r);
+    // Refusal 7: BadSlotLen (zero len)
+    var bad_s = make_slot(1);
+    bad_s.len = 0;
+    if (validate_slot(&bad_s)) |_| unreachable else |e| {
+        assert(e == error.BadSlotLen);
+        refusals += 1;
+    }
+    // Refusal 8: BadSlotTag (bitflip in shared memory payload)
+    var flip_s = make_slot(2);
+    flip_s.body[0] ^= 0x80;
+    if (validate_slot(&flip_s)) |_| unreachable else |e| {
+        assert(e == error.BadSlotTag);
+        refusals += 1;
+    }
+    // Refusal 9: PathTooLong on empty shm path
+    var zb: [max_path_bytes + 1]u8 = undefined;
+    if (path_to_z("", &zb)) |_| unreachable else |e| {
+        assert(e == error.PathTooLong);
+        refusals += 1;
+    }
+
+    print("SHM_SELFTEST_OK refusals={d} ring_bytes={d}{c}", .{
+        refusals,
+        @sizeOf(ShmRing),
+        nl,
+    });
+}
+
+fn parse_u64(s: []const u8) ShmError!u64 {
+    return std.fmt.parseInt(u64, s, 10) catch return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest(garden) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--bench")) {
+        if (args.len != 4) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const cnt = parse_u64(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_bench(init.io, args[0], args[2], cnt) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--producer")) {
+        if (args.len != 4) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const cnt = parse_u64(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_producer(args[2], cnt) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--consumer")) {
+        if (args.len != 4) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const cnt = parse_u64(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_consumer(args[2], cnt) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

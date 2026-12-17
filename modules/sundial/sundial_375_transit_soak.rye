@@ -1,0 +1,606 @@
+//! modules/sundial/sundial_375_transit_soak.rye -- BION #415!
+//! 8-Core 375-Station Ring-4 Sundial Solar Transit Ephemeris Soak!
+//!
+//! Stamp: `20261206.093009`
+//! Ring 4 (`modules/sundial`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Solar Meridians x `25`
+//! Ephemeris Stations (`375` Sundial transit stations) inside a `131,072 B`
+//! Ring-0 Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Exact transit magic (`0x5415`), zodiac house (`1..15`), bounded
+//!     elevation (`100..9000` arcsec), meridian-boundary isolation, monotonic
+//!     transit epoch, & SHA3-256 transit seals,
+//!   - Exact conservation across solar pool (`52,500,000`) + meridian reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.093009";
+const nl: u8 = 10;
+
+pub const num_meridians: usize = 15;
+pub const ephem_per_mer: usize = 25;
+pub const total_stations: usize = num_meridians * ephem_per_mer; // 375
+pub const transit_magic: u16 = 0x5415;
+pub const init_mer_pool: u64 = 1_000_000;
+pub const init_mer_res: u64 = 500_000;
+pub const init_sta_pool: u64 = 100_000;
+pub const init_sta_res: u64 = 50_000;
+pub const expected_pool: u64 = 52_500_000;
+pub const expected_res: u64 = 26_250_000;
+pub const total_supply: u64 = expected_pool + expected_res; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const SundialTransitError = error{
+    MeridianBoundaryViolation,
+    TransitMagicMismatch,
+    ZodiacHouseOutOfBounds,
+    ElevationOutOfBounds,
+    TransitEpochRegression,
+    InsufficientSolarPool,
+    TransitSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const TransitFixOp = struct {
+    meridian_id: u16,
+    station_id: u16,
+    magic: u16,
+    zodiac_house: u16,
+    transit_epoch: u32,
+    elev_arcsec: u32,
+    solar_grant: u64,
+    merid_dues: u64,
+    transit_seal: [32]u8,
+};
+
+pub const MeridianArc = struct {
+    meridian_id: u16,
+    pad: [2]u8,
+    fixes_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_arcsec: u64,
+    solar_pool: u64,
+    merid_reserve: u64,
+    station_fold: [32]u8,
+    meridian_root: [32]u8,
+};
+
+pub const StationState = struct {
+    pool_bal: u64,
+    res_bal: u64,
+    last_epoch: u32,
+    fixes_ok: u32,
+    guard_hits: u32,
+    meridian_id: u16,
+    station_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    m_start: usize,
+    m_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .m_start = 0, .m_end = 2 },
+    .{ .m_start = 2, .m_end = 4 },
+    .{ .m_start = 4, .m_end = 6 },
+    .{ .m_start = 6, .m_end = 8 },
+    .{ .m_start = 8, .m_end = 10 },
+    .{ .m_start = 10, .m_end = 12 },
+    .{ .m_start = 12, .m_end = 14 },
+    .{ .m_start = 14, .m_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) SundialTransitError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].m_start != next or
+            slices[idx].m_end <= slices[idx].m_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].m_end;
+    }
+    if (next != num_meridians) return error.InvalidLanePartition;
+}
+
+fn compute_transit_seal(op: *const TransitFixOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.meridian_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.station_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.zodiac_house, .little);
+    std.mem.writeInt(u32, buf[8..12], op.transit_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.elev_arcsec, .little);
+    std.mem.writeInt(u64, buf[16..24], op.solar_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.merid_dues, .little);
+    h.update("SUNDIAL.375.TRANSIT.415.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_fix_op(
+    m_idx: usize,
+    s_idx: usize,
+    round: u32,
+) TransitFixOp {
+    const house: u16 = @intCast(1 + ((m_idx + s_idx + round) % 15));
+    const arcsec: u32 = @intCast(
+        100 + ((m_idx * 389 + s_idx * 241 + round * 127) % 8900),
+    );
+    const grant: u64 = 250 +
+        ((m_idx * 37 + s_idx * 23 + round * 11) % 340);
+    const dues: u64 = 125 +
+        ((m_idx * 19 + s_idx * 13 + round * 7) % 170);
+    var op: TransitFixOp = .{
+        .meridian_id = @intCast(m_idx),
+        .station_id = @intCast(s_idx),
+        .magic = transit_magic,
+        .zodiac_house = house,
+        .transit_epoch = round + 1,
+        .elev_arcsec = arcsec,
+        .solar_grant = grant,
+        .merid_dues = dues,
+        .transit_seal = @splat(0),
+    };
+    op.transit_seal = compute_transit_seal(&op);
+    return op;
+}
+
+pub fn admit_fix_op(
+    arc: *MeridianArc,
+    st: *StationState,
+    op: *const TransitFixOp,
+) SundialTransitError!void {
+    if (op.meridian_id != arc.meridian_id or
+        op.meridian_id != st.meridian_id)
+    {
+        return error.MeridianBoundaryViolation;
+    }
+    if (op.magic != transit_magic) {
+        return error.TransitMagicMismatch;
+    }
+    if (op.zodiac_house == 0 or op.zodiac_house > 15) {
+        return error.ZodiacHouseOutOfBounds;
+    }
+    if (op.elev_arcsec < 100 or op.elev_arcsec > 9000) {
+        return error.ElevationOutOfBounds;
+    }
+    if (op.transit_epoch <= st.last_epoch) {
+        return error.TransitEpochRegression;
+    }
+    if (arc.solar_pool < op.solar_grant or st.res_bal < op.merid_dues) {
+        return error.InsufficientSolarPool;
+    }
+
+    const expected = compute_transit_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.transit_seal)) {
+        return error.TransitSealMismatch;
+    }
+
+    arc.solar_pool -= op.solar_grant;
+    st.pool_bal += op.solar_grant;
+    st.res_bal -= op.merid_dues;
+    arc.merid_reserve += op.merid_dues;
+
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.meridian_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.station_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.transit_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.elev_arcsec, .little);
+    h.update("SUNDIAL.375.TRANSIT.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&arc.station_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    st.last_epoch = op.transit_epoch;
+    st.fixes_ok += 1;
+    st.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    arc.fixes_ok += 1;
+    arc.total_arcsec += op.elev_arcsec;
+}
+
+pub fn run_meridian(
+    arc: *MeridianArc,
+    stations: []StationState,
+    m_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < ephem_per_mer) : (step += 1) {
+            const s = if (reverse) ephem_per_mer - 1 - step else step;
+            const op = make_fix_op(m_idx, s, r);
+            if ((s + r) % 5 == 0) {
+                var bad = op;
+                const mode = (m_idx + s + r) % 4;
+                if (mode == 0) {
+                    bad.magic = 0x0808;
+                } else if (mode == 1) {
+                    bad.zodiac_house = 19;
+                } else if (mode == 2) {
+                    bad.elev_arcsec = 50;
+                } else {
+                    bad.transit_seal[0] ^= 0x66;
+                }
+                const res = admit_fix_op(arc, &stations[s], &bad);
+                assert(res == error.TransitMagicMismatch or
+                    res == error.ZodiacHouseOutOfBounds or
+                    res == error.ElevationOutOfBounds or
+                    res == error.TransitSealMismatch);
+                arc.guard_refusals += 1;
+                stations[s].guard_hits += 1;
+            }
+            admit_fix_op(arc, &stations[s], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], arc.meridian_id, .little);
+    std.mem.writeInt(u16, buf[2..4], transit_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], arc.fixes_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], arc.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], arc.total_arcsec, .little);
+    std.mem.writeInt(u64, buf[20..28], arc.solar_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], arc.merid_reserve, .little);
+    h.update("SUNDIAL.375.TRANSIT.MERID.V1:");
+    h.update(&buf);
+    h.update(&arc.station_fold);
+    h.final(&arc.meridian_root);
+}
+
+const WorkerCtx = struct {
+    arcs: []MeridianArc,
+    stations: []StationState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var m = ctx.slice.m_start;
+    while (m < ctx.slice.m_end) : (m += 1) {
+        const base = m * ephem_per_mer;
+        run_meridian(
+            &ctx.arcs[m],
+            ctx.stations[base .. base + ephem_per_mer],
+            m,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    fixes_ok: u64,
+    guard_refusals: u64,
+    total_arcsec: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { arcs: []MeridianArc, stations: []StationState } {
+    const m_bytes = region.alloc(
+        @intCast(num_meridians * @sizeOf(MeridianArc)),
+    ) catch unreachable;
+    const s_bytes = region.alloc(
+        @intCast(total_stations * @sizeOf(StationState)),
+    ) catch unreachable;
+    const arcs: []MeridianArc = @alignCast(
+        std.mem.bytesAsSlice(MeridianArc, m_bytes),
+    );
+    const stations: []StationState = @alignCast(
+        std.mem.bytesAsSlice(StationState, s_bytes),
+    );
+
+    var m: usize = 0;
+    while (m < num_meridians) : (m += 1) {
+        arcs[m] = .{
+            .meridian_id = @intCast(m),
+            .pad = .{ 0, 0 },
+            .fixes_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_arcsec = 0,
+            .solar_pool = init_mer_pool,
+            .merid_reserve = init_mer_res,
+            .station_fold = @splat(0),
+            .meridian_root = @splat(0),
+        };
+        var s: usize = 0;
+        while (s < ephem_per_mer) : (s += 1) {
+            stations[m * ephem_per_mer + s] = .{
+                .pool_bal = init_sta_pool,
+                .res_bal = init_sta_res,
+                .last_epoch = 0,
+                .fixes_ok = 0,
+                .guard_hits = 0,
+                .meridian_id = @intCast(m),
+                .station_id = @intCast(s),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .arcs = arcs, .stations = stations };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) SundialTransitError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .arcs = world.arcs,
+                .stations = world.stations,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var m: usize = 0;
+        while (m < num_meridians) : (m += 1) {
+            const base = m * ephem_per_mer;
+            run_meridian(
+                &world.arcs[m],
+                world.stations[base .. base + ephem_per_mer],
+                m,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var fixes_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var arcsec_sum: u64 = 0;
+    var pool_sum: u64 = 0;
+    var res_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("SUNDIAL.375.TRANSIT.ROOT.V1:");
+    for (world.arcs) |ma| {
+        fixes_ok += ma.fixes_ok;
+        guard_ref += ma.guard_refusals;
+        arcsec_sum += ma.total_arcsec;
+        pool_sum += ma.solar_pool;
+        res_sum += ma.merid_reserve;
+        gh.update(&ma.meridian_root);
+    }
+    for (world.stations) |st| {
+        if (st.fixes_ok == rounds) quorum += 1;
+        pool_sum += st.pool_bal;
+        res_sum += st.res_bal;
+    }
+
+    if (quorum != total_stations) return error.QuorumShortfall;
+    const supply_sum = pool_sum + res_sum;
+    if (pool_sum != expected_pool or res_sum != expected_res or
+        supply_sum != total_supply or fixes_ok != total_stations * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .fixes_ok = fixes_ok,
+        .guard_refusals = guard_ref,
+        .total_arcsec = arcsec_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: SundialTransitError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. MeridianBoundaryViolation
+    var w1 = make_fix_op(0, 0, 0);
+    w1.meridian_id = 5;
+    expect_err(
+        admit_fix_op(&world.arcs[0], &world.stations[0], &w1),
+        error.MeridianBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. TransitMagicMismatch
+    var w2 = make_fix_op(0, 0, 0);
+    w2.magic = 0x6543;
+    expect_err(
+        admit_fix_op(&world.arcs[0], &world.stations[0], &w2),
+        error.TransitMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. ZodiacHouseOutOfBounds
+    var w3 = make_fix_op(0, 0, 0);
+    w3.zodiac_house = 0;
+    expect_err(
+        admit_fix_op(&world.arcs[0], &world.stations[0], &w3),
+        error.ZodiacHouseOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientSolarPool
+    var w4 = make_fix_op(0, 0, 0);
+    w4.solar_grant = init_mer_pool + 1;
+    expect_err(
+        admit_fix_op(&world.arcs[0], &world.stations[0], &w4),
+        error.InsufficientSolarPool,
+    );
+    ref += 1;
+
+    // 5. TransitSealMismatch
+    var w5 = make_fix_op(0, 0, 0);
+    w5.transit_seal[0] ^= 0xff;
+    expect_err(
+        admit_fix_op(&world.arcs[0], &world.stations[0], &w5),
+        error.TransitSealMismatch,
+    );
+    ref += 1;
+
+    // 6. TransitEpochRegression
+    const w6 = make_fix_op(0, 0, 0);
+    admit_fix_op(&world.arcs[0], &world.stations[0], &w6) catch unreachable;
+    expect_err(
+        admit_fix_op(&world.arcs[0], &world.stations[0], &w6),
+        error.TransitEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].m_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "SUNDIAL.375.TRANSIT.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: SundialTransitError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("SUNDIAL.375.TRANSIT.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: sundial_375_transit_soak -- 375 stations (15x25), 8 " ++
+            "workers, {d} rounds, {d} fixes ({d} arcsec, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.fixes_ok,
+            par_fwd.total_arcsec,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

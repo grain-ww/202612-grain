@@ -1,0 +1,1085 @@
+//! Amphora Multi-Process AF_UNIX SOCK_STREAM IPC + SO_PEERCRED + AEAD Daemon.
+//!
+//! 20261206-190500-est | Gemini 1233 | Orbit 33 | Bion #493
+//! Ring 2 -> Ring 0 (`modules/amphora/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Pure Linux `AF_UNIX` `SOCK_STREAM` local-socket vault daemon proving:
+//!   - Stale socket cleanup (`unlink`) & local `bind`/`listen`/`accept`
+//!   - Kernel `SO_PEERCRED` (`getsockopt`) real peer PID/UID/GID authentication
+//!   - Length-prefixed RFC 8439 `ChaCha20Poly1305` AEAD `PUT`/`GET`/`ROOT` RPC
+//!   - Mid-stream truncated client disconnect + clean reconnect recovery
+//!   - Orphan `.tmp` cleanup, crash-42 + 19 B torn WAL, compaction, & single-SB
+//!     survival over Ring-0 `vn_fractal_wal.save_disk_atomic`!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const daemon_version = "20261206.190500";
+pub const wire_magic = "AIPC";
+pub const disk_magic: [8]u8 = "AIPCWA01".*;
+pub const header_bytes: usize = 40; // magic+op+st+len+id+nonce(12)+tag(16)
+pub const max_body_bytes: usize = 64;
+pub const max_frame_bytes: usize = header_bytes + max_body_bytes;
+pub const secret_bytes: usize = 16;
+pub const cell_bytes: usize = 48; // id(4)+nonce(12)+tag(16)+ct(16)
+pub const key_prefix: u64 = 0x4149_5043_0000_0000; // "AIPC" << 32
+pub const max_bundles: usize = 128;
+const nl: u8 = 0x0a;
+
+pub const op_put: u8 = 1;
+pub const op_get: u8 = 2;
+pub const op_root: u8 = 3;
+pub const st_req: u8 = 0;
+pub const st_ok: u8 = 1;
+pub const st_err: u8 = 2;
+
+pub const Ucred = extern struct {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+};
+
+pub const IpcError = error{
+    BadMagic,
+    BadOp,
+    BadLen,
+    AuthFailed,
+    UnauthorizedPeer,
+    KeyNotFound,
+    TruncatedEof,
+    PeerDisconnected,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    ParityMismatch,
+    PathTooLong,
+    BadArgs,
+};
+
+pub const RpcMsg = struct {
+    op: u8,
+    status: u8,
+    key_id: u32,
+    body_len: u16,
+    body: [max_body_bytes]u8,
+};
+
+fn master_key() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-unix-ipc-master-key-v1|bion-493");
+    var k: [32]u8 = undefined;
+    h.final(&k);
+    return k;
+}
+
+fn derive_nonce(tag: []const u8, key_id: u32, seq: u32) [12]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(tag);
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u32, b[0..4], key_id, .little);
+    std.mem.writeInt(u32, b[4..8], seq, .little);
+    h.update(&b);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return d[0..12].*;
+}
+
+pub fn make_secret(key_id: u32) [secret_bytes]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-ipc-secret-v1|");
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, key_id, .little);
+    h.update(&b);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return d[0..secret_bytes].*;
+}
+
+pub fn encode_rpc(
+    key: [32]u8,
+    msg: *const RpcMsg,
+    nonce_seq: u32,
+    out: []u8,
+) IpcError!usize {
+    if (msg.op != op_put and msg.op != op_get and msg.op != op_root) {
+        return error.BadOp;
+    }
+    if (msg.body_len > max_body_bytes) return error.BadLen;
+    const total = header_bytes + msg.body_len;
+    if (out.len < total) return error.BadLen;
+
+    @memcpy(out[0..4], wire_magic);
+    out[4] = msg.op;
+    out[5] = msg.status;
+    std.mem.writeInt(u16, out[6..8], msg.body_len, .little);
+    std.mem.writeInt(u32, out[8..12], msg.key_id, .little);
+    const nonce = derive_nonce("aipc-wire|", msg.key_id, nonce_seq);
+    @memcpy(out[12..24], &nonce);
+
+    var tag: [16]u8 = undefined;
+    const pt = msg.body[0..msg.body_len];
+    const ct = out[header_bytes..total];
+    Aead.encrypt(ct, &tag, pt, out[0..12], nonce, key);
+    @memcpy(out[24..40], &tag);
+    return total;
+}
+
+pub fn decode_rpc(key: [32]u8, wire: []const u8) IpcError!RpcMsg {
+    if (wire.len < header_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], wire_magic)) return error.BadMagic;
+    const op = wire[4];
+    const st = wire[5];
+    if (op != op_put and op != op_get and op != op_root) return error.BadOp;
+    const blen = std.mem.readInt(u16, wire[6..8], .little);
+    if (blen > max_body_bytes) return error.BadLen;
+    if (wire.len != header_bytes + blen) return error.TruncatedEof;
+
+    var nonce: [12]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    @memcpy(&nonce, wire[12..24]);
+    @memcpy(&tag, wire[24..40]);
+
+    var msg: RpcMsg = .{
+        .op = op,
+        .status = st,
+        .key_id = std.mem.readInt(u32, wire[8..12], .little),
+        .body_len = blen,
+        .body = std.mem.zeroes([max_body_bytes]u8),
+    };
+    Aead.decrypt(
+        msg.body[0..blen],
+        wire[header_bytes..wire.len],
+        tag,
+        wire[0..12],
+        nonce,
+        key,
+    ) catch return error.AuthFailed;
+    return msg;
+}
+
+fn seal_cell(key: [32]u8, key_id: u32, plain: [secret_bytes]u8) [cell_bytes]u8 {
+    var cell: [cell_bytes]u8 = undefined;
+    std.mem.writeInt(u32, cell[0..4], key_id, .little);
+    const nonce = derive_nonce("aipc-cell|", key_id, 0x5153_0493);
+    @memcpy(cell[4..16], &nonce);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(cell[32..48], &tag, &plain, cell[0..4], nonce, key);
+    @memcpy(cell[16..32], &tag);
+    return cell;
+}
+
+fn open_cell(key: [32]u8, cell: []const u8) IpcError!struct {
+    key_id: u32,
+    plain: [secret_bytes]u8,
+} {
+    if (cell.len != cell_bytes) return error.BadLen;
+    var nonce: [12]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    @memcpy(&nonce, cell[4..16]);
+    @memcpy(&tag, cell[16..32]);
+    var plain: [secret_bytes]u8 = undefined;
+    Aead.decrypt(&plain, cell[32..48], tag, cell[0..4], nonce, key) catch {
+        return error.AuthFailed;
+    };
+    return .{
+        .key_id = std.mem.readInt(u32, cell[0..4], .little),
+        .plain = plain,
+    };
+}
+
+fn make_unix_addr(path: []const u8) IpcError!linux.sockaddr.un {
+    if (path.len == 0 or path.len >= 107) return error.PathTooLong;
+    var addr = linux.sockaddr.un{
+        .family = linux.AF.UNIX,
+        .path = std.mem.zeroes([108]u8),
+    };
+    @memcpy(addr.path[0..path.len], path);
+    return addr;
+}
+
+fn unlink_path(path: []const u8) void {
+    if (path.len == 0 or path.len >= 107) return;
+    var buf: [108]u8 = std.mem.zeroes([108]u8);
+    @memcpy(buf[0..path.len], path);
+    const z: [*:0]const u8 = @ptrCast(&buf);
+    _ = linux.unlink(z);
+}
+
+fn open_unix_listener(path: []const u8) IpcError!std.posix.fd_t {
+    const addr = try make_unix_addr(path);
+    unlink_path(path);
+    const s_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const b_rc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    const l_rc = linux.listen(fd, 16);
+    if (linux.errno(l_rc) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn connect_unix(path: []const u8) IpcError!std.posix.fd_t {
+    const addr = try make_unix_addr(path);
+    const s_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    var tries: usize = 0;
+    while (tries < 60) : (tries += 1) {
+        const c_rc = linux.connect(
+            fd,
+            @ptrCast(&addr),
+            @sizeOf(linux.sockaddr.un),
+        );
+        const e = linux.errno(c_rc);
+        if (e == .SUCCESS) return fd;
+        if (e == .INTR) continue;
+        if (e == .NOENT or e == .CONNREFUSED) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+            _ = linux.nanosleep(&ts, null);
+            continue;
+        }
+        return error.SocketFailed;
+    }
+    return error.Timeout;
+}
+
+/// Query Linux kernel `SO_PEERCRED` on an accepted `AF_UNIX` connection.
+pub fn query_peer_cred(conn_fd: std.posix.fd_t) IpcError!Ucred {
+    var cred: Ucred = .{ .pid = 0, .uid = 0, .gid = 0 };
+    var clen: linux.socklen_t = @sizeOf(Ucred);
+    const rc = linux.getsockopt(
+        conn_fd,
+        linux.SOL.SOCKET,
+        linux.SO.PEERCRED,
+        std.mem.asBytes(&cred).ptr,
+        &clen,
+    );
+    if (linux.errno(rc) != .SUCCESS or clen != @sizeOf(Ucred)) {
+        return error.SocketFailed;
+    }
+    return cred;
+}
+
+pub fn verify_peer_cred(conn_fd: std.posix.fd_t, want_uid: u32) IpcError!Ucred {
+    const cred = try query_peer_cred(conn_fd);
+    if (cred.pid <= 0 or cred.uid != want_uid) return error.UnauthorizedPeer;
+    return cred;
+}
+
+fn accept_poll(
+    listen_fd: std.posix.fd_t,
+    timeout_ms: i32,
+) IpcError!std.posix.fd_t {
+    while (true) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = listen_fd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, timeout_ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const arc = linux.accept(listen_fd, null, null);
+        const ae = linux.errno(arc);
+        if (ae == .INTR) continue;
+        if (ae != .SUCCESS) return error.SocketFailed;
+        return @intCast(arc);
+    }
+}
+
+fn write_all_poll(
+    fd: std.posix.fd_t,
+    data: []const u8,
+    timeout_ms: i32,
+) IpcError!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = linux.POLL.OUT,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, timeout_ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const wrc = linux.sendto(
+            fd,
+            data.ptr + sent,
+            data.len - sent,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const we = linux.errno(wrc);
+        if (we == .INTR or we == .AGAIN) continue;
+        if (we == .PIPE or we == .CONNRESET) return error.PeerDisconnected;
+        if (we != .SUCCESS or wrc == 0) return error.SocketFailed;
+        sent += wrc;
+    }
+}
+
+fn read_exact_or_eof(
+    fd: std.posix.fd_t,
+    buf: []u8,
+    timeout_ms: i32,
+) IpcError!usize {
+    var got: usize = 0;
+    while (got < buf.len) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, timeout_ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const rrc = linux.recvfrom(
+            fd,
+            buf.ptr + got,
+            buf.len - got,
+            0,
+            null,
+            null,
+        );
+        const re = linux.errno(rrc);
+        if (re == .INTR or re == .AGAIN) continue;
+        if (re == .CONNRESET) return error.PeerDisconnected;
+        if (re != .SUCCESS) return error.SocketFailed;
+        if (rrc == 0) return got;
+        got += rrc;
+    }
+    return got;
+}
+
+fn read_rpc_frame(
+    fd: std.posix.fd_t,
+    key: [32]u8,
+    timeout_ms: i32,
+) IpcError!?RpcMsg {
+    var wire: [max_frame_bytes]u8 = undefined;
+    const hgot = try read_exact_or_eof(fd, wire[0..header_bytes], timeout_ms);
+    if (hgot == 0) return null;
+    if (hgot < header_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], wire_magic)) return error.BadMagic;
+    const blen = std.mem.readInt(u16, wire[6..8], .little);
+    if (blen > max_body_bytes) return error.BadLen;
+    if (blen > 0) {
+        const bgot = try read_exact_or_eof(
+            fd,
+            wire[header_bytes .. header_bytes + blen],
+            timeout_ms,
+        );
+        if (bgot < blen) return error.TruncatedEof;
+    }
+    return try decode_rpc(key, wire[0 .. header_bytes + blen]);
+}
+
+fn compute_store_root(
+    key: [32]u8,
+    store: *const ram.RamFractalGarden,
+    expected_n: usize,
+) IpcError![32]u8 {
+    var seen = std.mem.zeroes([max_bundles]bool);
+    var plains: [max_bundles][secret_bytes]u8 = undefined;
+    var count: usize = 0;
+
+    for (store.page_occ, 0..) |occ, page| {
+        var mask = occ;
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const raw = store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            }) catch return error.ParityMismatch;
+            const dec = try open_cell(key, raw[0..cell_bytes]);
+            if (dec.key_id >= expected_n or seen[dec.key_id]) {
+                return error.ParityMismatch;
+            }
+            seen[dec.key_id] = true;
+            plains[dec.key_id] = dec.plain;
+            count += 1;
+        }
+    }
+    if (count != expected_n) return error.ParityMismatch;
+    var h = Sha3_256.init(.{});
+    h.update("amphora-unix-ipc-root-v1|");
+    for (0..expected_n) |i| {
+        if (!seen[i]) return error.ParityMismatch;
+        h.update(&plains[i]);
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return dig;
+}
+
+fn oracle_root(expected_n: usize) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-unix-ipc-root-v1|");
+    for (0..expected_n) |i| {
+        const sec = make_secret(@intCast(i));
+        h.update(&sec);
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return dig;
+}
+
+fn lookup_cell(
+    store: *const ram.RamFractalGarden,
+    key: [32]u8,
+    want_id: u32,
+) IpcError![secret_bytes]u8 {
+    for (store.page_occ, 0..) |occ, page| {
+        var mask = occ;
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const raw = store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            }) catch return error.ParityMismatch;
+            const cid = std.mem.readInt(u32, raw[0..4], .little);
+            if (cid == want_id) {
+                const dec = try open_cell(key, raw[0..cell_bytes]);
+                return dec.plain;
+            }
+        }
+    }
+    return error.KeyNotFound;
+}
+
+fn serve_client_conn(
+    conn_fd: std.posix.fd_t,
+    key: [32]u8,
+    want_uid: u32,
+    my_pid: i32,
+    store: *const ram.RamFractalGarden,
+    vault: *wal.VnFractalVault,
+    expect_trunc: bool,
+    root_n: usize,
+) !struct { ops: usize, peer_pid: i32, trunc_caught: bool } {
+    defer _ = linux.close(conn_fd);
+    const cred = try verify_peer_cred(conn_fd, want_uid);
+    assert(cred.pid != my_pid);
+
+    var ops: usize = 0;
+    var seq_out: u32 = 1000;
+    var out: [max_frame_bytes]u8 = undefined;
+
+    while (true) {
+        const maybe = read_rpc_frame(conn_fd, key, 5000) catch |e| {
+            if (e == error.TruncatedEof and expect_trunc) {
+                return .{
+                    .ops = ops,
+                    .peer_pid = cred.pid,
+                    .trunc_caught = true,
+                };
+            }
+            return e;
+        };
+        const req = maybe orelse {
+            return .{ .ops = ops, .peer_pid = cred.pid, .trunc_caught = false };
+        };
+        var resp: RpcMsg = .{
+            .op = req.op,
+            .status = st_ok,
+            .key_id = req.key_id,
+            .body_len = 0,
+            .body = std.mem.zeroes([max_body_bytes]u8),
+        };
+        if (req.op == op_put) {
+            if (req.body_len != secret_bytes) return error.BadLen;
+            var plain: [secret_bytes]u8 = undefined;
+            @memcpy(&plain, req.body[0..secret_bytes]);
+            const cell = seal_cell(key, req.key_id, plain);
+            const k64 = key_prefix | @as(u64, req.key_id);
+            _ = try vault.put(k64, &cell);
+            resp.body_len = 4;
+            std.mem.writeInt(u32, resp.body[0..4], req.key_id, .little);
+        } else if (req.op == op_get) {
+            const plain = try lookup_cell(store, key, req.key_id);
+            resp.body_len = secret_bytes;
+            @memcpy(resp.body[0..secret_bytes], &plain);
+        } else if (req.op == op_root) {
+            const r = try compute_store_root(key, store, root_n);
+            resp.body_len = 32;
+            @memcpy(resp.body[0..32], &r);
+        }
+        seq_out += 1;
+        const n = try encode_rpc(key, &resp, seq_out, &out);
+        try write_all_poll(conn_fd, out[0..n], 5000);
+        ops += 1;
+    }
+}
+
+fn client_send_put(
+    fd: std.posix.fd_t,
+    key: [32]u8,
+    key_id: u32,
+) !void {
+    const sec = make_secret(key_id);
+    var req: RpcMsg = .{
+        .op = op_put,
+        .status = st_req,
+        .key_id = key_id,
+        .body_len = secret_bytes,
+        .body = std.mem.zeroes([max_body_bytes]u8),
+    };
+    @memcpy(req.body[0..secret_bytes], &sec);
+    var wire: [max_frame_bytes]u8 = undefined;
+    const n = try encode_rpc(key, &req, key_id + 1, &wire);
+    try write_all_poll(fd, wire[0..n], 5000);
+    const resp = (try read_rpc_frame(fd, key, 5000)) orelse {
+        return error.PeerDisconnected;
+    };
+    if (resp.status != st_ok or resp.key_id != key_id) {
+        return error.ParityMismatch;
+    }
+}
+
+fn client_send_get(
+    fd: std.posix.fd_t,
+    key: [32]u8,
+    key_id: u32,
+) !void {
+    const req: RpcMsg = .{
+        .op = op_get,
+        .status = st_req,
+        .key_id = key_id,
+        .body_len = 0,
+        .body = std.mem.zeroes([max_body_bytes]u8),
+    };
+    var wire: [max_frame_bytes]u8 = undefined;
+    const n = try encode_rpc(key, &req, key_id + 500, &wire);
+    try write_all_poll(fd, wire[0..n], 5000);
+    const resp = (try read_rpc_frame(fd, key, 5000)) orelse {
+        return error.PeerDisconnected;
+    };
+    if (resp.status != st_ok or resp.body_len != secret_bytes) {
+        return error.ParityMismatch;
+    }
+    const want = make_secret(key_id);
+    if (!std.mem.eql(u8, resp.body[0..secret_bytes], &want)) {
+        return error.ParityMismatch;
+    }
+}
+
+fn run_client_mode(
+    sock_path: []const u8,
+    start_id: u32,
+    count: u32,
+    mode: []const u8,
+) !void {
+    if (sock_path.len == 0 or count == 0) return error.BadArgs;
+    const key = master_key();
+
+    if (std.mem.eql(u8, mode, "put")) {
+        const fd = try connect_unix(sock_path);
+        defer _ = linux.close(fd);
+        for (0..count) |i| {
+            try client_send_put(fd, key, start_id + @as(u32, @intCast(i)));
+        }
+        return;
+    }
+    if (std.mem.eql(u8, mode, "drop-reconn")) {
+        const half = count / 2;
+        const fd1 = try connect_unix(sock_path);
+        for (0..half) |i| {
+            try client_send_put(fd1, key, start_id + @as(u32, @intCast(i)));
+        }
+        // Send 7 truncated header bytes and abruptly close socket!
+        const trunc = "AIPC\x01\x00\x10";
+        try write_all_poll(fd1, trunc, 5000);
+        _ = linux.close(fd1);
+
+        const fd2 = try connect_unix(sock_path);
+        defer _ = linux.close(fd2);
+        for (half..count) |i| {
+            try client_send_put(fd2, key, start_id + @as(u32, @intCast(i)));
+        }
+        // Verify live GET across earlier & newly written keys!
+        try client_send_get(fd2, key, 0);
+        try client_send_get(fd2, key, start_id + count - 1);
+        return;
+    }
+    if (std.mem.eql(u8, mode, "audit-all")) {
+        const fd = try connect_unix(sock_path);
+        defer _ = linux.close(fd);
+        for (0..count) |i| {
+            try client_send_get(fd, key, start_id + @as(u32, @intCast(i)));
+        }
+        const req: RpcMsg = .{
+            .op = op_root,
+            .status = st_req,
+            .key_id = 0,
+            .body_len = 0,
+            .body = std.mem.zeroes([max_body_bytes]u8),
+        };
+        var wire: [max_frame_bytes]u8 = undefined;
+        const n = try encode_rpc(key, &req, 9999, &wire);
+        try write_all_poll(fd, wire[0..n], 5000);
+        const resp = (try read_rpc_frame(fd, key, 5000)) orelse {
+            return error.PeerDisconnected;
+        };
+        const want = oracle_root(count);
+        if (resp.body_len != 32 or !std.mem.eql(u8, resp.body[0..32], &want)) {
+            return error.ParityMismatch;
+        }
+        return;
+    }
+    return error.BadArgs;
+}
+
+fn spawn_client(
+    io: std.Io,
+    exe: []const u8,
+    sock_path: []const u8,
+    start_id: u32,
+    count: u32,
+    mode: []const u8,
+) !std.process.Child {
+    var s_buf: [16]u8 = undefined;
+    var c_buf: [16]u8 = undefined;
+    const s_s = std.fmt.bufPrint(&s_buf, "{d}", .{start_id}) catch unreachable;
+    const c_s = std.fmt.bufPrint(&c_buf, "{d}", .{count}) catch unreachable;
+    const argv = [_][]const u8{ exe, "--client", sock_path, s_s, c_s, mode };
+    return try std.process.spawn(io, .{ .argv = &argv });
+}
+
+fn make_vault(garden: std.mem.Allocator) !struct {
+    raw: []u8,
+    store: *ram.RamFractalGarden,
+    wal_mem: []u8,
+    vault: *wal.VnFractalVault,
+} {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    return .{ .raw = raw, .store = store, .wal_mem = wal_mem, .vault = vault };
+}
+
+fn run_crash_daemon_child(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    exe: []const u8,
+    sock_path: []const u8,
+    wal_path: []const u8,
+) !void {
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    const st = try make_vault(garden);
+    _ = try st.vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        st.wal_mem,
+        st.store,
+        garden,
+    );
+    const prev = try st.vault.recover_and_resume(st.store, true);
+    assert(prev == 40);
+
+    const lfd = try open_unix_listener(sock_path);
+    defer {
+        _ = linux.close(lfd);
+        unlink_path(sock_path);
+    }
+    const key = master_key();
+    const uid: u32 = linux.getuid();
+    const pid: i32 = linux.getpid();
+
+    var cli = try spawn_client(io, exe, sock_path, 40, 8, "put");
+    const cfd = try accept_poll(lfd, 5000);
+    const res = try serve_client_conn(
+        cfd,
+        key,
+        uid,
+        pid,
+        st.store,
+        st.vault,
+        false,
+        48,
+    );
+    assert(res.ops == 8);
+    const term = try cli.wait(io);
+    if (term != .exited or term.exited != 0) return error.ChildFailed;
+
+    _ = try st.vault.checkpoint();
+    _ = try st.vault.save_disk_atomic(io, wal_path, &disk_magic, 19, garden);
+    std.process.exit(42);
+}
+
+fn run_full_daemon(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    exe: []const u8,
+    sock_path: []const u8,
+    wal_path: []const u8,
+) !void {
+    if (sock_path.len == 0 or sock_path.len >= 107 or
+        wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes)
+    {
+        return error.PathTooLong;
+    }
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteFile(io, wal_path) catch {};
+
+    // Plant a stale file at sock_path to prove clean unlink + rebind!
+    {
+        const sf = try cwd.createFile(io, sock_path, .{ .truncate = true });
+        defer sf.close(io);
+        try sf.writeStreamingAll(io, "STALE_SOCK");
+    }
+
+    const key = master_key();
+    const uid: u32 = linux.getuid();
+    const pid: i32 = linux.getpid();
+    const st1 = try make_vault(garden);
+
+    const lfd = try open_unix_listener(sock_path);
+    defer {
+        _ = linux.close(lfd);
+        unlink_path(sock_path);
+    }
+
+    // Phase 1: 2 concurrent local clients PUT 32 AEAD secrets (id 0..31).
+    var c0 = try spawn_client(io, exe, sock_path, 0, 16, "put");
+    var c1 = try spawn_client(io, exe, sock_path, 16, 16, "put");
+    var pid_a: i32 = 0;
+    var pid_b: i32 = 0;
+    for (0..2) |i| {
+        const cfd = try accept_poll(lfd, 5000);
+        const r = try serve_client_conn(
+            cfd,
+            key,
+            uid,
+            pid,
+            st1.store,
+            st1.vault,
+            false,
+            32,
+        );
+        assert(r.ops == 16);
+        if (i == 0) pid_a = r.peer_pid else pid_b = r.peer_pid;
+    }
+    assert(pid_a != pid_b and pid_a != pid and pid_b != pid);
+    const t0 = try c0.wait(io);
+    const t1 = try c1.wait(io);
+    if (t0 != .exited or t0.exited != 0) return error.ChildFailed;
+    if (t1 != .exited or t1.exited != 0) return error.ChildFailed;
+
+    // Phase 2: Truncated disconnect + reconnect + live GET (id 32..39 -> 40).
+    var c2 = try spawn_client(io, exe, sock_path, 32, 8, "drop-reconn");
+    const cfd_d = try accept_poll(lfd, 5000);
+    const r_d = try serve_client_conn(
+        cfd_d,
+        key,
+        uid,
+        pid,
+        st1.store,
+        st1.vault,
+        true,
+        40,
+    );
+    assert(r_d.ops == 4 and r_d.trunc_caught);
+    const cfd_r = try accept_poll(lfd, 5000);
+    const r_r = try serve_client_conn(
+        cfd_r,
+        key,
+        uid,
+        pid,
+        st1.store,
+        st1.vault,
+        false,
+        40,
+    );
+    assert(r_r.ops == 6 and !r_r.trunc_caught);
+    const t2 = try c2.wait(io);
+    if (t2 != .exited or t2.exited != 0) return error.ChildFailed;
+
+    _ = try st1.vault.checkpoint();
+    _ = try st1.vault.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+    _ = linux.close(lfd);
+    unlink_path(sock_path);
+
+    // Phase 3: Plant orphan .tmp + crash-42 daemon child (+8 -> 48).
+    var tmp_buf: [wal.max_disk_path_bytes + 8]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(
+        &tmp_buf,
+        "{s}.tmp",
+        .{wal_path},
+    ) catch return error.PathTooLong;
+    {
+        const tf = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN_AIPC_TMP");
+    }
+    var crash_d = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "--crash-daemon", sock_path, wal_path },
+    });
+    const td = try crash_d.wait(io);
+    if (td != .exited or td.exited != 42) return error.ChildFailed;
+
+    // Phase 4: Cold strict TornFrame refusal + calm recovery + compaction +
+    // cold AF_UNIX audit-all client (48 GETs + ROOT) + single-SB survival!
+    const rec = try make_vault(garden);
+    _ = try rec.vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        rec.wal_mem,
+        rec.store,
+        garden,
+    );
+    if (rec.vault.recover_into(rec.store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+    }
+    try rec.store.init(rec.raw);
+    const rec_n = try rec.vault.recover_and_resume(rec.store, false);
+    assert(rec_n == 48);
+    _ = try rec.vault.demote_to_ram();
+    _ = try rec.vault.promote_to_vn();
+    _ = try rec.vault.checkpoint();
+    const disk_bytes = try rec.vault.save_disk_atomic(
+        io,
+        wal_path,
+        &disk_magic,
+        0,
+        garden,
+    );
+
+    // Cold daemon listener serving all 48 GETs + ROOT over AF_UNIX + PEERCRED!
+    const lfd2 = try open_unix_listener(sock_path);
+    defer {
+        _ = linux.close(lfd2);
+        unlink_path(sock_path);
+    }
+    var c_aud = try spawn_client(io, exe, sock_path, 0, 48, "audit-all");
+    const cfd_a = try accept_poll(lfd2, 5000);
+    const r_a = try serve_client_conn(
+        cfd_a,
+        key,
+        uid,
+        pid,
+        rec.store,
+        rec.vault,
+        false,
+        48,
+    );
+    assert(r_a.ops == 49);
+    const ta = try c_aud.wait(io);
+    if (ta != .exited or ta.exited != 0) return error.ChildFailed;
+
+    // Single-SB fault survival check!
+    const saved_sb0 = rec.vault.sb[0];
+    rec.vault.sb[0].magic ^= 0xffff;
+    const surv = try rec.vault.active_superblock();
+    assert(surv.seq > 0);
+    rec.vault.sb[0] = saved_sb0;
+
+    const root = try compute_store_root(key, rec.store, 48);
+    const want = oracle_root(48);
+    assert(std.mem.eql(u8, &root, &want));
+
+    const hex = std.fmt.bytesToHex(root[0..8], .lower);
+    print(
+        "UNIX_IPC_OK procs=7 bundles=48 peercred_ok=1 stale_unlinked=1 " ++
+            "drop_reconn=1 crash=42 torn=19 sb_survived=1 disk_bytes={d} " ++
+            "root={s}{c}",
+        .{ disk_bytes, hex, nl },
+    );
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    var refusals: usize = 0;
+    const key = master_key();
+    var wrong_key = key;
+    wrong_key[0] ^= 0xff;
+
+    var msg: RpcMsg = .{
+        .op = op_put,
+        .status = st_req,
+        .key_id = 5,
+        .body_len = secret_bytes,
+        .body = std.mem.zeroes([max_body_bytes]u8),
+    };
+    const sec = make_secret(5);
+    @memcpy(msg.body[0..secret_bytes], &sec);
+    var wire: [max_frame_bytes]u8 = undefined;
+    const n = try encode_rpc(key, &msg, 1, &wire);
+    const dec = try decode_rpc(key, wire[0..n]);
+    assert(dec.key_id == 5 and std.mem.eql(u8, dec.body[0..16], &sec));
+
+    // Refusal 1: BadOp on encode
+    var bad_op = msg;
+    bad_op.op = 99;
+    if (encode_rpc(key, &bad_op, 1, &wire)) |_| unreachable else |e| {
+        assert(e == error.BadOp);
+        refusals += 1;
+    }
+    // Refusal 2: BadLen on encode
+    var bad_len = msg;
+    bad_len.body_len = max_body_bytes + 1;
+    if (encode_rpc(key, &bad_len, 1, &wire)) |_| unreachable else |e| {
+        assert(e == error.BadLen);
+        refusals += 1;
+    }
+    // Refusal 3: BadMagic on decode
+    var bm = wire;
+    bm[0] = 'X';
+    if (decode_rpc(key, bm[0..n])) |_| unreachable else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // Refusal 4: AuthFailed on wrong key
+    if (decode_rpc(wrong_key, wire[0..n])) |_| unreachable else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    // Refusal 5: AuthFailed on ciphertext bitflip
+    var bt = wire;
+    bt[header_bytes] ^= 0x80;
+    if (decode_rpc(key, bt[0..n])) |_| unreachable else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    // Refusal 6: AuthFailed on AD (key_id) swap
+    var ba = wire;
+    ba[8] ^= 0x01;
+    if (decode_rpc(key, ba[0..n])) |_| unreachable else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    // Refusal 7: TruncatedEof on short wire
+    if (decode_rpc(key, wire[0 .. n - 4])) |_| unreachable else |e| {
+        assert(e == error.TruncatedEof);
+        refusals += 1;
+    }
+    // Refusal 8: PathTooLong on empty Unix socket path
+    if (make_unix_addr("")) |_| unreachable else |e| {
+        assert(e == error.PathTooLong);
+        refusals += 1;
+    }
+    // Refusal 9: UnauthorizedPeer on mismatched UID over real AF_UNIX pair!
+    const sp = "/tmp/amphora_ipc_selftest_cred.sock";
+    const lfd = try open_unix_listener(sp);
+    defer {
+        _ = linux.close(lfd);
+        unlink_path(sp);
+    }
+    const cfd_cli = try connect_unix(sp);
+    defer _ = linux.close(cfd_cli);
+    const cfd_srv = try accept_poll(lfd, 2000);
+    defer _ = linux.close(cfd_srv);
+    const my_uid: u32 = linux.getuid();
+    const ok_cred = try verify_peer_cred(cfd_srv, my_uid);
+    assert(ok_cred.pid == linux.getpid() and ok_cred.uid == my_uid);
+    if (verify_peer_cred(cfd_srv, my_uid ^ 1)) |_| unreachable else |e| {
+        assert(e == error.UnauthorizedPeer);
+        refusals += 1;
+    }
+    // Refusal 10: Ring-0 WAL dual-SB fault refusal
+    const st = try make_vault(garden);
+    const cell = seal_cell(key, 5, sec);
+    _ = try st.vault.put(key_prefix | 5, &cell);
+    _ = try st.vault.checkpoint();
+    st.vault.sb[0].magic ^= 0xffff;
+    st.vault.sb[1].magic ^= 0xffff;
+    if (st.vault.active_superblock()) |_| unreachable else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+}
+
+fn parse_u32(s: []const u8) IpcError!u32 {
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest(garden) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--daemon")) {
+        if (args.len != 4 or args[2].len == 0 or args[3].len == 0) {
+            print("REFUSED PathTooLong{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_full_daemon(init.io, garden, args[0], args[2], args[3]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--crash-daemon")) {
+        if (args.len != 4) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_crash_daemon_child(
+            init.io,
+            garden,
+            args[0],
+            args[2],
+            args[3],
+        ) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--client")) {
+        if (args.len != 6) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const st = parse_u32(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const cnt = parse_u32(args[4]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_client_mode(args[2], st, cnt, args[5]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

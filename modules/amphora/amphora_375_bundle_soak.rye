@@ -1,0 +1,605 @@
+//! modules/amphora/amphora_375_bundle_soak.rye -- MILESTONE 380 PROVEN LIVE!
+//! BION #376: 8-Core 375-Bundle Ring-2 Amphora Immutable-Bundle Soak!
+//!
+//! Stamp: `20261206.062245`
+//! Ring 2 (`modules/amphora`) reaching downward to Ring 0
+//! (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15`
+//! Vaults x `25` Immutable Bundles (`375` bundles total) inside a `131,072 B`
+//! Ring-0 Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Immutable seal header (`0xA3F0`), valid codec (`1..4`), bounded chunk
+//!     count (`1..64`), vault-boundary containment, monotonic bundle epoch, &
+//!     SHA3-256 bundle seals,
+//!   - Exact per-vault conservation across storage reserve (`52,500,000`) +
+//!     custody bond (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.062245";
+const nl: u8 = 10;
+
+pub const num_vaults: usize = 15;
+pub const bnds_per_vault: usize = 25;
+pub const total_bnds: usize = num_vaults * bnds_per_vault; // 375
+pub const seal_magic_word: u16 = 0xA3F0;
+pub const init_vault_store: u64 = 1_000_000;
+pub const init_vault_bond: u64 = 500_000;
+pub const init_bnd_store: u64 = 100_000;
+pub const init_bnd_bond: u64 = 50_000;
+pub const expected_store: u64 = 52_500_000;
+pub const expected_bond: u64 = 26_250_000;
+pub const total_supply: u64 = expected_store + expected_bond; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const AmphoraBundleError = error{
+    VaultBoundaryViolation,
+    UnknownCodecId,
+    BundleSealedFlagMissing,
+    ChunkCountOutOfBounds,
+    BundleEpochRegression,
+    InsufficientVaultBond,
+    BundleSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const BundleSealOp = struct {
+    vault_id: u16,
+    bnd_id: u16,
+    codec_id: u16,
+    sealed_magic: u16,
+    bundle_epoch: u32,
+    chunk_count: u32,
+    store_grant: u64,
+    bond_dues: u64,
+    bnd_seal: [32]u8,
+};
+
+pub const VaultDesk = struct {
+    vault_id: u16,
+    pad: [2]u8,
+    bnds_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_chunks: u64,
+    store_pool: u64,
+    bond_reserve: u64,
+    vault_fold: [32]u8,
+    vault_root: [32]u8,
+};
+
+pub const BundleSlotState = struct {
+    store_bal: u64,
+    bond_bal: u64,
+    last_epoch: u32,
+    bnds_ok: u32,
+    guard_hits: u32,
+    vault_id: u16,
+    bnd_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    v_start: usize,
+    v_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .v_start = 0, .v_end = 2 },
+    .{ .v_start = 2, .v_end = 4 },
+    .{ .v_start = 4, .v_end = 6 },
+    .{ .v_start = 6, .v_end = 8 },
+    .{ .v_start = 8, .v_end = 10 },
+    .{ .v_start = 10, .v_end = 12 },
+    .{ .v_start = 12, .v_end = 14 },
+    .{ .v_start = 14, .v_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) AmphoraBundleError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].v_start != next or
+            slices[idx].v_end <= slices[idx].v_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].v_end;
+    }
+    if (next != num_vaults) return error.InvalidLanePartition;
+}
+
+fn compute_bnd_seal(op: *const BundleSealOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.vault_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.bnd_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.codec_id, .little);
+    std.mem.writeInt(u16, buf[6..8], op.sealed_magic, .little);
+    std.mem.writeInt(u32, buf[8..12], op.bundle_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.chunk_count, .little);
+    std.mem.writeInt(u64, buf[16..24], op.store_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.bond_dues, .little);
+    h.update("AMPHORA375.BUNDLE.SEAL.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_bundle_op(
+    v_idx: usize,
+    b_idx: usize,
+    round: u32,
+) BundleSealOp {
+    const codec: u16 = @intCast(1 + ((v_idx + b_idx + round) % 4));
+    const chunks: u32 = @intCast(
+        2 + ((v_idx * 11 + b_idx * 7 + round * 5) % 62),
+    );
+    const grant: u64 = 160 +
+        ((v_idx * 13 + b_idx * 7 + round * 5) % 341);
+    const dues: u64 = 80 +
+        ((v_idx * 7 + b_idx * 5 + round * 3) % 171);
+    var op: BundleSealOp = .{
+        .vault_id = @intCast(v_idx),
+        .bnd_id = @intCast(b_idx),
+        .codec_id = codec,
+        .sealed_magic = seal_magic_word,
+        .bundle_epoch = round + 1,
+        .chunk_count = chunks,
+        .store_grant = grant,
+        .bond_dues = dues,
+        .bnd_seal = @splat(0),
+    };
+    op.bnd_seal = compute_bnd_seal(&op);
+    return op;
+}
+
+pub fn admit_bundle_op(
+    desk: *VaultDesk,
+    bnd: *BundleSlotState,
+    op: *const BundleSealOp,
+) AmphoraBundleError!void {
+    if (op.vault_id != desk.vault_id or op.vault_id != bnd.vault_id) {
+        return error.VaultBoundaryViolation;
+    }
+    if (op.sealed_magic != seal_magic_word) {
+        return error.BundleSealedFlagMissing;
+    }
+    if (op.codec_id == 0 or op.codec_id > 4) {
+        return error.UnknownCodecId;
+    }
+    if (op.chunk_count == 0 or op.chunk_count > 64) {
+        return error.ChunkCountOutOfBounds;
+    }
+    if (op.bundle_epoch <= bnd.last_epoch) {
+        return error.BundleEpochRegression;
+    }
+    if (desk.store_pool < op.store_grant or bnd.bond_bal < op.bond_dues) {
+        return error.InsufficientVaultBond;
+    }
+
+    const expected = compute_bnd_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.bnd_seal)) {
+        return error.BundleSealMismatch;
+    }
+
+    desk.store_pool -= op.store_grant;
+    bnd.store_bal += op.store_grant;
+    bnd.bond_bal -= op.bond_dues;
+    desk.bond_reserve += op.bond_dues;
+
+    // Commutative XOR-of-SHA3-256 vault fold into VaultDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.vault_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.bnd_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.bundle_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.chunk_count, .little);
+    h.update("AMPHORA375.BUNDLE.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.vault_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    bnd.last_epoch = op.bundle_epoch;
+    bnd.bnds_ok += 1;
+    bnd.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.bnds_ok += 1;
+    desk.total_chunks += op.chunk_count;
+}
+
+pub fn run_vault(
+    desk: *VaultDesk,
+    bnds: []BundleSlotState,
+    v_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < bnds_per_vault) : (step += 1) {
+            const b = if (reverse) bnds_per_vault - 1 - step else step;
+            const op = make_bundle_op(v_idx, b, r);
+            if ((b + r) % 5 == 0) {
+                var bad = op;
+                const mode = (v_idx + b + r) % 4;
+                if (mode == 0) {
+                    bad.codec_id = 9;
+                } else if (mode == 1) {
+                    bad.sealed_magic ^= 0x00ff;
+                } else if (mode == 2) {
+                    bad.chunk_count = 128;
+                } else {
+                    bad.bnd_seal[0] ^= 0x51;
+                }
+                const res = admit_bundle_op(desk, &bnds[b], &bad);
+                assert(res == error.UnknownCodecId or
+                    res == error.BundleSealedFlagMissing or
+                    res == error.ChunkCountOutOfBounds or
+                    res == error.BundleSealMismatch);
+                desk.guard_refusals += 1;
+                bnds[b].guard_hits += 1;
+            }
+            admit_bundle_op(desk, &bnds[b], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.vault_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.bnds_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_chunks, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.store_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.bond_reserve, .little);
+    h.update("AMPHORA375.BUNDLE.VAULT.V1:");
+    h.update(&buf);
+    h.update(&desk.vault_fold);
+    h.final(&desk.vault_root);
+}
+
+const WorkerCtx = struct {
+    desks: []VaultDesk,
+    bnds: []BundleSlotState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var v = ctx.slice.v_start;
+    while (v < ctx.slice.v_end) : (v += 1) {
+        const base = v * bnds_per_vault;
+        run_vault(
+            &ctx.desks[v],
+            ctx.bnds[base .. base + bnds_per_vault],
+            v,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    bnds_ok: u64,
+    guard_refusals: u64,
+    total_chunks: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []VaultDesk, bnds: []BundleSlotState } {
+    const d_bytes = region.alloc(
+        @intCast(num_vaults * @sizeOf(VaultDesk)),
+    ) catch unreachable;
+    const b_bytes = region.alloc(
+        @intCast(total_bnds * @sizeOf(BundleSlotState)),
+    ) catch unreachable;
+    const desks: []VaultDesk = @alignCast(
+        std.mem.bytesAsSlice(VaultDesk, d_bytes),
+    );
+    const bnds: []BundleSlotState = @alignCast(
+        std.mem.bytesAsSlice(BundleSlotState, b_bytes),
+    );
+
+    var v: usize = 0;
+    while (v < num_vaults) : (v += 1) {
+        desks[v] = .{
+            .vault_id = @intCast(v),
+            .pad = .{ 0, 0 },
+            .bnds_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_chunks = 0,
+            .store_pool = init_vault_store,
+            .bond_reserve = init_vault_bond,
+            .vault_fold = @splat(0),
+            .vault_root = @splat(0),
+        };
+        var b: usize = 0;
+        while (b < bnds_per_vault) : (b += 1) {
+            bnds[v * bnds_per_vault + b] = .{
+                .store_bal = init_bnd_store,
+                .bond_bal = init_bnd_bond,
+                .last_epoch = 0,
+                .bnds_ok = 0,
+                .guard_hits = 0,
+                .vault_id = @intCast(v),
+                .bnd_id = @intCast(b),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .bnds = bnds };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) AmphoraBundleError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .bnds = world.bnds,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var v: usize = 0;
+        while (v < num_vaults) : (v += 1) {
+            const base = v * bnds_per_vault;
+            run_vault(
+                &world.desks[v],
+                world.bnds[base .. base + bnds_per_vault],
+                v,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var bnds_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var chunks_sum: u64 = 0;
+    var store_sum: u64 = 0;
+    var bond_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("AMPHORA375.BUNDLE.ROOT.V1:");
+    for (world.desks) |d| {
+        bnds_ok += d.bnds_ok;
+        guard_ref += d.guard_refusals;
+        chunks_sum += d.total_chunks;
+        store_sum += d.store_pool;
+        bond_sum += d.bond_reserve;
+        gh.update(&d.vault_root);
+    }
+    for (world.bnds) |bn| {
+        if (bn.bnds_ok == rounds) quorum += 1;
+        store_sum += bn.store_bal;
+        bond_sum += bn.bond_bal;
+    }
+
+    if (quorum != total_bnds) return error.QuorumShortfall;
+    const supply_sum = store_sum + bond_sum;
+    if (store_sum != expected_store or bond_sum != expected_bond or
+        supply_sum != total_supply or bnds_ok != total_bnds * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .bnds_ok = bnds_ok,
+        .guard_refusals = guard_ref,
+        .total_chunks = chunks_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: AmphoraBundleError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. VaultBoundaryViolation
+    var b1 = make_bundle_op(0, 0, 0);
+    b1.vault_id = 10;
+    expect_err(
+        admit_bundle_op(&world.desks[0], &world.bnds[0], &b1),
+        error.VaultBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. BundleSealedFlagMissing
+    var b2 = make_bundle_op(0, 0, 0);
+    b2.sealed_magic = 0x0000;
+    expect_err(
+        admit_bundle_op(&world.desks[0], &world.bnds[0], &b2),
+        error.BundleSealedFlagMissing,
+    );
+    ref += 1;
+
+    // 3. UnknownCodecId
+    var b3 = make_bundle_op(0, 0, 0);
+    b3.codec_id = 0;
+    expect_err(
+        admit_bundle_op(&world.desks[0], &world.bnds[0], &b3),
+        error.UnknownCodecId,
+    );
+    ref += 1;
+
+    // 4. InsufficientVaultBond
+    var b4 = make_bundle_op(0, 0, 0);
+    b4.store_grant = init_vault_store + 1;
+    expect_err(
+        admit_bundle_op(&world.desks[0], &world.bnds[0], &b4),
+        error.InsufficientVaultBond,
+    );
+    ref += 1;
+
+    // 5. BundleSealMismatch
+    var b5 = make_bundle_op(0, 0, 0);
+    b5.bnd_seal[0] ^= 0xff;
+    expect_err(
+        admit_bundle_op(&world.desks[0], &world.bnds[0], &b5),
+        error.BundleSealMismatch,
+    );
+    ref += 1;
+
+    // 6. BundleEpochRegression
+    const b6 = make_bundle_op(0, 0, 0);
+    admit_bundle_op(&world.desks[0], &world.bnds[0], &b6) catch unreachable;
+    expect_err(
+        admit_bundle_op(&world.desks[0], &world.bnds[0], &b6),
+        error.BundleEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].v_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "AMPHORA375.BUNDLE.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: AmphoraBundleError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("AMPHORA375.BUNDLE.VAULT.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: amphora_375_bundle_soak -- 375 bundles (15x25), 8 workers, " ++
+            "{d} rounds, {d} seals (chunks={d}, supply={d} drift=0, {d} " ++
+            "guard-ref), fwd==rev, quorum={d}/375, Tally Region {d}/{d} " ++
+            "B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.bnds_ok,
+            par_fwd.total_chunks,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

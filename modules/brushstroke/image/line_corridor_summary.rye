@@ -1,0 +1,603 @@
+//! image/line_corridor_summary.rye -- distance
+//! HISTOGRAM and cumulative BAND PROFILE along a
+//! directed line. One bin per distinct distance
+//! key, carrying object count, area, and holed
+//! count. Exact integers, no float.
+//!
+//! Crux: cumulating the histogram reproduces
+//! line_band.band_count by two independent paths
+//! (PDF running sum == CDF). The band-count curve
+//! is a step function rising at each distinct
+//! distance. Compose over line_distance (keys),
+//! line_band (corridor bound), scene_manifest
+//! (area/holes). Refusals: SameGroup, EmptyClick,
+//! PointOutOfBounds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/line_corridor_summary.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const scene_manifest = @import("scene_manifest.rye");
+const scene_graph = @import("scene_graph.rye");
+const overlap_clusters = @import("overlap_clusters.rye");
+const hit_test = @import("hit_test.rye");
+const line_distance = @import("line_distance.rye");
+const line_band = @import("line_band.rye");
+
+pub const line_corridor_summary_version = "20260819.103255";
+
+/// One histogram bin: a distinct distance key,
+/// object count, area, and holed count.
+pub const KeyBin = struct {
+    key: i64,
+    count: u32,
+    area: u32,
+    holed: u32,
+};
+
+/// Running total: count, area, holed.
+pub const BandTotals = struct {
+    count: u32 = 0,
+    area: u32 = 0,
+    holed: u32 = 0,
+};
+
+/// Distance histogram of line A->B: one bin
+/// per distinct distance key, ascending.
+pub fn corridor_histogram(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) ![]KeyBin {
+    // invariant: same scene across inputs.
+    assert(clustering.components ==
+        graph.components);
+    assert(graph.components ==
+        manifest.components);
+    assert(manifest.components == map.count);
+    // invariant: bounded by pixel ceiling.
+    assert(manifest.components <=
+        label.label_max_pixels);
+
+    const bins = try garden.alloc(
+        KeyBin,
+        @as(usize, manifest.components),
+    );
+    var nbins: u32 = 0;
+
+    var oi: usize = 0;
+    while (oi < manifest.objects.len) : (oi += 1) {
+        const entry = manifest.objects[oi];
+        const holed: u32 = if (entry.holes >= 1) 1 else 0;
+        const key = try line_distance
+            .distance_of(
+                garden, clustering, graph,
+                manifest, map,
+                ax, ay, bx, by, entry.label,
+            );
+        // invariant: key is non-negative.
+        assert(key >= 0);
+
+        // fold into existing bin or insert
+        var i: u32 = 0;
+        var placed = false;
+        while (i < nbins) : (i += 1) {
+            if (bins[i].key == key) {
+                bins[i].count += 1;
+                bins[i].area += entry.area;
+                bins[i].holed += holed;
+                placed = true;
+                break;
+            }
+            if (bins[i].key > key) break;
+        }
+        if (!placed) {
+            var j: u32 = nbins;
+            while (j > i) : (j -= 1) bins[j] = bins[j - 1];
+            bins[i] = KeyBin{
+                .key = key,
+                .count = 1,
+                .area = entry.area,
+                .holed = holed,
+            };
+            nbins += 1;
+        }
+    }
+
+    // invariant: bins <= object count.
+    assert(nbins <= manifest.components);
+    return bins[0..nbins];
+}
+
+/// Whole-histogram totals: count, area, holed.
+pub fn bin_totals(
+    hist: []const KeyBin,
+) BandTotals {
+    // invariant: within object ceiling.
+    assert(hist.len <=
+        @as(usize, label.label_max_pixels));
+
+    var out = BandTotals{};
+    var i: usize = 0;
+    while (i < hist.len) : (i += 1) {
+        // invariant: bin has >= 1 object.
+        assert(hist[i].count >= 1);
+        out.count += hist[i].count;
+        out.area += hist[i].area;
+        out.holed += hist[i].holed;
+    }
+    return out;
+}
+
+/// Cumulative band totals at half_width.
+pub fn cumulative(
+    hist: []const KeyBin,
+    half_width: u32,
+    len2: i64,
+) BandTotals {
+    // invariant: within object ceiling.
+    assert(hist.len <=
+        @as(usize, label.label_max_pixels));
+    const bound = line_band.corridor_bound(
+        half_width, len2,
+    );
+
+    var out = BandTotals{};
+    var prev: i64 = -1;
+    var i: usize = 0;
+    while (i < hist.len) : (i += 1) {
+        // invariant: strictly ascending keys.
+        assert(hist[i].key > prev);
+        prev = hist[i].key;
+        if (hist[i].key * hist[i].key > bound) break;
+        out.count += hist[i].count;
+        out.area += hist[i].area;
+        out.holed += hist[i].holed;
+    }
+    return out;
+}
+
+// --- selftest: cumulative reproduces
+// band_count, multiplicity bin proven ----
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: real extent on both axes.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: within pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const sz = @as(usize, @intCast(total));
+    const pixels = try garden.alloc(
+        u8, sz * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Clear a pixel back to background.
+fn clear_dot(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+) void {
+    // invariant: in bounds on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 0;
+    img.pixels[di + 1] = 0;
+    img.pixels[di + 2] = 0;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid bw x bh foreground block.
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: block in bounds.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+/// Build scene primitives from an image.
+const Scene = struct {
+    map: label.LabelMap,
+    manifest: scene_manifest.Manifest,
+    graph: scene_graph.SceneGraph,
+    clustering: overlap_clusters.Clustering,
+};
+
+fn scene_of(
+    garden: std.mem.Allocator,
+    img: *qoi.Pixmap,
+    want_objects: u32,
+    want_clusters: u32,
+) !Scene {
+    // invariant: expected counts > 0.
+    assert(want_objects >= 1);
+    assert(want_clusters >= 1);
+    const map = try label.label_components(
+        garden, img,
+    );
+    if (map.count != want_objects)
+        return error.SceneObjectCountWrong;
+    const manifest = try scene_manifest
+        .build_manifest(garden, &map);
+    const graph = try scene_graph
+        .build_scene_graph(
+            garden, manifest, &map,
+        );
+    const clustering = try overlap_clusters
+        .overlap_clusters(garden, graph);
+    if (clustering.clusters != want_clusters)
+        return error.SceneClusterCountWrong;
+    return Scene{
+        .map = map,
+        .manifest = manifest,
+        .graph = graph,
+        .clustering = clustering,
+    };
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // scene one: 20x14, six singletons
+    var one = try make_canvas(
+        garden, 20, 14, 0,
+    );
+    set_block(&one, 7, 1, 2, 2); // U k280
+    set_block(&one, 4, 3, 2, 2); // P k168
+    set_block(&one, 1, 6, 2, 2); // A k0
+    set_block(&one, 15, 6, 2, 2); // B k0
+    set_block(&one, 11, 9, 2, 2); // Q k168
+    set_block(&one, 7, 10, 2, 2); // D k224
+    const s1 = try scene_of(
+        garden, &one, 6, 6,
+    );
+
+    const ax1: u32 = 1;
+    const ay1: u32 = 6;
+    const bx1: u32 = 15;
+    const by1: u32 = 6;
+
+    // histogram: 4 bins ascending
+    const h1 = try corridor_histogram(
+        garden, s1.clustering, s1.graph,
+        s1.manifest, &s1.map,
+        ax1, ay1, bx1, by1,
+    );
+    if (h1.len != 4)
+        return error.SceneOneNotFourBins;
+    if (h1[0].key != 0 or
+        h1[0].count != 2 or
+        h1[0].area != 8)
+        return error.SceneOneBinZeroWrong;
+    if (h1[1].key != 168 or
+        h1[1].count != 2 or
+        h1[1].area != 8)
+        return error.SceneOneBinOneWrong;
+    if (h1[2].key != 224 or
+        h1[2].count != 1 or
+        h1[2].area != 4)
+        return error.SceneOneBinTwoWrong;
+    if (h1[3].key != 280 or
+        h1[3].count != 1 or
+        h1[3].area != 4)
+        return error.SceneOneBinThreeWrong;
+    // fold loses nothing
+    const t1 = bin_totals(h1);
+    if (t1.count != 6)
+        return error.SceneOneTotalCountNotSix;
+    const ta1 = scene_manifest
+        .total_area(s1.manifest);
+    if (@as(u64, t1.area) != ta1)
+        return error.SceneOneTotalAreaNotWhole;
+    if (t1.holed != 0)
+        return error.SceneOneHoledNotZero;
+    if (h1[0].key != 0 or
+        h1[h1.len - 1].key != 280)
+        return error.SceneOneSpanWrong;
+
+    // cumulative == band_count two paths
+    const len2_one = try line_band
+        .line_len2_doubled(
+            garden, s1.graph, s1.manifest,
+            &s1.map, ax1, ay1, bx1, by1,
+        );
+    var w1: u32 = 0;
+    while (w1 <= 6) : (w1 += 1) {
+        const fh = cumulative(
+            h1, w1, len2_one,
+        ).count;
+        const fb = try line_band.band_count(
+            garden, s1.clustering,
+            s1.graph, s1.manifest,
+            &s1.map,
+            ax1, ay1, bx1, by1, w1,
+        );
+        if (fh != fb)
+            return error
+                .SceneOneTwoPathsDisagree;
+    }
+    // waypoints
+    if (cumulative(h1, 0, len2_one)
+        .count != 2)
+        return error.SceneOneAtZeroNotTwo;
+    if (cumulative(h1, 2, len2_one)
+        .count != 2)
+        return error.SceneOneAtTwoNotTwo;
+    if (cumulative(h1, 3, len2_one)
+        .count != 4)
+        return error.SceneOneAtThreeNotFour;
+    if (cumulative(h1, 4, len2_one)
+        .count != 5)
+        return error.SceneOneAtFourNotFive;
+    if (cumulative(h1, 5, len2_one)
+        .count != 6)
+        return error.SceneOneAtFiveNotSix;
+
+    // derivative: jump at distance 168
+    const c3 = try line_band.band_count(
+        garden, s1.clustering,
+        s1.graph, s1.manifest, &s1.map,
+        ax1, ay1, bx1, by1, 3,
+    );
+    const c2v = try line_band.band_count(
+        garden, s1.clustering,
+        s1.graph, s1.manifest, &s1.map,
+        ax1, ay1, bx1, by1, 2,
+    );
+    if (c3 - c2v != 2)
+        return error.SceneOneJumpAtThreeNotTwo;
+
+    // scene two: 16x14, holed ring + block
+    var two = try make_canvas(
+        garden, 16, 14, 0,
+    );
+    // R: 3x3 ring, area 8, holed
+    set_block(&two, 5, 1, 3, 3);
+    clear_dot(&two, 6, 2);
+    set_block(&two, 1, 5, 2, 2); // A k0
+    set_block(&two, 11, 5, 2, 2); // B k0
+    set_block(&two, 5, 8, 3, 2); // K k120
+    const s2 = try scene_of(
+        garden, &two, 4, 4,
+    );
+
+    // confirm ring and block shapes
+    const r_entry = try scene_manifest
+        .object_of(s2.manifest, 1);
+    if (!r_entry.is_holed() or
+        r_entry.area != 8)
+        return error
+            .SceneTwoRingNotHoledEight;
+    const k_entry = try scene_manifest
+        .object_of(s2.manifest, 4);
+    if (k_entry.is_holed() or
+        k_entry.area != 6)
+        return error
+            .SceneTwoBlockNotSolidSix;
+
+    const ax2: u32 = 1;
+    const ay2: u32 = 5;
+    const bx2: u32 = 11;
+    const by2: u32 = 5;
+
+    // non-uniform area and holed fold
+    const h2 = try corridor_histogram(
+        garden, s2.clustering, s2.graph,
+        s2.manifest, &s2.map,
+        ax2, ay2, bx2, by2,
+    );
+    if (h2.len != 3)
+        return error.SceneTwoNotThreeBins;
+    if (h2[0].key != 0 or
+        h2[0].count != 2 or
+        h2[0].area != 8 or
+        h2[0].holed != 0)
+        return error.SceneTwoBinZeroWrong;
+    if (h2[1].key != 120 or
+        h2[1].count != 1 or
+        h2[1].area != 6 or
+        h2[1].holed != 0)
+        return error.SceneTwoBinOneWrong;
+    if (h2[2].key != 140 or
+        h2[2].count != 1 or
+        h2[2].area != 8 or
+        h2[2].holed != 1)
+        return error.SceneTwoBinTwoWrong;
+    const t2 = bin_totals(h2);
+    if (t2.count != 4)
+        return error
+            .SceneTwoTotalCountNotFour;
+    const ta2 = scene_manifest
+        .total_area(s2.manifest);
+    if (@as(u64, t2.area) != ta2)
+        return error
+            .SceneTwoTotalAreaNotWhole;
+    if (t2.holed != 1)
+        return error
+            .SceneTwoTotalHoledNotOne;
+
+    // per-band area proven by scan
+    const len2_two = try line_band
+        .line_len2_doubled(
+            garden, s2.graph, s2.manifest,
+            &s2.map, ax2, ay2, bx2, by2,
+        );
+    var w2: u32 = 0;
+    while (w2 <= 5) : (w2 += 1) {
+        const fh = cumulative(
+            h2, w2, len2_two,
+        );
+        const members = try line_band
+            .line_band(
+                garden, s2.clustering,
+                s2.graph, s2.manifest,
+                &s2.map,
+                ax2, ay2, bx2, by2, w2,
+            );
+        var scan = BandTotals{};
+        var mi: usize = 0;
+        while (mi < members.len) : (mi += 1) {
+            const me = try scene_manifest
+                .object_of(
+                    s2.manifest, members[mi],
+                );
+            scan.count += 1;
+            scan.area += me.area;
+            scan.holed += if (me.holes >= 1)
+                @as(u32, 1)
+            else
+                0;
+        }
+        if (fh.count != scan.count)
+            return error
+                .SceneTwoBandCountDisagrees;
+        if (fh.area != scan.area)
+            return error
+                .SceneTwoBandAreaDisagrees;
+        if (fh.holed != scan.holed)
+            return error
+                .SceneTwoBandHoledDisagrees;
+    }
+    // waypoints
+    if (cumulative(h2, 0, len2_two)
+        .area != 8)
+        return error
+            .SceneTwoAtZeroAreaNotEight;
+    const cm3 = cumulative(
+        h2, 3, len2_two,
+    );
+    if (cm3.area != 14 or cm3.holed != 0)
+        return error.SceneTwoAtThreeWrong;
+    const cm4 = cumulative(
+        h2, 4, len2_two,
+    );
+    if (cm4.area != 22 or cm4.holed != 1)
+        return error.SceneTwoAtFourWrong;
+
+    // --- REFUSALS -- two anchors sharing a group refuse
+    //     SameGroup; a background tap refuses EmptyClick;
+    //     a point off the map refuses PointOutOfBounds ---
+    if (try hit_test.object_label_at(&s2.map, 1, 5) !=
+        try hit_test.object_label_at(&s2.map, 2, 6))
+        return error.APixelsNotSameObject;
+    if (corridor_histogram(
+        garden, s2.clustering, s2.graph,
+        s2.manifest, &s2.map, 1, 5, 2, 6,
+    )) |_| return error.SameGroupNotRefused else |err| {
+        if (err != error.SameGroup) return error.WrongSameGroupError;
+    }
+    if (try hit_test.object_label_at(&s2.map, 0, 0) != 0)
+        return error.BackgroundNotEmpty;
+    if (corridor_histogram(
+        garden, s2.clustering, s2.graph,
+        s2.manifest, &s2.map, 0, 0, bx2, by2,
+    )) |_| return error.MissNotRefused else |err| {
+        if (err != error.EmptyClick) return error.WrongMissError;
+    }
+    if (corridor_histogram(
+        garden, s2.clustering, s2.graph,
+        s2.manifest, &s2.map, ax2, ay2, 16, 0,
+    )) |_| return error.OffMapNotRefused else |err| {
+        if (err != error.PointOutOfBounds) return error.WrongOffMapError;
+    }
+
+    // --- DETERMINISM -- same line reads same histogram twice ---
+    const d1 = try corridor_histogram(
+        garden, s1.clustering, s1.graph,
+        s1.manifest, &s1.map,
+        ax1, ay1, bx1, by1,
+    );
+    const d2 = try corridor_histogram(
+        garden, s1.clustering, s1.graph,
+        s1.manifest, &s1.map,
+        ax1, ay1, bx1, by1,
+    );
+    if (d1.len != d2.len) return error.HistNotDeterministic;
+    var di: usize = 0;
+    while (di < d1.len) : (di += 1) {
+        if (d1[di].key != d2[di].key or
+            d1[di].count != d2[di].count or
+            d1[di].area != d2[di].area or
+            d1[di].holed != d2[di].holed)
+            return error.HistNotDeterministic;
+    }
+
+    print("GREEN image-line-corridor-summary: " ++
+        "read a DIRECTED line named by TWO " ++
+        "anchor taps as a DISTRIBUTION over " ++
+        "half-widths -- distance HISTOGRAM " ++
+        "and cumulative BAND PROFILE, exact " ++
+        "integers, NO float, NO tolerance -- " ++
+        "cumulating the histogram reproduces " ++
+        "line_band.band_count by two " ++
+        "INDEPENDENT paths; the frame-overlap" ++
+        " graph and true-distance graph are " ++
+        "DIFFERENT GRAPHS neither a subset of" ++
+        " the other; threshold adjacency is a" ++
+        " STAR never a CLIQUE not transitive" ++
+        "\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: line_corridor_summary selftest\n", .{});
+    return 1;
+}

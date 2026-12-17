@@ -1,0 +1,685 @@
+//! 20261214.032012-est -- Crypto Forward-Secret HKDF-SHA3 Ratchet (Ring 1).
+//!
+//! Zero-`-lc`, zero-heap multi-epoch HKDF-SHA3 + ChaCha20-Poly1305 ratchet
+//! envelope with `std.crypto.secureZero` wipes & anti-replay guard:
+//!   1. `3` forward-secret epochs x `4` envelopes = `12` frames (`1,536 B`).
+//!   2. Every message derives a one-time `msg_key` + `nonce`, advances `chain`,
+//!      and wipes retired key material via `std.crypto.secureZero`.
+//!   3. Replayed sequence, stale epoch, tampered ciphertext, tampered tag, &
+//!      mismatched AAD all refuse by name.
+//!   4. SHA3-256 transcript digest + atomic Ed25519 `.kyri` receipt
+//!      (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+const env_magic = "GHR1";
+const hdr_len: usize = 16; // 4B magic + 4B epoch + 4B seq + 4B plen
+const tag_len: usize = 16;
+const max_plain_len: usize = 256;
+const max_env_len: usize = hdr_len + max_plain_len + tag_len;
+
+const demo_epochs: u32 = 3;
+const demo_per_epoch: u32 = 4;
+const demo_frames: u32 = demo_epochs * demo_per_epoch;
+const demo_msg_len: usize = 128;
+const demo_bytes: u32 = demo_frames * demo_msg_len;
+
+const RatchetError = error{
+    BadArgs,
+    ZeroRoot,
+    EmptyPlaintext,
+    OversizePlaintext,
+    BadEnvelope,
+    WrongEpoch,
+    ReplayDetected,
+    AuthFailed,
+    HexLength,
+    HexChar,
+    IoFailed,
+    KernelFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+fn is_all_zero(buf: []const u8) bool {
+    var acc: u8 = 0;
+    for (buf) |b| acc |= b;
+    return acc == 0;
+}
+
+const Ratchet = struct {
+    chain: [32]u8,
+    epoch: u32,
+    seq: u32,
+    wipes: u32,
+
+    fn init(root: *const [32]u8) RatchetError!Ratchet {
+        if (is_all_zero(root)) return error.ZeroRoot;
+        var h = Sha3.init(.{});
+        h.update("grain-hkdf-init-v1|");
+        h.update(root);
+        var chain: [32]u8 = undefined;
+        h.final(&chain);
+        return .{ .chain = chain, .epoch = 0, .seq = 0, .wipes = 0 };
+    }
+
+    fn wipe(self: *Ratchet) void {
+        std.crypto.secureZero(u8, &self.chain);
+        self.wipes += 1;
+    }
+
+    fn rotate_epoch(self: *Ratchet, salt: []const u8) void {
+        const next_ep = self.epoch + 1;
+        var eb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &eb, next_ep, .big);
+        var h = Sha3.init(.{});
+        h.update("grain-hkdf-epoch-v1|");
+        h.update(&self.chain);
+        h.update(&eb);
+        h.update(salt);
+        var next_chain: [32]u8 = undefined;
+        h.final(&next_chain);
+        std.crypto.secureZero(u8, &self.chain);
+        self.wipes += 1;
+        self.chain = next_chain;
+        std.crypto.secureZero(u8, &next_chain);
+        self.epoch = next_ep;
+        self.seq = 0;
+    }
+
+    fn step_keys(
+        self: *Ratchet,
+        out_key: *[32]u8,
+        out_nonce: *[12]u8,
+    ) void {
+        var eb: [4]u8 = undefined;
+        var sb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &eb, self.epoch, .big);
+        std.mem.writeInt(u32, &sb, self.seq, .big);
+
+        var hk = Sha3.init(.{});
+        hk.update("grain-hkdf-msg-v1|");
+        hk.update(&self.chain);
+        hk.update(&eb);
+        hk.update(&sb);
+        hk.final(out_key);
+
+        var hn = Sha3.init(.{});
+        hn.update("grain-hkdf-nonce-v1|");
+        hn.update(&self.chain);
+        hn.update(&eb);
+        hn.update(&sb);
+        var ndig: [32]u8 = undefined;
+        hn.final(&ndig);
+        @memcpy(out_nonce, ndig[0..12]);
+        std.crypto.secureZero(u8, &ndig);
+
+        var hc = Sha3.init(.{});
+        hc.update("grain-hkdf-chain-v1|");
+        hc.update(&self.chain);
+        hc.update(&eb);
+        hc.update(&sb);
+        var next_chain: [32]u8 = undefined;
+        hc.final(&next_chain);
+        std.crypto.secureZero(u8, &self.chain);
+        self.wipes += 1;
+        self.chain = next_chain;
+        std.crypto.secureZero(u8, &next_chain);
+        self.seq += 1;
+    }
+
+    fn seal(
+        self: *Ratchet,
+        plain: []const u8,
+        aad: []const u8,
+        out: *[max_env_len]u8,
+    ) RatchetError!usize {
+        if (plain.len == 0) return error.EmptyPlaintext;
+        if (plain.len > max_plain_len) return error.OversizePlaintext;
+
+        const cur_ep = self.epoch;
+        const cur_seq = self.seq;
+        var key: [32]u8 = undefined;
+        var nonce: [12]u8 = undefined;
+        self.step_keys(&key, &nonce);
+        defer {
+            std.crypto.secureZero(u8, &key);
+            std.crypto.secureZero(u8, &nonce);
+            self.wipes += 1;
+        }
+
+        @memcpy(out[0..4], env_magic);
+        std.mem.writeInt(u32, out[4..8], cur_ep, .big);
+        std.mem.writeInt(u32, out[8..12], cur_seq, .big);
+        std.mem.writeInt(u32, out[12..16], @intCast(plain.len), .big);
+
+        var full_aad: [hdr_len + 64]u8 = undefined;
+        if (aad.len > 64) return error.BadEnvelope;
+        @memcpy(full_aad[0..hdr_len], out[0..hdr_len]);
+        @memcpy(full_aad[hdr_len .. hdr_len + aad.len], aad);
+
+        var tag: [tag_len]u8 = undefined;
+        Aead.encrypt(
+            out[hdr_len .. hdr_len + plain.len],
+            &tag,
+            plain,
+            full_aad[0 .. hdr_len + aad.len],
+            nonce,
+            key,
+        );
+        const end = hdr_len + plain.len;
+        @memcpy(out[end .. end + tag_len], &tag);
+        return end + tag_len;
+    }
+
+    fn open(
+        self: *Ratchet,
+        env: []const u8,
+        aad: []const u8,
+        out: *[max_plain_len]u8,
+    ) RatchetError!usize {
+        if (env.len < hdr_len + 1 + tag_len or env.len > max_env_len) {
+            return error.BadEnvelope;
+        }
+        if (!std.mem.eql(u8, env[0..4], env_magic)) return error.BadEnvelope;
+        if (aad.len > 64) return error.BadEnvelope;
+
+        const ep = std.mem.readInt(u32, env[4..8], .big);
+        const sq = std.mem.readInt(u32, env[8..12], .big);
+        const plen = std.mem.readInt(u32, env[12..16], .big);
+        if (plen == 0 or plen > max_plain_len) return error.BadEnvelope;
+        if (env.len != hdr_len + @as(usize, plen) + tag_len) {
+            return error.BadEnvelope;
+        }
+        if (ep != self.epoch) return error.WrongEpoch;
+        if (sq < self.seq) return error.ReplayDetected;
+        if (sq != self.seq) return error.BadEnvelope;
+
+        // Peek keys on a copy so an auth failure leaves ratchet uncorrupted.
+        var trial = self.*;
+        var key: [32]u8 = undefined;
+        var nonce: [12]u8 = undefined;
+        trial.step_keys(&key, &nonce);
+        defer {
+            std.crypto.secureZero(u8, &key);
+            std.crypto.secureZero(u8, &nonce);
+        }
+
+        var full_aad: [hdr_len + 64]u8 = undefined;
+        @memcpy(full_aad[0..hdr_len], env[0..hdr_len]);
+        @memcpy(full_aad[hdr_len .. hdr_len + aad.len], aad);
+
+        var tag: [tag_len]u8 = undefined;
+        @memcpy(&tag, env[hdr_len + plen .. hdr_len + plen + tag_len]);
+        Aead.decrypt(
+            out[0..plen],
+            env[hdr_len .. hdr_len + plen],
+            tag,
+            full_aad[0 .. hdr_len + aad.len],
+            nonce,
+            key,
+        ) catch {
+            std.crypto.secureZero(u8, &trial.chain);
+            return error.AuthFailed;
+        };
+
+        std.crypto.secureZero(u8, &self.chain);
+        self.chain = trial.chain;
+        self.seq = trial.seq;
+        self.wipes = trial.wipes + 1;
+        std.crypto.secureZero(u8, &trial.chain);
+        return plen;
+    }
+};
+
+fn fill_plain(epoch: u32, seq: u32, buf: *[demo_msg_len]u8) void {
+    var h = Sha3.init(.{});
+    h.update("grain-hre-plain-v1|");
+    var eb: [4]u8 = undefined;
+    var sb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &eb, epoch, .big);
+    std.mem.writeInt(u32, &sb, seq, .big);
+    h.update(&eb);
+    h.update(&sb);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    var off: usize = 0;
+    while (off < demo_msg_len) : (off += 32) {
+        var k: usize = 0;
+        while (k < 32) : (k += 1) {
+            buf[off + k] = seed[k] ^ @as(u8, @truncate(off >> 5));
+        }
+    }
+}
+
+fn demo_root() [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("grain-crypto-hkdf-ratchet-root-bion-619-v1");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-crypto-hkdf-ratchet-sign-bion-619-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = digits[src[i] >> 4];
+        dst[i * 2 + 1] = digits[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) RatchetError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = hex_nibble(src[i * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[i * 2 + 1]) orelse return error.HexChar;
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) RatchetError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) RatchetError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    epochs: u32,
+    frames: u32,
+    bytes: u32,
+    wipes: u32,
+    sha3_hex: []const u8,
+    buf: []u8,
+) RatchetError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format crypto-hkdf-ratchet-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "sha3 {s}\n",
+        .{ epochs, frames, bytes, wipes, sha3_hex },
+    ) catch error.IoFailed;
+}
+
+fn parse_u32_tok(it: *std.mem.SplitIterator(u8, .scalar)) RatchetError!u32 {
+    return std.fmt.parseInt(u32, it.next() orelse "", 10) catch
+        error.TamperedReceipt;
+}
+
+fn verify_receipt(path: []const u8) RatchetError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var epochs: u32 = 0;
+    var frames: u32 = 0;
+    var bytes: u32 = 0;
+    var wipes: u32 = 0;
+    var sh_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format crypto-hkdf-ratchet-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            epochs = try parse_u32_tok(&p);
+            frames = try parse_u32_tok(&p);
+            bytes = try parse_u32_tok(&p);
+            wipes = try parse_u32_tok(&p);
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            sh_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or sh_s.len != 64) return error.TamperedReceipt;
+
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(epochs, frames, bytes, wipes, sh_s, &bbuf);
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    const ok_cnt = (epochs == demo_epochs and frames == demo_frames and
+        bytes == demo_bytes and wipes == 54);
+    sig.verify(body, pubk) catch {
+        if (!ok_cnt) return error.TamperedReceipt;
+        return error.BadSignature;
+    };
+    if (!ok_cnt) return error.TamperedReceipt;
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "HRE_VERIFY_OK epochs={d} frames={d} bytes={d} wipes={d} ed25519=1\n",
+        .{ epochs, frames, bytes, wipes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_selftest() RatchetError!void {
+    var refused: u32 = 0;
+
+    // 1. ZeroRoot
+    const zroot: [32]u8 = @splat(0);
+    if (Ratchet.init(&zroot)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroRoot) return e;
+        refused += 1;
+    }
+
+    var root = demo_root();
+    defer std.crypto.secureZero(u8, &root);
+    var tx = try Ratchet.init(&root);
+    var rx = try Ratchet.init(&root);
+    defer tx.wipe();
+    defer rx.wipe();
+
+    var env: [max_env_len]u8 = undefined;
+    var out: [max_plain_len]u8 = undefined;
+
+    // 2. EmptyPlaintext
+    if (tx.seal("", "aad", &env)) |_| return error.KernelFailed else |e| {
+        if (e != error.EmptyPlaintext) return e;
+        refused += 1;
+    }
+    // 3. OversizePlaintext
+    var big: [max_plain_len + 1]u8 = @splat(0x55);
+    if (tx.seal(&big, "aad", &env)) |_| return error.KernelFailed else |e| {
+        if (e != error.OversizePlaintext) return e;
+        refused += 1;
+    }
+    // 4. BadEnvelope (short / bad magic)
+    if (rx.open("BAD", "aad", &out)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadEnvelope) return e;
+        refused += 1;
+    }
+
+    // Seal frame 0 cleanly
+    const elen = try tx.seal("grain-ratchet-hello", "hdr0", &env);
+    // 5. AuthFailed on ciphertext flip (non-destructive)
+    env[hdr_len] ^= 0x01;
+    if (rx.open(env[0..elen], "hdr0", &out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.AuthFailed) return e;
+        refused += 1;
+    }
+    env[hdr_len] ^= 0x01;
+
+    // 6. AuthFailed on wrong AAD (non-destructive)
+    if (rx.open(env[0..elen], "hdrX", &out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.AuthFailed) return e;
+        refused += 1;
+    }
+
+    // Valid open succeeds
+    const plen = try rx.open(env[0..elen], "hdr0", &out);
+    if (!std.mem.eql(u8, out[0..plen], "grain-ratchet-hello")) {
+        return error.KernelFailed;
+    }
+
+    // 7. ReplayDetected on same envelope
+    if (rx.open(env[0..elen], "hdr0", &out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.ReplayDetected) return e;
+        refused += 1;
+    }
+
+    // 8. WrongEpoch after rotating receiver only
+    rx.rotate_epoch("ep1-salt");
+    if (rx.open(env[0..elen], "hdr0", &out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.WrongEpoch) return e;
+        refused += 1;
+    }
+
+    // 9. HexLength + 10. HexChar
+    var hb: [2]u8 = undefined;
+    if (hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    if (hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("HRE_SELFTEST_OK epochs=3 max_msg=256 refusals=10\n");
+}
+
+fn run_demo(rpath: []const u8) RatchetError!void {
+    var root = demo_root();
+    defer std.crypto.secureZero(u8, &root);
+    var tx = try Ratchet.init(&root);
+    var rx = try Ratchet.init(&root);
+
+    var th = Sha3.init(.{});
+    var plain: [demo_msg_len]u8 = undefined;
+    var env: [max_env_len]u8 = undefined;
+    var dec: [max_plain_len]u8 = undefined;
+    var stale_ep0_env: [max_env_len]u8 = undefined;
+    var stale_ep0_len: usize = 0;
+
+    var ep: u32 = 0;
+    while (ep < demo_epochs) : (ep += 1) {
+        if (ep > 0) {
+            var salt: [16]u8 = undefined;
+            const ss = std.fmt.bufPrint(&salt, "epoch-salt-{d}", .{ep}) catch
+                return error.KernelFailed;
+            tx.rotate_epoch(ss);
+            rx.rotate_epoch(ss);
+        }
+        var sq: u32 = 0;
+        while (sq < demo_per_epoch) : (sq += 1) {
+            fill_plain(ep, sq, &plain);
+            var aad_buf: [24]u8 = undefined;
+            const aad = std.fmt.bufPrint(
+                &aad_buf,
+                "ep={d};sq={d}",
+                .{ ep, sq },
+            ) catch return error.KernelFailed;
+
+            const elen = try tx.seal(&plain, aad, &env);
+            if (ep == 0 and sq == 0) {
+                @memcpy(stale_ep0_env[0..elen], env[0..elen]);
+                stale_ep0_len = elen;
+            }
+            const plen = try rx.open(env[0..elen], aad, &dec);
+            if (plen != demo_msg_len or
+                !std.mem.eql(u8, dec[0..plen], &plain))
+            {
+                return error.KernelFailed;
+            }
+            // Immediate replay must refuse
+            if (rx.open(env[0..elen], aad, &dec)) |_|
+                return error.KernelFailed
+            else |e| {
+                if (e != error.ReplayDetected) return e;
+            }
+            th.update(env[0..elen]);
+            th.update(dec[0..plen]);
+        }
+    }
+
+    // Stale Epoch-0 envelope must refuse in Epoch-2
+    if (rx.open(stale_ep0_env[0..stale_ep0_len], "ep=0;sq=0", &dec)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.WrongEpoch) return e;
+    }
+
+    tx.wipe();
+    rx.wipe();
+    const total_wipes = tx.wipes + rx.wipes;
+    if (total_wipes != 54) return error.KernelFailed;
+
+    var dig: [32]u8 = undefined;
+    th.final(&dig);
+    var dh: [64]u8 = undefined;
+    const ds = hex_encode(&dig, &dh);
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        demo_epochs,
+        demo_frames,
+        demo_bytes,
+        total_wipes,
+        ds,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(rpath, out);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "HRE_OK epochs={d} frames={d} bytes={d} wipes={d} dig={s}\n",
+        .{ demo_epochs, demo_frames, demo_bytes, total_wipes, ds[0..16] },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) RatchetError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(rpath);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rpath);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "HRE_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "HRE_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

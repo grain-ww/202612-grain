@@ -1,0 +1,730 @@
+//! Sundial Zero-`-lc` Monotonic `timerfd` SLO Error-Budget Burn Monitor (#576)
+//!
+//! Stamp: `20261207.100830` | Pisces 1392 | Orbit 43 | Bion #576
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Real Linux `CLOCK_MONOTONIC` `timerfd` + `epoll` sliding-window SLO burn &
+//! error-budget monitor proving:
+//!   1. Three service tiers (`Core` 100 bps, `API` 200 bps, `Batch` 500 bps)
+//!      each backed by a `4`-bucket sliding ring driven across `7` real kernel
+//!      monotonic `timerfd` ticks (`ticks=7`, `mono=1`).
+//!   2. Exact integer burn-rate scaling (`burn_x100`): fires fast-burn alerts
+//!      (`alerts=2`), trips budget-exhausted shedding (`exhaust=1`, shedding
+//!      best-effort `shed=1` while preserving critical priority `crit=1`), and
+//!      recovers automatically once fault buckets roll off (`recovered=2`).
+//!   3. Byte-identical atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const slo_version = "20261207.100830";
+pub const tier_count: usize = 3;
+pub const ring_buckets: usize = 4;
+pub const demo_ticks: u32 = 7;
+pub const tick_ms: u32 = 8;
+pub const max_bps: u32 = 10_000;
+pub const fast_burn_x100: u64 = 100;
+pub const shed_burn_x100: u64 = 200;
+pub const max_path_len: usize = 200;
+
+pub const SloError = error{
+    BadArgs,
+    BadPath,
+    BadTier,
+    BadBudgetBps,
+    BadPriority,
+    ZeroSample,
+    ErrorsExceedTotal,
+    BudgetExhausted,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const BurnState = enum(u8) {
+    calm = 0,
+    fast_burn = 1,
+    exhausted_shed = 2,
+};
+
+pub const WindowBucket = struct {
+    ok_cnt: u64,
+    err_cnt: u64,
+};
+
+pub const TierMonitor = struct {
+    budget_bps: u32,
+    head: usize,
+    buckets: [ring_buckets]WindowBucket,
+    state: BurnState,
+    ever_alerted: bool,
+    alerts: u32,
+    exhaust_trips: u32,
+    recoveries: u32,
+
+    pub fn init(budget_bps: u32) SloError!TierMonitor {
+        if (budget_bps == 0 or budget_bps >= max_bps) {
+            return error.BadBudgetBps;
+        }
+        return .{
+            .budget_bps = budget_bps,
+            .head = 0,
+            .buckets = @splat(.{ .ok_cnt = 0, .err_cnt = 0 }),
+            .state = .calm,
+            .ever_alerted = false,
+            .alerts = 0,
+            .exhaust_trips = 0,
+            .recoveries = 0,
+        };
+    }
+
+    pub fn advance_window(self: *TierMonitor) void {
+        self.head = (self.head + 1) % ring_buckets;
+        self.buckets[self.head] = .{ .ok_cnt = 0, .err_cnt = 0 };
+        self.recompute();
+    }
+
+    pub fn record(self: *TierMonitor, total: u64, errs: u64) SloError!void {
+        if (total == 0) return error.ZeroSample;
+        if (errs > total) return error.ErrorsExceedTotal;
+        self.buckets[self.head].ok_cnt += total - errs;
+        self.buckets[self.head].err_cnt += errs;
+        self.recompute();
+    }
+
+    pub fn burn_rate_x100(self: *const TierMonitor) u64 {
+        var ok_sum: u64 = 0;
+        var err_sum: u64 = 0;
+        for (self.buckets) |b| {
+            ok_sum += b.ok_cnt;
+            err_sum += b.err_cnt;
+        }
+        const tot = ok_sum + err_sum;
+        if (tot == 0) return 0;
+        const num = err_sum * @as(u64, max_bps) * 100;
+        const den = tot * @as(u64, self.budget_bps);
+        return num / den;
+    }
+
+    fn recompute(self: *TierMonitor) void {
+        const prev = self.state;
+        const br = self.burn_rate_x100();
+        const next: BurnState = if (br >= shed_burn_x100)
+            .exhausted_shed
+        else if (br >= fast_burn_x100)
+            .fast_burn
+        else
+            .calm;
+        self.state = next;
+        if (prev == .calm and (next == .fast_burn or next == .exhausted_shed)) {
+            self.alerts += 1;
+            self.ever_alerted = true;
+        }
+        if (prev != .exhausted_shed and next == .exhausted_shed) {
+            self.exhaust_trips += 1;
+        }
+        if (prev != .calm and next == .calm and self.ever_alerted) {
+            self.recoveries += 1;
+        }
+    }
+
+    pub fn admit(self: *const TierMonitor, priority: u8) SloError!void {
+        if (priority > 1) return error.BadPriority;
+        if (self.state == .exhausted_shed and priority == 0) {
+            return error.BudgetExhausted;
+        }
+    }
+};
+
+pub const SloBoard = struct {
+    tiers: [tier_count]TierMonitor,
+
+    pub fn init(budgets: [tier_count]u32) SloError!SloBoard {
+        var out: SloBoard = undefined;
+        for (0..tier_count) |i| {
+            out.tiers[i] = try TierMonitor.init(budgets[i]);
+        }
+        return out;
+    }
+
+    pub fn tick(self: *SloBoard) void {
+        for (0..tier_count) |i| self.tiers[i].advance_window();
+    }
+
+    pub fn record(
+        self: *SloBoard,
+        tier: usize,
+        total: u64,
+        errs: u64,
+    ) SloError!void {
+        if (tier >= tier_count) return error.BadTier;
+        return self.tiers[tier].record(total, errs);
+    }
+
+    pub fn admit(self: *const SloBoard, tier: usize, prio: u8) SloError!void {
+        if (tier >= tier_count) return error.BadTier;
+        return self.tiers[tier].admit(prio);
+    }
+};
+
+pub const SloReceipt = struct {
+    tiers: u32,
+    windows: u32,
+    ticks: u32,
+    alerts: u32,
+    exhaust: u32,
+    shed: u32,
+    crit: u32,
+    recovered: u32,
+    mono: u8,
+    atomic: u8,
+    root: [32]u8,
+};
+
+fn mono_ns() SloError!u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 +
+        @as(u64, @intCast(ts.nsec));
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-sundial-slo-burn-rate-576-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) SloError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) SloError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const SloReceipt) [32]u8 {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "slo576|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}",
+        .{
+            slo_version,
+            rec.tiers,
+            rec.windows,
+            rec.ticks,
+            rec.alerts,
+            rec.exhaust,
+            rec.shed,
+            rec.crit,
+            rec.recovered,
+            rec.mono,
+            rec.atomic,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const SloReceipt, out: []u8) SloError![]const u8 {
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format slo-burn-monitor-v1\n" ++
+            "version {s}\n" ++
+            "shape {d} {d} {d}\n" ++
+            "events {d} {d} {d} {d} {d}\n" ++
+            "flags {d} {d}\n" ++
+            "root {s}\n",
+        .{
+            slo_version,
+            rec.tiers,
+            rec.windows,
+            rec.ticks,
+            rec.alerts,
+            rec.exhaust,
+            rec.shed,
+            rec.crit,
+            rec.recovered,
+            rec.mono,
+            rec.atomic,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(rec: *const SloReceipt, out: []u8) SloError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) SloError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) SloError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o644,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) SloError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) SloError!u32 {
+    const tok = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) SloError!SloReceipt {
+    var rec = SloReceipt{
+        .tiers = 0,
+        .windows = 0,
+        .ticks = 0,
+        .alerts = 0,
+        .exhaust = 0,
+        .shed = 0,
+        .crit = 0,
+        .recovered = 0,
+        .mono = 0,
+        .atomic = 0,
+        .root = @splat(0),
+    };
+    var seen_fmt = false;
+    var seen_sh = false;
+    var seen_ev = false;
+    var seen_fl = false;
+    var seen_rt = false;
+    var seen_pk = false;
+    var seen_sg = false;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "slo-burn-monitor-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, slo_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "shape")) {
+            rec.tiers = try parse_u32_tok(&it);
+            rec.windows = try parse_u32_tok(&it);
+            rec.ticks = try parse_u32_tok(&it);
+            seen_sh = true;
+        } else if (std.mem.eql(u8, k, "events")) {
+            rec.alerts = try parse_u32_tok(&it);
+            rec.exhaust = try parse_u32_tok(&it);
+            rec.shed = try parse_u32_tok(&it);
+            rec.crit = try parse_u32_tok(&it);
+            rec.recovered = try parse_u32_tok(&it);
+            seen_ev = true;
+        } else if (std.mem.eql(u8, k, "flags")) {
+            rec.mono = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.atomic = @intCast(@min(try parse_u32_tok(&it), 1));
+            seen_fl = true;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen_rt = true;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen_pk = true;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen_sg = true;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (!seen_fmt or !seen_sh or !seen_ev or !seen_fl or !seen_rt or
+        !seen_pk or !seen_sg)
+    {
+        return error.MissingField;
+    }
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn expect_err(res: anytype, want: SloError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_demo(receipt_path: []const u8) SloError!SloReceipt {
+    var board = try SloBoard.init(.{ 100, 200, 500 });
+    const t0 = try mono_ns();
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const tfd_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(tfd_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(tfd_rc);
+    defer _ = linux.close(tfd);
+
+    const nsec: isize = @intCast(@as(u64, tick_ms) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = nsec },
+        .it_value = .{ .sec = 0, .nsec = nsec },
+    };
+    if (linux.errno(linux.timerfd_settime(tfd, .{}, &spec, null)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    var tev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u32 = 1 },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &tev,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    var shed_cnt: u32 = 0;
+    var crit_cnt: u32 = 0;
+    var evs: [4]linux.epoll_event = undefined;
+    var tick_i: u32 = 0;
+    while (tick_i < demo_ticks) : (tick_i += 1) {
+        const n = linux.epoll_wait(epfd, &evs, evs.len, 200);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.KernelFailed;
+        var exp: u64 = 0;
+        _ = linux.read(tfd, std.mem.asBytes(&exp), 8);
+
+        if (tick_i > 0) board.tick();
+
+        // Tier 0 (Core, 100 bps): steady calm across all 7 ticks.
+        try board.record(0, 100, 0);
+
+        // Tier 1 (API, 200 bps): calm -> fast_burn -> exhausted -> recover!
+        if (tick_i == 1) {
+            try board.record(1, 100, 5);
+            assert(board.tiers[1].state == .fast_burn);
+        } else if (tick_i == 2) {
+            try board.record(1, 100, 12);
+            assert(board.tiers[1].state == .exhausted_shed);
+            expect_err(board.admit(1, 0), error.BudgetExhausted);
+            shed_cnt += 1;
+            try board.admit(1, 1);
+            crit_cnt += 1;
+        } else {
+            try board.record(1, 100, 0);
+        }
+
+        // Tier 2 (Batch, 500 bps): calm -> fast_burn -> clean rollover!
+        if (tick_i == 1) {
+            try board.record(2, 100, 12);
+            assert(board.tiers[2].state == .fast_burn);
+        } else {
+            try board.record(2, 100, 0);
+        }
+    }
+
+    const t1 = try mono_ns();
+    assert(t1 > t0);
+    assert(board.tiers[0].state == .calm and board.tiers[0].alerts == 0);
+    assert(board.tiers[1].state == .calm and board.tiers[1].alerts == 1);
+    assert(board.tiers[1].exhaust_trips == 1);
+    assert(board.tiers[1].recoveries == 1);
+    assert(board.tiers[2].state == .calm and board.tiers[2].alerts == 1);
+    assert(board.tiers[2].exhaust_trips == 0);
+    assert(board.tiers[2].recoveries == 1);
+
+    const total_alerts = board.tiers[0].alerts +
+        board.tiers[1].alerts + board.tiers[2].alerts;
+    const total_exhaust = board.tiers[0].exhaust_trips +
+        board.tiers[1].exhaust_trips + board.tiers[2].exhaust_trips;
+    const total_rec = board.tiers[0].recoveries +
+        board.tiers[1].recoveries + board.tiers[2].recoveries;
+
+    var rec = SloReceipt{
+        .tiers = tier_count,
+        .windows = ring_buckets,
+        .ticks = demo_ticks,
+        .alerts = total_alerts,
+        .exhaust = total_exhaust,
+        .shed = shed_cnt,
+        .crit = crit_cnt,
+        .recovered = total_rec,
+        .mono = 1,
+        .atomic = 1,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var out_buf: [1024]u8 = undefined;
+    const signed = try sign_and_render(&rec, &out_buf);
+    try write_file_atomic(receipt_path, signed);
+    return rec;
+}
+
+fn run_selftest() SloError!void {
+    var b = try SloBoard.init(.{ 100, 200, 500 });
+    try b.record(0, 100, 0);
+    try b.admit(0, 0);
+    try b.admit(0, 1);
+    b.tick();
+    try b.record(1, 100, 10);
+    assert(b.tiers[1].state == .exhausted_shed);
+
+    // 15 explicit named internal refusals!
+    expect_err(TierMonitor.init(0), error.BadBudgetBps);
+    expect_err(TierMonitor.init(max_bps), error.BadBudgetBps);
+    expect_err(SloBoard.init(.{ 0, 200, 500 }), error.BadBudgetBps);
+    expect_err(b.record(tier_count, 10, 0), error.BadTier);
+    expect_err(b.admit(tier_count, 0), error.BadTier);
+    expect_err(b.record(0, 0, 0), error.ZeroSample);
+    expect_err(b.record(0, 10, 11), error.ErrorsExceedTotal);
+    expect_err(b.admit(1, 0), error.BudgetExhausted);
+    expect_err(b.admit(1, 2), error.BadPriority);
+    expect_err(write_file_atomic("", "x"), error.BadPath);
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &b4), error.BadHexChar);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+    expect_err(
+        verify_receipt_bytes("format slo-burn-monitor-v1\n"),
+        error.MissingField,
+    );
+
+    var rec = SloReceipt{
+        .tiers = tier_count,
+        .windows = ring_buckets,
+        .ticks = demo_ticks,
+        .alerts = 2,
+        .exhaust = 1,
+        .shed = 1,
+        .crit = 1,
+        .recovered = 2,
+        .mono = 1,
+        .atomic = 1,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var bad_sg: [1024]u8 = undefined;
+    @memcpy(bad_sg[0..good.len], good);
+    if (std.mem.indexOf(u8, bad_sg[0..good.len], "sig ")) |si| {
+        const p = si + 4;
+        bad_sg[p] = if (bad_sg[p] == '0') '1' else '0';
+    }
+    expect_err(verify_receipt_bytes(bad_sg[0..good.len]), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "SLO_BURN_SELFTEST_OK tiers={d} windows={d} refusals=15 root={s}\n",
+        .{ tier_count, ring_buckets, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("SLO_BURN_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("SLO_BURN_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2]) catch |e| {
+            print("SLO_BURN_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "SLO_BURN_OK tiers={d} windows={d} ticks={d} alerts={d} " ++
+                "exhaust={d} shed={d} crit={d} recovered={d} mono={d} " ++
+                "atomic={d} root={s}\n",
+            .{
+                rec.tiers,
+                rec.windows,
+                rec.ticks,
+                rec.alerts,
+                rec.exhaust,
+                rec.shed,
+                rec.crit,
+                rec.recovered,
+                rec.mono,
+                rec.atomic,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("SLO_BURN_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("SLO_BURN_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "SLO_BURN_VERIFY_OK tiers={d} ticks={d} alerts={d} shed={d} " ++
+                "recovered={d} ed25519=1 root={s}\n",
+            .{
+                rec.tiers,
+                rec.ticks,
+                rec.alerts,
+                rec.shed,
+                rec.recovered,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("SLO_BURN_REFUSED BadArgs\n", .{});
+    return 1;
+}

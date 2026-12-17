@@ -1,0 +1,654 @@
+//! modules/pond/apps/con_comlink_cursors.rye -- 8-Core 375-Steward Conifer
+//! (`con`) Multi-Steward Comlink Causal Cursor Sync over Ring-0 Tally Region.
+//!
+//! Stamp: `20261205.224456`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../../tally/region.rye`, zero climbs), uniting real Conifer `ConState` /
+//! `ConBuffer` Kakoune selection replays (`con_kak.rye`, `con_buffer.rye`)
+//! with 375-steward (`15` galaxies x `25` stewards) Comlink causal cursor
+//! broadcast and order-independent Lamport CRDT convergence inside a `131072 B`
+//! Ring-0 Tally `Region` across `8` Oregon OS threads (zero `-lc`, `<= 80`
+//! cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+const cb = @import("con_buffer.rye");
+const ck = @import("con_kak.rye");
+const Sel = cb.Sel;
+const ConState = ck.ConState;
+
+pub const version = "20261205.224456";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const stewards_per_galaxy: usize = 25;
+pub const total_stewards: usize = num_galaxies * stewards_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const constel_tag: u16 = 0xC057;
+pub const region_cap: usize = 131072;
+
+pub const CursorSyncError = error{
+    QuarantineBreach,
+    InvalidSteward,
+    CursorOutOfBounds,
+    ZeroLamport,
+    StaleDocument,
+    ForgedCursorUpdate,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const CursorSlot = struct {
+    anchor: u32,
+    cursor: u32,
+    lamport: u32,
+};
+
+pub const StewardCursorTable = struct {
+    slots: [stewards_per_galaxy]CursorSlot,
+    cursor_xor: [32]u8,
+    updates_merged: u32,
+    max_lamport: u32,
+    converged: bool,
+};
+
+pub const CursorUpdate = struct {
+    galaxy: u16,
+    steward: u16,
+    anchor: u32,
+    cursor: u32,
+    lamport: u32,
+    quarantine_tag: u16,
+    doc_sha3: [32]u8,
+    mac: [32]u8,
+};
+
+pub const ConiferSeed = struct {
+    buf_len: u32,
+    doc_sha3: [32]u8,
+    sels: [stewards_per_galaxy]Sel,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) CursorSyncError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+const seed_doc =
+    "sky: vishakha revati conifer pond\n" ++
+    "ring: zero tally region garden\n" ++
+    "mesh: comlink blaze weave quorum\n" ++
+    "token: nala wood wov aege dar ore\n" ++
+    "status: red pier ready  \n";
+
+const steward_scripts = [stewards_per_galaxy][]const u8{
+    "gg<a-i>w",
+    "ggw<a-i>w",
+    "gg2w<a-i>w",
+    "gg3w<a-i>w",
+    "ggx",
+    "2g<a-i>w",
+    "2gw<a-i>w",
+    "2g2w<a-i>w",
+    "2g3w<a-i>w",
+    "2gx",
+    "3g<a-i>w",
+    "3gw<a-i>w",
+    "3g2w<a-i>w",
+    "3g3w<a-i>w",
+    "3gx",
+    "4g<a-i>w",
+    "4gw<a-i>w",
+    "4g2w<a-i>w",
+    "4g3w<a-i>w",
+    "4gx",
+    "5g<a-i>w",
+    "5gw<a-i>w",
+    "5g2w<a-i>w",
+    "5gghl",
+    "ge",
+};
+
+fn build_conifer_seed(st: *ConState) !ConiferSeed {
+    st.init();
+    try st.load(seed_doc);
+    // Real Conifer Kakoune edit + inline TAME trim/nl/lint verification!
+    try st.replay("%sred<ret>cgreen<esc>:trim<ret>:nl<ret>:check<ret>");
+    try st.check_tame();
+
+    const txt = st.text();
+    assert(txt.len > 0);
+    var doc_sha3: [32]u8 = undefined;
+    Sha3_256.hash(txt, &doc_sha3, .{});
+
+    var seed = ConiferSeed{
+        .buf_len = @intCast(txt.len),
+        .doc_sha3 = doc_sha3,
+        .sels = undefined,
+    };
+
+    var i: usize = 0;
+    while (i < stewards_per_galaxy) : (i += 1) {
+        try st.replay(steward_scripts[i]);
+        const s = st.buf.sels[st.buf.main_sel];
+        assert(s.anchor < seed.buf_len);
+        assert(s.cursor < seed.buf_len);
+        seed.sels[i] = s;
+    }
+    return seed;
+}
+
+fn cursor_mac(u: *const CursorUpdate) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("conifer-comlink-cursor-v1:");
+    var hdr: [18]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], u.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], u.steward, .little);
+    std.mem.writeInt(u32, hdr[4..8], u.anchor, .little);
+    std.mem.writeInt(u32, hdr[8..12], u.cursor, .little);
+    std.mem.writeInt(u32, hdr[12..16], u.lamport, .little);
+    std.mem.writeInt(u16, hdr[16..18], u.quarantine_tag, .little);
+    h.update(&hdr);
+    h.update(&u.doc_sha3);
+    h.final(&out);
+    return out;
+}
+
+pub fn validate_cursor_update(
+    u: *const CursorUpdate,
+    buf_len: u32,
+    doc_sha3: *const [32]u8,
+) CursorSyncError!void {
+    if (u.quarantine_tag != constel_tag) return error.QuarantineBreach;
+    if (u.galaxy >= num_galaxies or u.steward >= stewards_per_galaxy) {
+        return error.InvalidSteward;
+    }
+    if (u.anchor >= buf_len or u.cursor >= buf_len) {
+        return error.CursorOutOfBounds;
+    }
+    if (u.lamport == 0) return error.ZeroLamport;
+    if (!std.mem.eql(u8, &u.doc_sha3, doc_sha3)) {
+        return error.StaleDocument;
+    }
+    const want = cursor_mac(u);
+    if (!std.mem.eql(u8, &u.mac, &want)) return error.ForgedCursorUpdate;
+}
+
+fn merge_cursor_update(
+    tbl: *StewardCursorTable,
+    u: *const CursorUpdate,
+) void {
+    const o: usize = u.steward;
+    const cur = tbl.slots[o];
+    const newer = (u.lamport > cur.lamport) or
+        (u.lamport == cur.lamport and
+            (u.anchor > cur.anchor or
+                (u.anchor == cur.anchor and u.cursor > cur.cursor)));
+    if (newer) {
+        tbl.slots[o] = .{
+            .anchor = u.anchor,
+            .cursor = u.cursor,
+            .lamport = u.lamport,
+        };
+    }
+    var b: usize = 0;
+    while (b < 32) : (b += 1) {
+        tbl.cursor_xor[b] ^= u.mac[b];
+    }
+    if (u.lamport > tbl.max_lamport) tbl.max_lamport = u.lamport;
+    tbl.updates_merged += 1;
+}
+
+fn fold_galaxy_cursors(tables: []const StewardCursorTable) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("conifer-375-galaxy-cursors-v1:");
+    var i: usize = 0;
+    while (i < tables.len) : (i += 1) {
+        var j: usize = 0;
+        while (j < stewards_per_galaxy) : (j += 1) {
+            var b12: [12]u8 = undefined;
+            const s = tables[i].slots[j];
+            std.mem.writeInt(u32, b12[0..4], s.anchor, .little);
+            std.mem.writeInt(u32, b12[4..8], s.cursor, .little);
+            std.mem.writeInt(u32, b12[8..12], s.lamport, .little);
+            h.update(&b12);
+        }
+        h.update(&tables[i].cursor_xor);
+    }
+    h.final(&out);
+    return out;
+}
+
+fn slots_equal(
+    a: *const [stewards_per_galaxy]CursorSlot,
+    b: *const [stewards_per_galaxy]CursorSlot,
+) bool {
+    var i: usize = 0;
+    while (i < stewards_per_galaxy) : (i += 1) {
+        if (a[i].anchor != b[i].anchor or
+            a[i].cursor != b[i].cursor or
+            a[i].lamport != b[i].lamport)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub const CursorMesh = struct {
+    backing: [region_cap]u8 align(8),
+    region: Region,
+    tables: []StewardCursorTable,
+    seed: ConiferSeed,
+    galaxy_roots: [num_galaxies][32]u8,
+    galaxy_updates: [num_galaxies]u64,
+
+    pub fn init(self: *CursorMesh, seed: ConiferSeed) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const need = total_stewards * @sizeOf(StewardCursorTable);
+        const bytes = self.region.alloc(need) catch unreachable;
+        self.tables = @as(
+            [*]StewardCursorTable,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_stewards];
+        self.seed = seed;
+
+        var i: usize = 0;
+        while (i < total_stewards) : (i += 1) {
+            var s: usize = 0;
+            while (s < stewards_per_galaxy) : (s += 1) {
+                self.tables[i].slots[s] = .{
+                    .anchor = 0,
+                    .cursor = 0,
+                    .lamport = 0,
+                };
+            }
+            self.tables[i].cursor_xor = @splat(0);
+            self.tables[i].updates_merged = 0;
+            self.tables[i].max_lamport = 0;
+            self.tables[i].converged = false;
+        }
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+            self.galaxy_updates[g] = 0;
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    fn run_galaxy(self: *CursorMesh, g: usize, rounds: u32) !void {
+        const base = g * stewards_per_galaxy;
+        const fwd = self.tables[base .. base + stewards_per_galaxy];
+
+        // Shadow cohort receives reversed delivery order (24..0) to prove
+        // strict order-independent Lamport CRDT cursor convergence!
+        var rev: [stewards_per_galaxy]StewardCursorTable = undefined;
+        var p0: usize = 0;
+        while (p0 < stewards_per_galaxy) : (p0 += 1) {
+            var s0: usize = 0;
+            while (s0 < stewards_per_galaxy) : (s0 += 1) {
+                rev[p0].slots[s0] = .{ .anchor = 0, .cursor = 0, .lamport = 0 };
+            }
+            rev[p0].cursor_xor = @splat(0);
+            rev[p0].updates_merged = 0;
+            rev[p0].max_lamport = 0;
+            rev[p0].converged = false;
+        }
+
+        var ups: [stewards_per_galaxy]CursorUpdate = undefined;
+        var r: u32 = 1;
+        while (r <= rounds) : (r += 1) {
+            var orig: usize = 0;
+            while (orig < stewards_per_galaxy) : (orig += 1) {
+                const idx = (orig + g + r) % stewards_per_galaxy;
+                const sel = self.seed.sels[idx];
+                var u = CursorUpdate{
+                    .galaxy = @intCast(g),
+                    .steward = @intCast(orig),
+                    .anchor = sel.anchor,
+                    .cursor = sel.cursor,
+                    .lamport = r,
+                    .quarantine_tag = constel_tag,
+                    .doc_sha3 = self.seed.doc_sha3,
+                    .mac = @splat(0),
+                };
+                u.mac = cursor_mac(&u);
+                try validate_cursor_update(
+                    &u,
+                    self.seed.buf_len,
+                    &self.seed.doc_sha3,
+                );
+                ups[orig] = u;
+            }
+
+            var dst: usize = 0;
+            while (dst < stewards_per_galaxy) : (dst += 1) {
+                var k: usize = 0;
+                while (k < stewards_per_galaxy) : (k += 1) {
+                    merge_cursor_update(&fwd[dst], &ups[k]);
+                    merge_cursor_update(
+                        &rev[dst],
+                        &ups[stewards_per_galaxy - 1 - k],
+                    );
+                    self.galaxy_updates[g] += 1;
+                }
+            }
+        }
+
+        const fwd_root = fold_galaxy_cursors(fwd);
+        const rev_root = fold_galaxy_cursors(&rev);
+        if (!std.mem.eql(u8, &fwd_root, &rev_root)) {
+            return error.OrderConvergenceDrift;
+        }
+
+        var i: usize = 0;
+        while (i < stewards_per_galaxy) : (i += 1) {
+            if (!std.mem.eql(u8, &fwd[i].cursor_xor, &fwd[0].cursor_xor) or
+                !slots_equal(&fwd[i].slots, &fwd[0].slots))
+            {
+                return error.QuorumShortfall;
+            }
+            var j: usize = 0;
+            while (j < stewards_per_galaxy) : (j += 1) {
+                assert(fwd[i].slots[j].anchor < self.seed.buf_len);
+                assert(fwd[i].slots[j].cursor < self.seed.buf_len);
+                assert(fwd[i].slots[j].lamport == rounds);
+            }
+            fwd[i].converged = true;
+        }
+        self.galaxy_roots[g] = fwd_root;
+    }
+
+    pub fn run_serial(self: *CursorMesh, rounds: u32) !void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            try self.run_galaxy(g, rounds);
+        }
+    }
+
+    pub fn run_parallel(self: *CursorMesh, rounds: u32) !void {
+        try validate_lanes(&canonical_lanes);
+        var threads: [num_lanes]std.Thread = undefined;
+        var lane_errs: [num_lanes]?anyerror = @splat(null);
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l] = try std.Thread.spawn(
+                .{},
+                lane_worker,
+                .{ self, canonical_lanes[l], rounds, &lane_errs[l] },
+            );
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l].join();
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (lane_errs[l]) |e| return e;
+        }
+    }
+
+    pub fn converged_count(self: *const CursorMesh) u32 {
+        var c: u32 = 0;
+        var i: usize = 0;
+        while (i < total_stewards) : (i += 1) {
+            if (self.tables[i].converged) c += 1;
+        }
+        return c;
+    }
+
+    pub fn total_updates(self: *const CursorMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_updates[g];
+        return s;
+    }
+
+    pub fn composite_root(self: *const CursorMesh) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("conifer-375-comlink-cursors-v1:");
+        h.update(&self.seed.doc_sha3);
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            h.update(&self.galaxy_roots[g]);
+        }
+        h.final(&out);
+        return out;
+    }
+};
+
+fn lane_worker(
+    mesh: *CursorMesh,
+    slice: LaneSlice,
+    rounds: u32,
+    err_slot: *?anyerror,
+) void {
+    var g = slice.g_start;
+    while (g < slice.g_end) : (g += 1) {
+        mesh.run_galaxy(g, rounds) catch |e| {
+            err_slot.* = e;
+            return;
+        };
+    }
+}
+
+fn verify_refusals(seed: *const ConiferSeed) !u32 {
+    var refs: u32 = 0;
+    var base = CursorUpdate{
+        .galaxy = 0,
+        .steward = 1,
+        .anchor = seed.sels[0].anchor,
+        .cursor = seed.sels[0].cursor,
+        .lamport = 1,
+        .quarantine_tag = constel_tag,
+        .doc_sha3 = seed.doc_sha3,
+        .mac = @splat(0),
+    };
+    base.mac = cursor_mac(&base);
+
+    // 1. QuarantineBreach
+    var c1 = base;
+    c1.quarantine_tag = 0x1234;
+    c1.mac = cursor_mac(&c1);
+    if (validate_cursor_update(&c1, seed.buf_len, &seed.doc_sha3)) |_| {
+        return error.QAccepted;
+    } else |err| {
+        if (err != error.QuarantineBreach) return err;
+    }
+    refs += 1;
+
+    // 2. InvalidSteward
+    var c2 = base;
+    c2.steward = 99;
+    c2.mac = cursor_mac(&c2);
+    if (validate_cursor_update(&c2, seed.buf_len, &seed.doc_sha3)) |_| {
+        return error.SAccepted;
+    } else |err| {
+        if (err != error.InvalidSteward) return err;
+    }
+    refs += 1;
+
+    // 3. CursorOutOfBounds
+    var c3 = base;
+    c3.cursor = seed.buf_len;
+    c3.mac = cursor_mac(&c3);
+    if (validate_cursor_update(&c3, seed.buf_len, &seed.doc_sha3)) |_| {
+        return error.BAccepted;
+    } else |err| {
+        if (err != error.CursorOutOfBounds) return err;
+    }
+    refs += 1;
+
+    // 4. ZeroLamport
+    var c4 = base;
+    c4.lamport = 0;
+    c4.mac = cursor_mac(&c4);
+    if (validate_cursor_update(&c4, seed.buf_len, &seed.doc_sha3)) |_| {
+        return error.ZAccepted;
+    } else |err| {
+        if (err != error.ZeroLamport) return err;
+    }
+    refs += 1;
+
+    // 5. StaleDocument
+    var c5 = base;
+    c5.doc_sha3[0] ^= 0xff;
+    c5.mac = cursor_mac(&c5);
+    if (validate_cursor_update(&c5, seed.buf_len, &seed.doc_sha3)) |_| {
+        return error.DAccepted;
+    } else |err| {
+        if (err != error.StaleDocument) return err;
+    }
+    refs += 1;
+
+    // 6. ForgedCursorUpdate
+    var c6 = base;
+    c6.mac[0] ^= 0xff;
+    if (validate_cursor_update(&c6, seed.buf_len, &seed.doc_sha3)) |_| {
+        return error.FAccepted;
+    } else |err| {
+        if (err != error.ForgedCursorUpdate) return err;
+    }
+    refs += 1;
+
+    // 7. InvalidLanePartition
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].g_end = 3;
+    if (validate_lanes(&bad_lanes)) |_| return error.LAccepted else |err| {
+        if (err != error.InvalidLanePartition) return err;
+    }
+    refs += 1;
+
+    // 8. InvalidSignature
+    const sk: [32]u8 = @splat(0x61);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    var msg: [32]u8 = @splat(3);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 1;
+    if (sig.verify(&msg, kp.public_key)) |_| {
+        return error.BadSigAccepted;
+    } else |_| {}
+    refs += 1;
+
+    assert(refs == 8);
+    return refs;
+}
+
+fn hex_prefix(d: [32]u8, out: *[16]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..16];
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const st = try garden.create(ConState);
+    const seed = try build_conifer_seed(st);
+
+    const m_ser = try garden.create(CursorMesh);
+    m_ser.init(seed);
+    try m_ser.run_serial(rounds);
+    const root_s = m_ser.composite_root();
+
+    const m_par = try garden.create(CursorMesh);
+    m_par.init(seed);
+    try m_par.run_parallel(rounds);
+    const root_p = m_par.composite_root();
+
+    if (!std.mem.eql(u8, &root_s, &root_p)) {
+        print("REFUSED ParallelRootDrift{c}", .{nl});
+        return 1;
+    }
+    const q = m_par.converged_count();
+    if (q != total_stewards) {
+        print("REFUSED QuorumShortfall{c}", .{nl});
+        return 1;
+    }
+
+    const sk: [32]u8 = @splat(0x79);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    const sig = try kp.sign(&root_p, null);
+    sig.verify(&root_p, kp.public_key) catch {
+        print("REFUSED InvalidSignature{c}", .{nl});
+        return 1;
+    };
+
+    const refs = try verify_refusals(&seed);
+    var hex: [16]u8 = undefined;
+    print(
+        "GREEN: conifer_con_comlink_cursors -- 375 stewards (15x25), " ++
+            "{d} lanes, {d} rounds, {d} updates merged, buf={d} B, " ++
+            "quorum={d}/375, fwd==rev, region={d}/{d} B, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            m_par.total_updates(),
+            seed.buf_len,
+            q,
+            m_par.region.used(),
+            m_par.region.capacity(),
+            hex_prefix(root_p, &hex),
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

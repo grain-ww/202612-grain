@@ -1,0 +1,667 @@
+//! modules/skislope/blaze_facts_375_soak.rye -- 8-Core 375-Peer Blaze
+//! Content-Addressed Fact-Graph, Deduplicated Cache, & Forgetting Soak.
+//!
+//! Stamp: `20261206.003019`
+//! Ring 3 (`modules/skislope`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `375` deterministic fact-store
+//! peers (`15` galaxies x `25` peers) into a `131072 B` Ring-0 Tally `Region`
+//! across `8` Oregon OS threads, proving `blaze-and-facts.md` invariants:
+//! cellar chapters & SHA3-256 witness bolts, shift-resilient content-defined
+//! chunking (CDC), bounded content-addressed cache deduplication with explicit
+//! hit/miss accounting, verify-before-keep integrity, cycle-free causal DAG
+//! provenance (`parent_id < fact_id`), purposeful forgetting tombstones,
+//! order-independent `fwd == rev` reconciliation, `quorum=375/375`,
+//! `serial == parallel` Ed25519 + SHA3-256 seal, and `8 + 3` named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.003019";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+// Content-defined chunking (CDC) & bounded content-addressed cache limits.
+pub const min_chunk_bytes: usize = 8;
+pub const max_chunk_bytes: usize = 64;
+pub const cache_cap: usize = 32;
+pub const max_tombstones: usize = 16;
+
+pub const BlazeError = error{
+    CycleDetected,
+    DigestMismatch,
+    ChunkBoundaryOverflow,
+    CacheCapacityExceeded,
+    TombstoneResurrection,
+    InvalidLanePartition,
+    OrderConvergenceDrift,
+    InvalidSignature,
+    QuorumShortfall,
+};
+
+pub const FactPeer = struct {
+    galaxy: u16,
+    peer_id: u16,
+    chapter: u16,
+    facts_committed: u32,
+    cdc_chunks: u32,
+    cache_hits: u32,
+    cache_misses: u32,
+    tombstones: u32,
+    bolt_head: [8]u8,
+};
+
+pub const GalaxyFactSeal = struct {
+    galaxy: u16,
+    facts_committed: u32,
+    cdc_chunks: u32,
+    cache_hits: u32,
+    cache_misses: u32,
+    tombstones: u32,
+    galaxy_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) BlazeError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+pub fn check_causal_edge(parent_id: u32, fact_id: u32) BlazeError!void {
+    if (fact_id == 0 or parent_id >= fact_id) return error.CycleDetected;
+}
+
+pub fn check_chunk_bounds(chunk_len: usize) BlazeError!void {
+    if (chunk_len < min_chunk_bytes or chunk_len > max_chunk_bytes) {
+        return error.ChunkBoundaryOverflow;
+    }
+}
+
+pub fn hash_resin(payload: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("blaze-resin-chunk-v1:");
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn verify_before_keep(
+    payload: []const u8,
+    claimed: [32]u8,
+) BlazeError!void {
+    const actual = hash_resin(payload);
+    if (!std.mem.eql(u8, &actual, &claimed)) return error.DigestMismatch;
+}
+
+pub fn check_cache_admission(used: usize, cap: usize) BlazeError!void {
+    if (used >= cap) return error.CacheCapacityExceeded;
+}
+
+pub fn check_tombstone_guard(
+    tombstones: []const [8]u8,
+    candidate: [8]u8,
+) BlazeError!void {
+    var i: usize = 0;
+    while (i < tombstones.len) : (i += 1) {
+        if (std.mem.eql(u8, &tombstones[i], &candidate)) {
+            return error.TombstoneResurrection;
+        }
+    }
+}
+
+pub fn check_reconcile_match(
+    fwd: [32]u8,
+    rev: [32]u8,
+) BlazeError!void {
+    if (!std.mem.eql(u8, &fwd, &rev)) return error.OrderConvergenceDrift;
+}
+
+fn next_cdc_cut(buf: []const u8, start: usize) usize {
+    const rem = buf.len - start;
+    if (rem <= min_chunk_bytes) return rem;
+    const limit = @min(rem, max_chunk_bytes);
+    var roll: u32 = 0;
+    var i: usize = 0;
+    while (i < limit) : (i += 1) {
+        roll = (roll *% 31) +% buf[start + i];
+        if (i + 1 >= min_chunk_bytes and (roll & 0x07) == 0) {
+            return i + 1;
+        }
+    }
+    return limit;
+}
+
+fn bolt_digest(
+    chapter: u16,
+    parent_head: [8]u8,
+    chunk_hash: [32]u8,
+) [8]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("blaze-fact-bolt-v1:");
+    var cbuf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &cbuf, chapter, .little);
+    h.update(&cbuf);
+    h.update(&parent_head);
+    h.update(&chunk_hash);
+    var full: [32]u8 = undefined;
+    h.final(&full);
+    return full[0..8].*;
+}
+
+fn fold_peer_commit(p: *const FactPeer) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("blaze-peer-commit-v1:");
+    var hdr: [26]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], p.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], p.peer_id, .little);
+    std.mem.writeInt(u16, hdr[4..6], p.chapter, .little);
+    std.mem.writeInt(u32, hdr[6..10], p.facts_committed, .little);
+    std.mem.writeInt(u32, hdr[10..14], p.cdc_chunks, .little);
+    std.mem.writeInt(u32, hdr[14..18], p.cache_hits, .little);
+    std.mem.writeInt(u32, hdr[18..22], p.cache_misses, .little);
+    std.mem.writeInt(u32, hdr[22..26], p.tombstones, .little);
+    h.update(&hdr);
+    h.update(&p.bolt_head);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn reconcile_order(
+    galaxy: usize,
+    peers: []const FactPeer,
+    reverse: bool,
+) [32]u8 {
+    var sum_acc = [_]u64{ 0, 0, 0, 0 };
+    var xor_acc = [_]u64{ 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < peers.len) : (i += 1) {
+        const idx = if (reverse) (peers.len - 1 - i) else i;
+        const c = fold_peer_commit(&peers[idx]);
+        var w: usize = 0;
+        while (w < 4) : (w += 1) {
+            const off = w * 8;
+            const v = std.mem.readInt(u64, c[off..][0..8], .little);
+            sum_acc[w] +%= v;
+            xor_acc[w] ^= v;
+        }
+    }
+    var h = Sha3_256.init(.{});
+    h.update("blaze-galaxy-union-v1:");
+    var gbuf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &gbuf, @intCast(galaxy), .little);
+    h.update(&gbuf);
+    var w: usize = 0;
+    while (w < 4) : (w += 1) {
+        var b1: [8]u8 = undefined;
+        var b2: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b1, sum_acc[w], .little);
+        std.mem.writeInt(u64, &b2, xor_acc[w], .little);
+        h.update(&b1);
+        h.update(&b2);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn run_galaxy(
+    galaxy: usize,
+    rounds: u32,
+    peers: []FactPeer,
+    seal: *GalaxyFactSeal,
+) BlazeError!void {
+    assert(peers.len == peers_per_galaxy);
+    var cache: [cache_cap][8]u8 = undefined;
+    var cache_used: usize = 0;
+    var cache_cursor: usize = 0;
+
+    var g_facts: u32 = 0;
+    var g_chunks: u32 = 0;
+    var g_hits: u32 = 0;
+    var g_misses: u32 = 0;
+    var g_tombs: u32 = 0;
+
+    var p: usize = 0;
+    while (p < peers_per_galaxy) : (p += 1) {
+        const peer_id: u16 = @intCast(galaxy * peers_per_galaxy + p);
+        var head: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var tombs: [max_tombstones][8]u8 = undefined;
+        var tomb_n: usize = 0;
+        var p_facts: u32 = 0;
+        var p_chunks: u32 = 0;
+        var p_hits: u32 = 0;
+        var p_misses: u32 = 0;
+        var p_tombs: u32 = 0;
+        var fact_seq: u32 = 1;
+
+        var r: u32 = 0;
+        while (r < rounds) : (r += 1) {
+            const chapter: u16 = @intCast((r / 4) + 1);
+            // Shared resin prefix triggers real CDC deduplication across peers;
+            // tail bytes vary by galaxy/round so fresh bolts also enter cache.
+            var stream: [48]u8 = undefined;
+            var bi: usize = 0;
+            while (bi < 24) : (bi += 1) {
+                stream[bi] = @intCast('a' + ((bi + galaxy) % 26));
+            }
+            while (bi < 48) : (bi += 1) {
+                const v = (bi * 7 + r * 3 + (p % 5) + galaxy) % 26;
+                stream[bi] = @intCast('A' + v);
+            }
+
+            var pos: usize = 0;
+            while (pos < stream.len) {
+                const rem = stream.len - pos;
+                var cut = next_cdc_cut(&stream, pos);
+                if (rem - cut > 0 and rem - cut < min_chunk_bytes) {
+                    cut = rem;
+                }
+                try check_chunk_bounds(cut);
+                const slice = stream[pos .. pos + cut];
+                const digest = hash_resin(slice);
+                try verify_before_keep(slice, digest);
+                const tag = digest[0..8].*;
+                try check_tombstone_guard(tombs[0..tomb_n], tag);
+
+                var hit = false;
+                var ci: usize = 0;
+                while (ci < cache_used) : (ci += 1) {
+                    if (std.mem.eql(u8, &cache[ci], &tag)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) {
+                    p_hits += 1;
+                } else {
+                    p_misses += 1;
+                    if (cache_used < cache_cap) {
+                        try check_cache_admission(cache_used, cache_cap);
+                        cache[cache_used] = tag;
+                        cache_used += 1;
+                    } else {
+                        cache[cache_cursor] = tag;
+                        cache_cursor = (cache_cursor + 1) % cache_cap;
+                    }
+                }
+
+                try check_causal_edge(fact_seq - 1, fact_seq);
+                head = bolt_digest(chapter, head, digest);
+                fact_seq += 1;
+                p_chunks += 1;
+                p_facts += 1;
+                pos += cut;
+            }
+
+            // Purposeful forgetting: steward redacts one retired span digest.
+            if (((r + p) % 5 == 0) and tomb_n < max_tombstones) {
+                var rbuf: [16]u8 = undefined;
+                std.mem.writeInt(u16, rbuf[0..2], peer_id, .little);
+                std.mem.writeInt(u32, rbuf[2..6], r, .little);
+                std.mem.writeInt(u16, rbuf[6..8], chapter, .little);
+                @memcpy(rbuf[8..16], &head);
+                const td = hash_resin(&rbuf);
+                tombs[tomb_n] = td[0..8].*;
+                tomb_n += 1;
+                p_tombs += 1;
+            }
+        }
+
+        peers[p] = .{
+            .galaxy = @intCast(galaxy),
+            .peer_id = peer_id,
+            .chapter = @intCast(((rounds - 1) / 4) + 1),
+            .facts_committed = p_facts,
+            .cdc_chunks = p_chunks,
+            .cache_hits = p_hits,
+            .cache_misses = p_misses,
+            .tombstones = p_tombs,
+            .bolt_head = head,
+        };
+        g_facts += p_facts;
+        g_chunks += p_chunks;
+        g_hits += p_hits;
+        g_misses += p_misses;
+        g_tombs += p_tombs;
+    }
+
+    const fwd = reconcile_order(galaxy, peers, false);
+    const rev = reconcile_order(galaxy, peers, true);
+    try check_reconcile_match(fwd, rev);
+
+    seal.* = .{
+        .galaxy = @intCast(galaxy),
+        .facts_committed = g_facts,
+        .cdc_chunks = g_chunks,
+        .cache_hits = g_hits,
+        .cache_misses = g_misses,
+        .tombstones = g_tombs,
+        .galaxy_root = fwd,
+    };
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    rounds: u32,
+    peers: []FactPeer,
+    seals: []GalaxyFactSeal,
+    err: ?BlazeError,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * peers_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.rounds,
+            ctx.peers[base .. base + peers_per_galaxy],
+            &ctx.seals[g],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+fn seal_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("blaze-facts-375-ed25519-seed-v1");
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub const SoakReceipt = struct {
+    rounds: u32,
+    facts_committed: u32,
+    cdc_chunks: u32,
+    cache_hits: u32,
+    cache_misses: u32,
+    tombstones: u32,
+    quorum_peers: u32,
+    region_used: usize,
+    region_cap: usize,
+    root: [32]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+    pub_key: [Ed25519.PublicKey.encoded_length]u8,
+};
+
+fn run_soak_mode(
+    rounds: u32,
+    parallel: bool,
+    region_buf: []align(8) u8,
+) BlazeError!SoakReceipt {
+    try validate_lanes(&canonical_lanes);
+    var region = Region.init(region_buf);
+    const peer_n: u32 = @intCast(total_peers * @sizeOf(FactPeer));
+    const seal_n: u32 = @intCast(num_galaxies * @sizeOf(GalaxyFactSeal));
+    const peer_bytes = region.alloc(peer_n) catch unreachable;
+    const seal_bytes = region.alloc(seal_n) catch unreachable;
+    assert(region.used() + region.remaining() == region.capacity());
+
+    const peers: []FactPeer = @as(
+        [*]FactPeer,
+        @ptrCast(@alignCast(peer_bytes.ptr)),
+    )[0..total_peers];
+    const seals: []GalaxyFactSeal = @as(
+        [*]GalaxyFactSeal,
+        @ptrCast(@alignCast(seal_bytes.ptr)),
+    )[0..num_galaxies];
+
+    if (!parallel) {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            const base = g * peers_per_galaxy;
+            try run_galaxy(
+                g,
+                rounds,
+                peers[base .. base + peers_per_galaxy],
+                &seals[g],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            ctxs[l] = .{
+                .slice = canonical_lanes[l],
+                .rounds = rounds,
+                .peers = peers,
+                .seals = seals,
+                .err = null,
+            };
+            threads[l] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[l]},
+            ) catch {
+                return error.InvalidLanePartition;
+            };
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (ctxs[l].err) |e| return e;
+        }
+    }
+
+    var facts: u32 = 0;
+    var chunks: u32 = 0;
+    var hits: u32 = 0;
+    var misses: u32 = 0;
+    var tombs: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("blaze-facts-375-constellation-v1:");
+    var rbuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rbuf, rounds, .little);
+    h.update(&rbuf);
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        facts += seals[g].facts_committed;
+        chunks += seals[g].cdc_chunks;
+        hits += seals[g].cache_hits;
+        misses += seals[g].cache_misses;
+        tombs += seals[g].tombstones;
+        h.update(&seals[g].galaxy_root);
+    }
+
+    var quorum: u32 = 0;
+    var i: usize = 0;
+    while (i < total_peers) : (i += 1) {
+        if (peers[i].facts_committed >= rounds and
+            peers[i].cache_hits + peers[i].cache_misses == peers[i].cdc_chunks)
+        {
+            quorum += 1;
+        }
+    }
+    if (quorum != total_peers) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = seal_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    return .{
+        .rounds = rounds,
+        .facts_committed = facts,
+        .cdc_chunks = chunks,
+        .cache_hits = hits,
+        .cache_misses = misses,
+        .tombstones = tombs,
+        .quorum_peers = quorum,
+        .region_used = region.used(),
+        .region_cap = region.capacity(),
+        .root = root,
+        .sig = sig.toBytes(),
+        .pub_key = kp.public_key.toBytes(),
+    };
+}
+
+pub fn verify_receipt(r: *const SoakReceipt) BlazeError!void {
+    const pk = Ed25519.PublicKey.fromBytes(r.pub_key) catch {
+        return error.InvalidSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.InvalidSignature;
+}
+
+fn expect_err(res: anyerror!void, want: BlazeError) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn prove_refusals(valid_rec: *const SoakReceipt) !u32 {
+    var refusals: u32 = 0;
+
+    // 1. CycleDetected (self-loop and back-edge in causal fact-graph).
+    try expect_err(check_causal_edge(5, 5), error.CycleDetected);
+    try expect_err(check_causal_edge(9, 4), error.CycleDetected);
+    refusals += 1;
+
+    // 2. DigestMismatch (verify-before-keep rejects tampered resin payload).
+    const good_digest = hash_resin("sovereign-resin-chunk");
+    try expect_err(
+        verify_before_keep("tampered-resin-chunk!", good_digest),
+        error.DigestMismatch,
+    );
+    refusals += 1;
+
+    // 3. ChunkBoundaryOverflow (below min or above max chunk bytes).
+    try expect_err(check_chunk_bounds(3), error.ChunkBoundaryOverflow);
+    try expect_err(check_chunk_bounds(65), error.ChunkBoundaryOverflow);
+    refusals += 1;
+
+    // 4. CacheCapacityExceeded (admission at ceiling).
+    try expect_err(
+        check_cache_admission(cache_cap, cache_cap),
+        error.CacheCapacityExceeded,
+    );
+    refusals += 1;
+
+    // 5. TombstoneResurrection (re-admitting forgotten span digest).
+    const forgotten = [1][8]u8{good_digest[0..8].*};
+    try expect_err(
+        check_tombstone_guard(&forgotten, good_digest[0..8].*),
+        error.TombstoneResurrection,
+    );
+    refusals += 1;
+
+    // 6. InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[5].g_end = 11;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 7. OrderConvergenceDrift (mismatched fwd vs rev reconciliation root).
+    var bad_rev = valid_rec.root;
+    bad_rev[31] ^= 0x80;
+    try expect_err(
+        check_reconcile_match(valid_rec.root, bad_rev),
+        error.OrderConvergenceDrift,
+    );
+    refusals += 1;
+
+    // 8. InvalidSignature on tampered constellation receipt.
+    var bad_rec = valid_rec.*;
+    bad_rec.root[0] ^= 0x01;
+    try expect_err(verify_receipt(&bad_rec), error.InvalidSignature);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const rbuf_s = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const rbuf_p = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const ser = try run_soak_mode(rounds, false, rbuf_s);
+    const par = try run_soak_mode(rounds, true, rbuf_p);
+    if (!std.mem.eql(u8, &ser.root, &par.root) or
+        ser.facts_committed != par.facts_committed or
+        ser.cache_hits != par.cache_hits or
+        ser.cache_misses != par.cache_misses or
+        ser.tombstones != par.tombstones)
+    {
+        return error.OrderConvergenceDrift;
+    }
+    try verify_receipt(&par);
+    const refusals = try prove_refusals(&par);
+
+    const root_hex = std.fmt.bytesToHex(par.root[0..8], .lower);
+    print(
+        "GREEN: blaze_facts_375 -- 375 peers (15x25), 8 lanes, " ++
+            "{d} rounds, {d} facts, {d} CDC chunks (hits={d}, misses={d}), " ++
+            "tombstones={d}, fwd==rev, quorum={d}/375, region={d}/{d} B, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            par.rounds,
+            par.facts_committed,
+            par.cdc_chunks,
+            par.cache_hits,
+            par.cache_misses,
+            par.tombstones,
+            par.quorum_peers,
+            par.region_used,
+            par.region_cap,
+            root_hex,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

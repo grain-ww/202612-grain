@@ -1,0 +1,552 @@
+//! 20261215.013500-est -- Bion #826: Live PQ Loopback Comlink RC Runner.
+//! Zero-`-lc`, zero-symlink live Linux loopback TCP post-quantum remote-connect
+//! client/server directly `@import`ing Orbit 122 pure .glow Mirror-Rye hearts.
+//! Parses real `COMLINK_RC_CONFIG.template.brix` & `AUTHORIZED_KEYS.template`,
+//! forks a Puddle Dive pier listener on 127.0.0.1, executes hybrid Ed25519 +
+//! SHA3-WOTS + ChaCha20-Poly1305 handshake, confirms planted unauthorized-key
+//! and AEAD tamper refusals, zeroizes session keys in RAM, and reaps PIDs.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const cp = @import("rye/rc_config_brix_parser.rye");
+const ak = @import("rye/rc_auth_keys_pq.rye");
+const hsm = @import("rye/rc_pq_handshake_fsm.rye");
+const rt = @import("rye/rc_roam_transport_guard.rye");
+const ob = @import("rye/rc_terrarium_onboard_flow.rye");
+const rz = @import("rye/rc_ram_only_zeroize.rye");
+const mp = @import("rye/rc_mosh_pier_diag.rye");
+
+const cfg_path: [:0]const u8 =
+    "context/templates/COMLINK_RC_CONFIG.template.brix";
+const acl_path: [:0]const u8 =
+    "context/templates/COMLINK_RC_AUTHORIZED_KEYS.template.brix";
+const receipt_domain = "grain-comlink-rc-live-bion-826-v1";
+const frame_aad = "grain-comlink-rc-pq-v1";
+
+var cfg_buf: [8192]u8 = undefined;
+var acl_buf: [8192]u8 = undefined;
+
+pub const RcLiveErr = error{
+    OpenFailed,
+    ReadFailed,
+    ParseFailed,
+    SocketFailed,
+    ForkFailed,
+    IoFailed,
+    CryptoFailed,
+    BadReply,
+    RefusalMissed,
+    GlowFailed,
+    ReceiptFailed,
+};
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+const ParsedCfg = struct {
+    udp_port: u64 = 0,
+    tcp_port: u64 = 0,
+    max_frame: u64 = 0,
+    pq_ok: bool = false,
+};
+
+const AclEntry = struct {
+    handle: [14]u8 = @splat(0),
+    hlen: usize = 0,
+    role: u64 = 0,
+    ram_only: u64 = 0,
+};
+
+const ParsedAcl = struct {
+    entries: [8]AclEntry = undefined,
+    count: usize = 0,
+};
+
+fn read_static(path: [:0]const u8, buf: []u8) RcLiveErr![]const u8 {
+    const fd_rc = linux.openat(
+        linux.AT.FDCWD,
+        path.ptr,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const r = linux.read(fd, buf[total..].ptr, buf.len - total);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS) return error.ReadFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return buf[0..total];
+}
+
+fn parse_u64(s: []const u8) RcLiveErr!u64 {
+    if (s.len == 0) return error.ParseFailed;
+    var v: u64 = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return error.ParseFailed;
+        v = v * 10 + @as(u64, c - '0');
+    }
+    return v;
+}
+
+fn parse_cfg(raw: []const u8) RcLiveErr!ParsedCfg {
+    var out = ParsedCfg{};
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const tr = std.mem.trim(u8, line, " \r\t");
+        if (tr.len == 0 or tr[0] == '#') continue;
+        var toks = std.mem.tokenizeScalar(u8, tr, ' ');
+        const k = toks.next() orelse continue;
+        const v = toks.next() orelse continue;
+        if (std.mem.eql(u8, k, "udp_roam_port")) {
+            out.udp_port = try parse_u64(v);
+        } else if (std.mem.eql(u8, k, "tcp_fallback_port")) {
+            out.tcp_port = try parse_u64(v);
+        } else if (std.mem.eql(u8, k, "max_frame_bytes")) {
+            out.max_frame = try parse_u64(v);
+        } else if (std.mem.eql(u8, k, "pq_suite")) {
+            out.pq_ok = std.mem.indexOf(u8, v, "hybrid") != null;
+        }
+    }
+    if (!out.pq_ok or out.udp_port == 0 or out.tcp_port == 0) {
+        return error.ParseFailed;
+    }
+    return out;
+}
+
+fn parse_acl(raw: []const u8) RcLiveErr!ParsedAcl {
+    var out = ParsedAcl{};
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const tr = std.mem.trim(u8, line, " \r\t");
+        if (tr.len == 0 or tr[0] == '#') continue;
+        var toks = std.mem.tokenizeScalar(u8, tr, ' ');
+        const tag = toks.next() orelse continue;
+        if (!std.mem.eql(u8, tag, "key")) continue;
+        const handle = toks.next() orelse return error.ParseFailed;
+        _ = toks.next() orelse return error.ParseFailed;
+        _ = toks.next() orelse return error.ParseFailed;
+        const role_s = toks.next() orelse return error.ParseFailed;
+        const ram_s = toks.next() orelse return error.ParseFailed;
+        if (handle.len == 0 or handle.len > 14 or out.count >= 8) {
+            return error.ParseFailed;
+        }
+        var e = AclEntry{};
+        @memcpy(e.handle[0..handle.len], handle);
+        e.hlen = handle.len;
+        e.role = if (std.mem.eql(u8, role_s, "steward"))
+            1
+        else if (std.mem.eql(u8, role_s, "tablet"))
+            2
+        else if (std.mem.eql(u8, role_s, "blazepod"))
+            3
+        else
+            return error.ParseFailed;
+        e.ram_only = if (std.mem.eql(u8, ram_s, "true")) 1 else 0;
+        out.entries[out.count] = e;
+        out.count += 1;
+    }
+    if (out.count < 3) return error.ParseFailed;
+    return out;
+}
+
+fn acl_contains(acl: *const ParsedAcl, name: []const u8) bool {
+    var i: usize = 0;
+    while (i < acl.count) : (i += 1) {
+        const e = &acl.entries[i];
+        if (e.hlen == name.len and std.mem.eql(u8, e.handle[0..e.hlen], name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn wots_chain(seed: [32]u8, steps: usize) [32]u8 {
+    var cur = seed;
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        var nxt: [32]u8 = undefined;
+        Sha3.hash(&cur, &nxt, .{});
+        cur = nxt;
+    }
+    return cur;
+}
+
+fn role_keypair(tag: []const u8) Ed25519.KeyPair {
+    var h: [32]u8 = undefined;
+    Sha3.hash(tag, &h, .{});
+    return Ed25519.KeyPair.generateDeterministic(h) catch unreachable;
+}
+
+fn derive_session_key(wots_root: [32]u8, nonce: u64) [32]u8 {
+    var material: [40]u8 = undefined;
+    @memcpy(material[0..32], &wots_root);
+    std.mem.writeInt(u64, material[32..40], nonce, .little);
+    var out: [32]u8 = undefined;
+    Sha3.hash(&material, &out, .{});
+    return out;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = @splat(0),
+    };
+}
+
+fn bind_loopback() RcLiveErr!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    const addr = loopback_addr(0);
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+    var act: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&act), &slen)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, act.port) };
+}
+
+fn read_exact(fd: i32, buf: []u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const r = linux.read(fd, buf[off..].ptr, buf.len - off);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) return false;
+        off += r;
+    }
+    return true;
+}
+
+fn write_exact(fd: i32, buf: []const u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const w = linux.write(fd, buf[off..].ptr, buf.len - off);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) return false;
+        off += w;
+    }
+    return true;
+}
+
+// Wire packet (164 bytes):
+// [cmd:1][hlen:1][handle:14][nonce:8][wots_pre:32][sig:64][ct:28][tag:16]
+// Reply (112 bytes): [status:4][ct:28][tag:16][pier_sig:64]
+fn run_pier_server(
+    listen_fd: i32,
+    acl: *const ParsedAcl,
+    wots_root: [32]u8,
+) noreturn {
+    const cli_kp = role_keypair("grain-comlink-rc-carry-client-v1");
+    const srv_kp = role_keypair("grain-comlink-rc-puddle-pier-v1");
+    var loops: usize = 0;
+    while (loops < 16) : (loops += 1) {
+        const cfd_rc = linux.accept4(listen_fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(cfd_rc) != .SUCCESS) break;
+        const cfd: i32 = @intCast(cfd_rc);
+        var req: [164]u8 = undefined;
+        if (!read_exact(cfd, &req)) {
+            _ = linux.close(cfd);
+            continue;
+        }
+        const cmd = req[0];
+        const hlen = req[1];
+        const nonce = std.mem.readInt(u64, req[16..24], .little);
+        var wots_pre: [32]u8 = undefined;
+        @memcpy(&wots_pre, req[24..56]);
+        var sig_bytes: [64]u8 = undefined;
+        @memcpy(&sig_bytes, req[56..120]);
+        const ct = req[120..148];
+        var tag: [16]u8 = undefined;
+        @memcpy(&tag, req[148..164]);
+
+        var rep: [112]u8 = @splat(0);
+        if (cmd == 9) {
+            std.mem.writeInt(u32, rep[0..4], 0x00000009, .little);
+            _ = write_exact(cfd, &rep);
+            _ = linux.close(cfd);
+            break;
+        }
+        var status: u32 = 0x00000001;
+        if (hlen == 0 or hlen > 14 or !acl_contains(acl, req[2 .. 2 + hlen])) {
+            status = 0xDEAD0001;
+        } else {
+            const calc_root = wots_chain(wots_pre, 16);
+            const sig = Ed25519.Signature.fromBytes(sig_bytes);
+            const sig_ok = blk: {
+                sig.verify(req[0..56], cli_kp.public_key) catch {
+                    break :blk false;
+                };
+                break :blk true;
+            };
+            if (!std.mem.eql(u8, &calc_root, &wots_root) or !sig_ok) {
+                status = 0xDEAD0003;
+            } else {
+                var sk = derive_session_key(wots_root, nonce);
+                defer std.crypto.secureZero(u8, &sk);
+                var n12: [12]u8 = @splat(0);
+                std.mem.writeInt(u64, n12[4..12], nonce, .little);
+                var pt: [28]u8 = undefined;
+                if (Aead.decrypt(&pt, ct, tag, frame_aad, n12, sk)) |_| {
+                    var rpt: [28]u8 = @splat(' ');
+                    @memcpy(rpt[0..17], "PUDDLE_DIVE_READY");
+                    var rn12: [12]u8 = @splat(0);
+                    std.mem.writeInt(u64, rn12[4..12], nonce + 1, .little);
+                    var rtag: [16]u8 = undefined;
+                    Aead.encrypt(rep[4..32], &rtag, &rpt, frame_aad, rn12, sk);
+                    @memcpy(rep[32..48], &rtag);
+                    const psig = srv_kp.sign(
+                        rep[0..48],
+                        null,
+                    ) catch unreachable;
+                    @memcpy(rep[48..112], &psig.toBytes());
+                } else |_| {
+                    status = 0xDEAD0002;
+                }
+            }
+        }
+        std.mem.writeInt(u32, rep[0..4], status, .little);
+        _ = write_exact(cfd, &rep);
+        _ = linux.close(cfd);
+    }
+    _ = linux.close(listen_fd);
+    linux.exit_group(0);
+}
+
+fn dial_and_exchange(
+    port: u16,
+    cmd: u8,
+    handle: []const u8,
+    nonce: u64,
+    wots_pre: [32]u8,
+    wots_root: [32]u8,
+    tamper_ct: bool,
+) RcLiveErr![112]u8 {
+    const cli_kp = role_keypair("grain-comlink-rc-carry-client-v1");
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const addr = loopback_addr(port);
+    const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(crc) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    var req: [164]u8 = @splat(0);
+    req[0] = cmd;
+    req[1] = @intCast(handle.len);
+    @memcpy(req[2 .. 2 + handle.len], handle);
+    std.mem.writeInt(u64, req[16..24], nonce, .little);
+    @memcpy(req[24..56], &wots_pre);
+    const sig = cli_kp.sign(req[0..56], null) catch return error.CryptoFailed;
+    @memcpy(req[56..120], &sig.toBytes());
+
+    var sk = derive_session_key(wots_root, nonce);
+    defer std.crypto.secureZero(u8, &sk);
+    var n12: [12]u8 = @splat(0);
+    std.mem.writeInt(u64, n12[4..12], nonce, .little);
+    var pt: [28]u8 = @splat(' ');
+    @memcpy(pt[0..18], "TERRARIUM_CARRY_HI");
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(req[120..148], &tag, &pt, frame_aad, n12, sk);
+    @memcpy(req[148..164], &tag);
+    if (tamper_ct) req[124] ^= 0x5A;
+
+    if (!write_exact(fd, &req)) return error.IoFailed;
+    var rep: [112]u8 = undefined;
+    if (!read_exact(fd, &rep)) return error.IoFailed;
+    return rep;
+}
+
+pub fn run_comlink_rc_live(write_rcp: bool) RcLiveErr!void {
+    const raw_cfg = try read_static(cfg_path, &cfg_buf);
+    const raw_acl = try read_static(acl_path, &acl_buf);
+    const cfg = try parse_cfg(raw_cfg);
+    const acl = try parse_acl(raw_acl);
+
+    // Feed real parsed .brix templates directly into pure .glow Mirror-Rye!
+    var gcfg = cp.init_cfg(2, 1) catch return error.GlowFailed;
+    gcfg = cp.add_pier(
+        gcfg,
+        20300113,
+        cfg.udp_port,
+        cfg.tcp_port,
+        cfg.max_frame,
+    ) catch return error.GlowFailed;
+    var gacl = ak.init_acl(16, 2) catch return error.GlowFailed;
+    var i: usize = 0;
+    while (i < acl.count) : (i += 1) {
+        const e = &acl.entries[i];
+        gacl = ak.admit_key(gacl, e.hlen, 7000 + i, e.role, e.ram_only) catch {
+            return error.GlowFailed;
+        };
+    }
+
+    var wots_pre: [32]u8 = undefined;
+    Sha3.hash("grain-comlink-rc-wots-preimage-826", &wots_pre, .{});
+    const wots_root = wots_chain(wots_pre, 16);
+
+    const bound = try bind_loopback();
+    const f_rc = linux.fork();
+    if (linux.errno(f_rc) != .SUCCESS) {
+        _ = linux.close(bound.fd);
+        return error.ForkFailed;
+    }
+    const pid: linux.pid_t = @intCast(f_rc);
+    if (pid == 0) {
+        run_pier_server(bound.fd, &acl, wots_root);
+    }
+    _ = linux.close(bound.fd);
+
+    // 1. Authorized Carry tablet PQ handshake + AEAD reply verification
+    const ok_rep = try dial_and_exchange(
+        bound.port,
+        1,
+        "acme_carry",
+        1001,
+        wots_pre,
+        wots_root,
+        false,
+    );
+    if (std.mem.readInt(u32, ok_rep[0..4], .little) != 1) return error.BadReply;
+    const srv_kp = role_keypair("grain-comlink-rc-puddle-pier-v1");
+    var psig_b: [64]u8 = undefined;
+    @memcpy(&psig_b, ok_rep[48..112]);
+    const psig = Ed25519.Signature.fromBytes(psig_b);
+    var pchk: [48]u8 = undefined;
+    @memcpy(&pchk, ok_rep[0..48]);
+    std.mem.writeInt(u32, pchk[0..4], 0, .little);
+    psig.verify(&pchk, srv_kp.public_key) catch return error.CryptoFailed;
+    var sk = derive_session_key(wots_root, 1001);
+    var rn12: [12]u8 = @splat(0);
+    std.mem.writeInt(u64, rn12[4..12], 1002, .little);
+    var rtag: [16]u8 = undefined;
+    @memcpy(&rtag, ok_rep[32..48]);
+    var rpt: [28]u8 = undefined;
+    Aead.decrypt(&rpt, ok_rep[4..32], rtag, frame_aad, rn12, sk) catch {
+        return error.CryptoFailed;
+    };
+    if (!std.mem.eql(u8, rpt[0..17], "PUDDLE_DIVE_READY")) {
+        return error.BadReply;
+    }
+    std.crypto.secureZero(u8, &sk);
+
+    // 2. Planted unauthorized handle refusal
+    const un_rep = try dial_and_exchange(
+        bound.port,
+        1,
+        "rogue_intruder",
+        1002,
+        wots_pre,
+        wots_root,
+        false,
+    );
+    if (std.mem.readInt(u32, un_rep[0..4], .little) != 0xDEAD0001) {
+        return error.RefusalMissed;
+    }
+
+    // 3. Planted AEAD ciphertext tamper refusal
+    const tm_rep = try dial_and_exchange(
+        bound.port,
+        1,
+        "acme_carry",
+        1003,
+        wots_pre,
+        wots_root,
+        true,
+    );
+    if (std.mem.readInt(u32, tm_rep[0..4], .little) != 0xDEAD0002) {
+        return error.RefusalMissed;
+    }
+
+    // 4. Clean pier shutdown & zero-zombie waitpid reap
+    _ = try dial_and_exchange(
+        bound.port,
+        9,
+        "acme_steward",
+        1004,
+        wots_pre,
+        wots_root,
+        false,
+    );
+    var wstatus: i32 = 0;
+    _ = linux.waitpid(pid, &wstatus, 0);
+
+    // 5. Mirror-Rye FSM confirmation across all 5 remaining RC hearts
+    var ghs = hsm.init_hs(2, 1001) catch return error.GlowFailed;
+    ghs = hsm.step_hs(ghs, 1, 111, 1002) catch return error.GlowFailed;
+    ghs = hsm.step_hs(ghs, 2, 222, 1003) catch return error.GlowFailed;
+    ghs = hsm.step_hs(ghs, 3, 333, 1004) catch return error.GlowFailed;
+    ghs = hsm.step_hs(ghs, 4, 444, 1005) catch return error.GlowFailed;
+    var grt = rt.init_roam(1, 15000) catch return error.GlowFailed;
+    grt = rt.step_frame(grt, 1, 3, 1) catch return error.GlowFailed;
+    var gob = ob.init_ob() catch return error.GlowFailed;
+    gob = ob.step_ident(gob, 10, 1) catch return error.GlowFailed;
+    gob = ob.step_cfg(gob, cfg.tcp_port, 1) catch return error.GlowFailed;
+    gob = ob.step_pin(gob, 900177, 256) catch return error.GlowFailed;
+    gob = ob.step_dial(gob, grt.mode, 1) catch return error.GlowFailed;
+    var grz = rz.open_ram(733199, 8, 0) catch return error.GlowFailed;
+    grz = rz.zeroize_ram(grz, 3) catch return error.GlowFailed;
+    var gmp = mp.eval_pier(1, 1, 0, 1) catch return error.GlowFailed;
+    gmp = mp.bind_uport(gmp, cfg.udp_port) catch return error.GlowFailed;
+    if (ghs.ses != 1 or grt.mode != 2 or gob.step != 4 or
+        grz.live != 0 or gmp.mode != 2)
+    {
+        return error.GlowFailed;
+    }
+
+    const line =
+        "COMLINK_RC_LIVE_OK cfg=1 acl=3 pqhs=1 aead=1 unauth_ref=1 " ++
+        "tamper_ref=1 zeroized=1 zombies=0\n";
+    if (write_rcp) {
+        const rcp = "/tmp/comlink_rc_live_826.kyri";
+        rsign.write_signed_receipt(rcp, line, receipt_domain) catch {
+            return error.ReceiptFailed;
+        };
+    }
+    mio.write_stderr(line);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var write_rcp = true;
+    var it = init.minimal.args.iterate();
+    _ = it.next();
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--no-receipt") or
+            std.mem.eql(u8, a, "--selftest"))
+        {
+            write_rcp = false;
+        }
+    }
+    try run_comlink_rc_live(write_rcp);
+}

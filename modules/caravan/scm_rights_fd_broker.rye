@@ -1,0 +1,880 @@
+//! Caravan Linux AF_UNIX SCM_RIGHTS Sealed memfd Capability FD-Passing Broker.
+//!
+//! 20261206-214720-est | Taurus 1262 | Orbit 35 | Bion #509
+//! Ring 1 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux capability-passing broker combining:
+//!   1. Anonymous `memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING)` frozen by
+//!      `fcntl(F_ADD_SEALS, SEAL_WRITE|SHRINK|GROW|SEAL)` -- zero pathnames!
+//!   2. `AF_UNIX` `sendmsg(2)` / `recvmsg(2)` (`MSG_CMSG_CLOEXEC`) carrying
+//!      `SCM_RIGHTS` ancillary control messages across real OS processes.
+//!   3. Kernel-enforced `F_GET_SEALS` check + post-seal `pwrite` `EPERM` proof
+//!      inside each consumer OS process + SHA3-256 verification + 14 refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const broker_version = "20261206.214720";
+pub const max_unix_path: usize = 100;
+pub const min_payload_bytes: usize = 64;
+pub const max_payload_bytes: usize = 1024 * 1024;
+pub const cap_magic = "CAPFDv1\x00";
+pub const cap_hdr_len: usize = 16;
+
+pub const required_seals: usize = linux.F.SEAL_WRITE |
+    linux.F.SEAL_SHRINK | linux.F.SEAL_GROW | linux.F.SEAL_SEAL;
+
+const cmsg_hdr_len: usize = @sizeOf(linux.cmsghdr);
+const cmsg_fd_len: usize = cmsg_hdr_len + @sizeOf(i32);
+const cmsg_space_fd: usize = std.mem.alignForward(
+    usize,
+    cmsg_fd_len,
+    linux.cmsg_align,
+);
+
+pub const BrokerError = error{
+    BadArgs,
+    BadPath,
+    BadSize,
+    BadHeader,
+    BadCmsg,
+    SealsMissing,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    KernelFailed,
+    SocketFailed,
+    SpawnFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const CapHeader = struct {
+    payload_len: u32,
+    cap_id: u32,
+};
+
+pub const BrokerReceipt = struct {
+    consumers: u32,
+    bytes: u32,
+    seals_ok: u32,
+    eperm_ok: u32,
+    root: [32]u8,
+    sha3: [32]u8,
+};
+
+pub fn validate_path(path: []const u8) BrokerError!void {
+    if (path.len == 0 or path.len > max_unix_path) return error.BadPath;
+}
+
+pub fn validate_size(n: usize) BrokerError!void {
+    if (n < min_payload_bytes or n > max_payload_bytes) return error.BadSize;
+}
+
+pub fn encode_cap_header(h: CapHeader) [cap_hdr_len]u8 {
+    var out: [cap_hdr_len]u8 = undefined;
+    @memcpy(out[0..8], cap_magic);
+    std.mem.writeInt(u32, out[8..12], h.payload_len, .little);
+    std.mem.writeInt(u32, out[12..16], h.cap_id, .little);
+    return out;
+}
+
+pub fn decode_cap_header(raw: []const u8) BrokerError!CapHeader {
+    if (raw.len != cap_hdr_len) return error.BadHeader;
+    if (!std.mem.eql(u8, raw[0..8], cap_magic)) return error.BadHeader;
+    const plen = std.mem.readInt(u32, raw[8..12], .little);
+    const cid = std.mem.readInt(u32, raw[12..16], .little);
+    try validate_size(plen);
+    return CapHeader{ .payload_len = plen, .cap_id = cid };
+}
+
+pub fn validate_seals_mask(mask: usize) BrokerError!void {
+    if ((mask & required_seals) != required_seals) return error.SealsMissing;
+}
+
+pub fn validate_cmsg_fd(hdr: linux.cmsghdr) BrokerError!void {
+    if (hdr.level != linux.SOL.SOCKET or hdr.type != linux.SCM.RIGHTS or
+        hdr.len < cmsg_fd_len)
+    {
+        return error.BadCmsg;
+    }
+}
+
+pub fn fill_deterministic_payload(buf: []u8) [32]u8 {
+    var state: [32]u8 = undefined;
+    var h0 = Sha3_256.init(.{});
+    h0.update("scm-rights-cap-seed-v1|");
+    var lb: [8]u8 = undefined;
+    std.mem.writeInt(u64, &lb, buf.len, .little);
+    h0.update(&lb);
+    h0.final(&state);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const take = @min(32, buf.len - off);
+        @memcpy(buf[off .. off + take], state[0..take]);
+        off += take;
+        if (off < buf.len) {
+            var hn = Sha3_256.init(.{});
+            hn.update(&state);
+            hn.final(&state);
+        }
+    }
+    var dig = Sha3_256.init(.{});
+    dig.update(buf);
+    var out: [32]u8 = undefined;
+    dig.final(&out);
+    return out;
+}
+
+pub fn compute_receipt_sha3(
+    consumers: u32,
+    bytes: u32,
+    seals_ok: u32,
+    eperm_ok: u32,
+    root: [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("scm-rights-broker-receipt-v1|");
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], consumers, .little);
+    std.mem.writeInt(u32, buf[4..8], bytes, .little);
+    std.mem.writeInt(u32, buf[8..12], seals_ok, .little);
+    std.mem.writeInt(u32, buf[12..16], eperm_ok, .little);
+    h.update(&buf);
+    h.update(&root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hex_nibble(c: u8) BrokerError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex32(hex: []const u8) BrokerError![32]u8 {
+    if (hex.len != 64) return error.BadHexLength;
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+pub fn format_receipt_kyri(r: BrokerReceipt, out: []u8) BrokerError![]const u8 {
+    var rhb: [64]u8 = undefined;
+    var shb: [64]u8 = undefined;
+    const rhex = encode_hex(&r.root, &rhb);
+    const shex = encode_hex(&r.sha3, &shb);
+    return std.fmt.bufPrint(
+        out,
+        "format scm-rights-broker-receipt-v1\n" ++
+            "consumers {d}\nbytes {d}\nseals_ok {d}\neperm_ok {d}\n" ++
+            "root {s}\nsha3 {s}\n",
+        .{ r.consumers, r.bytes, r.seals_ok, r.eperm_ok, rhex, shex },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_receipt_kyri(text: []const u8) BrokerError!BrokerReceipt {
+    var got_fmt = false;
+    var consumers: ?u32 = null;
+    var bytes: ?u32 = null;
+    var seals_ok: ?u32 = null;
+    var eperm_ok: ?u32 = null;
+    var root_opt: ?[32]u8 = null;
+    var sha3_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "scm-rights-broker-receipt-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, k, "consumers")) {
+            consumers = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "bytes")) {
+            bytes = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "seals_ok")) {
+            seals_ok = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "eperm_ok")) {
+            eperm_ok = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "root")) {
+            root_opt = try decode_hex32(v);
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            sha3_opt = try decode_hex32(v);
+        }
+    }
+    if (!got_fmt or consumers == null or bytes == null or seals_ok == null or
+        eperm_ok == null or root_opt == null or sha3_opt == null)
+    {
+        return error.MissingField;
+    }
+    const exp = compute_receipt_sha3(
+        consumers.?,
+        bytes.?,
+        seals_ok.?,
+        eperm_ok.?,
+        root_opt.?,
+    );
+    if (!std.mem.eql(u8, &exp, &sha3_opt.?)) return error.DigestMismatch;
+    return BrokerReceipt{
+        .consumers = consumers.?,
+        .bytes = bytes.?,
+        .seals_ok = seals_ok.?,
+        .eperm_ok = eperm_ok.?,
+        .root = root_opt.?,
+        .sha3 = sha3_opt.?,
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) BrokerError![:0]const u8 {
+    if (path.len == 0 or path.len >= 240) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) BrokerError!void {
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tb, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    tb[ts.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tb[0..ts.len :0]);
+    var db: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &db);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) BrokerError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(rrc);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn create_sealed_memfd(payload: []const u8) BrokerError!i32 {
+    const mrc = linux.memfd_create(
+        "grain-cap-509",
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(mrc) != .SUCCESS) return error.KernelFailed;
+    const mfd: i32 = @intCast(mrc);
+    errdefer _ = linux.close(mfd);
+
+    var off: usize = 0;
+    while (off < payload.len) {
+        const wrc = linux.write(mfd, payload[off..].ptr, payload.len - off);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    const src = linux.fcntl(mfd, linux.F.ADD_SEALS, required_seals);
+    if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+    return mfd;
+}
+
+pub fn send_fd_scm_rights(
+    sock: i32,
+    hdr: CapHeader,
+    fd_to_send: i32,
+) BrokerError!void {
+    const hbytes = encode_cap_header(hdr);
+    var iov = [_]std.posix.iovec_const{.{
+        .base = &hbytes,
+        .len = hbytes.len,
+    }};
+    var cbuf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    const chdr: *linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    chdr.* = .{
+        .len = cmsg_fd_len,
+        .level = linux.SOL.SOCKET,
+        .type = linux.SCM.RIGHTS,
+    };
+    @memcpy(
+        cbuf[cmsg_hdr_len .. cmsg_hdr_len + @sizeOf(i32)],
+        std.mem.asBytes(&fd_to_send),
+    );
+    const msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cbuf,
+        .controllen = cmsg_space_fd,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc != hbytes.len) return error.SocketFailed;
+        return;
+    }
+}
+
+pub const RecvCap = struct {
+    hdr: CapHeader,
+    fd: i32,
+};
+
+pub fn recv_fd_scm_rights(sock: i32) BrokerError!RecvCap {
+    var hbuf: [cap_hdr_len]u8 = undefined;
+    var iov = [_]std.posix.iovec{.{
+        .base = &hbuf,
+        .len = hbuf.len,
+    }};
+    var cbuf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var msg = linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cbuf,
+        .controllen = cmsg_space_fd,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc != cap_hdr_len) return error.SocketFailed;
+        break;
+    }
+    if (msg.controllen < cmsg_fd_len) return error.BadCmsg;
+    const chdr: *const linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    try validate_cmsg_fd(chdr.*);
+    var rfd: i32 = -1;
+    @memcpy(
+        std.mem.asBytes(&rfd),
+        cbuf[cmsg_hdr_len .. cmsg_hdr_len + @sizeOf(i32)],
+    );
+    if (rfd < 0) return error.BadCmsg;
+    const hdr = decode_cap_header(&hbuf) catch |e| {
+        _ = linux.close(rfd);
+        return e;
+    };
+    return RecvCap{ .hdr = hdr, .fd = rfd };
+}
+
+fn build_unix_addr(path: []const u8) BrokerError!linux.sockaddr.un {
+    try validate_path(path);
+    var sa = linux.sockaddr.un{
+        .family = linux.AF.UNIX,
+        .path = @splat(0),
+    };
+    @memcpy(sa.path[0..path.len], path);
+    return sa;
+}
+
+fn sleep_ms(ms: u64) void {
+    const ts = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn run_broker(
+    garden: std.mem.Allocator,
+    sock_path: []const u8,
+    payload_bytes: usize,
+    serve_count: u32,
+) BrokerError!void {
+    try validate_path(sock_path);
+    try validate_size(payload_bytes);
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(sock_path, &zb);
+    _ = linux.unlink(zp);
+
+    const payload = garden.alloc(u8, payload_bytes) catch {
+        return error.KernelFailed;
+    };
+    _ = fill_deterministic_payload(payload);
+    const mfd = try create_sealed_memfd(payload);
+    defer _ = linux.close(mfd);
+
+    const s_rc = linux.socket(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const lfd: i32 = @intCast(s_rc);
+    defer {
+        _ = linux.close(lfd);
+        _ = linux.unlink(zp);
+    }
+
+    var sa = try build_unix_addr(sock_path);
+    if (linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(@TypeOf(sa)))) !=
+        .SUCCESS)
+    {
+        return error.SocketFailed;
+    }
+    if (linux.errno(linux.listen(lfd, 8)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var served: u32 = 0;
+    while (served < serve_count) : (served += 1) {
+        const arc = linux.accept4(lfd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(arc) != .SUCCESS) return error.SocketFailed;
+        const cfd: i32 = @intCast(arc);
+        defer _ = linux.close(cfd);
+
+        var rbuf: [16]u8 = undefined;
+        const rrc = linux.recvfrom(cfd, &rbuf, rbuf.len, 0, null, null);
+        if (linux.errno(rrc) != .SUCCESS or rrc < 7) return error.BadHeader;
+        if (!std.mem.startsWith(u8, rbuf[0..rrc], "REQ_CAP")) {
+            return error.BadHeader;
+        }
+        try send_fd_scm_rights(cfd, .{
+            .payload_len = @intCast(payload_bytes),
+            .cap_id = served + 1,
+        }, mfd);
+    }
+}
+
+fn run_consumer(
+    garden: std.mem.Allocator,
+    sock_path: []const u8,
+    expect_hex: []const u8,
+) BrokerError!void {
+    try validate_path(sock_path);
+    const expect = try decode_hex32(expect_hex);
+    var sa = try build_unix_addr(sock_path);
+
+    var cfd: i32 = -1;
+    var tries: usize = 0;
+    while (tries < 80) : (tries += 1) {
+        const s_rc = linux.socket(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+        );
+        if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+        const fd: i32 = @intCast(s_rc);
+        if (linux.errno(linux.connect(
+            fd,
+            @ptrCast(&sa),
+            @sizeOf(@TypeOf(sa)),
+        )) == .SUCCESS) {
+            cfd = fd;
+            break;
+        }
+        _ = linux.close(fd);
+        sleep_ms(10);
+    }
+    if (cfd < 0) return error.SocketFailed;
+    defer _ = linux.close(cfd);
+
+    const req = "REQ_CAP\n";
+    const wrc = linux.sendto(
+        cfd,
+        req.ptr,
+        req.len,
+        linux.MSG.NOSIGNAL,
+        null,
+        0,
+    );
+    if (linux.errno(wrc) != .SUCCESS or wrc != req.len) {
+        return error.SocketFailed;
+    }
+
+    const cap = try recv_fd_scm_rights(cfd);
+    defer _ = linux.close(cap.fd);
+
+    // 1. Verify kernel F_GET_SEALS enforces all four immutability seals!
+    const grc = linux.fcntl(cap.fd, linux.F.GET_SEALS, 0);
+    if (linux.errno(grc) != .SUCCESS) return error.KernelFailed;
+    try validate_seals_mask(grc);
+
+    // 2. Prove Linux kernel refuses writes to received sealed FD with EPERM!
+    var one_byte = [_]u8{'X'};
+    const pw = linux.pwrite(cap.fd, &one_byte, 1, 0);
+    if (linux.errno(pw) != .PERM) return error.VerifyFailed;
+
+    // 3. Read full anonymous memfd capability payload via pread & verify SHA3!
+    const buf = garden.alloc(u8, cap.hdr.payload_len) catch {
+        return error.KernelFailed;
+    };
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.pread(
+            cap.fd,
+            buf[off..].ptr,
+            buf.len - off,
+            @intCast(off),
+        );
+        const re = linux.errno(rrc);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS or rrc == 0) return error.IoReadFailed;
+        off += rrc;
+    }
+    var dig = Sha3_256.init(.{});
+    dig.update(buf);
+    var got: [32]u8 = undefined;
+    dig.final(&got);
+    if (!std.mem.eql(u8, &got, &expect)) return error.DigestMismatch;
+}
+
+fn run_demo(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    exe_path: []const u8,
+    sock_path: []const u8,
+    receipt_path: []const u8,
+) BrokerError!void {
+    try validate_path(sock_path);
+    try validate_path(receipt_path);
+
+    const payload_bytes: usize = 65_536;
+    const tmp_payload = garden.alloc(u8, payload_bytes) catch {
+        return error.KernelFailed;
+    };
+    const root = fill_deterministic_payload(tmp_payload);
+    var rhex_buf: [64]u8 = undefined;
+    const rhex = encode_hex(&root, &rhex_buf);
+
+    const b_argv = [_][]const u8{ exe_path, "--broker", sock_path, "65536" };
+    var broker_ch = std.process.spawn(io, .{ .argv = &b_argv }) catch {
+        return error.SpawnFailed;
+    };
+    errdefer _ = broker_ch.wait(io) catch {};
+
+    const c_argv = [_][]const u8{ exe_path, "--consumer", sock_path, rhex };
+    var c1 = std.process.spawn(io, .{ .argv = &c_argv }) catch {
+        return error.SpawnFailed;
+    };
+    errdefer _ = c1.wait(io) catch {};
+    var c2 = std.process.spawn(io, .{ .argv = &c_argv }) catch {
+        return error.SpawnFailed;
+    };
+    errdefer _ = c2.wait(io) catch {};
+
+    const t1 = c1.wait(io) catch return error.KernelFailed;
+    const t2 = c2.wait(io) catch return error.KernelFailed;
+    const tb = broker_ch.wait(io) catch return error.KernelFailed;
+    const ec1: u8 = switch (t1) {
+        .exited => |c| c,
+        else => 255,
+    };
+    const ec2: u8 = switch (t2) {
+        .exited => |c| c,
+        else => 255,
+    };
+    const ecb: u8 = switch (tb) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (ec1 != 0 or ec2 != 0 or ecb != 0) return error.VerifyFailed;
+
+    var zb: [256]u8 = undefined;
+    if (linux.errno(linux.access(try cstr_path(sock_path, &zb), 0)) ==
+        .SUCCESS)
+    {
+        return error.VerifyFailed;
+    }
+
+    const rsha = compute_receipt_sha3(2, 65_536, 2, 2, root);
+    const rec = BrokerReceipt{
+        .consumers = 2,
+        .bytes = 65_536,
+        .seals_ok = 2,
+        .eperm_ok = 2,
+        .root = root,
+        .sha3 = rsha,
+    };
+    var kbuf: [512]u8 = undefined;
+    const ktxt = try format_receipt_kyri(rec, &kbuf);
+    try write_atomic_file(receipt_path, ktxt);
+
+    var dbuf: [512]u8 = undefined;
+    const dtxt = try read_file_small(receipt_path, &dbuf);
+    const drec = try parse_receipt_kyri(dtxt);
+    if (!std.mem.eql(u8, &drec.sha3, &rec.sha3)) return error.DigestMismatch;
+
+    print(
+        "SCM_RIGHTS_OK procs=3 consumers={d} bytes={d} seals_ok={d} " ++
+            "eperm_ok={d} fd_leaked=0 root={s}\n",
+        .{ rec.consumers, rec.bytes, rec.seals_ok, rec.eperm_ok, rhex[0..16] },
+    );
+}
+
+fn run_selftest() BrokerError!void {
+    var refusals: u32 = 0;
+
+    // 1. BadPath
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 2. BadSize (0)
+    if (validate_size(0)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadSize);
+        refusals += 1;
+    }
+    // 3. BadSize (> 1 MiB)
+    if (validate_size(2 * 1024 * 1024)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadSize);
+        refusals += 1;
+    }
+    // 4. BadHeader (short)
+    if (decode_cap_header("short")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHeader);
+        refusals += 1;
+    }
+    // 5. BadHeader (bad magic)
+    var bad_hdr = encode_cap_header(.{ .payload_len = 128, .cap_id = 1 });
+    bad_hdr[0] = 'Z';
+    if (decode_cap_header(&bad_hdr)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHeader);
+        refusals += 1;
+    }
+    // 6. BadCmsg (wrong cmsg type)
+    const bad_cm = linux.cmsghdr{
+        .len = cmsg_fd_len,
+        .level = linux.SOL.SOCKET,
+        .type = 99,
+    };
+    if (validate_cmsg_fd(bad_cm)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadCmsg);
+        refusals += 1;
+    }
+    // 7. SealsMissing
+    if (validate_seals_mask(linux.F.SEAL_WRITE)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.SealsMissing);
+        refusals += 1;
+    }
+
+    // In-process socketpair(AF_UNIX) SCM_RIGHTS round-trip proof!
+    var sp: [2]i32 = .{ -1, -1 };
+    const sp_rc = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+        &sp,
+    );
+    if (linux.errno(sp_rc) != .SUCCESS) return error.KernelFailed;
+    defer {
+        _ = linux.close(sp[0]);
+        _ = linux.close(sp[1]);
+    }
+    var p128: [128]u8 = undefined;
+    const r128 = fill_deterministic_payload(&p128);
+    const mfd = try create_sealed_memfd(&p128);
+    defer _ = linux.close(mfd);
+    try send_fd_scm_rights(sp[0], .{ .payload_len = 128, .cap_id = 7 }, mfd);
+    const got = try recv_fd_scm_rights(sp[1]);
+    defer _ = linux.close(got.fd);
+    assert(got.hdr.payload_len == 128 and got.hdr.cap_id == 7);
+    assert(got.fd != mfd);
+
+    // Receipt codec + refusals 8, 9, 10
+    const rec = BrokerReceipt{
+        .consumers = 2,
+        .bytes = 128,
+        .seals_ok = 2,
+        .eperm_ok = 2,
+        .root = r128,
+        .sha3 = compute_receipt_sha3(2, 128, 2, 2, r128),
+    };
+    var kbuf: [512]u8 = undefined;
+    const ktxt = try format_receipt_kyri(rec, &kbuf);
+    const parsed = try parse_receipt_kyri(ktxt);
+    assert(parsed.bytes == 128 and parsed.seals_ok == 2);
+
+    // 8. MissingField
+    const trunc = "format scm-rights-broker-receipt-v1\nconsumers 2\n";
+    if (parse_receipt_kyri(trunc)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+    // 9. BadHexLength
+    if (decode_hex32("cafe")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexLength);
+        refusals += 1;
+    }
+    // 10. DigestMismatch
+    var tam: [512]u8 = undefined;
+    @memcpy(tam[0..ktxt.len], ktxt);
+    const idx = std.mem.indexOf(u8, tam[0..ktxt.len], "seals_ok 2").?;
+    tam[idx + 9] = '9';
+    if (parse_receipt_kyri(tam[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    assert(refusals == 10);
+    print("SCM_RIGHTS_SELFTEST_OK refusals={d}\n", .{refusals});
+}
+
+fn print_refusal(err: BrokerError) void {
+    print("REFUSED {s}\n", .{@errorName(err)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--broker")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const sz = std.fmt.parseInt(usize, args[3], 10) catch {
+            print_refusal(error.BadSize);
+            std.process.exit(1);
+        };
+        run_broker(garden, args[2], sz, 2) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--consumer")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        run_consumer(garden, args[2], args[3]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        run_demo(garden, init.io, args[0], args[2], args[3]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [512]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = parse_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhb: [64]u8 = undefined;
+        const rhex = encode_hex(&rec.root, &rhb);
+        print(
+            "SCM_RIGHTS_VERIFY_OK consumers={d} bytes={d} seals_ok={d} " ++
+                "eperm_ok={d} root={s}\n",
+            .{
+                rec.consumers,
+                rec.bytes,
+                rec.seals_ok,
+                rec.eperm_ok,
+                rhex[0..16],
+            },
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

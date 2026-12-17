@@ -1,0 +1,1309 @@
+//! modules/loop/rolling_upgrade_handoff.rye -- Pure Zero-`-lc` Multi-Process
+//! Linux Zero-Downtime `SCM_RIGHTS` Rolling-Upgrade Listener Handoff Daemon!
+//!
+//! Stamp: `20261207.001240` | Aries 1291 | Orbit 37 | Bion #522
+//! Ring 3 (`modules/loop/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Proves live three-process Linux rolling upgrade with ZERO dropped requests:
+//!   1. `old_pid` binds `AF_INET` TCP listener on `127.0.0.1:0` and serves `v1`
+//!      requests over an `epoll_wait(2)` event loop.
+//!   2. Mid-flight during continuous client traffic, `new_pid` connects over
+//!      `AF_UNIX` and receives the live TCP listening socket via `sendmsg(2)` /
+//!      `recvmsg(2)` `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`) with authenticated
+//!      `HandoffHeader`.
+//!   3. `new_pid` checks `getsockname(2)` port parity and `old_pid != new_pid`,
+//!      sends `HANDOFF_ACK`, and serves `v2` while `old_pid` closes its dup FD
+//!      and exits `0` cleanly -- `dropped == 0` across all live clients!
+//!   4. Seals atomic Ed25519-signed `.kyri` receipt (`--verify`) & 16 refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const handoff_version = "20261207.001240";
+pub const max_path_len: usize = 96;
+pub const min_reqs: u32 = 32;
+pub const max_reqs: u32 = 512;
+pub const handoff_magic = "HNDFFv1\x00";
+pub const handoff_hdr_len: usize = 24;
+
+const cmsg_hdr_len: usize = @sizeOf(linux.cmsghdr);
+const cmsg_fd_len: usize = cmsg_hdr_len + @sizeOf(i32);
+const cmsg_space_fd: usize = std.mem.alignForward(
+    usize,
+    cmsg_fd_len,
+    linux.cmsg_align,
+);
+
+const tag_tcp: u64 = 1;
+const tag_ctl: u64 = 2;
+
+pub const HandoffError = error{
+    BadArgs,
+    BadPath,
+    BadReqs,
+    BadMagic,
+    BadHeader,
+    BadEpoch,
+    SamePidHandoff,
+    BadCmsg,
+    BadPort,
+    BadResponse,
+    DroppedRequest,
+    ReversionDetected,
+    BadReceiptFormat,
+    TamperedReceipt,
+    BadHexChar,
+    KernelFailed,
+    SocketFailed,
+    SpawnFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const HandoffHeader = struct {
+    old_pid: u32,
+    port: u16,
+    epoch: u16,
+    v1_served: u32,
+};
+
+pub const HandoffReceipt = struct {
+    total_reqs: u32,
+    dropped: u32,
+    cutover_ok: u8,
+    pids_distinct: u8,
+    scm_rights_ok: u8,
+    root: [32]u8,
+    pk: [32]u8,
+    sig: [64]u8,
+};
+
+pub const ParsedReply = struct {
+    ver: u8,
+    pid: u32,
+    seq: u32,
+    tag8: [8]u8,
+};
+
+pub fn validate_path(path: []const u8) HandoffError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_reqs(n: u32) HandoffError!void {
+    if (n < min_reqs or n > max_reqs) return error.BadReqs;
+}
+
+pub fn validate_port(port: u16) HandoffError!void {
+    if (port == 0) return error.BadPort;
+}
+
+pub fn validate_cmsg_fd(hdr: linux.cmsghdr) HandoffError!void {
+    if (hdr.level != linux.SOL.SOCKET or hdr.type != linux.SCM.RIGHTS or
+        hdr.len < cmsg_fd_len)
+    {
+        return error.BadCmsg;
+    }
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) HandoffError![*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = hex[src[i] >> 4];
+        dst[i * 2 + 1] = hex[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(ch: u8) HandoffError!u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) HandoffError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn derive_kp() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-ROLLING-HANDOFF-522");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_seq_tag8(seq: u32) [8]u8 {
+    var sbuf: [16]u8 = undefined;
+    const s = std.fmt.bufPrint(&sbuf, "{d:0>4}", .{seq}) catch unreachable;
+    var h = Sha3_256.init(.{});
+    h.update("ROLLING-HANDOFF-522|");
+    h.update(s);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var out: [8]u8 = undefined;
+    _ = hex_encode(dig[0..4], &out);
+    return out;
+}
+
+fn header_mac4(prefix: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("ROLLING-HANDOFF-HDR-522|");
+    h.update(prefix);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return std.mem.readInt(u32, dig[0..4], .little);
+}
+
+pub fn encode_handoff_header(
+    h: HandoffHeader,
+) HandoffError![handoff_hdr_len]u8 {
+    if (h.old_pid == 0) return error.BadHeader;
+    try validate_port(h.port);
+    if (h.epoch < 2) return error.BadEpoch;
+    var out: [handoff_hdr_len]u8 = @splat(0);
+    @memcpy(out[0..8], handoff_magic);
+    std.mem.writeInt(u32, out[8..12], h.old_pid, .little);
+    std.mem.writeInt(u16, out[12..14], h.port, .little);
+    std.mem.writeInt(u16, out[14..16], h.epoch, .little);
+    std.mem.writeInt(u32, out[16..20], h.v1_served, .little);
+    const mac4 = header_mac4(out[0..20]);
+    std.mem.writeInt(u32, out[20..24], mac4, .little);
+    return out;
+}
+
+pub fn decode_handoff_header(
+    raw: []const u8,
+    receiver_pid: u32,
+) HandoffError!HandoffHeader {
+    if (raw.len != handoff_hdr_len) return error.BadHeader;
+    if (!std.mem.eql(u8, raw[0..8], handoff_magic)) return error.BadMagic;
+    const mac_got = std.mem.readInt(u32, raw[20..24], .little);
+    if (mac_got != header_mac4(raw[0..20])) return error.BadHeader;
+    const old_pid = std.mem.readInt(u32, raw[8..12], .little);
+    const port = std.mem.readInt(u16, raw[12..14], .little);
+    const epoch = std.mem.readInt(u16, raw[14..16], .little);
+    const v1_served = std.mem.readInt(u32, raw[16..20], .little);
+    if (old_pid == 0) return error.BadHeader;
+    try validate_port(port);
+    if (epoch < 2) return error.BadEpoch;
+    if (receiver_pid != 0 and old_pid == receiver_pid) {
+        return error.SamePidHandoff;
+    }
+    return HandoffHeader{
+        .old_pid = old_pid,
+        .port = port,
+        .epoch = epoch,
+        .v1_served = v1_served,
+    };
+}
+
+pub fn parse_reply(line: []const u8) HandoffError!ParsedReply {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    var it = std.mem.tokenizeScalar(u8, trimmed, ' ');
+    const tok0 = it.next() orelse return error.BadResponse;
+    if (!std.mem.eql(u8, tok0, "RSP")) return error.BadResponse;
+    const vtok = it.next() orelse return error.BadResponse;
+    const ver: u8 = if (std.mem.eql(u8, vtok, "v1"))
+        1
+    else if (std.mem.eql(u8, vtok, "v2"))
+        2
+    else
+        return error.BadResponse;
+    const ptok = it.next() orelse return error.BadResponse;
+    const stok = it.next() orelse return error.BadResponse;
+    const ttok = it.next() orelse return error.BadResponse;
+    if (it.next() != null) return error.BadResponse;
+    if (ttok.len != 8) return error.BadResponse;
+    const pid = std.fmt.parseInt(u32, ptok, 10) catch return error.BadResponse;
+    const seq = std.fmt.parseInt(u32, stok, 10) catch return error.BadResponse;
+    if (pid == 0) return error.BadResponse;
+    var tag8: [8]u8 = undefined;
+    @memcpy(&tag8, ttok);
+    return ParsedReply{ .ver = ver, .pid = pid, .seq = seq, .tag8 = tag8 };
+}
+
+fn sleep_ms(ms: u64) void {
+    const ts = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn build_unix_addr(path: []const u8) HandoffError!linux.sockaddr.un {
+    try validate_path(path);
+    var sa = linux.sockaddr.un{
+        .family = linux.AF.UNIX,
+        .path = @splat(0),
+    };
+    @memcpy(sa.path[0..path.len], path);
+    return sa;
+}
+
+fn open_tcp_listener() HandoffError!struct { fd: i32, port: u16 } {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const s_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+    const ba = loopback_addr(0);
+    const brc = linux.bind(fd, @ptrCast(&ba), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    if (linux.errno(linux.listen(fd, 128)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    const port = try socket_bound_port(fd);
+    return .{ .fd = fd, .port = port };
+}
+
+fn socket_bound_port(fd: i32) HandoffError!u16 {
+    var bound: linux.sockaddr.in = std.mem.zeroes(linux.sockaddr.in);
+    var blen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&bound), &blen)) !=
+        .SUCCESS)
+    {
+        return error.SocketFailed;
+    }
+    const p = std.mem.bigToNative(u16, bound.port);
+    try validate_port(p);
+    return p;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) HandoffError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn send_all_sock(fd: i32, data: []const u8) HandoffError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.sendto(
+            fd,
+            data[off..].ptr,
+            data.len - off,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+fn recv_line_sock(fd: i32, buf: []u8) HandoffError![]const u8 {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = linux.recvfrom(fd, buf[n..].ptr, buf.len - n, 0, null, null);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        if (rc == 0) break;
+        n += rc;
+        if (std.mem.indexOfScalar(u8, buf[0..n], '\n') != null) break;
+    }
+    if (n == 0) return error.SocketFailed;
+    return buf[0..n];
+}
+
+fn write_atomic_file(path: []const u8, body: []const u8) HandoffError!void {
+    var tbuf: [256]u8 = undefined;
+    const tstr = std.fmt.bufPrint(&tbuf, "{s}.tmp.{d}", .{
+        path,
+        linux.getpid(),
+    }) catch return error.BadPath;
+    var tz: [256]u8 = undefined;
+    var pz: [256]u8 = undefined;
+    const tzc = try cstr_path(tstr, &tz);
+    const pzc = try cstr_path(path, &pz);
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const orc = linux.openat(linux.AT.FDCWD, tzc, flags, 0o644);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer {
+        _ = linux.close(fd);
+        _ = linux.unlink(tzc);
+    }
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    const rrc = linux.renameat(linux.AT.FDCWD, tzc, linux.AT.FDCWD, pzc);
+    if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_small(path: []const u8, buf: []u8) HandoffError![]const u8 {
+    var pz: [256]u8 = undefined;
+    const pzc = try cstr_path(path, &pz);
+    const flags = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const orc = linux.openat(linux.AT.FDCWD, pzc, flags, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return buf[0..total];
+}
+
+pub fn send_fd_scm_rights(
+    sock: i32,
+    hdr: HandoffHeader,
+    fd_to_send: i32,
+) HandoffError!void {
+    const hbytes = try encode_handoff_header(hdr);
+    var iov = [_]std.posix.iovec_const{.{
+        .base = &hbytes,
+        .len = hbytes.len,
+    }};
+    var cbuf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    const chdr: *linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    chdr.* = .{
+        .len = cmsg_fd_len,
+        .level = linux.SOL.SOCKET,
+        .type = linux.SCM.RIGHTS,
+    };
+    @memcpy(
+        cbuf[cmsg_hdr_len .. cmsg_hdr_len + @sizeOf(i32)],
+        std.mem.asBytes(&fd_to_send),
+    );
+    const msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cbuf,
+        .controllen = cmsg_space_fd,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc != hbytes.len) return error.SocketFailed;
+        return;
+    }
+}
+
+pub const RecvHandoff = struct {
+    hdr: HandoffHeader,
+    fd: i32,
+};
+
+pub fn recv_fd_scm_rights(
+    sock: i32,
+    receiver_pid: u32,
+) HandoffError!RecvHandoff {
+    var hbuf: [handoff_hdr_len]u8 = undefined;
+    var iov = [_]std.posix.iovec{.{
+        .base = &hbuf,
+        .len = hbuf.len,
+    }};
+    var cbuf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var msg = linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cbuf,
+        .controllen = cmsg_space_fd,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc != handoff_hdr_len) return error.SocketFailed;
+        break;
+    }
+    if (msg.controllen < cmsg_fd_len) return error.BadCmsg;
+    const chdr: *const linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    try validate_cmsg_fd(chdr.*);
+    var rfd: i32 = -1;
+    @memcpy(
+        std.mem.asBytes(&rfd),
+        cbuf[cmsg_hdr_len .. cmsg_hdr_len + @sizeOf(i32)],
+    );
+    if (rfd < 0) return error.BadCmsg;
+    const hdr = decode_handoff_header(&hbuf, receiver_pid) catch |e| {
+        _ = linux.close(rfd);
+        return e;
+    };
+    return RecvHandoff{ .hdr = hdr, .fd = rfd };
+}
+
+fn serve_one_client(
+    cfd: i32,
+    ver_str: []const u8,
+    my_pid: u32,
+) HandoffError!bool {
+    var rbuf: [64]u8 = undefined;
+    const req = try recv_line_sock(cfd, &rbuf);
+    const trimmed = std.mem.trim(u8, req, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "SHUTDOWN")) {
+        var bbuf: [64]u8 = undefined;
+        const bye = std.fmt.bufPrint(&bbuf, "BYE {s} {d}\n", .{
+            ver_str,
+            my_pid,
+        }) catch return error.IoFailed;
+        try send_all_sock(cfd, bye);
+        return true;
+    }
+    if (!std.mem.startsWith(u8, trimmed, "REQ ")) return error.BadResponse;
+    const seq = std.fmt.parseInt(u32, trimmed[4..], 10) catch {
+        return error.BadResponse;
+    };
+    const tag8 = compute_seq_tag8(seq);
+    var obuf: [96]u8 = undefined;
+    const rsp = std.fmt.bufPrint(&obuf, "RSP {s} {d} {d:0>4} {s}\n", .{
+        ver_str,
+        my_pid,
+        seq,
+        tag8,
+    }) catch return error.IoFailed;
+    try send_all_sock(cfd, rsp);
+    return false;
+}
+
+fn run_worker_old(
+    ctl_path: []const u8,
+    port_path: []const u8,
+) HandoffError!void {
+    try validate_path(ctl_path);
+    try validate_path(port_path);
+    const my_pid: u32 = @intCast(linux.getpid());
+
+    const lst = try open_tcp_listener();
+    var tcp_fd: i32 = lst.fd;
+    defer if (tcp_fd >= 0) {
+        _ = linux.close(tcp_fd);
+    };
+
+    var cz: [256]u8 = undefined;
+    const czc = try cstr_path(ctl_path, &cz);
+    _ = linux.unlink(czc);
+
+    const crc = linux.socket(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(crc) != .SUCCESS) return error.SocketFailed;
+    const ctl_fd: i32 = @intCast(crc);
+    defer {
+        _ = linux.close(ctl_fd);
+        _ = linux.unlink(czc);
+    }
+    var usa = try build_unix_addr(ctl_path);
+    const brc = linux.bind(ctl_fd, @ptrCast(&usa), @sizeOf(@TypeOf(usa)));
+    if (linux.errno(brc) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    if (linux.errno(linux.listen(ctl_fd, 4)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    const erc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(erc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(erc);
+    defer _ = linux.close(epfd);
+
+    var ev_tcp = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_tcp },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tcp_fd,
+        &ev_tcp,
+    )) != .SUCCESS)
+    {
+        return error.KernelFailed;
+    }
+    var ev_ctl = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_ctl },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        ctl_fd,
+        &ev_ctl,
+    )) != .SUCCESS)
+    {
+        return error.KernelFailed;
+    }
+
+    var pbuf: [64]u8 = undefined;
+    const ptxt = std.fmt.bufPrint(&pbuf, "{d} {d}\n", .{
+        lst.port,
+        my_pid,
+    }) catch return error.IoFailed;
+    try write_atomic_file(port_path, ptxt);
+
+    var served: u32 = 0;
+    var events: [4]linux.epoll_event = undefined;
+    while (true) {
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 10_000);
+        const err = linux.errno(nrc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or nrc == 0) return error.KernelFailed;
+
+        // Prioritize control-channel handoff before accepting more v1 clients!
+        var want_handoff = false;
+        var want_tcp = false;
+        var i: usize = 0;
+        while (i < nrc) : (i += 1) {
+            if (events[i].data.u64 == tag_ctl) want_handoff = true;
+            if (events[i].data.u64 == tag_tcp) want_tcp = true;
+        }
+        if (want_handoff) {
+            const arc = linux.accept4(ctl_fd, null, null, linux.SOCK.CLOEXEC);
+            if (linux.errno(arc) != .SUCCESS) return error.SocketFailed;
+            const cfd: i32 = @intCast(arc);
+            defer _ = linux.close(cfd);
+
+            var rbuf: [32]u8 = undefined;
+            const req = try recv_line_sock(cfd, &rbuf);
+            if (!std.mem.startsWith(u8, req, "UPGRADE_REQ")) {
+                return error.BadHeader;
+            }
+            try send_fd_scm_rights(cfd, .{
+                .old_pid = my_pid,
+                .port = lst.port,
+                .epoch = 2,
+                .v1_served = served,
+            }, tcp_fd);
+            var abuf: [32]u8 = undefined;
+            const ack = try recv_line_sock(cfd, &abuf);
+            if (!std.mem.startsWith(u8, ack, "HANDOFF_ACK")) {
+                return error.VerifyFailed;
+            }
+            _ = linux.close(tcp_fd);
+            tcp_fd = -1;
+            return;
+        }
+        if (want_tcp) {
+            const arc = linux.accept4(tcp_fd, null, null, linux.SOCK.CLOEXEC);
+            if (linux.errno(arc) != .SUCCESS) return error.SocketFailed;
+            const cfd: i32 = @intCast(arc);
+            defer _ = linux.close(cfd);
+            const stop = try serve_one_client(cfd, "v1", my_pid);
+            served += 1;
+            if (stop) return;
+        }
+    }
+}
+
+fn run_worker_new(ctl_path: []const u8, expect_port: u16) HandoffError!void {
+    try validate_path(ctl_path);
+    try validate_port(expect_port);
+    const my_pid: u32 = @intCast(linux.getpid());
+    var usa = try build_unix_addr(ctl_path);
+
+    var cfd: i32 = -1;
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const src = linux.socket(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+        );
+        if (linux.errno(src) != .SUCCESS) return error.SocketFailed;
+        const fd: i32 = @intCast(src);
+        if (linux.errno(linux.connect(
+            fd,
+            @ptrCast(&usa),
+            @sizeOf(@TypeOf(usa)),
+        )) == .SUCCESS) {
+            cfd = fd;
+            break;
+        }
+        _ = linux.close(fd);
+        sleep_ms(5);
+    }
+    if (cfd < 0) return error.SocketFailed;
+    defer _ = linux.close(cfd);
+
+    try send_all_sock(cfd, "UPGRADE_REQ\n");
+    const rec = try recv_fd_scm_rights(cfd, my_pid);
+    defer _ = linux.close(rec.fd);
+
+    if (rec.hdr.port != expect_port) return error.BadPort;
+    const actual_port = try socket_bound_port(rec.fd);
+    if (actual_port != expect_port) return error.BadPort;
+
+    try send_all_sock(cfd, "HANDOFF_ACK\n");
+
+    // Serve v2 live requests on the handed-off TCP listening socket!
+    while (true) {
+        const arc = linux.accept4(rec.fd, null, null, linux.SOCK.CLOEXEC);
+        const err = linux.errno(arc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        const client_fd: i32 = @intCast(arc);
+        defer _ = linux.close(client_fd);
+        const stop = try serve_one_client(client_fd, "v2", my_pid);
+        if (stop) return;
+    }
+}
+
+fn send_tcp_request(
+    port: u16,
+    msg: []const u8,
+    rbuf: []u8,
+) HandoffError![]const u8 {
+    const src = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(src) != .SUCCESS) return error.DroppedRequest;
+    const fd: i32 = @intCast(src);
+    defer _ = linux.close(fd);
+    const sa = loopback_addr(port);
+    const crc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(crc) != .SUCCESS) {
+        return error.DroppedRequest;
+    }
+    send_all_sock(fd, msg) catch return error.DroppedRequest;
+    return recv_line_sock(fd, rbuf) catch return error.DroppedRequest;
+}
+
+pub fn compute_traffic_root(total_reqs: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("ROLLING-HANDOFF-ROOT-522|");
+    var nbuf: [16]u8 = undefined;
+    const ns = std.fmt.bufPrint(&nbuf, "{d}|", .{total_reqs}) catch unreachable;
+    h.update(ns);
+    var seq: u32 = 0;
+    while (seq < total_reqs) : (seq += 1) {
+        const tag8 = compute_seq_tag8(seq);
+        h.update(&tag8);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn receipt_payload(
+    total_reqs: u32,
+    dropped: u32,
+    cutover_ok: u8,
+    pids_distinct: u8,
+    scm_rights_ok: u8,
+    root: [32]u8,
+    buf: []u8,
+) HandoffError![]const u8 {
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&root, &rhex);
+    return std.fmt.bufPrint(
+        buf,
+        "rolling_handoff_receipt {s}\n" ++
+            "total_reqs {d}\n" ++
+            "dropped {d}\n" ++
+            "cutover_ok {d}\n" ++
+            "pids_distinct {d}\n" ++
+            "scm_rights_ok {d}\n" ++
+            "root {s}\n",
+        .{
+            handoff_version,
+            total_reqs,
+            dropped,
+            cutover_ok,
+            pids_distinct,
+            scm_rights_ok,
+            rs,
+        },
+    ) catch error.IoFailed;
+}
+
+pub fn format_receipt_kyri(
+    total_reqs: u32,
+    root: [32]u8,
+    buf: []u8,
+) HandoffError![]const u8 {
+    var pbuf: [256]u8 = undefined;
+    const body = try receipt_payload(total_reqs, 0, 1, 1, 1, root, &pbuf);
+    const kp = derive_kp();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+    return std.fmt.bufPrint(buf, "{s}pk {s}\nsig {s}\n", .{
+        body,
+        pks,
+        sigs,
+    }) catch error.IoFailed;
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) HandoffError!HandoffReceipt {
+    var total_reqs: ?u32 = null;
+    var dropped: ?u32 = null;
+    var cutover_ok: ?u8 = null;
+    var pids_distinct: ?u8 = null;
+    var scm_rights_ok: ?u8 = null;
+    var root: ?[32]u8 = null;
+    var pk: ?[32]u8 = null;
+    var sig: ?[64]u8 = null;
+    var saw_hdr = false;
+
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "rolling_handoff_receipt ")) {
+            saw_hdr = true;
+        } else if (std.mem.startsWith(u8, line, "total_reqs ")) {
+            total_reqs = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "dropped ")) {
+            dropped = std.fmt.parseInt(u32, line[8..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "cutover_ok ")) {
+            cutover_ok = std.fmt.parseInt(u8, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "pids_distinct ")) {
+            pids_distinct = std.fmt.parseInt(u8, line[14..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "scm_rights_ok ")) {
+            scm_rights_ok = std.fmt.parseInt(u8, line[14..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(line[5..], &tmp);
+            root = tmp;
+        } else if (std.mem.startsWith(u8, line, "pk ")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(line[3..], &tmp);
+            pk = tmp;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            var tmp: [64]u8 = undefined;
+            try hex_decode(line[4..], &tmp);
+            sig = tmp;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (!saw_hdr or total_reqs == null or dropped == null or
+        cutover_ok == null or pids_distinct == null or
+        scm_rights_ok == null or root == null or pk == null or sig == null)
+    {
+        return error.BadReceiptFormat;
+    }
+    const tr = total_reqs.?;
+    const dr = dropped.?;
+    const co = cutover_ok.?;
+    const pd = pids_distinct.?;
+    const sr = scm_rights_ok.?;
+    try validate_reqs(tr);
+    if (dr != 0) return error.TamperedReceipt;
+    if (co != 1 or pd != 1 or sr != 1) return error.TamperedReceipt;
+
+    var pbuf: [256]u8 = undefined;
+    const body = try receipt_payload(tr, dr, co, pd, sr, root.?, &pbuf);
+    const epk = Ed25519.PublicKey.fromBytes(pk.?) catch {
+        return error.TamperedReceipt;
+    };
+    const esig = Ed25519.Signature.fromBytes(sig.?);
+    esig.verify(body, epk) catch return error.TamperedReceipt;
+
+    const exp_root = compute_traffic_root(tr);
+    if (!std.mem.eql(u8, &exp_root, &root.?)) return error.TamperedReceipt;
+
+    return HandoffReceipt{
+        .total_reqs = tr,
+        .dropped = dr,
+        .cutover_ok = co,
+        .pids_distinct = pd,
+        .scm_rights_ok = sr,
+        .root = root.?,
+        .pk = pk.?,
+        .sig = sig.?,
+    };
+}
+
+fn run_demo(
+    io: std.Io,
+    exe_path: []const u8,
+    work_dir: []const u8,
+    total_reqs: u32,
+    receipt_path: []const u8,
+) HandoffError!void {
+    try validate_path(work_dir);
+    try validate_reqs(total_reqs);
+    try validate_path(receipt_path);
+
+    var cbuf: [128]u8 = undefined;
+    var pbuf: [128]u8 = undefined;
+    const ctl_path = std.fmt.bufPrint(&cbuf, "{s}/ctl.sock", .{work_dir}) catch
+        return error.BadPath;
+    const port_path = std.fmt.bufPrint(
+        &pbuf,
+        "{s}/port.txt",
+        .{work_dir},
+    ) catch return error.BadPath;
+    try validate_path(ctl_path);
+    try validate_path(port_path);
+
+    var pz: [256]u8 = undefined;
+    _ = linux.unlink(try cstr_path(port_path, &pz));
+
+    const old_argv = [_][]const u8{
+        exe_path,
+        "--worker-old",
+        ctl_path,
+        port_path,
+    };
+    var old_ch = std.process.spawn(io, .{ .argv = &old_argv }) catch {
+        return error.SpawnFailed;
+    };
+    errdefer _ = old_ch.wait(io) catch {};
+
+    // Wait for old worker to publish bound port & PID atomically.
+    var port: u16 = 0;
+    var old_pid: u32 = 0;
+    var wait_i: usize = 0;
+    while (wait_i < 200) : (wait_i += 1) {
+        var rbuf: [64]u8 = undefined;
+        if (read_file_small(port_path, &rbuf)) |ptxt| {
+            const tr = std.mem.trim(u8, ptxt, " \t\r\n");
+            var it = std.mem.tokenizeScalar(u8, tr, ' ');
+            const p_s = it.next() orelse continue;
+            const pid_s = it.next() orelse continue;
+            port = std.fmt.parseInt(u16, p_s, 10) catch continue;
+            old_pid = std.fmt.parseInt(u32, pid_s, 10) catch continue;
+            if (port != 0 and old_pid != 0) break;
+        } else |_| {}
+        sleep_ms(5);
+    }
+    if (port == 0 or old_pid == 0) return error.KernelFailed;
+
+    var port_str_buf: [16]u8 = undefined;
+    const port_str = std.fmt.bufPrint(&port_str_buf, "{d}", .{port}) catch {
+        return error.IoFailed;
+    };
+
+    var new_ch_opt: ?std.process.Child = null;
+    errdefer if (new_ch_opt) |*ch| {
+        _ = ch.wait(io) catch {};
+    };
+
+    var v1_count: u32 = 0;
+    var v2_count: u32 = 0;
+    var new_pid: u32 = 0;
+    var saw_v2 = false;
+    const trigger_seq: u32 = total_reqs / 4;
+
+    var seq: u32 = 0;
+    while (seq < total_reqs) : (seq += 1) {
+        if (seq == trigger_seq) {
+            const new_argv = [_][]const u8{
+                exe_path,
+                "--worker-new",
+                ctl_path,
+                port_str,
+            };
+            new_ch_opt = std.process.spawn(io, .{ .argv = &new_argv }) catch {
+                return error.SpawnFailed;
+            };
+        }
+        if (seq >= trigger_seq and seq < trigger_seq + 8 and !saw_v2) {
+            sleep_ms(2);
+        }
+
+        var qbuf: [32]u8 = undefined;
+        const q = std.fmt.bufPrint(&qbuf, "REQ {d:0>4}\n", .{seq}) catch {
+            return error.IoFailed;
+        };
+        var abuf: [96]u8 = undefined;
+        const rline = try send_tcp_request(port, q, &abuf);
+        const rep = try parse_reply(rline);
+        if (rep.seq != seq) return error.BadResponse;
+        const exp_tag = compute_seq_tag8(seq);
+        if (!std.mem.eql(u8, &rep.tag8, &exp_tag)) return error.BadResponse;
+
+        if (rep.ver == 1) {
+            if (saw_v2) return error.ReversionDetected;
+            if (rep.pid != old_pid) return error.VerifyFailed;
+            v1_count += 1;
+        } else {
+            saw_v2 = true;
+            if (rep.pid == old_pid) return error.SamePidHandoff;
+            if (new_pid == 0) {
+                new_pid = rep.pid;
+            } else if (rep.pid != new_pid) {
+                return error.VerifyFailed;
+            }
+            v2_count += 1;
+        }
+    }
+
+    if (v1_count < trigger_seq or v2_count == 0 or new_pid == 0 or
+        v1_count + v2_count != total_reqs)
+    {
+        return error.VerifyFailed;
+    }
+
+    // Drain v2 worker cleanly via SHUTDOWN command over the live TCP socket.
+    var sbuf: [64]u8 = undefined;
+    const bye = try send_tcp_request(port, "SHUTDOWN\n", &sbuf);
+    if (!std.mem.startsWith(u8, bye, "BYE v2 ")) return error.VerifyFailed;
+
+    const t_old = old_ch.wait(io) catch return error.KernelFailed;
+    const t_new = new_ch_opt.?.wait(io) catch return error.KernelFailed;
+    const e_old: u8 = switch (t_old) {
+        .exited => |c| c,
+        else => 255,
+    };
+    const e_new: u8 = switch (t_new) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (e_old != 0 or e_new != 0) return error.VerifyFailed;
+
+    // Verify control socket cleaned up and port file removed.
+    var cz: [256]u8 = undefined;
+    const czc = try cstr_path(ctl_path, &cz);
+    if (linux.errno(linux.access(czc, 0)) == .SUCCESS) {
+        return error.VerifyFailed;
+    }
+    _ = linux.unlink(try cstr_path(port_path, &pz));
+
+    const root = compute_traffic_root(total_reqs);
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(total_reqs, root, &kbuf);
+    try write_atomic_file(receipt_path, ktxt);
+
+    var vbuf: [640]u8 = undefined;
+    const vtxt = try read_file_small(receipt_path, &vbuf);
+    const vrec = try verify_receipt_kyri(vtxt);
+    if (!std.mem.eql(u8, &vrec.root, &root)) return error.TamperedReceipt;
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&root, &rhex);
+    print(
+        "HANDOFF_OK procs=3 reqs={d} v1={d} v2={d} dropped=0 " ++
+            "pids_distinct=1 atomic=1 root={s}\n",
+        .{ total_reqs, v1_count, v2_count, rs[0..16] },
+    );
+}
+
+fn run_selftest() HandoffError!void {
+    // 1. Live in-process socketpair(AF_UNIX) SCM_RIGHTS TCP listener transfer!
+    var sv: [2]i32 = .{ -1, -1 };
+    const sp_rc = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+        &sv,
+    );
+    if (linux.errno(sp_rc) != .SUCCESS) return error.KernelFailed;
+    defer {
+        _ = linux.close(sv[0]);
+        _ = linux.close(sv[1]);
+    }
+    const lst = try open_tcp_listener();
+    defer _ = linux.close(lst.fd);
+
+    try send_fd_scm_rights(sv[0], .{
+        .old_pid = 1001,
+        .port = lst.port,
+        .epoch = 2,
+        .v1_served = 16,
+    }, lst.fd);
+    const got = try recv_fd_scm_rights(sv[1], 2002);
+    defer _ = linux.close(got.fd);
+    assert(got.hdr.port == lst.port);
+    const got_port = try socket_bound_port(got.fd);
+    assert(got_port == lst.port);
+
+    // 2. 16 named refusals covering every boundary & wire fault!
+    var refusals: u32 = 0;
+
+    // 1. BadPath (empty)
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 2. BadPath (too long)
+    const long_p: [120]u8 = @splat('a');
+    if (validate_path(&long_p)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 3. BadReqs (below min)
+    if (validate_reqs(8)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadReqs);
+        refusals += 1;
+    }
+    // 4. BadReqs (above max)
+    if (validate_reqs(9999)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadReqs);
+        refusals += 1;
+    }
+    // 5. BadPort (zero)
+    if (validate_port(0)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPort);
+        refusals += 1;
+    }
+    // 6. BadEpoch (< 2)
+    if (encode_handoff_header(.{
+        .old_pid = 100,
+        .port = 8080,
+        .epoch = 1,
+        .v1_served = 0,
+    })) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadEpoch);
+        refusals += 1;
+    }
+    // 7. BadHeader (zero old_pid)
+    if (encode_handoff_header(.{
+        .old_pid = 0,
+        .port = 8080,
+        .epoch = 2,
+        .v1_served = 0,
+    })) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHeader);
+        refusals += 1;
+    }
+    // 8. BadMagic
+    var valid_hdr = try encode_handoff_header(.{
+        .old_pid = 100,
+        .port = 8080,
+        .epoch = 2,
+        .v1_served = 5,
+    });
+    var bad_magic = valid_hdr;
+    bad_magic[0] = 'X';
+    if (decode_handoff_header(&bad_magic, 200)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // 9. BadHeader (corrupted MAC)
+    var bad_mac = valid_hdr;
+    bad_mac[23] ^= 0xff;
+    if (decode_handoff_header(&bad_mac, 200)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadHeader);
+        refusals += 1;
+    }
+    // 10. SamePidHandoff
+    if (decode_handoff_header(&valid_hdr, 100)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.SamePidHandoff);
+        refusals += 1;
+    }
+    // 11. BadCmsg (wrong type)
+    const bad_cm = linux.cmsghdr{
+        .len = cmsg_fd_len,
+        .level = linux.SOL.SOCKET,
+        .type = 99,
+    };
+    if (validate_cmsg_fd(bad_cm)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadCmsg);
+        refusals += 1;
+    }
+    // 12. BadResponse (unknown version)
+    if (parse_reply("RSP v9 123 0001 deadbeef\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadResponse);
+        refusals += 1;
+    }
+    // 13. BadReceiptFormat
+    if (verify_receipt_kyri("bogus_line 1\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadReceiptFormat);
+        refusals += 1;
+    }
+    // 14. BadHexChar
+    var hb: [4]u8 = undefined;
+    if (hex_decode("zz112233", &hb)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexChar);
+        refusals += 1;
+    }
+    // 15. TamperedReceipt (flipped Ed25519 signature byte)
+    const root64 = compute_traffic_root(64);
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(64, root64, &kbuf);
+    var tbuf: [640]u8 = undefined;
+    @memcpy(tbuf[0..ktxt.len], ktxt);
+    const sig_idx = std.mem.indexOf(u8, tbuf[0..ktxt.len], "sig ").? + 4;
+    tbuf[sig_idx] = if (tbuf[sig_idx] == 'a') 'b' else 'a';
+    if (verify_receipt_kyri(tbuf[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.TamperedReceipt);
+        refusals += 1;
+    }
+    // 16. IoFailed (missing receipt path)
+    var rbuf: [64]u8 = undefined;
+    if (read_file_small("/nonexistent/rolling_handoff_522.kyri", &rbuf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.IoFailed);
+        refusals += 1;
+    }
+
+    assert(refusals == 16);
+    print("HANDOFF_SELFTEST_OK scm_fd=1 refusals={d}\n", .{refusals});
+}
+
+fn print_refusal(e: HandoffError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--worker-old")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        run_worker_old(args[2], args[3]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--worker-new")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const port = std.fmt.parseInt(u16, args[3], 10) catch {
+            print_refusal(error.BadPort);
+            std.process.exit(1);
+        };
+        run_worker_new(args[2], port) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 5) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const reqs = std.fmt.parseInt(u32, args[3], 10) catch {
+            print_refusal(error.BadReqs);
+            std.process.exit(1);
+        };
+        run_demo(init.io, args[0], args[2], reqs, args[4]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhb: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhb);
+        print(
+            "HANDOFF_VERIFY_OK reqs={d} dropped={d} ed25519=1 root={s}\n",
+            .{ rec.total_reqs, rec.dropped, rs[0..16] },
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

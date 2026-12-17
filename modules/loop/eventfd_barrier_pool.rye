@@ -1,0 +1,678 @@
+//! 20261214.004730-est -- Loop Multi-Process eventfd2 Barrier Pool (Ring 3).
+//!
+//! Real Linux `fork(2)` + `eventfd(EFD_SEMAPHORE)` + `pipe2(2)` + `epoll_wait`
+//! multi-process phased barrier coordinator (zero `-lc`, zero heap):
+//!   1. Forks `4` OS worker processes synchronized across `2` barrier phases
+//!      via kernel `eventfd2` semaphore gates (`EFD.CLOEXEC | EFD.SEMAPHORE`).
+//!   2. Phase 1 (Map) releases all `4` workers together; coordinator gathers
+//!      all `4` pipe check-in frames in ONE `epoll_wait` loop before releasing
+//!      Phase 2 (Reduce).
+//!   3. Reaps all `4` forked processes via `waitpid` (`status == 0`), folds a
+//!      deterministic SHA3-256 barrier digest, and emits an atomic Ed25519
+//!      `.kyri` receipt (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_workers: u32 = 8;
+const max_phases: u32 = 4;
+const demo_workers: u32 = 4;
+const demo_phases: u32 = 2;
+const frame_len: usize = 40; // 4B worker + 4B phase + 32B sha3 digest
+
+const BarrierError = error{
+    BadArgs,
+    BadWorkers,
+    BadPhases,
+    BadWorkerId,
+    WrongPhase,
+    DuplicateCheckin,
+    BarrierIncomplete,
+    BadFrameLen,
+    DigestMismatch,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const PhaseTracker = struct {
+    workers: u32,
+    phases: u32,
+    cur_phase: u32 = 0,
+    seen_mask: u32 = 0,
+    seen_count: u32 = 0,
+    barriers_done: u32 = 0,
+    digests: [max_workers][32]u8 = undefined,
+    chain: [32]u8 = @splat(0),
+
+    fn init(workers: u32, phases: u32) BarrierError!PhaseTracker {
+        if (workers == 0 or workers > max_workers) return error.BadWorkers;
+        if (phases == 0 or phases > max_phases) return error.BadPhases;
+        return .{ .workers = workers, .phases = phases };
+    }
+
+    fn record(
+        self: *PhaseTracker,
+        wid: u32,
+        phase: u32,
+        digest: *const [32]u8,
+    ) BarrierError!void {
+        if (wid >= self.workers) return error.BadWorkerId;
+        if (phase != self.cur_phase) return error.WrongPhase;
+        const bit: u32 = @as(u32, 1) << @intCast(wid);
+        if ((self.seen_mask & bit) != 0) return error.DuplicateCheckin;
+        self.seen_mask |= bit;
+        self.seen_count += 1;
+        self.digests[wid] = digest.*;
+    }
+
+    fn seal_phase(self: *PhaseTracker) BarrierError!void {
+        if (self.seen_count != self.workers) return error.BarrierIncomplete;
+        var h = Sha3.init(.{});
+        h.update("ebp-barrier-v1|");
+        h.update(&self.chain);
+        var pb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &pb, self.cur_phase, .big);
+        h.update(&pb);
+        var idx: usize = 0;
+        while (idx < self.workers) : (idx += 1) {
+            h.update(&self.digests[idx]);
+        }
+        h.final(&self.chain);
+        self.barriers_done += 1;
+        self.cur_phase += 1;
+        self.seen_mask = 0;
+        self.seen_count = 0;
+    }
+};
+
+fn compute_shard(wid: u32, phase: u32, out: *[32]u8) void {
+    var h = Sha3.init(.{});
+    h.update("ebp-worker-shard-v1|");
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], wid, .big);
+    std.mem.writeInt(u32, hdr[4..8], phase, .big);
+    h.update(&hdr);
+    var round: u32 = 0;
+    while (round < 4) : (round += 1) {
+        var rb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &rb, round + wid * 16 + phase * 64, .big);
+        h.update(&rb);
+    }
+    h.final(out);
+}
+
+fn encode_frame(
+    wid: u32,
+    phase: u32,
+    digest: *const [32]u8,
+    out: *[frame_len]u8,
+) void {
+    std.mem.writeInt(u32, out[0..4], wid, .big);
+    std.mem.writeInt(u32, out[4..8], phase, .big);
+    @memcpy(out[8..40], digest);
+}
+
+fn decode_frame(
+    raw: []const u8,
+    wid: *u32,
+    phase: *u32,
+    digest: *[32]u8,
+) BarrierError!void {
+    if (raw.len != frame_len) return error.BadFrameLen;
+    wid.* = std.mem.readInt(u32, raw[0..4], .big);
+    phase.* = std.mem.readInt(u32, raw[4..8], .big);
+    @memcpy(digest, raw[8..40]);
+}
+
+fn write_exact(fd: i32, data: []const u8) BarrierError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        off += rc;
+    }
+}
+
+fn read_exact(fd: i32, out: []u8) BarrierError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        off += rc;
+    }
+}
+
+fn post_eventfd(efd: i32, count: u64) BarrierError!void {
+    const val = count;
+    const bytes: *const [8]u8 = @ptrCast(&val);
+    return write_exact(efd, bytes);
+}
+
+fn wait_eventfd(efd: i32) BarrierError!void {
+    var val: u64 = 0;
+    const bytes: *[8]u8 = @ptrCast(&val);
+    try read_exact(efd, bytes);
+    if (val == 0) return error.KernelFailed;
+}
+
+const RunResult = struct {
+    workers: u32,
+    phases: u32,
+    checkins: u32,
+    reaped: u32,
+    barriers: u32,
+    chain: [32]u8,
+};
+
+fn worker_entry(
+    wid: u32,
+    gate_fds: [demo_phases]i32,
+    out_fd: i32,
+) noreturn {
+    var ph: u32 = 0;
+    while (ph < demo_phases) : (ph += 1) {
+        wait_eventfd(gate_fds[ph]) catch linux.exit_group(2);
+        var digest: [32]u8 = undefined;
+        compute_shard(wid, ph, &digest);
+        var frame: [frame_len]u8 = undefined;
+        encode_frame(wid, ph, &digest, &frame);
+        write_exact(out_fd, &frame) catch linux.exit_group(3);
+    }
+    _ = linux.close(out_fd);
+    linux.exit_group(0);
+}
+
+fn run_pool() BarrierError!RunResult {
+    var tracker = try PhaseTracker.init(demo_workers, demo_phases);
+
+    var gates: [demo_phases]i32 = .{ -1, -1 };
+    var pipes: [demo_workers][2]i32 = @splat(.{ -1, -1 });
+    var pids: [demo_workers]linux.pid_t = @splat(0);
+
+    var p_idx: usize = 0;
+    while (p_idx < demo_phases) : (p_idx += 1) {
+        const erc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.SEMAPHORE);
+        if (linux.errno(erc) != .SUCCESS) return error.KernelFailed;
+        gates[p_idx] = @intCast(erc);
+    }
+    defer {
+        var c: usize = 0;
+        while (c < demo_phases) : (c += 1) {
+            if (gates[c] >= 0) _ = linux.close(gates[c]);
+        }
+    }
+
+    var w_idx: usize = 0;
+    while (w_idx < demo_workers) : (w_idx += 1) {
+        const prc = linux.pipe2(&pipes[w_idx], .{ .CLOEXEC = true });
+        if (linux.errno(prc) != .SUCCESS) return error.KernelFailed;
+    }
+    defer {
+        var c: usize = 0;
+        while (c < demo_workers) : (c += 1) {
+            if (pipes[c][0] >= 0) _ = linux.close(pipes[c][0]);
+            if (pipes[c][1] >= 0) _ = linux.close(pipes[c][1]);
+        }
+    }
+
+    w_idx = 0;
+    while (w_idx < demo_workers) : (w_idx += 1) {
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        const pid: linux.pid_t = @intCast(frc);
+        if (pid == 0) {
+            var ci: usize = 0;
+            while (ci < demo_workers) : (ci += 1) {
+                _ = linux.close(pipes[ci][0]);
+                if (ci != w_idx) _ = linux.close(pipes[ci][1]);
+            }
+            worker_entry(@intCast(w_idx), gates, pipes[w_idx][1]);
+        }
+        pids[w_idx] = pid;
+        _ = linux.close(pipes[w_idx][1]);
+        pipes[w_idx][1] = -1;
+    }
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    w_idx = 0;
+    while (w_idx < demo_workers) : (w_idx += 1) {
+        var ev = linux.epoll_event{
+            .events = linux.EPOLL.IN,
+            .data = .{ .u64 = @intCast(w_idx) },
+        };
+        const crc = linux.epoll_ctl(
+            epfd,
+            linux.EPOLL.CTL_ADD,
+            pipes[w_idx][0],
+            &ev,
+        );
+        if (linux.errno(crc) != .SUCCESS) return error.KernelFailed;
+    }
+
+    var checkins: u32 = 0;
+    var events: [8]linux.epoll_event = undefined;
+    var ph: u32 = 0;
+    while (ph < demo_phases) : (ph += 1) {
+        // Release all 4 workers into this barrier phase via eventfd semaphore
+        try post_eventfd(gates[ph], demo_workers);
+        while (tracker.seen_count < demo_workers) {
+            const nrc = linux.epoll_wait(epfd, &events, events.len, 3000);
+            const ne = linux.errno(nrc);
+            if (ne == .INTR) continue;
+            if (ne != .SUCCESS or nrc == 0) return error.KernelFailed;
+            var ei: usize = 0;
+            while (ei < nrc) : (ei += 1) {
+                const slot: usize = @intCast(events[ei].data.u64);
+                const bit: u32 = @as(u32, 1) << @intCast(slot);
+                if ((tracker.seen_mask & bit) != 0) continue;
+                if ((events[ei].events & linux.EPOLL.IN) == 0) continue;
+                var raw: [frame_len]u8 = undefined;
+                try read_exact(pipes[slot][0], &raw);
+                var wid: u32 = 0;
+                var fph: u32 = 0;
+                var dig: [32]u8 = undefined;
+                try decode_frame(&raw, &wid, &fph, &dig);
+                var exp: [32]u8 = undefined;
+                compute_shard(wid, fph, &exp);
+                if (!std.mem.eql(u8, &dig, &exp)) return error.DigestMismatch;
+                try tracker.record(wid, fph, &dig);
+                checkins += 1;
+                if (ph + 1 == demo_phases) {
+                    _ = linux.epoll_ctl(
+                        epfd,
+                        linux.EPOLL.CTL_DEL,
+                        pipes[slot][0],
+                        null,
+                    );
+                }
+            }
+        }
+        try tracker.seal_phase();
+    }
+
+    var reaped: u32 = 0;
+    w_idx = 0;
+    while (w_idx < demo_workers) : (w_idx += 1) {
+        var st: i32 = 0;
+        const wrc = linux.waitpid(pids[w_idx], &st, 0);
+        if (linux.errno(wrc) != .SUCCESS or st != 0) return error.KernelFailed;
+        reaped += 1;
+    }
+
+    return .{
+        .workers = demo_workers,
+        .phases = demo_phases,
+        .checkins = checkins,
+        .reaped = reaped,
+        .barriers = tracker.barriers_done,
+        .chain = tracker.chain,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-loop-eventfd-barrier-pool-bion-603-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) BarrierError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) BarrierError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) BarrierError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    workers: u32,
+    phases: u32,
+    checkins: u32,
+    reaped: u32,
+    barriers: u32,
+    chain_hex: []const u8,
+    buf: []u8,
+) BarrierError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format loop-eventfd-barrier-pool-v1\n" ++
+            "counts {d} {d} {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{ workers, phases, checkins, reaped, barriers, chain_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, res: *const RunResult) BarrierError!void {
+    var ch: [64]u8 = undefined;
+    const cs = hex_encode(&res.chain, &ch);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        res.workers,
+        res.phases,
+        res.checkins,
+        res.reaped,
+        res.barriers,
+        cs,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn verify_receipt(path: []const u8) BarrierError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var workers: u32 = 0;
+    var phases: u32 = 0;
+    var checkins: u32 = 0;
+    var reaped: u32 = 0;
+    var barriers: u32 = 0;
+    var ch_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format loop-eventfd-barrier-pool-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            workers = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            phases = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            checkins = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            reaped = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            barriers = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "chain ")) {
+            ch_s = line[6..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or ch_s.len != 64) return error.TamperedReceipt;
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        workers,
+        phases,
+        checkins,
+        reaped,
+        barriers,
+        ch_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (workers != demo_workers or phases != demo_phases or
+            checkins != 8 or reaped != 4 or barriers != 2)
+        {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (workers != demo_workers or phases != demo_phases or
+        checkins != 8 or reaped != 4 or barriers != 2)
+    {
+        return error.TamperedReceipt;
+    }
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "EBP_VERIFY_OK workers={d} phases={d} checkins={d} " ++
+            "reaped={d} ed25519=1\n",
+        .{ workers, phases, checkins, reaped },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn check_dig(a: *const [32]u8, b: *const [32]u8) BarrierError!void {
+    if (!std.mem.eql(u8, a, b)) return error.DigestMismatch;
+}
+
+fn run_selftest() BarrierError!void {
+    var refused: u32 = 0;
+
+    // 1. BadWorkers (0)
+    if (PhaseTracker.init(0, 2)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadWorkers) return e;
+        refused += 1;
+    }
+    // 2. BadPhases (0)
+    if (PhaseTracker.init(4, 0)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadPhases) return e;
+        refused += 1;
+    }
+    var tr = try PhaseTracker.init(4, 2);
+    var d0: [32]u8 = undefined;
+    compute_shard(0, 0, &d0);
+    // 3. BadWorkerId
+    if (tr.record(9, 0, &d0)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadWorkerId) return e;
+        refused += 1;
+    }
+    // 4. WrongPhase
+    if (tr.record(0, 1, &d0)) |_| return error.KernelFailed else |e| {
+        if (e != error.WrongPhase) return e;
+        refused += 1;
+    }
+    try tr.record(0, 0, &d0);
+    // 5. DuplicateCheckin
+    if (tr.record(0, 0, &d0)) |_| return error.KernelFailed else |e| {
+        if (e != error.DuplicateCheckin) return e;
+        refused += 1;
+    }
+    // 6. BarrierIncomplete
+    if (tr.seal_phase()) |_| return error.KernelFailed else |e| {
+        if (e != error.BarrierIncomplete) return e;
+        refused += 1;
+    }
+    // 7. BadFrameLen
+    var w_out: u32 = 0;
+    var p_out: u32 = 0;
+    var d_out: [32]u8 = undefined;
+    if (decode_frame("short", &w_out, &p_out, &d_out)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadFrameLen) return e;
+        refused += 1;
+    }
+    // 8. DigestMismatch
+    var d1: [32]u8 = undefined;
+    compute_shard(1, 0, &d1);
+    if (check_dig(&d0, &d1)) |_| return error.KernelFailed else |e| {
+        if (e != error.DigestMismatch) return e;
+        refused += 1;
+    }
+    // 9. HexLength
+    var hb: [2]u8 = undefined;
+    if (hex_decode("ab", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    if (hex_decode("00GG", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("EBP_SELFTEST_OK workers=4 phases=2 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) BarrierError!void {
+    const res = try run_pool();
+    try write_receipt(path, &res);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "EBP_OK workers={d} phases={d} checkins={d} reaped={d} barriers={d}\n",
+        .{ res.workers, res.phases, res.checkins, res.reaped, res.barriers },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) BarrierError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "EBP_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "EBP_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

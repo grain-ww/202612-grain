@@ -1,0 +1,576 @@
+//! modules/pollen/pollen_375_bounty_soak.rye -- BION #355:
+//! 8-Core 375-Bidder Pollen Civic Bounty Auction & Escrow Conservation Soak!
+//!
+//! Stamp: `20261206.044148`
+//! Ring 4 (`modules/pollen`, walled 80-col room) reaching downward to Ring 0
+//! (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15`
+//! Markets x `25` Bounty Bidders (`375` bidders total) inside a `131,072 B`
+//! Ring-0 Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Sealed-bid SHA3-256 commitment verification, reserve-price floor,
+//!     single-bid cap, fee-bps bounds, monotonic bid epoch, & conserved
+//!     `37,500,000` NALA escrow + treasury accounting at `drift=0`,
+//!   - `fwd == rev` commutative market-award fold convergence,
+//!     `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts,
+//!     and `8 + 3` named refusals (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.044148";
+const nl: u8 = 10;
+
+pub const num_markets: usize = 15;
+pub const bidders_per_market: usize = 25;
+pub const total_bidders: usize = num_markets * bidders_per_market; // 375
+pub const init_bidder_nala: u64 = 100_000;
+pub const total_supply: u64 = total_bidders * init_bidder_nala; // 37,500,000
+pub const reserve_floor: u64 = 100;
+pub const max_single_bid: u64 = 5_000;
+pub const max_fee_bps: u16 = 500;
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const BountySoakError = error{
+    BidBelowReserve,
+    BidExceedsCap,
+    InsufficientBidderBalance,
+    FeeBpsOutOfBounds,
+    BidEpochRegression,
+    CommitHashMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const BountyBid = struct {
+    market_id: u16,
+    bidder_id: u16,
+    fee_bps: u16,
+    pad: u16,
+    epoch: u32,
+    salt: u32,
+    bid_amount: u64,
+    commit_hash: [32]u8,
+};
+
+pub const MarketBook = struct {
+    market_id: u16,
+    pad: [2]u8,
+    bids_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    escrow_vault: u64,
+    treasury_fee: u64,
+    market_fold: [32]u8,
+    market_root: [32]u8,
+};
+
+pub const BidderState = struct {
+    nala_balance: u64,
+    last_epoch: u32,
+    bids_ok: u32,
+    guard_hits: u32,
+    market_id: u16,
+    bidder_id: u16,
+    last_commit_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    m_start: usize,
+    m_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .m_start = 0, .m_end = 2 },
+    .{ .m_start = 2, .m_end = 4 },
+    .{ .m_start = 4, .m_end = 6 },
+    .{ .m_start = 6, .m_end = 8 },
+    .{ .m_start = 8, .m_end = 10 },
+    .{ .m_start = 10, .m_end = 12 },
+    .{ .m_start = 12, .m_end = 14 },
+    .{ .m_start = 14, .m_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) BountySoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].m_start != next or
+            slices[i].m_end <= slices[i].m_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].m_end;
+    }
+    if (next != num_markets) return error.InvalidLanePartition;
+}
+
+fn compute_bid_commit(bid: *const BountyBid) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [24]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], bid.market_id, .little);
+    std.mem.writeInt(u16, buf[2..4], bid.bidder_id, .little);
+    std.mem.writeInt(u16, buf[4..6], bid.fee_bps, .little);
+    std.mem.writeInt(u16, buf[6..8], 0, .little);
+    std.mem.writeInt(u32, buf[8..12], bid.epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], bid.salt, .little);
+    std.mem.writeInt(u64, buf[16..24], bid.bid_amount, .little);
+    h.update("POLLEN375.BID.COMMIT.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_bounty_bid(
+    market: usize,
+    bidder: usize,
+    round: u32,
+) BountyBid {
+    const amt: u64 = 200 + ((market * 53 + bidder * 29 + round * 17) % 801);
+    const fee: u16 = @intCast(50 + ((market + bidder) % 101));
+    var bid: BountyBid = .{
+        .market_id = @intCast(market),
+        .bidder_id = @intCast(bidder),
+        .fee_bps = fee,
+        .pad = 0,
+        .epoch = round + 1,
+        .salt = @intCast(market * 1009 + bidder * 37 + round * 13 + 7),
+        .bid_amount = amt,
+        .commit_hash = @splat(0),
+    };
+    bid.commit_hash = compute_bid_commit(&bid);
+    return bid;
+}
+
+pub fn settle_and_fold_bid(
+    book: *MarketBook,
+    state: *BidderState,
+    bid: *const BountyBid,
+) BountySoakError!void {
+    if (bid.bid_amount < reserve_floor) return error.BidBelowReserve;
+    if (bid.bid_amount > max_single_bid) return error.BidExceedsCap;
+    if (bid.fee_bps > max_fee_bps) return error.FeeBpsOutOfBounds;
+    if (bid.epoch <= state.last_epoch) return error.BidEpochRegression;
+    if (state.nala_balance < bid.bid_amount) {
+        return error.InsufficientBidderBalance;
+    }
+
+    const expected = compute_bid_commit(bid);
+    if (!std.mem.eql(u8, &expected, &bid.commit_hash)) {
+        return error.CommitHashMismatch;
+    }
+
+    const fee_part: u64 = (bid.bid_amount * @as(u64, bid.fee_bps)) / 10_000;
+    const escrow_part: u64 = bid.bid_amount - fee_part;
+
+    state.nala_balance -= bid.bid_amount;
+    book.escrow_vault += escrow_part;
+    book.treasury_fee += fee_part;
+
+    // Commutative XOR-of-SHA3-256 award fold into MarketBook.
+    var h = Sha3_256.init(.{});
+    var meta: [16]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], bid.market_id, .little);
+    std.mem.writeInt(u16, meta[2..4], bid.bidder_id, .little);
+    std.mem.writeInt(u32, meta[4..8], bid.epoch, .little);
+    std.mem.writeInt(u64, meta[8..16], bid.bid_amount, .little);
+    h.update("POLLEN375.AWARD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&book.market_fold, leaf) |*slot, b| slot.* ^= b;
+
+    state.last_epoch = bid.epoch;
+    state.bids_ok += 1;
+    state.last_commit_hi = std.mem.readInt(u64, expected[0..8], .little);
+    book.bids_ok += 1;
+}
+
+pub fn run_market(
+    book: *MarketBook,
+    bidders: []BidderState,
+    market: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < bidders_per_market) : (step += 1) {
+            const b = if (reverse) bidders_per_market - 1 - step else step;
+            const bid = make_bounty_bid(market, b, r);
+            if ((b + r) % 5 == 0) {
+                // Planted guard refusal probe (1 of 5 bidders per round).
+                var bad = bid;
+                const mode = (market + b + r) % 4;
+                if (mode == 0) {
+                    bad.bid_amount = reserve_floor - 1;
+                } else if (mode == 1) {
+                    bad.bid_amount = max_single_bid + 1;
+                } else if (mode == 2) {
+                    bad.fee_bps = max_fee_bps + 1;
+                } else {
+                    bad.commit_hash[0] ^= 0x20;
+                }
+                const res = settle_and_fold_bid(book, &bidders[b], &bad);
+                assert(res == error.BidBelowReserve or
+                    res == error.BidExceedsCap or
+                    res == error.FeeBpsOutOfBounds or
+                    res == error.CommitHashMismatch);
+                book.guard_refusals += 1;
+                bidders[b].guard_hits += 1;
+            }
+            settle_and_fold_bid(book, &bidders[b], &bid) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [28]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], book.market_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], book.bids_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], book.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], book.escrow_vault, .little);
+    std.mem.writeInt(u64, buf[20..28], book.treasury_fee, .little);
+    h.update("POLLEN375.MARKET.V1:");
+    h.update(&buf);
+    h.update(&book.market_fold);
+    h.final(&book.market_root);
+}
+
+const WorkerCtx = struct {
+    books: []MarketBook,
+    bidders: []BidderState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var m = ctx.slice.m_start;
+    while (m < ctx.slice.m_end) : (m += 1) {
+        const base = m * bidders_per_market;
+        run_market(
+            &ctx.books[m],
+            ctx.bidders[base .. base + bidders_per_market],
+            m,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    bids_ok: u64,
+    guard_refusals: u64,
+    escrow_total: u64,
+    fee_total: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { books: []MarketBook, bidders: []BidderState } {
+    const book_bytes = region.alloc(
+        @intCast(num_markets * @sizeOf(MarketBook)),
+    ) catch unreachable;
+    const bid_bytes = region.alloc(
+        @intCast(total_bidders * @sizeOf(BidderState)),
+    ) catch unreachable;
+    const books: []MarketBook = @alignCast(
+        std.mem.bytesAsSlice(MarketBook, book_bytes),
+    );
+    const bidders: []BidderState = @alignCast(
+        std.mem.bytesAsSlice(BidderState, bid_bytes),
+    );
+
+    var m: usize = 0;
+    while (m < num_markets) : (m += 1) {
+        books[m] = .{
+            .market_id = @intCast(m),
+            .pad = .{ 0, 0 },
+            .bids_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .escrow_vault = 0,
+            .treasury_fee = 0,
+            .market_fold = @splat(0),
+            .market_root = @splat(0),
+        };
+        var b: usize = 0;
+        while (b < bidders_per_market) : (b += 1) {
+            bidders[m * bidders_per_market + b] = .{
+                .nala_balance = init_bidder_nala,
+                .last_epoch = 0,
+                .bids_ok = 0,
+                .guard_hits = 0,
+                .market_id = @intCast(m),
+                .bidder_id = @intCast(b),
+                .last_commit_hi = 0,
+            };
+        }
+    }
+    return .{ .books = books, .bidders = bidders };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) BountySoakError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = world.books,
+                .bidders = world.bidders,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var m: usize = 0;
+        while (m < num_markets) : (m += 1) {
+            const base = m * bidders_per_market;
+            run_market(
+                &world.books[m],
+                world.bidders[base .. base + bidders_per_market],
+                m,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var bids_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var escrow_sum: u64 = 0;
+    var fee_sum: u64 = 0;
+    var bal_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("POLLEN375.ROOT.V1:");
+    for (world.books) |b| {
+        bids_ok += b.bids_ok;
+        guard_ref += b.guard_refusals;
+        escrow_sum += b.escrow_vault;
+        fee_sum += b.treasury_fee;
+        gh.update(&b.market_root);
+    }
+    for (world.bidders) |bs| {
+        if (bs.bids_ok == rounds) quorum += 1;
+        bal_sum += bs.nala_balance;
+    }
+    const supply_sum = bal_sum + escrow_sum + fee_sum;
+    if (quorum != total_bidders) return error.QuorumShortfall;
+    if (supply_sum != total_supply or bids_ok != total_bidders * rounds) {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .bids_ok = bids_ok,
+        .guard_refusals = guard_ref,
+        .escrow_total = escrow_sum,
+        .fee_total = fee_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: BountySoakError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. BidBelowReserve
+    var b1 = make_bounty_bid(0, 0, 0);
+    b1.bid_amount = 50;
+    expect_err(
+        settle_and_fold_bid(&world.books[0], &world.bidders[0], &b1),
+        error.BidBelowReserve,
+    );
+    ref += 1;
+
+    // 2. BidExceedsCap
+    var b2 = make_bounty_bid(0, 0, 0);
+    b2.bid_amount = max_single_bid + 10;
+    expect_err(
+        settle_and_fold_bid(&world.books[0], &world.bidders[0], &b2),
+        error.BidExceedsCap,
+    );
+    ref += 1;
+
+    // 3. FeeBpsOutOfBounds
+    var b3 = make_bounty_bid(0, 0, 0);
+    b3.fee_bps = 900;
+    expect_err(
+        settle_and_fold_bid(&world.books[0], &world.bidders[0], &b3),
+        error.FeeBpsOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientBidderBalance
+    var b4 = make_bounty_bid(0, 0, 0);
+    world.bidders[0].nala_balance = 50;
+    expect_err(
+        settle_and_fold_bid(&world.books[0], &world.bidders[0], &b4),
+        error.InsufficientBidderBalance,
+    );
+    world.bidders[0].nala_balance = init_bidder_nala;
+    ref += 1;
+
+    // 5. CommitHashMismatch
+    var b5 = make_bounty_bid(0, 0, 0);
+    b5.commit_hash[0] ^= 0xff;
+    expect_err(
+        settle_and_fold_bid(&world.books[0], &world.bidders[0], &b5),
+        error.CommitHashMismatch,
+    );
+    ref += 1;
+
+    // 6. BidEpochRegression
+    const b6 = make_bounty_bid(0, 0, 0);
+    settle_and_fold_bid(&world.books[0], &world.bidders[0], &b6) catch
+        unreachable;
+    expect_err(
+        settle_and_fold_bid(&world.books[0], &world.bidders[0], &b6),
+        error.BidEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[1].m_end = 3;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "POLLEN375.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: BountySoakError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("POLLEN375.BOUNTY.ESCROW.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: pollen_375_bounty_soak -- 375 bidders (15x25), " ++
+            "8 workers, {d} rounds, {d} bids (escrow={d}, fee={d}, " ++
+            "supply={d} drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, " ++
+            "Tally Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.bids_ok,
+            par_fwd.escrow_total,
+            par_fwd.fee_total,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

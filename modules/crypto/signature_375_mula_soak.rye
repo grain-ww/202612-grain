@@ -1,0 +1,606 @@
+//! modules/crypto/signature_375_mula_soak.rye -- BION #445 (CRYPTO 100%!)
+//! 8-Core 375-Signer Ring-1 Pure-Rye Signature & Curve Seal Soak!
+//!
+//! Stamp: `20261206.123330`
+//! Ring 1 (`modules/crypto`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Signers x `25` Curves
+//! (`375` Pure-Rye Signature lanes) inside a `131,072 B` Ring-0 Tally
+//! `Region` across `8` Oregon OS threads, proving:
+//!   - Exact signer magic (`0xC445`), scheme class (`1..6`: ed25519, ecdsa,
+//!     eip712, eth_personal, hybrid_pq, kumara_subkey), bounded sig span
+//!     (`32..4096`), signer-boundary isolation, monotonic curve epoch, &
+//!     SHA3-256 seals,
+//!   - Exact conservation across signer pool (`52,500,000`) + curve reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.123330";
+const nl: u8 = 10;
+
+pub const num_signers: usize = 15;
+pub const curves_per_sgn: usize = 25;
+pub const total_curves: usize = num_signers * curves_per_sgn; // 375
+pub const mula_magic: u16 = 0xC445;
+pub const init_sgn_pool: u64 = 1_000_000;
+pub const init_sgn_res: u64 = 500_000;
+pub const init_crv_pool: u64 = 100_000;
+pub const init_crv_res: u64 = 50_000;
+pub const expected_pool: u64 = 52_500_000;
+pub const expected_res: u64 = 26_250_000;
+pub const total_supply: u64 = expected_pool + expected_res; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const SignatureMulaError = error{
+    SignerBoundaryViolation,
+    SignerMagicMismatch,
+    SchemeClassOutOfBounds,
+    SigSpanOutOfBounds,
+    CurveEpochRegression,
+    InsufficientSignerPool,
+    CurveSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const CurveOp = struct {
+    signer_id: u16,
+    curve_id: u16,
+    magic: u16,
+    scheme_class: u16,
+    curve_epoch: u32,
+    sig_span: u32,
+    signer_grant: u64,
+    curve_dues: u64,
+    curve_seal: [32]u8,
+};
+
+pub const SignerDesk = struct {
+    signer_id: u16,
+    pad: [2]u8,
+    curves_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_sigs: u64,
+    signer_pool: u64,
+    curve_reserve: u64,
+    curve_fold: [32]u8,
+    signer_root: [32]u8,
+};
+
+pub const CurveState = struct {
+    pool_bal: u64,
+    res_bal: u64,
+    last_epoch: u32,
+    curves_ok: u32,
+    guard_hits: u32,
+    signer_id: u16,
+    curve_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) SignatureMulaError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].s_start != next or
+            slices[idx].s_end <= slices[idx].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].s_end;
+    }
+    if (next != num_signers) return error.InvalidLanePartition;
+}
+
+fn compute_curve_seal(op: *const CurveOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.signer_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.curve_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.scheme_class, .little);
+    std.mem.writeInt(u32, buf[8..12], op.curve_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.sig_span, .little);
+    std.mem.writeInt(u64, buf[16..24], op.signer_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.curve_dues, .little);
+    h.update("SIGNATURE.375.MULA.445.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_curve_op(
+    s_idx: usize,
+    c_idx: usize,
+    round: u32,
+) CurveOp {
+    const scheme: u16 = @intCast(1 + ((s_idx + c_idx + round) % 6));
+    const span: u32 = @intCast(
+        32 + ((s_idx * 271 + c_idx * 191 + round * 107) % 4064),
+    );
+    const grant: u64 = 240 +
+        ((s_idx * 23 + c_idx * 17 + round * 7) % 390);
+    const dues: u64 = 120 +
+        ((s_idx * 17 + c_idx * 11 + round * 5) % 195);
+    var op: CurveOp = .{
+        .signer_id = @intCast(s_idx),
+        .curve_id = @intCast(c_idx),
+        .magic = mula_magic,
+        .scheme_class = scheme,
+        .curve_epoch = round + 1,
+        .sig_span = span,
+        .signer_grant = grant,
+        .curve_dues = dues,
+        .curve_seal = @splat(0),
+    };
+    op.curve_seal = compute_curve_seal(&op);
+    return op;
+}
+
+pub fn admit_curve_op(
+    desk: *SignerDesk,
+    st: *CurveState,
+    op: *const CurveOp,
+) SignatureMulaError!void {
+    if (op.signer_id != desk.signer_id or op.signer_id != st.signer_id) {
+        return error.SignerBoundaryViolation;
+    }
+    if (op.magic != mula_magic) {
+        return error.SignerMagicMismatch;
+    }
+    if (op.scheme_class == 0 or op.scheme_class > 6) {
+        return error.SchemeClassOutOfBounds;
+    }
+    if (op.sig_span < 32 or op.sig_span > 4096) {
+        return error.SigSpanOutOfBounds;
+    }
+    if (op.curve_epoch <= st.last_epoch) {
+        return error.CurveEpochRegression;
+    }
+    if (desk.signer_pool < op.signer_grant or st.res_bal < op.curve_dues) {
+        return error.InsufficientSignerPool;
+    }
+
+    const expected = compute_curve_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.curve_seal)) {
+        return error.CurveSealMismatch;
+    }
+
+    desk.signer_pool -= op.signer_grant;
+    st.pool_bal += op.signer_grant;
+    st.res_bal -= op.curve_dues;
+    desk.curve_reserve += op.curve_dues;
+
+    // Commutative XOR-of-SHA3-256 curve fold into SignerDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.signer_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.curve_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.curve_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.sig_span, .little);
+    h.update("SIGNATURE.375.MULA.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.curve_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    st.last_epoch = op.curve_epoch;
+    st.curves_ok += 1;
+    st.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.curves_ok += 1;
+    desk.total_sigs += op.sig_span;
+}
+
+pub fn run_signer(
+    desk: *SignerDesk,
+    curves: []CurveState,
+    s_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < curves_per_sgn) : (step += 1) {
+            const x = if (reverse) curves_per_sgn - 1 - step else step;
+            const op = make_curve_op(s_idx, x, r);
+            if ((x + r) % 5 == 0) {
+                var bad = op;
+                const kind = (s_idx + x + r) % 4;
+                if (kind == 0) {
+                    bad.magic = 0x0B0B;
+                } else if (kind == 1) {
+                    bad.scheme_class = 9;
+                } else if (kind == 2) {
+                    bad.sig_span = 8;
+                } else {
+                    bad.curve_seal[0] ^= 0xEE;
+                }
+                const res = admit_curve_op(desk, &curves[x], &bad);
+                assert(res == error.SignerMagicMismatch or
+                    res == error.SchemeClassOutOfBounds or
+                    res == error.SigSpanOutOfBounds or
+                    res == error.CurveSealMismatch);
+                desk.guard_refusals += 1;
+                curves[x].guard_hits += 1;
+            }
+            admit_curve_op(desk, &curves[x], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.signer_id, .little);
+    std.mem.writeInt(u16, buf[2..4], mula_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.curves_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_sigs, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.signer_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.curve_reserve, .little);
+    h.update("SIGNATURE.375.MULA.DESK.V1:");
+    h.update(&buf);
+    h.update(&desk.curve_fold);
+    h.final(&desk.signer_root);
+}
+
+const WorkerCtx = struct {
+    desks: []SignerDesk,
+    curves: []CurveState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * curves_per_sgn;
+        run_signer(
+            &ctx.desks[s],
+            ctx.curves[base .. base + curves_per_sgn],
+            s,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    curves_ok: u64,
+    guard_refusals: u64,
+    total_sigs: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []SignerDesk, curves: []CurveState } {
+    const d_bytes = region.alloc(
+        @intCast(num_signers * @sizeOf(SignerDesk)),
+    ) catch unreachable;
+    const c_bytes = region.alloc(
+        @intCast(total_curves * @sizeOf(CurveState)),
+    ) catch unreachable;
+    const desks: []SignerDesk = @alignCast(
+        std.mem.bytesAsSlice(SignerDesk, d_bytes),
+    );
+    const curves: []CurveState = @alignCast(
+        std.mem.bytesAsSlice(CurveState, c_bytes),
+    );
+
+    var s: usize = 0;
+    while (s < num_signers) : (s += 1) {
+        desks[s] = .{
+            .signer_id = @intCast(s),
+            .pad = .{ 0, 0 },
+            .curves_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_sigs = 0,
+            .signer_pool = init_sgn_pool,
+            .curve_reserve = init_sgn_res,
+            .curve_fold = @splat(0),
+            .signer_root = @splat(0),
+        };
+        var x: usize = 0;
+        while (x < curves_per_sgn) : (x += 1) {
+            curves[s * curves_per_sgn + x] = .{
+                .pool_bal = init_crv_pool,
+                .res_bal = init_crv_res,
+                .last_epoch = 0,
+                .curves_ok = 0,
+                .guard_hits = 0,
+                .signer_id = @intCast(s),
+                .curve_id = @intCast(x),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .curves = curves };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) SignatureMulaError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .curves = world.curves,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var s: usize = 0;
+        while (s < num_signers) : (s += 1) {
+            const base = s * curves_per_sgn;
+            run_signer(
+                &world.desks[s],
+                world.curves[base .. base + curves_per_sgn],
+                s,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var curves_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var sig_sum: u64 = 0;
+    var pool_sum: u64 = 0;
+    var res_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("SIGNATURE.375.MULA.ROOT.V1:");
+    for (world.desks) |dk| {
+        curves_ok += dk.curves_ok;
+        guard_ref += dk.guard_refusals;
+        sig_sum += dk.total_sigs;
+        pool_sum += dk.signer_pool;
+        res_sum += dk.curve_reserve;
+        gh.update(&dk.signer_root);
+    }
+    for (world.curves) |st| {
+        if (st.curves_ok == rounds) quorum += 1;
+        pool_sum += st.pool_bal;
+        res_sum += st.res_bal;
+    }
+
+    if (quorum != total_curves) return error.QuorumShortfall;
+    const supply_sum = pool_sum + res_sum;
+    if (pool_sum != expected_pool or res_sum != expected_res or
+        supply_sum != total_supply or curves_ok != total_curves * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .curves_ok = curves_ok,
+        .guard_refusals = guard_ref,
+        .total_sigs = sig_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: SignatureMulaError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. SignerBoundaryViolation
+    var w1 = make_curve_op(0, 0, 0);
+    w1.signer_id = 4;
+    expect_err(
+        admit_curve_op(&world.desks[0], &world.curves[0], &w1),
+        error.SignerBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. SignerMagicMismatch
+    var w2 = make_curve_op(0, 0, 0);
+    w2.magic = 0x7777;
+    expect_err(
+        admit_curve_op(&world.desks[0], &world.curves[0], &w2),
+        error.SignerMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. SchemeClassOutOfBounds
+    var w3 = make_curve_op(0, 0, 0);
+    w3.scheme_class = 0;
+    expect_err(
+        admit_curve_op(&world.desks[0], &world.curves[0], &w3),
+        error.SchemeClassOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientSignerPool
+    var w4 = make_curve_op(0, 0, 0);
+    w4.signer_grant = init_sgn_pool + 1;
+    expect_err(
+        admit_curve_op(&world.desks[0], &world.curves[0], &w4),
+        error.InsufficientSignerPool,
+    );
+    ref += 1;
+
+    // 5. CurveSealMismatch
+    var w5 = make_curve_op(0, 0, 0);
+    w5.curve_seal[0] ^= 0xff;
+    expect_err(
+        admit_curve_op(&world.desks[0], &world.curves[0], &w5),
+        error.CurveSealMismatch,
+    );
+    ref += 1;
+
+    // 6. CurveEpochRegression
+    const w6 = make_curve_op(0, 0, 0);
+    admit_curve_op(&world.desks[0], &world.curves[0], &w6) catch unreachable;
+    expect_err(
+        admit_curve_op(&world.desks[0], &world.curves[0], &w6),
+        error.CurveEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].s_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "SIGNATURE.375.MULA.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: SignatureMulaError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("SIGNATURE.375.MULA.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: signature_375_mula_soak -- 375 curves (15x25), 8 " ++
+            "workers, {d} rounds, {d} curves ({d} sigs, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.curves_ok,
+            par_fwd.total_sigs,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

@@ -1,0 +1,615 @@
+//! modules/skislope/blaze_375_dag_fold.rye -- 8-Core 375-Peer SkiSlope
+//! Acyclic Fusion/Blaze DAG Multi-Wave Receipt Fold & Mycelium Settlement.
+//!
+//! Stamp: `20261205.230112`
+//! Ring 3 (`modules/skislope`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `375` peers (`15` galaxies x
+//! `25` peers) into a `131072 B` Ring-0 Tally `Region`, proves strict DAG
+//! acyclicity (`CycleDetected` refusal), forward == reversed Blaze receipt
+//! weave convergence (`quorum=375/375`), strictly conserved six-token Mycelium
+//! escrow settlement (`NALA/WOOD/WOV/AEGE/DAR/ORE`, `drift=0`), and
+//! `serial == parallel` Ed25519 + SHA3-256 across `8` Oregon OS threads
+//! (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261205.230112";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_tokens: usize = 6; // NALA, WOOD, WOV, AEGE, DAR, ORE
+pub const num_lanes: usize = 8;
+pub const default_waves: u32 = 8;
+pub const max_waves: u32 = 64;
+pub const init_balance: u64 = 100_000;
+pub const expected_supply: u64 = total_peers * num_tokens * init_balance;
+pub const region_cap: usize = 131072;
+pub const no_parent: u16 = 0xffff;
+
+pub const DagFoldError = error{
+    CycleDetected,
+    InvalidParent,
+    ZeroAmount,
+    InsufficientBalance,
+    InvalidToken,
+    ForgedReceipt,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    SupplyDrift,
+};
+
+pub const DagEdgeSpec = struct {
+    parent_a: u16,
+    parent_b: u16,
+};
+
+pub const PeerDagNode = struct {
+    balances: [num_tokens]u64,
+    fusion_merkle: [32]u8,
+    weave_xor: [32]u8,
+    waves_folded: u32,
+    receipts_merged: u32,
+    converged: bool,
+};
+
+pub const WaveReceipt = struct {
+    galaxy: u16,
+    peer: u16,
+    wave: u32,
+    merkle: [32]u8,
+    mac: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) DagFoldError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+/// Iterative Kahn-style acyclicity verifier (bounded to 25 nodes, zero heap).
+pub fn validate_dag_edges(
+    edges: *const [peers_per_galaxy]DagEdgeSpec,
+) DagFoldError!void {
+    var indeg: [peers_per_galaxy]u8 = @splat(0);
+    var i: usize = 0;
+    while (i < peers_per_galaxy) : (i += 1) {
+        const pa = edges[i].parent_a;
+        const pb = edges[i].parent_b;
+        if (pa != no_parent) {
+            if (pa >= peers_per_galaxy) return error.InvalidParent;
+            if (pa == i) return error.CycleDetected;
+            indeg[i] += 1;
+        }
+        if (pb != no_parent) {
+            if (pb >= peers_per_galaxy) return error.InvalidParent;
+            if (pb == i) return error.CycleDetected;
+            if (pb != pa) indeg[i] += 1;
+        }
+    }
+
+    var done: [peers_per_galaxy]bool = @splat(false);
+    var visited: usize = 0;
+    var step: usize = 0;
+    while (step < peers_per_galaxy) : (step += 1) {
+        var picked: ?usize = null;
+        var k: usize = 0;
+        while (k < peers_per_galaxy) : (k += 1) {
+            if (!done[k] and indeg[k] == 0) {
+                picked = k;
+                break;
+            }
+        }
+        const u = picked orelse return error.CycleDetected;
+        done[u] = true;
+        visited += 1;
+        var v: usize = 0;
+        while (v < peers_per_galaxy) : (v += 1) {
+            if (done[v]) continue;
+            const pa = edges[v].parent_a;
+            const pb = edges[v].parent_b;
+            if (pa == u and indeg[v] > 0) indeg[v] -= 1;
+            if (pb == u and pb != pa and indeg[v] > 0) indeg[v] -= 1;
+        }
+    }
+    if (visited != peers_per_galaxy) return error.CycleDetected;
+}
+
+fn build_wave_dag(g: usize, w: u32) [peers_per_galaxy]DagEdgeSpec {
+    var edges: [peers_per_galaxy]DagEdgeSpec = undefined;
+    edges[0] = .{ .parent_a = no_parent, .parent_b = no_parent };
+    var p: usize = 1;
+    while (p < peers_per_galaxy) : (p += 1) {
+        const pa: u16 = @intCast(p - 1);
+        const raw_b: usize = (p + g + w) % p;
+        const pb: u16 = if (raw_b == pa) no_parent else @intCast(raw_b);
+        edges[p] = .{ .parent_a = pa, .parent_b = pb };
+    }
+    return edges;
+}
+
+fn receipt_mac(r: *const WaveReceipt) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("skislope-375-blaze-receipt-v1:");
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], r.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], r.peer, .little);
+    std.mem.writeInt(u32, hdr[4..8], r.wave, .little);
+    h.update(&hdr);
+    h.update(&r.merkle);
+    h.final(&out);
+    return out;
+}
+
+pub fn validate_receipt(r: *const WaveReceipt) DagFoldError!void {
+    const want = receipt_mac(r);
+    if (!std.mem.eql(u8, &r.mac, &want)) return error.ForgedReceipt;
+}
+
+pub fn transfer_escrow(
+    from: *PeerDagNode,
+    to: *PeerDagNode,
+    tok: usize,
+    amt: u64,
+) DagFoldError!void {
+    if (tok >= num_tokens) return error.InvalidToken;
+    if (amt == 0) return error.ZeroAmount;
+    if (from.balances[tok] < amt) return error.InsufficientBalance;
+    from.balances[tok] -= amt;
+    to.balances[tok] += amt;
+}
+
+fn merge_receipt(node: *PeerDagNode, r: *const WaveReceipt) void {
+    var b: usize = 0;
+    while (b < 32) : (b += 1) {
+        node.weave_xor[b] ^= r.mac[b];
+    }
+    node.receipts_merged += 1;
+}
+
+fn fold_galaxy_root(nodes: []const PeerDagNode) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("skislope-375-galaxy-dag-v1:");
+    var i: usize = 0;
+    while (i < nodes.len) : (i += 1) {
+        h.update(&nodes[i].fusion_merkle);
+        h.update(&nodes[i].weave_xor);
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            var b8: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b8, nodes[i].balances[t], .little);
+            h.update(&b8);
+        }
+    }
+    h.final(&out);
+    return out;
+}
+
+pub const DagFoldMesh = struct {
+    backing: [region_cap]u8 align(8),
+    region: Region,
+    nodes: []PeerDagNode,
+    galaxy_roots: [num_galaxies][32]u8,
+    galaxy_receipts: [num_galaxies]u64,
+    galaxy_settlements: [num_galaxies]u64,
+
+    pub fn init(self: *DagFoldMesh) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const need = total_peers * @sizeOf(PeerDagNode);
+        const bytes = self.region.alloc(need) catch unreachable;
+        self.nodes = @as(
+            [*]PeerDagNode,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_peers];
+
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            self.nodes[i].balances = @splat(init_balance);
+            self.nodes[i].fusion_merkle = @splat(0);
+            self.nodes[i].weave_xor = @splat(0);
+            self.nodes[i].waves_folded = 0;
+            self.nodes[i].receipts_merged = 0;
+            self.nodes[i].converged = false;
+        }
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+            self.galaxy_receipts[g] = 0;
+            self.galaxy_settlements[g] = 0;
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    fn run_galaxy(self: *DagFoldMesh, g: usize, waves: u32) !void {
+        const base = g * peers_per_galaxy;
+        const fwd = self.nodes[base .. base + peers_per_galaxy];
+
+        // Shadow cohort proves fwd == rev order-independent Blaze weave!
+        var rev: [peers_per_galaxy]PeerDagNode = undefined;
+        var p0: usize = 0;
+        while (p0 < peers_per_galaxy) : (p0 += 1) {
+            rev[p0].balances = @splat(init_balance);
+            rev[p0].fusion_merkle = @splat(0);
+            rev[p0].weave_xor = @splat(0);
+            rev[p0].waves_folded = 0;
+            rev[p0].receipts_merged = 0;
+            rev[p0].converged = false;
+        }
+
+        var recs: [peers_per_galaxy]WaveReceipt = undefined;
+        var w: u32 = 1;
+        while (w <= waves) : (w += 1) {
+            const edges = build_wave_dag(g, w);
+            try validate_dag_edges(&edges);
+
+            // Compute topological SHA3-256 Fusion DAG merkle roots per peer.
+            var p: usize = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                var h = Sha3_256.init(.{});
+                h.update("skislope-fusion-node-v1:");
+                var b12: [12]u8 = undefined;
+                std.mem.writeInt(u32, b12[0..4], @intCast(g), .little);
+                std.mem.writeInt(u32, b12[4..8], @intCast(p), .little);
+                std.mem.writeInt(u32, b12[8..12], w, .little);
+                h.update(&b12);
+                h.update(&fwd[p].fusion_merkle);
+                if (edges[p].parent_a != no_parent) {
+                    h.update(&fwd[edges[p].parent_a].fusion_merkle);
+                }
+                if (edges[p].parent_b != no_parent) {
+                    h.update(&fwd[edges[p].parent_b].fusion_merkle);
+                }
+                var m: [32]u8 = undefined;
+                h.final(&m);
+                fwd[p].fusion_merkle = m;
+                rev[p].fusion_merkle = m;
+                fwd[p].waves_folded = w;
+                rev[p].waves_folded = w;
+
+                var r = WaveReceipt{
+                    .galaxy = @intCast(g),
+                    .peer = @intCast(p),
+                    .wave = w,
+                    .merkle = m,
+                    .mac = @splat(0),
+                };
+                r.mac = receipt_mac(&r);
+                try validate_receipt(&r);
+                recs[p] = r;
+            }
+
+            // Deliver receipts forward (0..24) and reversed (24..0).
+            var dst: usize = 0;
+            while (dst < peers_per_galaxy) : (dst += 1) {
+                var k: usize = 0;
+                while (k < peers_per_galaxy) : (k += 1) {
+                    merge_receipt(&fwd[dst], &recs[k]);
+                    merge_receipt(&rev[dst], &recs[peers_per_galaxy - 1 - k]);
+                    self.galaxy_receipts[g] += 1;
+                }
+            }
+
+            // Conserved six-token Mycelium escrow settlement across peers!
+            var s: usize = 0;
+            while (s < peers_per_galaxy) : (s += 1) {
+                const next_p = (s + 1) % peers_per_galaxy;
+                const tok = (g + s + w) % num_tokens;
+                const amt: u64 = 10 + ((s + w) % 25);
+                try transfer_escrow(&fwd[s], &fwd[next_p], tok, amt);
+                try transfer_escrow(&rev[s], &rev[next_p], tok, amt);
+                self.galaxy_settlements[g] += 1;
+            }
+        }
+
+        const fwd_root = fold_galaxy_root(fwd);
+        const rev_root = fold_galaxy_root(&rev);
+        if (!std.mem.eql(u8, &fwd_root, &rev_root)) {
+            return error.OrderConvergenceDrift;
+        }
+
+        var i: usize = 0;
+        while (i < peers_per_galaxy) : (i += 1) {
+            if (!std.mem.eql(u8, &fwd[i].weave_xor, &fwd[0].weave_xor)) {
+                return error.QuorumShortfall;
+            }
+            fwd[i].converged = true;
+        }
+        self.galaxy_roots[g] = fwd_root;
+    }
+
+    pub fn run_serial(self: *DagFoldMesh, waves: u32) !void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            try self.run_galaxy(g, waves);
+        }
+    }
+
+    pub fn run_parallel(self: *DagFoldMesh, waves: u32) !void {
+        try validate_lanes(&canonical_lanes);
+        var threads: [num_lanes]std.Thread = undefined;
+        var lane_errs: [num_lanes]?anyerror = @splat(null);
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l] = try std.Thread.spawn(
+                .{},
+                lane_worker,
+                .{ self, canonical_lanes[l], waves, &lane_errs[l] },
+            );
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (lane_errs[l]) |e| return e;
+        }
+    }
+
+    pub fn total_supply(self: *const DagFoldMesh) u64 {
+        var s: u64 = 0;
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) s += self.nodes[i].balances[t];
+        }
+        return s;
+    }
+
+    pub fn converged_count(self: *const DagFoldMesh) u32 {
+        var c: u32 = 0;
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            if (self.nodes[i].converged) c += 1;
+        }
+        return c;
+    }
+
+    pub fn total_receipts(self: *const DagFoldMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_receipts[g];
+        return s;
+    }
+
+    pub fn total_settlements(self: *const DagFoldMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_settlements[g];
+        return s;
+    }
+
+    pub fn composite_root(self: *const DagFoldMesh) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("skislope-375-blaze-dag-composite-v1:");
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) h.update(&self.galaxy_roots[g]);
+        h.final(&out);
+        return out;
+    }
+};
+
+fn lane_worker(
+    mesh: *DagFoldMesh,
+    slice: LaneSlice,
+    waves: u32,
+    err_slot: *?anyerror,
+) void {
+    var g = slice.g_start;
+    while (g < slice.g_end) : (g += 1) {
+        mesh.run_galaxy(g, waves) catch |e| {
+            err_slot.* = e;
+            return;
+        };
+    }
+}
+
+fn verify_refusals() !u32 {
+    var refs: u32 = 0;
+
+    // 1. CycleDetected (3-node cycle 0 -> 1 -> 2 -> 0)
+    var cyc = build_wave_dag(0, 1);
+    cyc[0].parent_a = 2;
+    cyc[1].parent_a = 0;
+    cyc[2].parent_a = 1;
+    if (validate_dag_edges(&cyc)) |_| return error.CAccepted else |err| {
+        if (err != error.CycleDetected) return err;
+    }
+    refs += 1;
+
+    // 2. InvalidParent
+    var badp = build_wave_dag(0, 1);
+    badp[3].parent_a = 99;
+    if (validate_dag_edges(&badp)) |_| return error.PAccepted else |err| {
+        if (err != error.InvalidParent) return err;
+    }
+    refs += 1;
+
+    var na = PeerDagNode{
+        .balances = @splat(100),
+        .fusion_merkle = @splat(0),
+        .weave_xor = @splat(0),
+        .waves_folded = 0,
+        .receipts_merged = 0,
+        .converged = false,
+    };
+    var nb = na;
+
+    // 3. ZeroAmount
+    if (transfer_escrow(&na, &nb, 0, 0)) |_| return error.ZAccepted else |err| {
+        if (err != error.ZeroAmount) return err;
+    }
+    refs += 1;
+
+    // 4. InsufficientBalance
+    if (transfer_escrow(&na, &nb, 0, 999)) |_| {
+        return error.IAccepted;
+    } else |err| {
+        if (err != error.InsufficientBalance) return err;
+    }
+    refs += 1;
+
+    // 5. InvalidToken
+    if (transfer_escrow(&na, &nb, 9, 10)) |_| {
+        return error.TAccepted;
+    } else |err| {
+        if (err != error.InvalidToken) return err;
+    }
+    refs += 1;
+
+    // 6. ForgedReceipt
+    var rec = WaveReceipt{
+        .galaxy = 0,
+        .peer = 0,
+        .wave = 1,
+        .merkle = @splat(7),
+        .mac = @splat(0),
+    };
+    rec.mac = receipt_mac(&rec);
+    rec.mac[0] ^= 0xff;
+    if (validate_receipt(&rec)) |_| return error.FAccepted else |err| {
+        if (err != error.ForgedReceipt) return err;
+    }
+    refs += 1;
+
+    // 7. InvalidLanePartition
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].g_end = 3;
+    if (validate_lanes(&bad_lanes)) |_| return error.LAccepted else |err| {
+        if (err != error.InvalidLanePartition) return err;
+    }
+    refs += 1;
+
+    // 8. InvalidSignature
+    const sk: [32]u8 = @splat(0x4a);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    var msg: [32]u8 = @splat(5);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 1;
+    if (sig.verify(&msg, kp.public_key)) |_| {
+        return error.BadSigAccepted;
+    } else |_| {}
+    refs += 1;
+
+    assert(refs == 8);
+    return refs;
+}
+
+fn hex_prefix(d: [32]u8, out: *[16]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..16];
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var waves: u32 = default_waves;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--waves")) {
+        waves = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadWaves{c}", .{nl});
+            return 1;
+        };
+        if (waves == 0 or waves > max_waves) {
+            print("REFUSED WavesOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const m_ser = try garden.create(DagFoldMesh);
+    m_ser.init();
+    try m_ser.run_serial(waves);
+    const root_s = m_ser.composite_root();
+
+    const m_par = try garden.create(DagFoldMesh);
+    m_par.init();
+    try m_par.run_parallel(waves);
+    const root_p = m_par.composite_root();
+
+    if (!std.mem.eql(u8, &root_s, &root_p)) {
+        print("REFUSED ParallelRootDrift{c}", .{nl});
+        return 1;
+    }
+    const q = m_par.converged_count();
+    if (q != total_peers) {
+        print("REFUSED QuorumShortfall{c}", .{nl});
+        return 1;
+    }
+    const sup = m_par.total_supply();
+    if (sup != expected_supply) {
+        print("REFUSED SupplyDrift{c}", .{nl});
+        return 1;
+    }
+
+    const sk: [32]u8 = @splat(0x83);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    const sig = try kp.sign(&root_p, null);
+    sig.verify(&root_p, kp.public_key) catch {
+        print("REFUSED InvalidSignature{c}", .{nl});
+        return 1;
+    };
+
+    const refs = try verify_refusals();
+    var hex: [16]u8 = undefined;
+    print(
+        "GREEN: skislope_375_blaze_dag -- 375 peers (15x25), {d} lanes, " ++
+            "{d} waves, {d} receipts, {d} settlements, supply={d} " ++
+            "(drift=0), quorum={d}/375, fwd==rev, region={d}/{d} B, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            waves,
+            m_par.total_receipts(),
+            m_par.total_settlements(),
+            sup,
+            q,
+            m_par.region.used(),
+            m_par.region.capacity(),
+            hex_prefix(root_p, &hex),
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

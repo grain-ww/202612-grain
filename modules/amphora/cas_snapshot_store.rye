@@ -1,0 +1,1005 @@
+//! Amphora Zero-`-lc` Linux copy_file_range(2) Content-Addressed Snapshot Store
+//!
+//! Stamp: `20261207.035630` | Pisces 1332 | Orbit 39 | Bion #544
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel `copy_file_range(2)` zero-copy CAS snapshot engine:
+//!   1. SHA3-256 content-addressed blob storage with atomic `fsync`+`rename`
+//!      and automatic deduplication (`8` writes -> `6` unique, `dedup=2`).
+//!   2. Real Linux kernel `copy_file_range(2)` zero-copy snapshot cloning
+//!      (`s1 -> s2`, zero userspace bounce copy) + live blob materialization.
+//!   3. Mark-and-sweep GC reclaiming `2` orphaned blobs after dropping `s1`
+//!      while keeping all `4` live blobs in `s2`, 1-bit tamper `HashMismatch`
+//!      refusal, atomic Ed25519 `.kyri` receipt, & `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const cas_version = "20261207.035630";
+pub const max_path_len: usize = 200;
+pub const max_blobs: usize = 32;
+pub const max_snaps: usize = 8;
+pub const max_refs: usize = 8;
+pub const max_blob_bytes: usize = 4096;
+
+pub const CasError = error{
+    BadArgs,
+    BadPath,
+    EmptyBlob,
+    BlobTooLarge,
+    StoreFull,
+    BlobNotFound,
+    HashMismatch,
+    BadSnapName,
+    SnapExists,
+    SnapNotFound,
+    SnapsFull,
+    TooManyRefs,
+    ZeroCopyFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub fn blob_hash(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CAS-544-BLOB|");
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn validate_path(path: []const u8) CasError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn validate_snap_name(name: []const u8) CasError!void {
+    if (name.len == 0 or name.len > 20) return error.BadSnapName;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or
+            c == '_' or c == '-';
+        if (!ok) return error.BadSnapName;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) CasError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) CasError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) CasError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn ensure_dir(path: []const u8) CasError!void {
+    var buf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &buf);
+    const rc = linux.mkdir(zp, 0o755);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS and e != .EXIST) return error.IoFailed;
+}
+
+fn write_atomic(path: []const u8, data: []const u8) CasError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) {
+            _ = linux.close(fd);
+            _ = linux.unlink(tmp);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_small(path: []const u8, out: []u8) CasError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+fn unlink_path(path: []const u8) CasError!void {
+    var buf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &buf);
+    if (linux.errno(linux.unlink(zp)) != .SUCCESS) return error.IoFailed;
+}
+
+pub fn kernel_copy_file_range(
+    src_path: []const u8,
+    dst_path: []const u8,
+    byte_len: usize,
+) CasError!usize {
+    if (byte_len == 0) return error.ZeroCopyFailed;
+    var sbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const sz = try cstr_path(src_path, &sbuf);
+    const dz = try cstr_path(dst_path, &dbuf);
+
+    const s_rc = linux.open(sz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.ZeroCopyFailed;
+    const sfd: i32 = @intCast(s_rc);
+    defer _ = linux.close(sfd);
+
+    const d_rc = linux.open(
+        dz,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(d_rc) != .SUCCESS) return error.ZeroCopyFailed;
+    const dfd: i32 = @intCast(d_rc);
+    defer _ = linux.close(dfd);
+
+    var off_in: linux.off_t = 0;
+    var off_out: linux.off_t = 0;
+    var copied: usize = 0;
+    while (copied < byte_len) {
+        const n = linux.copy_file_range(
+            sfd,
+            &off_in,
+            dfd,
+            &off_out,
+            byte_len - copied,
+            0,
+        );
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.ZeroCopyFailed;
+        copied += n;
+    }
+    if (linux.errno(linux.fsync(dfd)) != .SUCCESS) return error.IoFailed;
+    return copied;
+}
+
+pub const BlobMeta = struct {
+    alive: bool,
+    hash: [32]u8,
+    size: u32,
+};
+
+pub const SnapshotMeta = struct {
+    active: bool,
+    name_len: usize,
+    name: [24]u8,
+    ref_count: usize,
+    refs: [max_refs]usize,
+};
+
+pub const CasStore = struct {
+    blobs: [max_blobs]BlobMeta,
+    blob_count: usize,
+    snaps: [max_snaps]SnapshotMeta,
+    snap_count: usize,
+    writes: u32,
+    dedup_hits: u32,
+    cfr_calls: u32,
+    cfr_bytes: u64,
+
+    pub fn init() CasStore {
+        return .{
+            .blobs = undefined,
+            .blob_count = 0,
+            .snaps = undefined,
+            .snap_count = 0,
+            .writes = 0,
+            .dedup_hits = 0,
+            .cfr_calls = 0,
+            .cfr_bytes = 0,
+        };
+    }
+
+    fn blob_path(
+        dir: []const u8,
+        hash: [32]u8,
+        out: []u8,
+    ) CasError![]const u8 {
+        var hx: [64]u8 = undefined;
+        encode_hex(&hash, &hx);
+        return std.fmt.bufPrint(
+            out,
+            "{s}/blobs/{s}.blob",
+            .{ dir, hx[0..16] },
+        ) catch return error.BadPath;
+    }
+
+    fn snap_path(
+        dir: []const u8,
+        name: []const u8,
+        out: []u8,
+    ) CasError![]const u8 {
+        return std.fmt.bufPrint(
+            out,
+            "{s}/snaps/{s}.snap",
+            .{ dir, name },
+        ) catch return error.BadPath;
+    }
+
+    pub fn find_blob(self: *const CasStore, hash: [32]u8) ?usize {
+        for (0..self.blob_count) |i| {
+            if (self.blobs[i].alive and
+                std.mem.eql(u8, &self.blobs[i].hash, &hash))
+            {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    pub fn find_snap(self: *const CasStore, name: []const u8) ?usize {
+        for (0..self.snap_count) |i| {
+            const s = &self.snaps[i];
+            if (s.active and std.mem.eql(u8, s.name[0..s.name_len], name)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    pub fn put_blob(
+        self: *CasStore,
+        dir: []const u8,
+        data: []const u8,
+    ) CasError!usize {
+        if (data.len == 0) return error.EmptyBlob;
+        if (data.len > max_blob_bytes) return error.BlobTooLarge;
+        self.writes += 1;
+        const h = blob_hash(data);
+        if (self.find_blob(h)) |idx| {
+            self.dedup_hits += 1;
+            return idx;
+        }
+        if (self.blob_count >= max_blobs) return error.StoreFull;
+        var pbuf: [240]u8 = undefined;
+        const bp = try blob_path(dir, h, &pbuf);
+        try write_atomic(bp, data);
+        const idx = self.blob_count;
+        self.blobs[idx] = .{
+            .alive = true,
+            .hash = h,
+            .size = @intCast(data.len),
+        };
+        self.blob_count += 1;
+        return idx;
+    }
+
+    pub fn get_blob_verified(
+        self: *const CasStore,
+        dir: []const u8,
+        idx: usize,
+        out: []u8,
+    ) CasError![]const u8 {
+        if (idx >= self.blob_count or !self.blobs[idx].alive) {
+            return error.BlobNotFound;
+        }
+        var pbuf: [240]u8 = undefined;
+        const bp = try blob_path(dir, self.blobs[idx].hash, &pbuf);
+        const got = read_small(bp, out) catch return error.BlobNotFound;
+        const actual = blob_hash(got);
+        if (!std.mem.eql(u8, &actual, &self.blobs[idx].hash)) {
+            return error.HashMismatch;
+        }
+        return got;
+    }
+
+    fn write_snap_manifest(
+        self: *const CasStore,
+        dir: []const u8,
+        sidx: usize,
+    ) CasError!usize {
+        const s = &self.snaps[sidx];
+        var mbuf: [1024]u8 = undefined;
+        var pos: usize = 0;
+        const hdr = std.fmt.bufPrint(
+            mbuf[pos..],
+            "snap {s} refs={d}\n",
+            .{ s.name[0..s.name_len], s.ref_count },
+        ) catch return error.IoFailed;
+        pos += hdr.len;
+        for (0..s.ref_count) |i| {
+            var hx: [64]u8 = undefined;
+            encode_hex(&self.blobs[s.refs[i]].hash, &hx);
+            const line = std.fmt.bufPrint(
+                mbuf[pos..],
+                "ref {s}\n",
+                .{hx},
+            ) catch return error.IoFailed;
+            pos += line.len;
+        }
+        var pbuf: [240]u8 = undefined;
+        const sp = try snap_path(dir, s.name[0..s.name_len], &pbuf);
+        try write_atomic(sp, mbuf[0..pos]);
+        return pos;
+    }
+
+    pub fn create_snapshot(
+        self: *CasStore,
+        dir: []const u8,
+        name: []const u8,
+        refs: []const usize,
+    ) CasError!usize {
+        try validate_snap_name(name);
+        if (refs.len == 0 or refs.len > max_refs) return error.TooManyRefs;
+        if (self.find_snap(name) != null) return error.SnapExists;
+        if (self.snap_count >= max_snaps) return error.SnapsFull;
+        for (refs) |r| {
+            if (r >= self.blob_count or !self.blobs[r].alive) {
+                return error.BlobNotFound;
+            }
+        }
+        const sidx = self.snap_count;
+        var sm = SnapshotMeta{
+            .active = true,
+            .name_len = name.len,
+            .name = @splat(0),
+            .ref_count = refs.len,
+            .refs = @splat(0),
+        };
+        @memcpy(sm.name[0..name.len], name);
+        for (refs, 0..) |r, i| sm.refs[i] = r;
+        self.snaps[sidx] = sm;
+        self.snap_count += 1;
+        _ = try self.write_snap_manifest(dir, sidx);
+        return sidx;
+    }
+
+    pub fn clone_snapshot_cfr(
+        self: *CasStore,
+        dir: []const u8,
+        src_name: []const u8,
+        dst_name: []const u8,
+        new_refs: []const usize,
+    ) CasError!usize {
+        try validate_snap_name(dst_name);
+        if (new_refs.len == 0 or new_refs.len > max_refs) {
+            return error.TooManyRefs;
+        }
+        const src_idx = self.find_snap(src_name) orelse {
+            return error.SnapNotFound;
+        };
+        if (self.find_snap(dst_name) != null) return error.SnapExists;
+        if (self.snap_count >= max_snaps) return error.SnapsFull;
+
+        var s_pbuf: [240]u8 = undefined;
+        var d_pbuf: [240]u8 = undefined;
+        const sp = try snap_path(dir, src_name, &s_pbuf);
+        const dp = try snap_path(dir, dst_name, &d_pbuf);
+        var tmp_read: [1024]u8 = undefined;
+        const src_bytes = try read_small(sp, &tmp_read);
+
+        // Real Linux kernel copy_file_range(2) zero-copy manifest clone!
+        const copied = try kernel_copy_file_range(sp, dp, src_bytes.len);
+        self.cfr_calls += 1;
+        self.cfr_bytes += copied;
+
+        // Also zero-copy materialize a shared live blob via copy_file_range!
+        const shared = self.snaps[src_idx].refs[2];
+        var b_pbuf: [240]u8 = undefined;
+        var m_pbuf: [240]u8 = undefined;
+        const bp = try blob_path(dir, self.blobs[shared].hash, &b_pbuf);
+        const mp = std.fmt.bufPrint(
+            &m_pbuf,
+            "{s}/snaps/{s}_mat.blob",
+            .{ dir, dst_name },
+        ) catch return error.BadPath;
+        const bcop = try kernel_copy_file_range(
+            bp,
+            mp,
+            self.blobs[shared].size,
+        );
+        self.cfr_calls += 1;
+        self.cfr_bytes += bcop;
+
+        // Verify materialized blob matches source SHA3-256 hash!
+        var mbuf: [max_blob_bytes]u8 = undefined;
+        const mbytes = try read_small(mp, &mbuf);
+        const mh = blob_hash(mbytes);
+        if (!std.mem.eql(u8, &mh, &self.blobs[shared].hash)) {
+            return error.HashMismatch;
+        }
+
+        const dst_idx = self.snap_count;
+        var sm = SnapshotMeta{
+            .active = true,
+            .name_len = dst_name.len,
+            .name = @splat(0),
+            .ref_count = new_refs.len,
+            .refs = @splat(0),
+        };
+        @memcpy(sm.name[0..dst_name.len], dst_name);
+        for (new_refs, 0..) |r, i| sm.refs[i] = r;
+        self.snaps[dst_idx] = sm;
+        self.snap_count += 1;
+        _ = try self.write_snap_manifest(dir, dst_idx);
+        return dst_idx;
+    }
+
+    pub fn drop_snapshot(
+        self: *CasStore,
+        dir: []const u8,
+        name: []const u8,
+    ) CasError!void {
+        const sidx = self.find_snap(name) orelse return error.SnapNotFound;
+        self.snaps[sidx].active = false;
+        var pbuf: [240]u8 = undefined;
+        const sp = try snap_path(dir, name, &pbuf);
+        try unlink_path(sp);
+    }
+
+    pub fn gc_sweep(self: *CasStore, dir: []const u8) CasError!u32 {
+        var marked: [max_blobs]bool = @splat(false);
+        for (0..self.snap_count) |si| {
+            if (!self.snaps[si].active) continue;
+            for (0..self.snaps[si].ref_count) |ri| {
+                marked[self.snaps[si].refs[ri]] = true;
+            }
+        }
+        var reclaimed: u32 = 0;
+        for (0..self.blob_count) |bi| {
+            if (self.blobs[bi].alive and !marked[bi]) {
+                var pbuf: [240]u8 = undefined;
+                const bp = try blob_path(dir, self.blobs[bi].hash, &pbuf);
+                try unlink_path(bp);
+                self.blobs[bi].alive = false;
+                reclaimed += 1;
+            }
+        }
+        return reclaimed;
+    }
+
+    pub fn live_blob_count(self: *const CasStore) u32 {
+        var c: u32 = 0;
+        for (0..self.blob_count) |i| {
+            if (self.blobs[i].alive) c += 1;
+        }
+        return c;
+    }
+};
+
+pub const CasReport = struct {
+    writes: u32,
+    unique_blobs: u32,
+    dedup_hits: u32,
+    cfr_calls: u32,
+    cfr_bytes: u32,
+    gc_reclaimed: u32,
+    live_blobs: u32,
+    tamper_ref: u32,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn deterministic_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("cas-snap-544-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_root(r: *const CasReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("cas-snap-544-root-v1|");
+    const vals = [8]u32{
+        r.writes,
+        r.unique_blobs,
+        r.dedup_hits,
+        r.cfr_calls,
+        r.cfr_bytes,
+        r.gc_reclaimed,
+        r.live_blobs,
+        r.tamper_ref,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_report(r: *CasReport, kp: Ed25519.KeyPair) void {
+    r.root = compute_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const CasReport) CasError!void {
+    const exp = compute_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const CasReport, buf: []u8) CasError![]const u8 {
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+    return std.fmt.bufPrint(
+        buf,
+        "format cas-snap-544-v1\n" ++
+            "stamp {s}\n" ++
+            "writes {d}\n" ++
+            "unique_blobs {d}\n" ++
+            "dedup_hits {d}\n" ++
+            "cfr_calls {d}\n" ++
+            "cfr_bytes {d}\n" ++
+            "gc_reclaimed {d}\n" ++
+            "live_blobs {d}\n" ++
+            "tamper_ref {d}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            cas_version,
+            r.writes,
+            r.unique_blobs,
+            r.dedup_hits,
+            r.cfr_calls,
+            r.cfr_bytes,
+            r.gc_reclaimed,
+            r.live_blobs,
+            r.tamper_ref,
+            rhex,
+            phex,
+            shex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_field(s: []const u8) CasError!u32 {
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) CasError!CasReport {
+    var r = CasReport{
+        .writes = 0,
+        .unique_blobs = 0,
+        .dedup_hits = 0,
+        .cfr_calls = 0,
+        .cfr_bytes = 0,
+        .gc_reclaimed = 0,
+        .live_blobs = 0,
+        .tamper_ref = 0,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen_fmt = false;
+    var mask: u32 = 0;
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format cas-snap-544-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "writes ")) {
+            r.writes = try parse_u32_field(line[7..]);
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "unique_blobs ")) {
+            r.unique_blobs = try parse_u32_field(line[13..]);
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "dedup_hits ")) {
+            r.dedup_hits = try parse_u32_field(line[11..]);
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "cfr_calls ")) {
+            r.cfr_calls = try parse_u32_field(line[10..]);
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "cfr_bytes ")) {
+            r.cfr_bytes = try parse_u32_field(line[10..]);
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "gc_reclaimed ")) {
+            r.gc_reclaimed = try parse_u32_field(line[13..]);
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "live_blobs ")) {
+            r.live_blobs = try parse_u32_field(line[11..]);
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "tamper_ref ")) {
+            r.tamper_ref = try parse_u32_field(line[11..]);
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 8;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 9;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 10;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x07ff) return error.MissingField;
+    return r;
+}
+
+fn run_demo_scenario(dir: []const u8) CasError!CasReport {
+    try ensure_dir(dir);
+    var bdir_buf: [240]u8 = undefined;
+    var sdir_buf: [240]u8 = undefined;
+    const bdir = std.fmt.bufPrint(&bdir_buf, "{s}/blobs", .{dir}) catch {
+        return error.BadPath;
+    };
+    const sdir = std.fmt.bufPrint(&sdir_buf, "{s}/snaps", .{dir}) catch {
+        return error.BadPath;
+    };
+    try ensure_dir(bdir);
+    try ensure_dir(sdir);
+
+    var store = CasStore.init();
+    const p0 = "amphora-cas-544-blob-zero-genesis-payload-alpha-0001";
+    const p1 = "amphora-cas-544-blob-one-watershed-payload-beta-0002";
+    const p2 = "amphora-cas-544-blob-two-terrace-payload-gamma-0003";
+    const p3 = "amphora-cas-544-blob-three-canopy-payload-delta-0004";
+    const p4 = "amphora-cas-544-blob-four-quorum-payload-epsilon-0005";
+    const p5 = "amphora-cas-544-blob-five-harvest-payload-zeta-0006";
+
+    const k0 = try store.put_blob(dir, p0);
+    const k1 = try store.put_blob(dir, p1);
+    const k2 = try store.put_blob(dir, p2);
+    const k3 = try store.put_blob(dir, p3);
+    const k2_dup = try store.put_blob(dir, p2);
+    const k3_dup = try store.put_blob(dir, p3);
+    const k4 = try store.put_blob(dir, p4);
+    const k5 = try store.put_blob(dir, p5);
+    assert(k2_dup == k2 and k3_dup == k3);
+    assert(store.writes == 8 and store.blob_count == 6);
+    assert(store.dedup_hits == 2);
+
+    _ = try store.create_snapshot(dir, "s1", &.{ k0, k1, k2, k3 });
+    _ = try store.clone_snapshot_cfr(dir, "s1", "s2", &.{ k2, k3, k4, k5 });
+    try store.drop_snapshot(dir, "s1");
+
+    const reclaimed = try store.gc_sweep(dir);
+    const live = store.live_blob_count();
+    assert(reclaimed == 2 and live == 4);
+
+    // Verify orphaned blobs are gone and all 4 live blobs verify cleanly
+    var rbuf: [max_blob_bytes]u8 = undefined;
+    if (store.get_blob_verified(dir, k0, &rbuf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        if (e != error.BlobNotFound) return error.VerifyFailed;
+    }
+    const v2 = try store.get_blob_verified(dir, k2, &rbuf);
+    if (!std.mem.eql(u8, v2, p2)) return error.VerifyFailed;
+    const v3 = try store.get_blob_verified(dir, k3, &rbuf);
+    if (!std.mem.eql(u8, v3, p3)) return error.VerifyFailed;
+    const v4 = try store.get_blob_verified(dir, k4, &rbuf);
+    if (!std.mem.eql(u8, v4, p4)) return error.VerifyFailed;
+    const v5 = try store.get_blob_verified(dir, k5, &rbuf);
+    if (!std.mem.eql(u8, v5, p5)) return error.VerifyFailed;
+
+    // Prove 1-bit on-disk tamper detection (HashMismatch) on live blob k5
+    var bp5: [240]u8 = undefined;
+    const path5 = try CasStore.blob_path(dir, store.blobs[k5].hash, &bp5);
+    var corrupt: [128]u8 = undefined;
+    @memcpy(corrupt[0..p5.len], p5);
+    corrupt[0] ^= 0x01;
+    try write_atomic(path5, corrupt[0..p5.len]);
+    var tamper_ref: u32 = 0;
+    if (store.get_blob_verified(dir, k5, &rbuf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        if (e == error.HashMismatch) tamper_ref = 1;
+    }
+    // Restore pristine blob k5
+    try write_atomic(path5, p5);
+    _ = try store.get_blob_verified(dir, k5, &rbuf);
+
+    var rep = CasReport{
+        .writes = store.writes,
+        .unique_blobs = @intCast(store.blob_count),
+        .dedup_hits = store.dedup_hits,
+        .cfr_calls = store.cfr_calls,
+        .cfr_bytes = @intCast(store.cfr_bytes),
+        .gc_reclaimed = reclaimed,
+        .live_blobs = live,
+        .tamper_ref = tamper_ref,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    const kp = deterministic_keypair("cas-snap-544-prod");
+    sign_report(&rep, kp);
+    try verify_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: CasError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest() CasError!void {
+    var d_buf: [128]u8 = undefined;
+    const sdir = std.fmt.bufPrint(
+        &d_buf,
+        "/tmp/cas_snap_544_st_{d}",
+        .{linux.getpid()},
+    ) catch return error.BadPath;
+    const rep = try run_demo_scenario(sdir);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    try verify_report(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rep.root));
+
+    var refs: u32 = 0;
+    var st = CasStore.init();
+
+    // R1: Empty blob
+    expect_err(st.put_blob(sdir, ""), error.EmptyBlob);
+    refs += 1;
+
+    // R2: BlobTooLarge
+    var huge: [max_blob_bytes + 1]u8 = @splat('x');
+    expect_err(st.put_blob(sdir, &huge), error.BlobTooLarge);
+    refs += 1;
+
+    // R3: BlobNotFound on empty store
+    var outb: [64]u8 = undefined;
+    expect_err(st.get_blob_verified(sdir, 0, &outb), error.BlobNotFound);
+    refs += 1;
+
+    // R4: BadSnapName (empty)
+    expect_err(validate_snap_name(""), error.BadSnapName);
+    refs += 1;
+
+    // R5: BadSnapName (slash)
+    expect_err(validate_snap_name("../bad"), error.BadSnapName);
+    refs += 1;
+
+    // R6: TooManyRefs (empty ref slice)
+    expect_err(st.create_snapshot(sdir, "s0", &.{}), error.TooManyRefs);
+    refs += 1;
+
+    // R7: SnapNotFound on clone
+    const b0 = try st.put_blob(sdir, "selftest-blob-0");
+    expect_err(
+        st.clone_snapshot_cfr(sdir, "missing", "s2", &.{b0}),
+        error.SnapNotFound,
+    );
+    refs += 1;
+
+    // R8: SnapExists on duplicate create
+    _ = try st.create_snapshot(sdir, "dup1", &.{b0});
+    expect_err(st.create_snapshot(sdir, "dup1", &.{b0}), error.SnapExists);
+    refs += 1;
+
+    // R9: SnapNotFound on drop
+    expect_err(st.drop_snapshot(sdir, "ghost"), error.SnapNotFound);
+    refs += 1;
+
+    // R10: ZeroCopyFailed on zero length
+    expect_err(
+        kernel_copy_file_range("/tmp/a", "/tmp/b", 0),
+        error.ZeroCopyFailed,
+    );
+    refs += 1;
+
+    // R11: Empty path refusal
+    expect_err(validate_path(""), error.BadPath);
+    refs += 1;
+
+    // R12: BadHexLength
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    refs += 1;
+
+    // R13: BadHexChar
+    expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refs += 1;
+
+    // R14: TamperedReceipt
+    var bad_r = rep;
+    bad_r.gc_reclaimed = 99;
+    expect_err(verify_report(&bad_r), error.TamperedReceipt);
+    refs += 1;
+
+    // R15: BadSignature
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0xff;
+    expect_err(verify_report(&bad_s), error.BadSignature);
+    refs += 1;
+
+    assert(refs == 15);
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rep.root, &rhex);
+    print(
+        "CAS_SNAP_SELFTEST_OK writes={d} uniq={d} dedup={d} cfr={d} " ++
+            "gc={d} live={d} tamper_ref={d} refusals={d} root={s}\n",
+        .{
+            rep.writes,
+            rep.unique_blobs,
+            rep.dedup_hits,
+            rep.cfr_calls,
+            rep.gc_reclaimed,
+            rep.live_blobs,
+            rep.tamper_ref,
+            refs,
+            rhex[0..16],
+        },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs\n", .{});
+        return 1;
+    }
+
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "selftest") or
+        std.mem.eql(u8, args[1], "--selftest")))
+    {
+        run_selftest() catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        const rep = run_demo_scenario(args[2]) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rbuf: [1024]u8 = undefined;
+        const txt = format_receipt(&rep, &rbuf) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        write_atomic(args[3], txt) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rep.root, &rhex);
+        print(
+            "CAS_SNAP_OK writes={d} uniq={d} dedup={d} cfr={d} bytes={d} " ++
+                "gc={d} live={d} tamper_ref={d} atomic=1 root={s}\n",
+            .{
+                rep.writes,
+                rep.unique_blobs,
+                rep.dedup_hits,
+                rep.cfr_calls,
+                rep.cfr_bytes,
+                rep.gc_reclaimed,
+                rep.live_blobs,
+                rep.tamper_ref,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_small(args[2], &rbuf) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rep = parse_receipt(txt) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        verify_report(&rep) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rep.root, &rhex);
+        print(
+            "CAS_SNAP_VERIFY_OK writes={d} uniq={d} gc={d} live={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rep.writes,
+                rep.unique_blobs,
+                rep.gc_reclaimed,
+                rep.live_blobs,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

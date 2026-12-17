@@ -1,0 +1,639 @@
+//! modules/fusion/fusion_sow.rye -- content-addressed incremental seed engine.
+//!
+//! Orbits 3-5 of `20261115-053000` (`20261115.061000`); the delta path asks
+//! the cold projector for every verdict since `20261130.163903`.
+//! Implements `publish-seed` in terms of Fusion's content-addressed closure:
+//!   - Reads `git ls-files -s` OIDs, plus `git diff` for live edits,
+//!   - Hashes `template-manifest.kyri`, `sow_scrub.sed`, the projector, the
+//!     two walls, their helpers, this engine's own stamp, and the operator's
+//!     private terms (the gitignored publish config, when it stands),
+//!   - On closure HIT: proves equivalence with no projection at all,
+//!   - On small delta (1..128 changed files, rules unchanged): hands ONLY the
+//!     changed paths to `sow_project.sh` (`SOW_ONLY`), reads the pen with
+//!     the same two walls the cold witness runs, and merges the pen into
+//!     `tools/.cache/fusion/seed_cache`,
+//!   - On cold / rules change / `--cold`: runs full cold verification and
+//!     populates `tools/.cache/fusion/seed_cache`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const version = "20261202.224116";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13, 10 };
+
+const cache_root = "tools/.cache/fusion";
+const seed_cache_dir = "tools/.cache/fusion/seed_cache";
+const rules_key_path = "tools/.cache/fusion/rules.key";
+const closure_key_path = "tools/.cache/fusion/closure.key";
+const state_tsv_path = "tools/.cache/fusion/sow_state.tsv";
+const counter_path = "tools/.cache/fusion/lap_counter.txt";
+const delta_pen = "tools/.cache/fusion/delta_pen";
+const delta_list = "tools/.cache/fusion/delta_only.txt";
+const delta_work = "tools/.cache/fusion/delta_work";
+const delta_lock = "tools/.cache/fusion/delta.lock";
+const engine_lock = "tools/.cache/fusion/engine.lock";
+
+/// The delta path reaches a verdict for at most this many paths.
+const max_delta_files: usize = 128;
+
+/// How many of the changed paths the projector withheld, for the verdict line.
+var delta_withheld: u32 = 0;
+
+const rule_files = [_][]const u8{
+    "template-manifest.kyri",
+    "tools/fixtures/s/sow_scrub.sed",
+    "tools/fixtures/s/sow_leak_scan.sh",
+    "tools/fixtures/s/sow_personal_scan.sh",
+    "tools/fixtures/s/sow_manifest_cover.sh",
+    "tools/fixtures/s/sow_project.sh",
+    "tools/fixtures/s/sow_pubkey_stub.sh",
+    "tools/fixtures/s/sow_reach_inputs.sh",
+};
+
+/// The operator's private terms rest in the gitignored publish config, as
+/// `seed_withhold_term` rows that the projector and the leak wall read at
+/// run time. The file joins the rules key, so a row that arrives or leaves
+/// sends the next run down the cold road. A clone holds no such file, and
+/// an absent file is a lawful reading. (A pen that names another file with
+/// `SOW_LOCAL_TERMS` runs the scripts directly, outside this engine.)
+const local_terms_path = "PUBLISH_TARGETS.kyri";
+
+fn hex64(digest: [32]u8) [64]u8 {
+    const lut = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    var i: u32 = 0;
+    // invariant: 32-byte SHA3-256 expands to exactly 64 hex bytes.
+    assert(digest.len == 32 and out.len == 64);
+    while (i < 32) : (i += 1) {
+        out[i * 2] = lut[digest[i] >> 4];
+        out[i * 2 + 1] = lut[digest[i] & 0x0f];
+    }
+    assert(i == 32);
+    return out;
+}
+
+fn hash_file_into(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+    h: *Sha3_256,
+    path: []const u8,
+) !void {
+    const max_f = 16 * 1024 * 1024;
+    const bytes = try cwd.readFileAlloc(io, path, a, .limited(max_f));
+    h.update(path);
+    h.update(&[_]u8{0});
+    var len_b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_b, bytes.len, .little);
+    h.update(&len_b);
+    h.update(bytes);
+}
+
+/// Hashes a file that may be absent: its path, then the word `absent`, or
+/// the word `present` with its length and bytes.
+fn hash_optional_into(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+    h: *Sha3_256,
+    path: []const u8,
+) !void {
+    // invariant: a path is named.
+    assert(path.len >= 1);
+    const max_f = 1024 * 1024;
+    h.update(path);
+    h.update(&[_]u8{0});
+    const bytes = cwd.readFileAlloc(io, path, a, .limited(max_f)) catch |err| {
+        if (err != error.FileNotFound) return err;
+        h.update("absent");
+        return;
+    };
+    // invariant: the read stayed inside its bound.
+    assert(bytes.len <= max_f);
+    var len_b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_b, bytes.len, .little);
+    h.update("present");
+    h.update(&len_b);
+    h.update(bytes);
+}
+
+fn compute_rules_hex(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+) ![64]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("fusion-sow-rules-v2:");
+    // The engine's own stamp joins the key, so a cache an elder engine built
+    // is rebuilt cold once the engine moves.
+    h.update(version);
+    h.update(&[_]u8{0});
+    for (rule_files) |rf| {
+        try hash_file_into(cwd, io, a, &h, rf);
+    }
+    try hash_optional_into(cwd, io, a, &h, local_terms_path);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return hex64(d);
+}
+
+fn run_ok(res: std.process.RunResult) bool {
+    return switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+const Entry = struct {
+    mode: []const u8,
+    token: []const u8,
+    path: []const u8,
+};
+
+fn collect_current_state(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+    tsv_out: *std.ArrayListUnmanaged(u8),
+) ![64]u8 {
+    // 1. Find unstaged working-tree edits so dirty bytes never hit stale OIDs.
+    //    `git diff` reads the bytes where the stat data moved, so a file that
+    //    was only touched stays clean and the closure keeps its HIT.
+    var dirty: std.StringHashMapUnmanaged(void) = .empty;
+    const df_argv = [_][]const u8{
+        "git", "diff", "--name-only", "--no-ext-diff",
+    };
+    const df_res = try std.process.run(a, io, .{
+        .argv = &df_argv,
+        .stdout_limit = .limited(8 * 1024 * 1024),
+    });
+    if (!run_ok(df_res)) return error.GitDiffFilesFailed;
+    var df_it = std.mem.splitScalar(u8, df_res.stdout, nl);
+    while (df_it.next()) |raw| {
+        const p = std.mem.trim(u8, raw, &ws);
+        if (p.len > 0) try dirty.put(a, p, {});
+    }
+
+    // 2. Read full tracked index `(mode, oid, stage, path)` in one git call.
+    const ls_argv = [_][]const u8{ "git", "ls-files", "-s" };
+    const ls_res = try std.process.run(a, io, .{
+        .argv = &ls_argv,
+        .stdout_limit = .limited(32 * 1024 * 1024),
+    });
+    if (!run_ok(ls_res)) return error.GitLsFilesFailed;
+
+    var h = Sha3_256.init(.{});
+    h.update("fusion-sow-closure-v1:");
+
+    var count: u32 = 0;
+    var it = std.mem.splitScalar(u8, ls_res.stdout, nl);
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const tab_pos = std.mem.indexOfScalar(u8, line, tab) orelse continue;
+        const meta = line[0..tab_pos];
+        const path = line[tab_pos + 1 ..];
+        if (meta.len < 47) continue;
+        const mode = meta[0..6];
+        const oid = meta[7..47];
+
+        var live_hex_buf: [64]u8 = undefined;
+        var token: []const u8 = oid;
+        if (dirty.contains(path)) {
+            const max_b = 32 * 1024 * 1024;
+            if (cwd.readFileAlloc(io, path, a, .limited(max_b))) |b| {
+                var d: [32]u8 = undefined;
+                Sha3_256.hash(b, &d, .{});
+                live_hex_buf = hex64(d);
+                token = &live_hex_buf;
+            } else |_| {
+                token = "DELETED_IN_WT";
+            }
+        }
+
+        h.update(mode);
+        h.update(":");
+        h.update(token);
+        h.update(":");
+        h.update(path);
+        h.update(&[_]u8{nl});
+
+        try tsv_out.appendSlice(a, mode);
+        try tsv_out.append(a, tab);
+        try tsv_out.appendSlice(a, token);
+        try tsv_out.append(a, tab);
+        try tsv_out.appendSlice(a, path);
+        try tsv_out.append(a, nl);
+        count += 1;
+    }
+    // invariant: standing Grain field always tracks > 100 files.
+    assert(count > 100);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return hex64(digest);
+}
+
+fn read_small_trimmed(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+    path: []const u8,
+) ?[]const u8 {
+    const raw = cwd.readFileAlloc(io, path, a, .limited(4096)) catch {
+        return null;
+    };
+    return std.mem.trim(u8, raw, &ws);
+}
+
+fn next_lap_counter(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+) u64 {
+    var cur: u64 = 0;
+    if (read_small_trimmed(cwd, io, a, counter_path)) |s| {
+        cur = std.fmt.parseInt(u64, s, 10) catch 0;
+    }
+    const next = cur + 1;
+    var buf: [32]u8 = undefined;
+    if (std.fmt.bufPrint(&buf, "{d}{c}", .{ next, nl })) |line| {
+        cwd.writeFile(io, .{ .sub_path = counter_path, .data = line }) catch {};
+    } else |_| {}
+    return next;
+}
+
+fn ensure_dir(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    const argv = [_][]const u8{ "mkdir", "-p", path };
+    const r = try std.process.run(a, io, .{ .argv = &argv });
+    if (!run_ok(r)) return error.MkdirFailed;
+}
+
+fn sync_cache_to_seed(a: std.mem.Allocator, io: std.Io, dst: []const u8) !void {
+    // Sync verified seed_cache to `seed/` only when explicitly requested.
+    const rm_argv = [_][]const u8{ "rm", "-rf", dst };
+    _ = try std.process.run(a, io, .{ .argv = &rm_argv });
+    const cp_argv = [_][]const u8{ "cp", "-R", seed_cache_dir, dst };
+    const r = try std.process.run(a, io, .{ .argv = &cp_argv });
+    if (!run_ok(r)) return error.SyncSeedFailed;
+}
+
+fn parse_tsv_map(
+    a: std.mem.Allocator,
+    tsv: []const u8,
+) !std.StringHashMapUnmanaged(Entry) {
+    var m: std.StringHashMapUnmanaged(Entry) = .empty;
+    var it = std.mem.splitScalar(u8, tsv, nl);
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const t1 = std.mem.indexOfScalar(u8, line, tab) orelse continue;
+        const rest = line[t1 + 1 ..];
+        const t2 = std.mem.indexOfScalar(u8, rest, tab) orelse continue;
+        const mode = line[0..t1];
+        const tok = rest[0..t2];
+        const path = rest[t2 + 1 ..];
+        try m.put(a, path, .{ .mode = mode, .token = tok, .path = path });
+    }
+    return m;
+}
+
+/// Run one of the two seed walls over `dir` and report whether it spoke the
+/// clean word. Both walls print their verdict and exit 0, so the word is the
+/// answer; a wall that fails to run reads as a refusal too.
+fn run_scan(
+    a: std.mem.Allocator,
+    io: std.Io,
+    script: []const u8,
+    dir: []const u8,
+    want: []const u8,
+) !bool {
+    // invariant: a scan names its script, its directory, and its clean word.
+    assert(script.len > 0 and dir.len > 0);
+    assert(want.len > 0);
+    const r = try std.process.run(a, io, .{
+        .argv = &[_][]const u8{
+            "sh", "-c", "SOW_SEED=$1 sh $2", "_", dir, script,
+        },
+        .stdout_limit = .limited(4 * 1024 * 1024),
+    });
+    const said = std.mem.indexOf(u8, r.stdout, want) != null;
+    if (run_ok(r) and said) return true;
+    print("{s}{s}", .{ r.stdout, r.stderr });
+    return false;
+}
+
+fn run_Incremental_delta(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+    changed: []const []const u8,
+    deleted: []const []const u8,
+) !bool {
+    // invariant: the caller bounds the delta before it asks for a verdict.
+    assert(changed.len + deleted.len <= max_delta_files);
+    // 1. Verify manifest root coverage first (always < 40 ms).
+    const cover_script = "tools/fixtures/s/sow_manifest_cover.sh";
+    const m1_argv = [_][]const u8{ "sh", cover_script };
+    const m1 = try std.process.run(a, io, .{ .argv = &m1_argv });
+    if (!run_ok(m1)) return false;
+    if (std.mem.indexOf(u8, m1.stdout, "MANIFEST_COVER_OK") == null) {
+        print("{s}", .{m1.stdout});
+        return error.ManifestCoverBad;
+    }
+
+    // 2. Every path that moved leaves the cache first. The projector below
+    //    decides afresh whether it comes back, so a file the cold projection
+    //    withholds stays out of the seed however it came to change.
+    for (deleted) |dp| {
+        const full = try std.fmt.allocPrint(
+            a,
+            "{s}/{s}",
+            .{ seed_cache_dir, dp },
+        );
+        cwd.deleteFile(io, full) catch {};
+    }
+    var names: std.ArrayListUnmanaged(u8) = .empty;
+    for (changed) |cp| {
+        const stale = try std.fmt.allocPrint(
+            a,
+            "{s}/{s}",
+            .{ seed_cache_dir, cp },
+        );
+        cwd.deleteFile(io, stale) catch {};
+        try names.appendSlice(a, cp);
+        try names.append(a, nl);
+    }
+    // invariant: the list of names ends on a newline, or holds none.
+    assert(names.items.len == 0 or names.items[names.items.len - 1] == nl);
+    try cwd.writeFile(io, .{ .sub_path = delta_list, .data = names.items });
+
+    // 3. The cold projector, narrowed to the changed paths, fills a clean pen.
+    //    One script holds the rules for both paths, so a delta can only ever
+    //    give a file the verdict a whole projection would give it.
+    const rm_pen = [_][]const u8{
+        "rm", "-rf", delta_pen, delta_work, delta_lock,
+    };
+    _ = try std.process.run(a, io, .{ .argv = &rm_pen });
+    try ensure_dir(a, io, delta_pen);
+    const project_sh =
+        "SOW_ONLY=$1 SOW_SEED=$2 SOW_WORK=$3 SEED_LOCK_DIR=$4 " ++
+        "sh tools/fixtures/s/sow_project.sh";
+    const pr = try std.process.run(a, io, .{
+        .argv = &[_][]const u8{
+            "sh",      "-c",       project_sh,
+            "_",       delta_list, delta_pen,
+            delta_work, delta_lock,
+        },
+        .stdout_limit = .limited(4 * 1024 * 1024),
+    });
+    if (!run_ok(pr) or std.mem.indexOf(u8, pr.stdout, "SOW_OK") == null) {
+        print("{s}{s}", .{ pr.stdout, pr.stderr });
+        return false;
+    }
+    const held: []const u8 = cwd.readFileAlloc(
+        io,
+        delta_pen ++ "/.sow-withheld.log",
+        a,
+        .limited(1024 * 1024),
+    ) catch "";
+    delta_withheld = @intCast(std.mem.count(u8, held, "\n"));
+
+    // 4. The two walls the cold witness runs read the pen before anything
+    //    reaches the cache.
+    const leak_ok = try run_scan(
+        a,
+        io,
+        "tools/fixtures/s/sow_leak_scan.sh",
+        delta_pen,
+        "IDENT_CLEAN",
+    );
+    if (!leak_ok) {
+        _ = try std.process.run(a, io, .{ .argv = &rm_pen });
+        return error.IdentLeakInDelta;
+    }
+    const pers_ok = try run_scan(
+        a,
+        io,
+        "tools/fixtures/s/sow_personal_scan.sh",
+        delta_pen,
+        "NO_PERSONAL",
+    );
+    if (!pers_ok) {
+        _ = try std.process.run(a, io, .{ .argv = &rm_pen });
+        return error.PersonalLeakInDelta;
+    }
+
+    // 5. Merge the verified pen into the cache; a merge that fails falls back
+    //    to the cold path rather than recording a cache that lost files.
+    const merge_sh =
+        "cd $1 && rm -f .sow-*.log && " ++
+        "find . ! -type d -print0 | cpio -pdum0 ../seed_cache 2>/dev/null";
+    const mr = try std.process.run(a, io, .{
+        .argv = &[_][]const u8{ "sh", "-c", merge_sh, "_", delta_pen },
+    });
+    _ = try std.process.run(a, io, .{ .argv = &rm_pen });
+    // invariant: a failed merge returns false, so the caller rebuilds cold.
+    assert(leak_ok and pers_ok);
+    return run_ok(mr);
+}
+
+fn run_cold_full(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    a: std.mem.Allocator,
+) !void {
+    const rishi_bin = "languages/rishi/bin/rishi";
+    const sw = try std.process.run(a, io, .{
+        .argv = &[_][]const u8{
+            rishi_bin,
+            "run",
+            "tools/fusion/sow_witness.rish",
+        },
+        .stdout_limit = .limited(4 * 1024 * 1024),
+    });
+    if (!run_ok(sw) or
+        std.mem.indexOf(u8, sw.stdout, "SOW_WITNESS_GREEN") == null)
+    {
+        print("{s}{s}", .{ sw.stdout, sw.stderr });
+        return error.ColdSowWitnessRefused;
+    }
+    const clean_sh =
+        "rm -f seed/.sow-projection.log seed/.sow-withheld.log " ++
+        "seed/.sow-scrubbed.log seed/.sow-excluded.log && " ++
+        "rm -rf $1 && mv seed $1";
+    const mv_res = try std.process.run(a, io, .{
+        .argv = &[_][]const u8{ "sh", "-c", clean_sh, "_", seed_cache_dir },
+    });
+    if (!run_ok(mv_res)) return error.CachePopulateFailed;
+    _ = cwd;
+}
+
+/// One engine at a time over one cache. A second run waits its turn for a
+/// bounded 300 seconds, then refuses by name; a lock a dead run left behind
+/// is cleared at once.
+fn take_lock(a: std.mem.Allocator, io: std.Io) !void {
+    const lock_sh =
+        "n=0; while ! mkdir \"$1\" 2>/dev/null; do " ++
+        "h=$(cat \"$1/pid\" 2>/dev/null || echo unknown); " ++
+        "if [ \"$h\" != unknown ] && ! kill -0 \"$h\" 2>/dev/null; " ++
+        "then rm -rf \"$1\"; continue; fi; n=$((n + 1)); " ++
+        "[ \"$n\" -le 300 ] || " ++
+        "{ echo \"fusion_sow: lock held by pid $h\" >&2; exit 3; }; " ++
+        "sleep 1; done; echo $PPID > \"$1/pid\"";
+    // invariant: the wait is bounded, so a stuck holder refuses, never hangs.
+    assert(lock_sh.len > 0 and engine_lock.len > 0);
+    const r = try std.process.run(a, io, .{
+        .argv = &[_][]const u8{ "sh", "-c", lock_sh, "_", engine_lock },
+    });
+    if (!run_ok(r)) {
+        print("{s}", .{r.stderr});
+        return error.EngineLockHeld;
+    }
+    assert(run_ok(r));
+}
+
+fn drop_lock(a: std.mem.Allocator, io: std.Io) void {
+    const argv = [_][]const u8{ "rm", "-rf", engine_lock };
+    // invariant: dropping a lock is one fixed command over one fixed path.
+    assert(argv.len == 3);
+    _ = std.process.run(a, io, .{ .argv = &argv }) catch {};
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+
+    var force_cold = false;
+    var emit_seed_dir = false;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--cold")) force_cold = true;
+        if (std.mem.eql(u8, arg, "--emit-seed")) emit_seed_dir = true;
+    }
+
+    try ensure_dir(garden, io, cache_root);
+    try take_lock(garden, io);
+    defer drop_lock(garden, io);
+
+    const rules_hex = try compute_rules_hex(cwd, io, garden);
+    var cur_tsv: std.ArrayListUnmanaged(u8) = .empty;
+    const closure_hex = try collect_current_state(cwd, io, garden, &cur_tsv);
+
+    const prev_rules = read_small_trimmed(cwd, io, garden, rules_key_path);
+    const prev_closure = read_small_trimmed(cwd, io, garden, closure_key_path);
+    const cache_ready = if (cwd.access(io, seed_cache_dir, .{})) |_|
+        true
+    else |_|
+        false;
+
+    const rules_match = if (prev_rules) |pr|
+        std.mem.eql(u8, pr, &rules_hex)
+    else
+        false;
+    const closure_match = if (prev_closure) |pc|
+        std.mem.eql(u8, pc, &closure_hex)
+    else
+        false;
+
+    if (!force_cold and cache_ready and rules_match and closure_match) {
+        if (emit_seed_dir) try sync_cache_to_seed(garden, io, "seed");
+        print("MANIFEST_COVER_OK{c}IDENT_CLEAN{c}NO_PERSONAL{c}", .{
+            nl, nl, nl,
+        });
+        print("FUSION_SOW_HIT closure={s} recomputed=0{c}", .{
+            closure_hex[0..16],
+            nl,
+        });
+        print("SOW_WITNESS_GREEN (fusion cache hit){c}", .{nl});
+        return 0;
+    }
+
+    // Try fast incremental delta if rules match and cache exists!
+    var did_delta = false;
+    var delta_recomputed: u32 = 0;
+    if (!force_cold and cache_ready and rules_match) {
+        if (cwd.readFileAlloc(
+            io,
+            state_tsv_path,
+            garden,
+            .limited(32 * 1024 * 1024),
+        )) |old_tsv| {
+            var old_map = try parse_tsv_map(garden, old_tsv);
+            var new_map = try parse_tsv_map(garden, cur_tsv.items);
+
+            var changed: std.ArrayListUnmanaged([]const u8) = .empty;
+            var deleted: std.ArrayListUnmanaged([]const u8) = .empty;
+
+            var nit = new_map.iterator();
+            while (nit.next()) |kv| {
+                const p = kv.key_ptr.*;
+                const nv = kv.value_ptr.*;
+                if (old_map.get(p)) |ov| {
+                    if (!std.mem.eql(u8, ov.token, nv.token) or
+                        !std.mem.eql(u8, ov.mode, nv.mode))
+                    {
+                        try changed.append(garden, p);
+                    }
+                } else {
+                    try changed.append(garden, p);
+                }
+            }
+            var oit = old_map.iterator();
+            while (oit.next()) |kv| {
+                const p = kv.key_ptr.*;
+                if (!new_map.contains(p)) try deleted.append(garden, p);
+            }
+
+            if (changed.items.len + deleted.items.len <= max_delta_files) {
+                if (try run_Incremental_delta(
+                    cwd,
+                    io,
+                    garden,
+                    changed.items,
+                    deleted.items,
+                )) {
+                    did_delta = true;
+                    delta_recomputed = @intCast(
+                        changed.items.len + deleted.items.len,
+                    );
+                }
+            }
+        } else |_| {}
+    }
+
+    if (!did_delta) {
+        try run_cold_full(cwd, io, garden);
+    }
+
+    try cwd.writeFile(io, .{ .sub_path = rules_key_path, .data = &rules_hex });
+    try cwd.writeFile(io, .{
+        .sub_path = closure_key_path,
+        .data = &closure_hex,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = state_tsv_path,
+        .data = cur_tsv.items,
+    });
+
+    if (emit_seed_dir) try sync_cache_to_seed(garden, io, "seed");
+
+    print("MANIFEST_COVER_OK{c}IDENT_CLEAN{c}NO_PERSONAL{c}", .{ nl, nl, nl });
+    if (did_delta) {
+        print(
+            "FUSION_SOW_DELTA closure={s} recomputed={d} withheld={d}{c}",
+            .{
+                closure_hex[0..16],
+                delta_recomputed,
+                delta_withheld,
+                nl,
+            },
+        );
+    } else {
+        print("FUSION_SOW_COLD closure={s}{c}", .{ closure_hex[0..16], nl });
+    }
+    print("SOW_WITNESS_GREEN (fusion verified){c}", .{nl});
+    return 0;
+}

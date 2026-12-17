@@ -1,0 +1,607 @@
+//! modules/blaze/blaze_375_graph_soak.rye -- BION #365!
+//! 8-Core 375-Node Blaze Incremental Build-Graph & Artifact-Cache Soak!
+//!
+//! Stamp: `20261206.053227`
+//! Ring 3 (`modules/blaze`) reaching downward to Ring 0
+//! (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15` Build
+//! Graphs x `25` Incremental DAG Nodes (`375` nodes total) inside a
+//! `131,072 B` Ring-0 Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Strict acyclic topological rank (`dep_rank <= node_id`), bounded
+//!     fanout (`1..32`), artifact size (`64..65536` B), monotonic build epoch,
+//!     & SHA3-256 action seals,
+//!   - Exact per-budget conservation across compute quota (`52,500,000`) +
+//!     CAS cache pool (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.053227";
+const nl: u8 = 10;
+
+pub const num_graphs: usize = 15;
+pub const nodes_per_graph: usize = 25;
+pub const total_nodes: usize = num_graphs * nodes_per_graph; // 375
+pub const init_graph_cpu: u64 = 1_000_000;
+pub const init_graph_cache: u64 = 500_000;
+pub const init_node_cpu: u64 = 100_000;
+pub const init_node_cache: u64 = 50_000;
+pub const expected_cpu: u64 = 52_500_000;
+pub const expected_cache: u64 = 26_250_000;
+pub const total_supply: u64 = expected_cpu + expected_cache; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const BlazeGraphError = error{
+    CyclicDependency,
+    FanoutOutOfBounds,
+    ArtifactSizeOutOfBounds,
+    BuildEpochRegression,
+    InsufficientBuildQuota,
+    ActionSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const GraphNodeAction = struct {
+    graph_id: u16,
+    node_id: u16,
+    dep_rank: u16,
+    fanout: u16,
+    build_epoch: u32,
+    artifact_bytes: u32,
+    cpu_grant: u64,
+    cache_dues: u64,
+    action_seal: [32]u8,
+};
+
+pub const BuildGraph = struct {
+    graph_id: u16,
+    pad: [2]u8,
+    actions_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_artifact_bytes: u64,
+    cpu_pool: u64,
+    cache_pool: u64,
+    graph_fold: [32]u8,
+    graph_root: [32]u8,
+};
+
+pub const DagNode = struct {
+    cpu_bal: u64,
+    cache_bal: u64,
+    last_epoch: u32,
+    actions_ok: u32,
+    guard_hits: u32,
+    graph_id: u16,
+    node_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) BlazeGraphError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].g_start != next or
+            slices[i].g_end <= slices[i].g_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].g_end;
+    }
+    if (next != num_graphs) return error.InvalidLanePartition;
+}
+
+fn compute_action_seal(a: *const GraphNodeAction) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], a.graph_id, .little);
+    std.mem.writeInt(u16, buf[2..4], a.node_id, .little);
+    std.mem.writeInt(u16, buf[4..6], a.dep_rank, .little);
+    std.mem.writeInt(u16, buf[6..8], a.fanout, .little);
+    std.mem.writeInt(u32, buf[8..12], a.build_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], a.artifact_bytes, .little);
+    std.mem.writeInt(u64, buf[16..24], a.cpu_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], a.cache_dues, .little);
+    h.update("BLAZE375.GRAPH.ACTION.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_node_action(
+    graph_idx: usize,
+    node_idx: usize,
+    round: u32,
+) GraphNodeAction {
+    const dep_rank: u16 = if (node_idx == 0)
+        0
+    else
+        @intCast((graph_idx + round) % node_idx);
+    const fanout: u16 = @intCast(
+        1 + ((graph_idx * 7 + node_idx * 5 + round * 3) % 32),
+    );
+    const bytes: u32 = @intCast(
+        512 + ((graph_idx * 293 + node_idx * 179 + round * 83) % 16385),
+    );
+    const grant: u64 = 165 +
+        ((graph_idx * 13 + node_idx * 7 + round * 5) % 336);
+    const dues: u64 = 80 +
+        ((graph_idx * 7 + node_idx * 5 + round * 3) % 171);
+    var a: GraphNodeAction = .{
+        .graph_id = @intCast(graph_idx),
+        .node_id = @intCast(node_idx),
+        .dep_rank = dep_rank,
+        .fanout = fanout,
+        .build_epoch = round + 1,
+        .artifact_bytes = bytes,
+        .cpu_grant = grant,
+        .cache_dues = dues,
+        .action_seal = @splat(0),
+    };
+    a.action_seal = compute_action_seal(&a);
+    return a;
+}
+
+pub fn execute_node_action(
+    graph: *BuildGraph,
+    node: *DagNode,
+    a: *const GraphNodeAction,
+) BlazeGraphError!void {
+    if (a.dep_rank > a.node_id) {
+        return error.CyclicDependency;
+    }
+    if (a.fanout == 0 or a.fanout > 32) {
+        return error.FanoutOutOfBounds;
+    }
+    if (a.artifact_bytes < 64 or a.artifact_bytes > 65536) {
+        return error.ArtifactSizeOutOfBounds;
+    }
+    if (a.build_epoch <= node.last_epoch) {
+        return error.BuildEpochRegression;
+    }
+    if (graph.cpu_pool < a.cpu_grant or node.cache_bal < a.cache_dues) {
+        return error.InsufficientBuildQuota;
+    }
+
+    const expected = compute_action_seal(a);
+    if (!std.mem.eql(u8, &expected, &a.action_seal)) {
+        return error.ActionSealMismatch;
+    }
+
+    graph.cpu_pool -= a.cpu_grant;
+    node.cpu_bal += a.cpu_grant;
+    node.cache_bal -= a.cache_dues;
+    graph.cache_pool += a.cache_dues;
+
+    // Commutative XOR-of-SHA3-256 build fold into BuildGraph.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], a.graph_id, .little);
+    std.mem.writeInt(u16, meta[2..4], a.node_id, .little);
+    std.mem.writeInt(u32, meta[4..8], a.build_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], a.artifact_bytes, .little);
+    h.update("BLAZE375.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&graph.graph_fold, leaf) |*slot, b| slot.* ^= b;
+
+    node.last_epoch = a.build_epoch;
+    node.actions_ok += 1;
+    node.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    graph.actions_ok += 1;
+    graph.total_artifact_bytes += a.artifact_bytes;
+}
+
+pub fn run_graph(
+    graph: *BuildGraph,
+    nodes: []DagNode,
+    graph_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < nodes_per_graph) : (step += 1) {
+            const n = if (reverse) nodes_per_graph - 1 - step else step;
+            const act = make_node_action(graph_idx, n, r);
+            if ((n + r) % 5 == 0) {
+                var bad = act;
+                const mode = (graph_idx + n + r) % 4;
+                if (mode == 0) {
+                    bad.dep_rank = bad.node_id + 1;
+                } else if (mode == 1) {
+                    bad.fanout = 0;
+                } else if (mode == 2) {
+                    bad.artifact_bytes = 32;
+                } else {
+                    bad.action_seal[0] ^= 0x4b;
+                }
+                const res = execute_node_action(graph, &nodes[n], &bad);
+                assert(res == error.CyclicDependency or
+                    res == error.FanoutOutOfBounds or
+                    res == error.ArtifactSizeOutOfBounds or
+                    res == error.ActionSealMismatch);
+                graph.guard_refusals += 1;
+                nodes[n].guard_hits += 1;
+            }
+            execute_node_action(graph, &nodes[n], &act) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], graph.graph_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], graph.actions_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], graph.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], graph.total_artifact_bytes, .little);
+    std.mem.writeInt(u64, buf[20..28], graph.cpu_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], graph.cache_pool, .little);
+    h.update("BLAZE375.GRAPH.V1:");
+    h.update(&buf);
+    h.update(&graph.graph_fold);
+    h.final(&graph.graph_root);
+}
+
+const WorkerCtx = struct {
+    graphs: []BuildGraph,
+    nodes: []DagNode,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * nodes_per_graph;
+        run_graph(
+            &ctx.graphs[g],
+            ctx.nodes[base .. base + nodes_per_graph],
+            g,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    actions_ok: u64,
+    guard_refusals: u64,
+    total_artifact_bytes: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { graphs: []BuildGraph, nodes: []DagNode } {
+    const g_bytes = region.alloc(
+        @intCast(num_graphs * @sizeOf(BuildGraph)),
+    ) catch unreachable;
+    const n_bytes = region.alloc(
+        @intCast(total_nodes * @sizeOf(DagNode)),
+    ) catch unreachable;
+    const graphs: []BuildGraph = @alignCast(
+        std.mem.bytesAsSlice(BuildGraph, g_bytes),
+    );
+    const nodes: []DagNode = @alignCast(
+        std.mem.bytesAsSlice(DagNode, n_bytes),
+    );
+
+    var g: usize = 0;
+    while (g < num_graphs) : (g += 1) {
+        graphs[g] = .{
+            .graph_id = @intCast(g),
+            .pad = .{ 0, 0 },
+            .actions_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_artifact_bytes = 0,
+            .cpu_pool = init_graph_cpu,
+            .cache_pool = init_graph_cache,
+            .graph_fold = @splat(0),
+            .graph_root = @splat(0),
+        };
+        var n: usize = 0;
+        while (n < nodes_per_graph) : (n += 1) {
+            nodes[g * nodes_per_graph + n] = .{
+                .cpu_bal = init_node_cpu,
+                .cache_bal = init_node_cache,
+                .last_epoch = 0,
+                .actions_ok = 0,
+                .guard_hits = 0,
+                .graph_id = @intCast(g),
+                .node_id = @intCast(n),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .graphs = graphs, .nodes = nodes };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) BlazeGraphError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .graphs = world.graphs,
+                .nodes = world.nodes,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var g: usize = 0;
+        while (g < num_graphs) : (g += 1) {
+            const base = g * nodes_per_graph;
+            run_graph(
+                &world.graphs[g],
+                world.nodes[base .. base + nodes_per_graph],
+                g,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var actions_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var bytes_sum: u64 = 0;
+    var cpu_sum: u64 = 0;
+    var cache_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("BLAZE375.ROOT.V1:");
+    for (world.graphs) |g| {
+        actions_ok += g.actions_ok;
+        guard_ref += g.guard_refusals;
+        bytes_sum += g.total_artifact_bytes;
+        cpu_sum += g.cpu_pool;
+        cache_sum += g.cache_pool;
+        gh.update(&g.graph_root);
+    }
+    for (world.nodes) |ns| {
+        if (ns.actions_ok == rounds) quorum += 1;
+        cpu_sum += ns.cpu_bal;
+        cache_sum += ns.cache_bal;
+    }
+
+    if (quorum != total_nodes) return error.QuorumShortfall;
+    const supply_sum = cpu_sum + cache_sum;
+    if (cpu_sum != expected_cpu or cache_sum != expected_cache or
+        supply_sum != total_supply or actions_ok != total_nodes * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .actions_ok = actions_ok,
+        .guard_refusals = guard_ref,
+        .total_artifact_bytes = bytes_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: BlazeGraphError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. CyclicDependency
+    var a1 = make_node_action(0, 0, 0);
+    a1.dep_rank = 3;
+    expect_err(
+        execute_node_action(&world.graphs[0], &world.nodes[0], &a1),
+        error.CyclicDependency,
+    );
+    ref += 1;
+
+    // 2. FanoutOutOfBounds
+    var a2 = make_node_action(0, 0, 0);
+    a2.fanout = 64;
+    expect_err(
+        execute_node_action(&world.graphs[0], &world.nodes[0], &a2),
+        error.FanoutOutOfBounds,
+    );
+    ref += 1;
+
+    // 3. ArtifactSizeOutOfBounds
+    var a3 = make_node_action(0, 0, 0);
+    a3.artifact_bytes = 90000;
+    expect_err(
+        execute_node_action(&world.graphs[0], &world.nodes[0], &a3),
+        error.ArtifactSizeOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientBuildQuota
+    var a4 = make_node_action(0, 0, 0);
+    a4.cpu_grant = init_graph_cpu + 1;
+    expect_err(
+        execute_node_action(&world.graphs[0], &world.nodes[0], &a4),
+        error.InsufficientBuildQuota,
+    );
+    ref += 1;
+
+    // 5. ActionSealMismatch
+    var a5 = make_node_action(0, 0, 0);
+    a5.action_seal[0] ^= 0xff;
+    expect_err(
+        execute_node_action(&world.graphs[0], &world.nodes[0], &a5),
+        error.ActionSealMismatch,
+    );
+    ref += 1;
+
+    // 6. BuildEpochRegression
+    const a6 = make_node_action(0, 0, 0);
+    execute_node_action(&world.graphs[0], &world.nodes[0], &a6) catch
+        unreachable;
+    expect_err(
+        execute_node_action(&world.graphs[0], &world.nodes[0], &a6),
+        error.BuildEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].g_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "BLAZE375.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: BlazeGraphError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("BLAZE375.BUILD.GRAPH.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: blaze_375_graph_soak -- 375 nodes (15x25), " ++
+            "8 workers, {d} rounds, {d} actions ({d} B, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.actions_ok,
+            par_fwd.total_artifact_bytes,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

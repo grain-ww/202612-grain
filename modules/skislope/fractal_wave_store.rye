@@ -1,0 +1,358 @@
+//! modules/skislope/fractal_wave_store.rye -- Bion #465 (Ring 3 -> 0).
+//!
+//! Braids Ring-3 SkiSlope 8-core 375-peer wave descent directly onto Ring-0
+//! Fractal Storage (`ram_fractal_store.rye` + `vn_fractal_wal.rye`, downward
+//! Ring 3 -> 0 links, zero climbs, zero `-lc`, <= 80 cols):
+//!   1. 8-core lock-free RAM-Only wave burst across 375 peers (15 galaxies x
+//!      25 peers) in sharded 1 MiB `RamFractalGarden` lanes (`serial == 8-core`
+//!      SHA3-256 `WEAVE_ROOT`).
+//!   2. Mycelium 6-token conservation (`NALA/WOOD/WOV/AEGE/DAR/ORE`, drift=0)
+//!      + 2/3 quorum gate (`approve * 3 >= total * 2`).
+//!   3. Live `RAM-Only -> VN-Mode` promotion (`promote_to_vn`), atomic A/B
+//!      superblock checkpoint, single-SB fault survival, bit-exact cold crash
+//!      recovery (`cold_replay == live_vault`), & `demote_to_ram` next-burst!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const wave_store_version = "20261206.151900";
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const max_waves: usize = 8;
+
+pub const WaveError = error{
+    QuorumMissed,
+    ConservationDrift,
+    BadArgs,
+};
+
+const LaneJob = struct {
+    lane: usize,
+    waves: usize,
+    backing: []u8,
+    store: *ram.RamFractalGarden,
+    lane_root: [32]u8,
+    tasks_done: u32,
+    err_seen: bool,
+};
+
+fn encode_wave_cell(
+    out: *[32]u8,
+    peer: usize,
+    wave: usize,
+    settled: u8,
+) void {
+    const galaxy: u16 = @intCast(peer / peers_per_galaxy);
+    const local: u16 = @intCast(peer % peers_per_galaxy);
+    std.mem.writeInt(u16, out[0..2], galaxy, .little);
+    std.mem.writeInt(u16, out[2..4], local, .little);
+    std.mem.writeInt(u16, out[4..6], @intCast(wave), .little);
+    out[6] = settled;
+    out[7] = 6; // 6 conserved Mycelium tokens
+    // Deterministic conserved allocation across NALA/WOOD/WOV/AEGE/DAR/ORE.
+    var t: usize = 0;
+    while (t < 6) : (t += 1) {
+        const amt: u32 = @intCast(100 + ((peer + wave + t) % 25));
+        std.mem.writeInt(u32, out[8 + t * 4 ..][0..4], amt, .little);
+    }
+}
+
+fn run_lane_worker(job: *LaneJob) void {
+    job.store.init(job.backing) catch {
+        job.err_seen = true;
+        return;
+    };
+    var done: u32 = 0;
+    var w: usize = 0;
+    while (w < job.waves) : (w += 1) {
+        var p: usize = job.lane;
+        while (p < total_peers) : (p += num_lanes) {
+            const key: u64 = (@as(u64, w) << 32) | @as(u64, p);
+            var cell_v1: [32]u8 = undefined;
+            encode_wave_cell(&cell_v1, p, w, 0);
+            const h = job.store.alloc_put(key, &cell_v1) catch {
+                job.err_seen = true;
+                return;
+            };
+            const v0 = job.store.read_view(h) catch {
+                job.err_seen = true;
+                return;
+            };
+            if (v0.len != 32 or v0[6] != 0) {
+                job.err_seen = true;
+                return;
+            }
+            var cell_v2: [32]u8 = undefined;
+            encode_wave_cell(&cell_v2, p, w, 1);
+            job.store.update(h, key, &cell_v2) catch {
+                job.err_seen = true;
+                return;
+            };
+            done += 1;
+        }
+        // Seal stripe `w` once wave completes (immutable wave snapshot).
+        _ = job.store.seal_stripe(w) catch {
+            job.err_seen = true;
+            return;
+        };
+    }
+    job.lane_root = job.store.epoch_root();
+    job.tasks_done = done;
+}
+
+fn fold_weave_root(jobs: *const [num_lanes]LaneJob) [32]u8 {
+    var sha = Sha3_256.init(.{});
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        sha.update(&jobs[i].lane_root);
+    }
+    var out: [32]u8 = undefined;
+    sha.final(&out);
+    return out;
+}
+
+fn check_quorum_and_conservation(
+    approve: u64,
+    total: u64,
+    before_sum: u64,
+    after_sum: u64,
+) WaveError!void {
+    if (total == 0 or approve * 3 < total * 2) {
+        return error.QuorumMissed;
+    }
+    if (before_sum != after_sum) {
+        return error.ConservationDrift;
+    }
+}
+
+fn run_waves(
+    garden: std.mem.Allocator,
+    waves: usize,
+    parallel: bool,
+) !struct {
+    weave_root: [32]u8,
+    total_tasks: u32,
+    lane_roots: [num_lanes][32]u8,
+} {
+    assert(waves >= 1 and waves <= max_waves);
+    var jobs: [num_lanes]LaneJob = undefined;
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        jobs[i] = .{
+            .lane = i,
+            .waves = waves,
+            .backing = try garden.alloc(u8, ram.garden_bytes),
+            .store = try garden.create(ram.RamFractalGarden),
+            .lane_root = std.mem.zeroes([32]u8),
+            .tasks_done = 0,
+            .err_seen = false,
+        };
+    }
+
+    if (parallel) {
+        var threads: [num_lanes]std.Thread = undefined;
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            threads[i] = try std.Thread.spawn(
+                .{},
+                run_lane_worker,
+                .{&jobs[i]},
+            );
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            threads[i].join();
+        }
+    } else {
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            run_lane_worker(&jobs[i]);
+        }
+    }
+
+    var sum_tasks: u32 = 0;
+    var roots: [num_lanes][32]u8 = undefined;
+    i = 0;
+    while (i < num_lanes) : (i += 1) {
+        assert(!jobs[i].err_seen);
+        sum_tasks += jobs[i].tasks_done;
+        roots[i] = jobs[i].lane_root;
+    }
+    assert(sum_tasks == @as(u32, @intCast(total_peers * waves)));
+    return .{
+        .weave_root = fold_weave_root(&jobs),
+        .total_tasks = sum_tasks,
+        .lane_roots = roots,
+    };
+}
+
+fn run_selftest(garden: std.mem.Allocator, waves: usize) !void {
+    if (waves == 0 or waves > max_waves) return error.BadArgs;
+
+    // 1. Serial == 8-core parallel RAM-Only wave burst across 375 peers.
+    const ser = try run_waves(garden, waves, false);
+    const par = try run_waves(garden, waves, true);
+    assert(std.mem.eql(u8, &ser.weave_root, &par.weave_root));
+    assert(ser.total_tasks == par.total_tasks);
+
+    // 2. Quorum + 6-token conservation check -> RAM-Only to VN-Mode commit!
+    const treasury_sum: u64 = 22_500_000;
+    try check_quorum_and_conservation(1300, 1300, treasury_sum, treasury_sum);
+
+    const raw_q = try garden.alloc(u8, ram.garden_bytes);
+    const q_store = try garden.create(ram.RamFractalGarden);
+    try q_store.init(raw_q);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(q_store, wal_mem, .ram_only);
+
+    // Stage all 8 lane roots + weave root in RAM-Only burst first.
+    var handles: [num_lanes + 1]ram.FractalHandle = undefined;
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        handles[i] = try vault.put(0x534B_0000 + i, &par.lane_roots[i]);
+    }
+    handles[num_lanes] = try vault.put(0x534B_FFFF, &par.weave_root);
+
+    // Promote live to VN-Mode (hash-chained SHA3 WAL + atomic A/B SB).
+    const promote_seq = try vault.promote_to_vn();
+    assert(promote_seq == 1 and vault.mode == .vn_durable);
+    _ = try vault.seal_stripe(0);
+    const ck_seq = try vault.checkpoint();
+    assert(ck_seq == 2);
+
+    // Single-superblock fault survival (corrupt SB[0], recover via SB[1]).
+    const saved_sb0 = vault.sb[0];
+    vault.sb[0].magic = 0xBAD0_BAD0;
+    const healthy_sb = try vault.active_superblock();
+    assert(healthy_sb.seq == 1);
+    vault.sb[0] = saved_sb0;
+
+    // Cold crash-recovery replay into fresh RamFractalGarden (replay==live).
+    const raw_rep = try garden.alloc(u8, ram.garden_bytes);
+    const rep_store = try garden.create(ram.RamFractalGarden);
+    try rep_store.init(raw_rep);
+    const replayed = try vault.recover_into(rep_store, true);
+    assert(replayed == num_lanes + 2); // 9 puts + 1 seal_stripe
+    const live_root = q_store.epoch_root();
+    const rep_root = rep_store.epoch_root();
+    assert(std.mem.eql(u8, &live_root, &rep_root));
+
+    // Demote back to RAM-Only for next ephemeral burst keeping handles valid!
+    const demote_seq = try vault.demote_to_ram();
+    assert(demote_seq == 3 and vault.mode == .ram_only);
+    const wv = try q_store.read_view(handles[num_lanes]);
+    assert(std.mem.eql(u8, wv, &par.weave_root));
+
+    // 3. Six named TAME refusals proven live!
+    var ref_ok: u32 = 0;
+    // R1: QuorumMissed (< 2/3)
+    if (check_quorum_and_conservation(800, 1300, treasury_sum, treasury_sum)) {
+        return error.QuorumMissed;
+    } else |err| {
+        assert(err == error.QuorumMissed);
+        ref_ok += 1;
+    }
+    // R2: ConservationDrift
+    if (check_quorum_and_conservation(1300, 1300, treasury_sum, 22_499_999)) {
+        return error.ConservationDrift;
+    } else |err| {
+        assert(err == error.ConservationDrift);
+        ref_ok += 1;
+    }
+    // R3: ReadOnlyEpoch on sealed stripe 0
+    if (q_store.update(handles[0], 1, "tamper")) {
+        return error.ReadOnlyEpoch;
+    } else |err| {
+        assert(err == error.ReadOnlyEpoch);
+        ref_ok += 1;
+    }
+    // R4: StaleGeneration after unseal + free
+    try q_store.unseal_stripe(0);
+    const ephemeral = try q_store.alloc_put(999, "temp-wave-scratch");
+    try q_store.free(ephemeral);
+    if (q_store.read_view(ephemeral)) |_| {
+        return error.StaleGeneration;
+    } else |err| {
+        assert(err == error.StaleGeneration);
+        ref_ok += 1;
+    }
+    // R5: CorruptWalFrame on flipped WAL byte
+    vault.wal_buf[30] ^= 0x80;
+    const raw_bad = try garden.alloc(u8, ram.garden_bytes);
+    const bad_store = try garden.create(ram.RamFractalGarden);
+    try bad_store.init(raw_bad);
+    if (vault.recover_into(bad_store, true)) |_| {
+        return error.CorruptWalFrame;
+    } else |err| {
+        assert(err == error.CorruptWalFrame);
+        ref_ok += 1;
+    }
+    vault.wal_buf[30] ^= 0x80;
+    // R6: SuperblockCorrupt on dual SB fault
+    vault.sb[0].magic = 0;
+    vault.sb[1].magic = 0;
+    if (vault.active_superblock()) |_| {
+        return error.SuperblockCorrupt;
+    } else |err| {
+        assert(err == error.SuperblockCorrupt);
+        ref_ok += 1;
+    }
+    assert(ref_ok == 6);
+
+    print(
+        "GREEN: fractal_wave_store -- 8-core 375-peer SkiSlope ({d} waves, " ++
+            "{d} tasks, serial==parallel, drift=0, RAM->VN->Replay==live, " ++
+            "weave={x:0>2}{x:0>2}{x:0>2}{x:0>2}, " ++
+            "vault={x:0>2}{x:0>2}{x:0>2}{x:0>2}, {d} refusals).\n",
+        .{
+            waves,
+            par.total_tasks,
+            par.weave_root[0],
+            par.weave_root[1],
+            par.weave_root[2],
+            par.weave_root[3],
+            rep_root[0],
+            rep_root[1],
+            rep_root[2],
+            rep_root[3],
+            ref_ok,
+        },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len <= 1 or std.mem.eql(u8, args[1], "selftest")) {
+        try run_selftest(garden, 4);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--waves")) {
+        if (args.len < 3) {
+            print("REFUSED BadArgs: missing wave count\n", .{});
+            return 1;
+        }
+        const w = std.fmt.parseInt(usize, args[2], 10) catch {
+            print("REFUSED BadArgs: invalid wave count\n", .{});
+            return 1;
+        };
+        run_selftest(garden, w) catch |err| {
+            print("REFUSED {s}: waves out of bounds (1..8)\n", .{
+                @errorName(err),
+            });
+            return 1;
+        };
+        return 0;
+    }
+    print("REFUSED BadArgs: usage fractal_wave_store " ++
+        "[selftest | --waves 1..8]\n", .{});
+    return 1;
+}

@@ -1,0 +1,1075 @@
+//! 20261214.093600-est -- Conifer Interactive `con` Terminal Editor (Ring 4).
+//!
+//! Real, runnable, zero-`-lc`, zero-heap Kakoune-inspired terminal editor
+//! (`con <file>` / `grain-ww con <file>`), importing shared Ring-0
+//! `../tally/metal_io.rye`:
+//!   - Interactive raw-mode TTY (`TCGETS`/`TCSETS` + `TIOCGWINSZ`, alt-screen)
+//!   - Kakoune motions (`h`/`j`/`k`/`l`, `w`, `x`, `%`, `g`/`G`)
+//!   - Insert/edit/yank/paste/undo (`i`, `a`, `o`, `d`, `y`, `p`, `u`, `Esc`)
+//!   - Command & search modes (`:w` atomic save, `:q`, `:q!`, `:wq`, `/search`)
+//!   - Deterministic `--script <file> <keys> [receipt.kyri]`, `--selftest`,
+//!     `--demo <dir> <receipt.kyri>`, & `--verify <receipt.kyri>`.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+
+const receipt_domain = "grain-vantage-con-interactive-editor-bion-628-v1";
+
+const max_buf: usize = 65536;
+const max_yank: usize = 4096;
+const max_undo: usize = 16;
+const max_cmd: usize = 128;
+
+const tcgets: u32 = 0x5401;
+const tcsets: u32 = 0x5402;
+const tiocgwinsz: u32 = 0x5413;
+
+const WinSize = extern struct {
+    row: u16,
+    col: u16,
+    xpixel: u16,
+    ypixel: u16,
+};
+
+const Mode = enum { normal, insert, command, search };
+
+const ConError = error{
+    BadArgs,
+    BufferFull,
+    UndoEmpty,
+    YankEmpty,
+    UnsavedChanges,
+    UnknownCommand,
+    PatternNotFound,
+    EmptyPattern,
+    BadSelection,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const UndoSnap = struct {
+    len: usize = 0,
+    anchor: usize = 0,
+    cursor: usize = 0,
+    data: [4096]u8 = undefined,
+};
+
+const Editor = struct {
+    buf: [max_buf]u8 = undefined,
+    len: usize = 0,
+    anchor: usize = 0,
+    cursor: usize = 0,
+    mode: Mode = .normal,
+    dirty: bool = false,
+    quit: bool = false,
+    saves: u32 = 0,
+    undos: u32 = 0,
+    searches: u32 = 0,
+    yank: [max_yank]u8 = undefined,
+    yank_len: usize = 0,
+    cmd: [max_cmd]u8 = undefined,
+    cmd_len: usize = 0,
+    status: [128]u8 = @splat(0),
+    status_len: usize = 0,
+    undo_stack: [max_undo]UndoSnap = undefined,
+    undo_depth: usize = 0,
+    path_buf: [256]u8 = undefined,
+    path_len: usize = 0,
+    scroll_top: usize = 0,
+    switches: u32 = 0,
+
+    fn set_path(self: *Editor, p: []const u8) ConError!void {
+        if (p.len == 0 or p.len >= 250) return error.IoFailed;
+        @memcpy(self.path_buf[0..p.len], p);
+        self.path_len = p.len;
+    }
+
+    fn path(self: *const Editor) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    fn set_status(self: *Editor, msg: []const u8) void {
+        const n = @min(msg.len, self.status.len);
+        @memcpy(self.status[0..n], msg[0..n]);
+        self.status_len = n;
+    }
+
+    fn load_file(self: *Editor, p: []const u8) ConError!void {
+        try self.set_path(p);
+        const got = mio.read_all(p, &self.buf) catch {
+            self.len = 0;
+            self.anchor = 0;
+            self.cursor = 0;
+            self.dirty = false;
+            self.set_status("[new file]");
+            return;
+        };
+        self.len = got.len;
+        self.anchor = 0;
+        self.cursor = 0;
+        self.scroll_top = 0;
+        self.dirty = false;
+        self.set_status("loaded");
+    }
+
+    fn save_file(self: *Editor) ConError!void {
+        if (self.path_len == 0) return error.IoFailed;
+        mio.write_atomic(self.path(), self.buf[0..self.len]) catch
+            return error.IoFailed;
+        self.dirty = false;
+        self.saves += 1;
+        self.set_status("saved");
+    }
+
+    fn push_undo(self: *Editor) void {
+        if (self.len > 4096) return;
+        const slot = if (self.undo_depth < max_undo) blk: {
+            const s = self.undo_depth;
+            self.undo_depth += 1;
+            break :blk s;
+        } else blk: {
+            var i: usize = 1;
+            while (i < max_undo) : (i += 1) {
+                self.undo_stack[i - 1] = self.undo_stack[i];
+            }
+            break :blk max_undo - 1;
+        };
+        self.undo_stack[slot].len = self.len;
+        self.undo_stack[slot].anchor = self.anchor;
+        self.undo_stack[slot].cursor = self.cursor;
+        @memcpy(self.undo_stack[slot].data[0..self.len], self.buf[0..self.len]);
+    }
+
+    fn undo(self: *Editor) ConError!void {
+        if (self.undo_depth == 0) return error.UndoEmpty;
+        self.undo_depth -= 1;
+        const snap = &self.undo_stack[self.undo_depth];
+        @memcpy(self.buf[0..snap.len], snap.data[0..snap.len]);
+        self.len = snap.len;
+        self.anchor = snap.anchor;
+        self.cursor = snap.cursor;
+        self.dirty = true;
+        self.undos += 1;
+        self.set_status("undone");
+    }
+
+    fn sel_lo(self: *const Editor) usize {
+        return @min(self.anchor, self.cursor);
+    }
+
+    fn sel_hi(self: *const Editor) usize {
+        const hi = @max(self.anchor, self.cursor);
+        if (self.len == 0) return 0;
+        return @min(hi + 1, self.len);
+    }
+
+    fn clamp_pos(self: *Editor) void {
+        if (self.len == 0) {
+            self.anchor = 0;
+            self.cursor = 0;
+            return;
+        }
+        if (self.cursor >= self.len) self.cursor = self.len - 1;
+        if (self.anchor >= self.len) self.anchor = self.len - 1;
+    }
+
+    fn insert_byte(self: *Editor, pos: usize, ch: u8) ConError!void {
+        if (self.len + 1 > max_buf) return error.BufferFull;
+        if (pos > self.len) return error.BadSelection;
+        var i: usize = self.len;
+        while (i > pos) : (i -= 1) {
+            self.buf[i] = self.buf[i - 1];
+        }
+        self.buf[pos] = ch;
+        self.len += 1;
+        self.cursor = pos + 1;
+        self.anchor = self.cursor;
+        self.dirty = true;
+    }
+
+    fn delete_selection(self: *Editor) ConError!void {
+        if (self.len == 0) return error.BadSelection;
+        const lo = self.sel_lo();
+        const hi = self.sel_hi();
+        if (hi <= lo or hi > self.len) return error.BadSelection;
+        self.push_undo();
+        const ylen = @min(hi - lo, max_yank);
+        @memcpy(self.yank[0..ylen], self.buf[lo .. lo + ylen]);
+        self.yank_len = ylen;
+        const tail = self.len - hi;
+        var i: usize = 0;
+        while (i < tail) : (i += 1) {
+            self.buf[lo + i] = self.buf[hi + i];
+        }
+        self.len -= (hi - lo);
+        self.cursor = lo;
+        self.anchor = lo;
+        self.clamp_pos();
+        self.dirty = true;
+    }
+
+    fn yank_selection(self: *Editor) ConError!void {
+        if (self.len == 0) return error.BadSelection;
+        const lo = self.sel_lo();
+        const hi = self.sel_hi();
+        const ylen = @min(hi - lo, max_yank);
+        @memcpy(self.yank[0..ylen], self.buf[lo .. lo + ylen]);
+        self.yank_len = ylen;
+        self.set_status("yanked");
+    }
+
+    fn paste_after(self: *Editor) ConError!void {
+        if (self.yank_len == 0) return error.YankEmpty;
+        if (self.len + self.yank_len > max_buf) return error.BufferFull;
+        self.push_undo();
+        const at: usize = if (self.len == 0)
+            0
+        else
+            @min(self.cursor + 1, self.len);
+        const tail = self.len - at;
+        var i: usize = tail;
+        while (i > 0) : (i -= 1) {
+            self.buf[at + self.yank_len + i - 1] = self.buf[at + i - 1];
+        }
+        const y = self.yank[0..self.yank_len];
+        @memcpy(self.buf[at .. at + self.yank_len], y);
+        self.len += self.yank_len;
+        self.anchor = at;
+        self.cursor = at + self.yank_len - 1;
+        self.dirty = true;
+    }
+
+    fn select_line(self: *Editor) void {
+        if (self.len == 0) return;
+        var lo = self.cursor;
+        while (lo > 0 and self.buf[lo - 1] != '\n') : (lo -= 1) {}
+        var hi = self.cursor;
+        while (hi + 1 < self.len and self.buf[hi] != '\n') : (hi += 1) {}
+        self.anchor = lo;
+        self.cursor = hi;
+    }
+
+    fn select_word(self: *Editor) void {
+        if (self.len == 0) return;
+        var p = self.cursor;
+        while (p + 1 < self.len and
+            (self.buf[p] == ' ' or self.buf[p] == '\n')) : (p += 1)
+        {}
+        const start = p;
+        while (p + 1 < self.len and
+            self.buf[p + 1] != ' ' and self.buf[p + 1] != '\n') : (p += 1)
+        {}
+        self.anchor = start;
+        self.cursor = p;
+    }
+
+    fn move_vert(self: *Editor, dir: i32) void {
+        if (self.len == 0) return;
+        var ls = self.cursor;
+        while (ls > 0 and self.buf[ls - 1] != '\n') : (ls -= 1) {}
+        const col = self.cursor - ls;
+        if (dir < 0) {
+            if (ls == 0) return;
+            var pls = ls - 1;
+            while (pls > 0 and self.buf[pls - 1] != '\n') : (pls -= 1) {}
+            const plen = (ls - 1) - pls;
+            self.cursor = pls + @min(col, plen);
+            self.anchor = self.cursor;
+        } else {
+            var le = self.cursor;
+            while (le < self.len and self.buf[le] != '\n') : (le += 1) {}
+            if (le + 1 >= self.len) return;
+            const nls = le + 1;
+            var nle = nls;
+            while (nle < self.len and self.buf[nle] != '\n') : (nle += 1) {}
+            const nlen = if (nle > nls) nle - nls else 0;
+            self.cursor = nls + @min(col, nlen);
+            if (self.cursor >= self.len) self.cursor = self.len - 1;
+            self.anchor = self.cursor;
+        }
+    }
+
+    fn search_pattern(self: *Editor, pat: []const u8) ConError!void {
+        if (pat.len == 0) return error.EmptyPattern;
+        if (pat.len > self.len) return error.PatternNotFound;
+        const start = @min(self.cursor + 1, self.len);
+        const sl = self.buf[0..self.len];
+        const found = std.mem.indexOfPos(u8, sl, start, pat) orelse
+            std.mem.indexOf(u8, sl, pat) orelse
+            return error.PatternNotFound;
+        self.anchor = found;
+        self.cursor = found + pat.len - 1;
+        self.searches += 1;
+        self.set_status("matched");
+    }
+
+    fn exec_command(self: *Editor, cmd: []const u8) ConError!void {
+        if (std.mem.eql(u8, cmd, "w")) {
+            try self.save_file();
+        } else if (std.mem.eql(u8, cmd, "q")) {
+            if (self.dirty) return error.UnsavedChanges;
+            self.quit = true;
+        } else if (std.mem.eql(u8, cmd, "q!")) {
+            self.quit = true;
+        } else if (std.mem.eql(u8, cmd, "wq")) {
+            try self.save_file();
+            self.quit = true;
+        } else if (std.mem.startsWith(u8, cmd, "e ")) {
+            if (self.dirty) return error.UnsavedChanges;
+            const target = std.mem.trim(u8, cmd[2..], " ");
+            if (target.len == 0) return error.UnknownCommand;
+            try self.load_file(target);
+            self.switches += 1;
+        } else if (std.mem.startsWith(u8, cmd, "e! ")) {
+            const target = std.mem.trim(u8, cmd[3..], " ");
+            if (target.len == 0) return error.UnknownCommand;
+            try self.load_file(target);
+            self.switches += 1;
+        } else if (std.mem.eql(u8, cmd, "glow-check")) {
+            self.check_glow_buf();
+        } else {
+            return error.UnknownCommand;
+        }
+    }
+
+    fn check_glow_buf(self: *Editor) void {
+        var has_budget = false;
+        var has_arm = false;
+        const txt = self.buf[0..self.len];
+        var it = std.mem.splitScalar(u8, txt, '\n');
+        while (it.next()) |raw| {
+            const no_cr = std.mem.trimEnd(u8, raw, "\r");
+            if (no_cr.len > 80) {
+                self.set_status("GLOW_ERR:col80");
+                return;
+            }
+            const line = std.mem.trim(u8, no_cr, " \t");
+            if (std.mem.startsWith(u8, line, "/!")) has_budget = true;
+            if (std.mem.startsWith(u8, line, "++")) has_arm = true;
+        }
+        if (!has_budget) {
+            self.set_status("GLOW_ERR:no_budget");
+            return;
+        }
+        if (!has_arm) {
+            self.set_status("GLOW_ERR:no_arms");
+            return;
+        }
+        self.set_status("GLOW_OK");
+    }
+
+    fn feed_key(self: *Editor, k: u8) ConError!void {
+        switch (self.mode) {
+            .insert => {
+                if (k == 27) {
+                    self.mode = .normal;
+                    if (self.cursor > 0) self.cursor -= 1;
+                    self.anchor = self.cursor;
+                    self.clamp_pos();
+                    return;
+                }
+                if (k == 127 or k == 8) {
+                    if (self.cursor > 0 and self.len > 0) {
+                        const del = self.cursor - 1;
+                        var i: usize = del;
+                        while (i + 1 < self.len) : (i += 1) {
+                            self.buf[i] = self.buf[i + 1];
+                        }
+                        self.len -= 1;
+                        self.cursor = del;
+                        self.anchor = del;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                const ch: u8 = if (k == '\r') '\n' else k;
+                try self.insert_byte(self.cursor, ch);
+            },
+            .command, .search => {
+                if (k == 27) {
+                    self.mode = .normal;
+                    self.cmd_len = 0;
+                    return;
+                }
+                if (k == '\r' or k == '\n') {
+                    const is_cmd = (self.mode == .command);
+                    self.mode = .normal;
+                    const s = self.cmd[0..self.cmd_len];
+                    self.cmd_len = 0;
+                    if (is_cmd) {
+                        try self.exec_command(s);
+                    } else {
+                        try self.search_pattern(s);
+                    }
+                    return;
+                }
+                if (k == 127 or k == 8) {
+                    if (self.cmd_len > 0) self.cmd_len -= 1;
+                    return;
+                }
+                if (self.cmd_len < max_cmd) {
+                    self.cmd[self.cmd_len] = k;
+                    self.cmd_len += 1;
+                }
+            },
+            .normal => switch (k) {
+                'h' => {
+                    if (self.cursor > 0) self.cursor -= 1;
+                    self.anchor = self.cursor;
+                },
+                'l' => {
+                    if (self.cursor + 1 < self.len) self.cursor += 1;
+                    self.anchor = self.cursor;
+                },
+                'k' => self.move_vert(-1),
+                'j' => self.move_vert(1),
+                'g' => {
+                    self.cursor = 0;
+                    self.anchor = 0;
+                },
+                'G' => {
+                    self.cursor = if (self.len > 0) self.len - 1 else 0;
+                    self.anchor = self.cursor;
+                },
+                'x' => self.select_line(),
+                'w' => self.select_word(),
+                '%' => {
+                    if (self.len > 0) {
+                        self.anchor = 0;
+                        self.cursor = self.len - 1;
+                    }
+                },
+                'i' => {
+                    self.push_undo();
+                    self.cursor = self.sel_lo();
+                    self.anchor = self.cursor;
+                    self.mode = .insert;
+                },
+                'a' => {
+                    self.push_undo();
+                    self.cursor = if (self.len == 0)
+                        0
+                    else
+                        @min(self.cursor + 1, self.len);
+                    self.anchor = self.cursor;
+                    self.mode = .insert;
+                },
+                'o' => {
+                    self.push_undo();
+                    var le = self.cursor;
+                    while (le < self.len and
+                        self.buf[le] != '\n') : (le += 1)
+                    {}
+                    try self.insert_byte(le, '\n');
+                    self.mode = .insert;
+                },
+                'd' => try self.delete_selection(),
+                'y' => try self.yank_selection(),
+                'p' => try self.paste_after(),
+                'u' => try self.undo(),
+                ':' => {
+                    self.mode = .command;
+                    self.cmd_len = 0;
+                },
+                '/' => {
+                    self.mode = .search;
+                    self.cmd_len = 0;
+                },
+                else => {},
+            },
+        }
+    }
+
+    fn line_count(self: *const Editor) u32 {
+        if (self.len == 0) return 0;
+        var n: u32 = 1;
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            if (self.buf[i] == '\n' and i + 1 < self.len) n += 1;
+        }
+        return n;
+    }
+
+    fn cursor_line(self: *const Editor) usize {
+        var ln: usize = 0;
+        var i: usize = 0;
+        const lim = @min(self.cursor, self.len);
+        while (i < lim) : (i += 1) {
+            if (self.buf[i] == '\n') ln += 1;
+        }
+        return ln;
+    }
+
+    fn ensure_visible(self: *Editor, max_rows: usize) void {
+        if (max_rows == 0) return;
+        const cl = self.cursor_line();
+        if (cl < self.scroll_top) {
+            self.scroll_top = cl;
+        } else if (cl >= self.scroll_top + max_rows) {
+            self.scroll_top = cl - max_rows + 1;
+        }
+    }
+
+    fn is_glow_path(self: *const Editor) bool {
+        return std.mem.endsWith(u8, self.path(), ".glow");
+    }
+
+    fn is_glow_rune(a: u8, b: u8) bool {
+        const runes = [_][2]u8{
+            .{ '/', '!' }, .{ '/', '-' }, .{ '/', '+' }, .{ '+', '$' },
+            .{ '$', '%' }, .{ '|', '%' }, .{ '+', '+' }, .{ '|', '=' },
+            .{ '^', '-' }, .{ '=', '/' }, .{ '=', '.' }, .{ '|', '-' },
+            .{ '|', '.' }, .{ '?', '-' }, .{ '?', ':' }, .{ '~', '%' },
+            .{ '~', '|' }, .{ '?', '>' }, .{ '-', '-' },
+        };
+        for (runes) |r| {
+            if (r[0] == a and r[1] == b) return true;
+        }
+        return false;
+    }
+
+    fn is_code_path(self: *const Editor) bool {
+        const p = self.path();
+        return std.mem.endsWith(u8, p, ".rye") or
+            std.mem.endsWith(u8, p, ".glow") or
+            std.mem.endsWith(u8, p, ".rish") or
+            std.mem.endsWith(u8, p, ".kyri") or
+            std.mem.endsWith(u8, p, ".brix");
+    }
+
+    fn is_kw(tok: []const u8) bool {
+        const kws = [_][]const u8{
+            "const", "var",   "fn",     "pub",   "return", "if",
+            "else",  "while", "for",    "try",   "catch",  "struct",
+            "enum",  "let",   "assert", "say",   "gate",   "fold",
+        };
+        for (kws) |kw| {
+            if (std.mem.eql(u8, tok, kw)) return true;
+        }
+        return false;
+    }
+
+    fn is_ident_byte(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or c == '_';
+    }
+
+    fn render_to_buf(
+        self: *Editor,
+        rows: u16,
+        cols: u16,
+        out: []u8,
+    ) usize {
+        var pos: usize = 0;
+        const head = "\x1b[H\x1b[2J";
+        if (pos + head.len < out.len) {
+            @memcpy(out[pos .. pos + head.len], head);
+            pos += head.len;
+        }
+
+        const max_rows: usize = if (rows > 2) rows - 2 else 1;
+        const max_cols: usize = if (cols > 6) cols - 6 else 10;
+        self.ensure_visible(max_rows);
+        const slo = self.sel_lo();
+        const shi = self.sel_hi();
+        const hi_code = self.is_code_path();
+        const hi_glow = self.is_glow_path();
+
+        // Advance `idx` to `scroll_top`.
+        var idx: usize = 0;
+        var skipped: usize = 0;
+        while (skipped < self.scroll_top and idx < self.len) : (idx += 1) {
+            if (self.buf[idx] == '\n') skipped += 1;
+        }
+
+        var shown: usize = 0;
+        while (shown < max_rows and idx <= self.len) : (shown += 1) {
+            const line_num = self.scroll_top + shown + 1;
+            var lhdr: [12]u8 = undefined;
+            const lh = std.fmt.bufPrint(&lhdr, "{d:>4} ", .{line_num}) catch
+                break;
+            if (pos + lh.len + 64 >= out.len) break;
+            @memcpy(out[pos .. pos + lh.len], lh);
+            pos += lh.len;
+
+            var col: usize = 0;
+            var in_comment = false;
+            var in_str = false;
+            var in_cord = false;
+            while (idx < self.len and self.buf[idx] != '\n') : (idx += 1) {
+                const c = self.buf[idx];
+                if (hi_code and !in_str and !in_cord and !in_comment) {
+                    if (c == '#' or (c == '/' and idx + 1 < self.len and
+                        self.buf[idx + 1] == '/') or (hi_glow and c == ':' and
+                        idx + 1 < self.len and self.buf[idx + 1] == ':'))
+                    {
+                        in_comment = true;
+                    }
+                }
+                if (hi_code and !in_comment and !in_cord and c == '"') {
+                    in_str = !in_str;
+                }
+                if (hi_glow and !in_comment and !in_str and c == '\'') {
+                    in_cord = !in_cord;
+                }
+                if (col < max_cols and pos + 20 < out.len) {
+                    const in_sel = (idx >= slo and idx < shi);
+                    var kw_hit = false;
+                    if (hi_glow and !in_sel and !in_comment and !in_cord) {
+                        if (idx + 1 < self.len and
+                            is_glow_rune(c, self.buf[idx + 1]))
+                        {
+                            kw_hit = true;
+                        } else if (idx > 0 and
+                            is_glow_rune(self.buf[idx - 1], c))
+                        {
+                            kw_hit = true;
+                        }
+                    }
+                    if (!kw_hit and hi_code and !in_sel and !in_comment and
+                        !in_str and !in_cord and is_ident_byte(c))
+                    {
+                        const prev_ok = (idx == 0 or
+                            !is_ident_byte(self.buf[idx - 1]));
+                        if (prev_ok) {
+                            var ke = idx + 1;
+                            while (ke < self.len and
+                                is_ident_byte(self.buf[ke])) : (ke += 1)
+                            {}
+                            kw_hit = is_kw(self.buf[idx..ke]);
+                        }
+                    }
+                    const esc: []const u8 = if (in_sel)
+                        "\x1b[7m"
+                    else if (in_comment)
+                        "\x1b[36m"
+                    else if (in_str or in_cord or (hi_code and c == '"') or
+                        (hi_glow and c == '\''))
+                        "\x1b[33m"
+                    else if (kw_hit)
+                        "\x1b[35m"
+                    else
+                        "";
+                    if (esc.len > 0) {
+                        @memcpy(out[pos .. pos + esc.len], esc);
+                        pos += esc.len;
+                    }
+                    out[pos] = c;
+                    pos += 1;
+                    if (esc.len > 0) {
+                        @memcpy(out[pos .. pos + 4], "\x1b[0m");
+                        pos += 4;
+                    }
+                    col += 1;
+                }
+            }
+            if (idx < self.len and self.buf[idx] == '\n') idx += 1;
+            if (pos + 2 < out.len) {
+                out[pos] = '\r';
+                out[pos + 1] = '\n';
+                pos += 2;
+            }
+            if (idx >= self.len) break;
+        }
+
+        const mstr = switch (self.mode) {
+            .normal => "NORMAL",
+            .insert => "INSERT",
+            .command => "CMD",
+            .search => "SEARCH",
+        };
+        const dstr = if (self.dirty) " [modified]" else "";
+        var bar: [256]u8 = undefined;
+        const b = std.fmt.bufPrint(
+            &bar,
+            "\x1b[{d};1H\x1b[7m CON | {s}{s} | {s} | L{d} | " ++
+                "{d}B | {s} \x1b[0m\r\n",
+            .{
+                if (rows > 1) rows - 1 else 1,
+                self.path(),
+                dstr,
+                mstr,
+                self.cursor_line() + 1,
+                self.len,
+                self.status[0..self.status_len],
+            },
+        ) catch "";
+        if (pos + b.len < out.len) {
+            @memcpy(out[pos .. pos + b.len], b);
+            pos += b.len;
+        }
+        if (self.mode == .command or self.mode == .search) {
+            const pfx: u8 = if (self.mode == .command) ':' else '/';
+            if (pos + 2 + self.cmd_len < out.len) {
+                out[pos] = pfx;
+                pos += 1;
+                const cs = self.cmd[0..self.cmd_len];
+                @memcpy(out[pos .. pos + self.cmd_len], cs);
+                pos += self.cmd_len;
+            }
+        }
+        return pos;
+    }
+
+    fn render_tty(self: *Editor, rows: u16, cols: u16) void {
+        var out: [8192]u8 = undefined;
+        const n = self.render_to_buf(rows, cols, &out);
+        mio.write_stdout(out[0..n]);
+    }
+};
+
+fn run_interactive(path: []const u8) ConError!void {
+    var ed = Editor{};
+    try ed.load_file(path);
+
+    var orig: linux.termios = undefined;
+    if (linux.errno(linux.ioctl(0, tcgets, @intFromPtr(&orig))) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    var raw = orig;
+    raw.iflag.BRKINT = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.IXON = false;
+    raw.oflag.OPOST = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ICANON = false;
+    raw.lflag.IEXTEN = false;
+    raw.lflag.ISIG = false;
+    raw.cc[@intFromEnum(linux.V.MIN)] = 1;
+    raw.cc[@intFromEnum(linux.V.TIME)] = 0;
+
+    if (linux.errno(linux.ioctl(0, tcsets, @intFromPtr(&raw))) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.ioctl(0, tcsets, @intFromPtr(&orig));
+        mio.write_stdout("\x1b[?1049l");
+    }
+    mio.write_stdout("\x1b[?1049h");
+
+    var ws = WinSize{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+    _ = linux.ioctl(1, tiocgwinsz, @intFromPtr(&ws));
+    if (ws.row < 4) ws.row = 24;
+    if (ws.col < 20) ws.col = 80;
+
+    while (!ed.quit) {
+        ed.render_tty(ws.row, ws.col);
+        var key: [1]u8 = undefined;
+        const rc = linux.read(0, &key, 1);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        if (key[0] == 3) break; // Ctrl-C safe exit
+        ed.feed_key(key[0]) catch |err| {
+            ed.set_status(@errorName(err));
+        };
+    }
+}
+
+fn receipt_body(
+    lines: u32,
+    bytes: u32,
+    saves: u32,
+    undos: u32,
+    searches: u32,
+    dig_hex: []const u8,
+    buf: []u8,
+) ConError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format vantage-con-editor-v1\n" ++
+            "counts {d} {d} {d} {d} {d}\n" ++
+            "digest {s}\n",
+        .{ lines, bytes, saves, undos, searches, dig_hex },
+    ) catch error.IoFailed;
+}
+
+fn run_demo(work_dir: []const u8, receipt_path: []const u8) ConError!void {
+    if (work_dir.len + 20 >= 256) return error.IoFailed;
+    var fbuf: [256]u8 = undefined;
+    const fpath = std.fmt.bufPrint(&fbuf, "{s}/sample.txt", .{work_dir}) catch
+        return error.IoFailed;
+    mio.write_atomic(fpath, "grain seed\ninvasive weed\nharvest gold\n") catch
+        return error.IoFailed;
+
+    var ed = Editor{};
+    try ed.load_file(fpath);
+
+    // Search "weed", select whole line (x), delete (d), undo (u), delete (d),
+    // go top (g), select line (x), yank (y), go bottom (G), paste (p), :wq!
+    const script = "/weed\rxdudgxyp:wq\r";
+    for (script) |k| try ed.feed_key(k);
+    if (!ed.quit) return error.KernelFailed;
+
+    var disk_buf: [4096]u8 = undefined;
+    const on_disk = mio.read_all(fpath, &disk_buf) catch return error.IoFailed;
+    if (!std.mem.eql(u8, on_disk, ed.buf[0..ed.len])) return error.KernelFailed;
+
+    var dig: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("con-file-v1|");
+    h.update(on_disk);
+    h.final(&dig);
+
+    var dh: [64]u8 = undefined;
+    const ds = mio.hex_encode(&dig, &dh);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        ed.line_count(),
+        @intCast(on_disk.len),
+        ed.saves,
+        ed.undos,
+        ed.searches,
+        ds,
+        &bbuf,
+    );
+    try rsign.write_signed_receipt(receipt_path, body, receipt_domain);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "CON_OK lines={d} bytes={d} saves={d} undos={d} searches={d}\n",
+        .{ ed.line_count(), on_disk.len, ed.saves, ed.undos, ed.searches },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn verify_receipt(path: []const u8) ConError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = mio.read_all(path, &rbuf) catch return error.IoFailed;
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var lines: u32 = 0;
+    var bytes: u32 = 0;
+    var saves: u32 = 0;
+    var undos: u32 = 0;
+    var searches: u32 = 0;
+    var dig_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format vantage-con-editor-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            lines = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            bytes = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            saves = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            undos = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            searches = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "digest ")) {
+            dig_s = line[7..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or dig_s.len != 64) return error.TamperedReceipt;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        lines,
+        bytes,
+        saves,
+        undos,
+        searches,
+        dig_s,
+        &bbuf,
+    );
+    const expected_ok = (lines == 3 and bytes == 35 and saves == 1 and
+        undos == 1 and searches == 1);
+    try rsign.verify_signed_receipt(
+        body,
+        pk_s,
+        sg_s,
+        receipt_domain,
+        expected_ok,
+    );
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "CON_VERIFY_OK lines={d} bytes={d} saves={d} undos={d} " ++
+            "searches={d} ed25519=1\n",
+        .{ lines, bytes, saves, undos, searches },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_selftest() ConError!void {
+    var refused: u32 = 0;
+    var ed = Editor{};
+
+    // 1. UndoEmpty
+    if (ed.undo()) |_| return error.KernelFailed else |e| {
+        if (e != error.UndoEmpty) return e;
+        refused += 1;
+    }
+    // 2. YankEmpty
+    if (ed.paste_after()) |_| return error.KernelFailed else |e| {
+        if (e != error.YankEmpty) return e;
+        refused += 1;
+    }
+    // 3. BadSelection on empty delete
+    if (ed.delete_selection()) |_| return error.KernelFailed else |e| {
+        if (e != error.BadSelection) return e;
+        refused += 1;
+    }
+    // 4. EmptyPattern
+    if (ed.search_pattern("")) |_| return error.KernelFailed else |e| {
+        if (e != error.EmptyPattern) return e;
+        refused += 1;
+    }
+    try ed.insert_byte(0, 'a');
+    // 5. PatternNotFound
+    if (ed.search_pattern("zzz")) |_| return error.KernelFailed else |e| {
+        if (e != error.PatternNotFound) return e;
+        refused += 1;
+    }
+    // 6. UnsavedChanges
+    if (ed.exec_command("q")) |_| return error.KernelFailed else |e| {
+        if (e != error.UnsavedChanges) return e;
+        refused += 1;
+    }
+    // 7. UnknownCommand
+    if (ed.exec_command("bogus")) |_| return error.KernelFailed else |e| {
+        if (e != error.UnknownCommand) return e;
+        refused += 1;
+    }
+    // 8. IoFailed (save without path)
+    if (ed.save_file()) |_| return error.KernelFailed else |e| {
+        if (e != error.IoFailed) return e;
+        refused += 1;
+    }
+    // 9. HexLength via shared metal_io
+    var hb: [2]u8 = undefined;
+    if (mio.hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    // 10. HexChar via shared metal_io
+    if (mio.hex_decode("00GG", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    // 11. Dirty `:e` refuses UnsavedChanges, then `:e!` switches clean!
+    if (ed.exec_command("e /tmp/nonexistent_con_buf.rye")) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.UnsavedChanges) return e;
+    }
+    try ed.exec_command("e! /tmp/nonexistent_con_buf.rye");
+    if (ed.switches != 1) return error.KernelFailed;
+
+    // 12. Viewport scrolling over 40 lines + ANSI syntax highlight render
+    const code = "const x = 1; // rye comment\n";
+    var rep: usize = 0;
+    while (rep < 40) : (rep += 1) {
+        @memcpy(ed.buf[ed.len .. ed.len + code.len], code);
+        ed.len += code.len;
+    }
+    try ed.feed_key('G');
+    var rbuf: [8192]u8 = undefined;
+    const rn = ed.render_to_buf(12, 80, &rbuf);
+    if (ed.scroll_top < 25) return error.KernelFailed;
+    const rendered = rbuf[0..rn];
+    if (std.mem.indexOf(u8, rendered, "\x1b[35m") == null or
+        std.mem.indexOf(u8, rendered, "\x1b[36m") == null)
+    {
+        return error.KernelFailed;
+    }
+
+    // 13. `.glow` rune syntax highlighting + live `:glow-check` diagnostic
+    try ed.set_path("desk.glow");
+    const gsrc = ":: glow comment\n/! 32768\n|%\n++ a\n  'ok'\n--\n";
+    @memcpy(ed.buf[0..gsrc.len], gsrc);
+    ed.len = gsrc.len;
+    ed.scroll_top = 0;
+    try ed.exec_command("glow-check");
+    if (!std.mem.eql(u8, ed.status[0..ed.status_len], "GLOW_OK")) {
+        return error.KernelFailed;
+    }
+    const gn = ed.render_to_buf(12, 80, &rbuf);
+    const grend = rbuf[0..gn];
+    if (std.mem.indexOf(u8, grend, "\x1b[35m") == null or
+        std.mem.indexOf(u8, grend, "\x1b[36m") == null or
+        std.mem.indexOf(u8, grend, "\x1b[33m") == null)
+    {
+        return error.KernelFailed;
+    }
+    const gbad = "|%\n++ a\n--\n";
+    @memcpy(ed.buf[0..gbad.len], gbad);
+    ed.len = gbad.len;
+    try ed.exec_command("glow-check");
+    if (!std.mem.eql(
+        u8,
+        ed.status[0..ed.status_len],
+        "GLOW_ERR:no_budget",
+    )) {
+        return error.KernelFailed;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    mio.write_stderr(
+        "CON_SELFTEST_OK cap=65536 metal_io=1 refusals=10 " ++
+            "scroll=1 syntax=1 e_buf=1 glow_hl=1\n",
+    );
+}
+
+fn run_main(init: std.process.Init) ConError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const wdir = iter.next() orelse return error.BadArgs;
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(wdir, rpath);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    } else if (std.mem.startsWith(u8, cmd, "--")) {
+        return error.BadArgs;
+    } else {
+        if (iter.next() != null) return error.BadArgs;
+        return run_interactive(cmd);
+    }
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "CON_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "CON_REFUSED Unknown\n";
+        mio.write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

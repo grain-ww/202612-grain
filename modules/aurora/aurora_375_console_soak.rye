@@ -1,0 +1,596 @@
+//! modules/aurora/aurora_375_console_soak.rye -- BION #358:
+//! 8-Core 375-Console Aurora Frame-Budget & 5-Pin Pixel-Cell Soak!
+//!
+//! Stamp: `20261206.045252`
+//! Ring 0 (`modules/aurora`, walled 80-col room) paired with Ring 0
+//! (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15`
+//! Stages x `25` Consoles (`375` consoles total) inside a `131,072 B` Ring-0
+//! Tally `Region` across `8` Oregon OS threads, proving:
+//!   - 5-pin display completeness (`0x1f`), `60 Hz` (`<= 16,667 us`) frame
+//!     budget, `24x80` cursor bounds, pure 7-bit ASCII status strip, monotonic
+//!     frame sequence, & conserved `225,000,000` pixel-budget at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols walled room, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.045252";
+const nl: u8 = 10;
+
+pub const num_stages: usize = 15;
+pub const consoles_per_stage: usize = 25;
+pub const total_consoles: usize = num_stages * consoles_per_stage; // 375
+pub const max_rows: u16 = 24;
+pub const max_cols: u16 = 80;
+pub const max_frame_us: u32 = 16_667;
+pub const all_five_pins: u8 = 0x1f;
+pub const strip_len: usize = 32;
+pub const init_stage_px: u64 = 10_000_000;
+pub const init_console_px: u64 = 200_000;
+pub const total_px_budget: u64 = num_stages * init_stage_px +
+    total_consoles * init_console_px; // 225,000,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const AuroraSoakError = error{
+    PinMaskIncomplete,
+    FrameBudgetExceeded,
+    CursorOutOfBounds,
+    NonAsciiGlyphRefused,
+    FrameSeqRegression,
+    FrameSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const ConsoleFrame = struct {
+    stage_id: u16,
+    console_id: u16,
+    cursor_row: u16,
+    cursor_col: u16,
+    pin_mask: u8,
+    pad: [3]u8,
+    frame_seq: u32,
+    render_us: u32,
+    px_alloc: u32,
+    strip: [strip_len]u8,
+    frame_seal: [32]u8,
+};
+
+pub const StageBook = struct {
+    stage_id: u16,
+    pad: [2]u8,
+    frames_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_render_us: u64,
+    stage_px_pool: u64,
+    stage_fold: [32]u8,
+    stage_root: [32]u8,
+};
+
+pub const ConsoleState = struct {
+    px_quota: u64,
+    last_frame: u32,
+    frames_ok: u32,
+    guard_hits: u32,
+    stage_id: u16,
+    console_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) AuroraSoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].s_start != next or
+            slices[i].s_end <= slices[i].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].s_end;
+    }
+    if (next != num_stages) return error.InvalidLanePartition;
+}
+
+fn compute_frame_seal(f: *const ConsoleFrame) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [24]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], f.stage_id, .little);
+    std.mem.writeInt(u16, buf[2..4], f.console_id, .little);
+    std.mem.writeInt(u16, buf[4..6], f.cursor_row, .little);
+    std.mem.writeInt(u16, buf[6..8], f.cursor_col, .little);
+    buf[8] = f.pin_mask;
+    buf[9] = 0;
+    buf[10] = 0;
+    buf[11] = 0;
+    std.mem.writeInt(u32, buf[12..16], f.frame_seq, .little);
+    std.mem.writeInt(u32, buf[16..20], f.render_us, .little);
+    std.mem.writeInt(u32, buf[20..24], f.px_alloc, .little);
+    h.update("AURORA375.FRAME.SEAL.V1:");
+    h.update(&buf);
+    h.update(&f.strip);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_console_frame(
+    stage: usize,
+    console: usize,
+    round: u32,
+) ConsoleFrame {
+    const row: u16 = @intCast((stage + console + round) % max_rows);
+    const col: u16 = @intCast((stage * 5 + console * 3 + round) % max_cols);
+    const rus: u32 = @intCast(
+        1200 + ((stage * 317 + console * 113 + round * 59) % 8000),
+    );
+    const px: u32 = @intCast(1024 + ((stage * 64 + console * 32) % 2048));
+    var f: ConsoleFrame = .{
+        .stage_id = @intCast(stage),
+        .console_id = @intCast(console),
+        .cursor_row = row,
+        .cursor_col = col,
+        .pin_mask = all_five_pins,
+        .pad = .{ 0, 0, 0 },
+        .frame_seq = round + 1,
+        .render_us = rus,
+        .px_alloc = px,
+        .strip = @splat(' '),
+        .frame_seal = @splat(0),
+    };
+    _ = std.fmt.bufPrint(
+        &f.strip,
+        "AUR S{d:0>2} C{d:0>2} F{d:0>2} 5PIN GREEN",
+        .{ stage, console, round + 1 },
+    ) catch unreachable;
+    f.frame_seal = compute_frame_seal(&f);
+    return f;
+}
+
+pub fn commit_and_fold_frame(
+    book: *StageBook,
+    state: *ConsoleState,
+    f: *const ConsoleFrame,
+) AuroraSoakError!void {
+    if (f.pin_mask != all_five_pins) return error.PinMaskIncomplete;
+    if (f.render_us == 0 or f.render_us > max_frame_us) {
+        return error.FrameBudgetExceeded;
+    }
+    if (f.cursor_row >= max_rows or f.cursor_col >= max_cols) {
+        return error.CursorOutOfBounds;
+    }
+    for (f.strip) |ch| {
+        if (ch < 0x20 or ch > 0x7e) return error.NonAsciiGlyphRefused;
+    }
+    if (f.frame_seq <= state.last_frame) return error.FrameSeqRegression;
+    if (book.stage_px_pool < f.px_alloc) return error.FrameBudgetExceeded;
+
+    const expected = compute_frame_seal(f);
+    if (!std.mem.eql(u8, &expected, &f.frame_seal)) {
+        return error.FrameSealMismatch;
+    }
+
+    // Conserved pixel-budget transfer: stage pool -> console quota.
+    book.stage_px_pool -= f.px_alloc;
+    state.px_quota += f.px_alloc;
+
+    // Commutative XOR-of-SHA3-256 framebuffer fold into StageBook.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], f.stage_id, .little);
+    std.mem.writeInt(u16, meta[2..4], f.console_id, .little);
+    std.mem.writeInt(u32, meta[4..8], f.frame_seq, .little);
+    std.mem.writeInt(u32, meta[8..12], f.render_us, .little);
+    h.update("AURORA375.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&book.stage_fold, leaf) |*slot, b| slot.* ^= b;
+
+    state.last_frame = f.frame_seq;
+    state.frames_ok += 1;
+    state.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    book.frames_ok += 1;
+    book.total_render_us += f.render_us;
+}
+
+pub fn run_stage(
+    book: *StageBook,
+    consoles: []ConsoleState,
+    stage: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < consoles_per_stage) : (step += 1) {
+            const c = if (reverse) consoles_per_stage - 1 - step else step;
+            const fr = make_console_frame(stage, c, r);
+            if ((c + r) % 5 == 0) {
+                // Planted guard refusal probe (1 of 5 consoles per round).
+                var bad = fr;
+                const mode = (stage + c + r) % 4;
+                if (mode == 0) {
+                    bad.pin_mask = 0x0f;
+                } else if (mode == 1) {
+                    bad.render_us = max_frame_us + 1;
+                } else if (mode == 2) {
+                    bad.strip[0] = 0x1b;
+                } else {
+                    bad.frame_seal[0] ^= 0x80;
+                }
+                const res = commit_and_fold_frame(book, &consoles[c], &bad);
+                assert(res == error.PinMaskIncomplete or
+                    res == error.FrameBudgetExceeded or
+                    res == error.NonAsciiGlyphRefused or
+                    res == error.FrameSealMismatch);
+                book.guard_refusals += 1;
+                consoles[c].guard_hits += 1;
+            }
+            commit_and_fold_frame(book, &consoles[c], &fr) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [28]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], book.stage_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], book.frames_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], book.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], book.total_render_us, .little);
+    std.mem.writeInt(u64, buf[20..28], book.stage_px_pool, .little);
+    h.update("AURORA375.STAGE.V1:");
+    h.update(&buf);
+    h.update(&book.stage_fold);
+    h.final(&book.stage_root);
+}
+
+const WorkerCtx = struct {
+    books: []StageBook,
+    consoles: []ConsoleState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * consoles_per_stage;
+        run_stage(
+            &ctx.books[s],
+            ctx.consoles[base .. base + consoles_per_stage],
+            s,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    frames_ok: u64,
+    guard_refusals: u64,
+    total_render_us: u64,
+    px_budget_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { books: []StageBook, consoles: []ConsoleState } {
+    const book_bytes = region.alloc(
+        @intCast(num_stages * @sizeOf(StageBook)),
+    ) catch unreachable;
+    const con_bytes = region.alloc(
+        @intCast(total_consoles * @sizeOf(ConsoleState)),
+    ) catch unreachable;
+    const books: []StageBook = @alignCast(
+        std.mem.bytesAsSlice(StageBook, book_bytes),
+    );
+    const consoles: []ConsoleState = @alignCast(
+        std.mem.bytesAsSlice(ConsoleState, con_bytes),
+    );
+
+    var s: usize = 0;
+    while (s < num_stages) : (s += 1) {
+        books[s] = .{
+            .stage_id = @intCast(s),
+            .pad = .{ 0, 0 },
+            .frames_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_render_us = 0,
+            .stage_px_pool = init_stage_px,
+            .stage_fold = @splat(0),
+            .stage_root = @splat(0),
+        };
+        var c: usize = 0;
+        while (c < consoles_per_stage) : (c += 1) {
+            consoles[s * consoles_per_stage + c] = .{
+                .px_quota = init_console_px,
+                .last_frame = 0,
+                .frames_ok = 0,
+                .guard_hits = 0,
+                .stage_id = @intCast(s),
+                .console_id = @intCast(c),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .books = books, .consoles = consoles };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) AuroraSoakError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = world.books,
+                .consoles = world.consoles,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var s: usize = 0;
+        while (s < num_stages) : (s += 1) {
+            const base = s * consoles_per_stage;
+            run_stage(
+                &world.books[s],
+                world.consoles[base .. base + consoles_per_stage],
+                s,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var frames_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var render_sum: u64 = 0;
+    var px_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("AURORA375.ROOT.V1:");
+    for (world.books) |b| {
+        frames_ok += b.frames_ok;
+        guard_ref += b.guard_refusals;
+        render_sum += b.total_render_us;
+        px_sum += b.stage_px_pool;
+        gh.update(&b.stage_root);
+    }
+    for (world.consoles) |cs| {
+        if (cs.frames_ok == rounds) quorum += 1;
+        px_sum += cs.px_quota;
+    }
+    if (quorum != total_consoles) return error.QuorumShortfall;
+    if (px_sum != total_px_budget or frames_ok != total_consoles * rounds) {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .frames_ok = frames_ok,
+        .guard_refusals = guard_ref,
+        .total_render_us = render_sum,
+        .px_budget_sum = px_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: AuroraSoakError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. PinMaskIncomplete
+    var f1 = make_console_frame(0, 0, 0);
+    f1.pin_mask = 0x17;
+    expect_err(
+        commit_and_fold_frame(&world.books[0], &world.consoles[0], &f1),
+        error.PinMaskIncomplete,
+    );
+    ref += 1;
+
+    // 2. FrameBudgetExceeded
+    var f2 = make_console_frame(0, 0, 0);
+    f2.render_us = 20_000;
+    expect_err(
+        commit_and_fold_frame(&world.books[0], &world.consoles[0], &f2),
+        error.FrameBudgetExceeded,
+    );
+    ref += 1;
+
+    // 3. CursorOutOfBounds
+    var f3 = make_console_frame(0, 0, 0);
+    f3.cursor_col = 80;
+    expect_err(
+        commit_and_fold_frame(&world.books[0], &world.consoles[0], &f3),
+        error.CursorOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. NonAsciiGlyphRefused
+    var f4 = make_console_frame(0, 0, 0);
+    f4.strip[2] = 0x80;
+    expect_err(
+        commit_and_fold_frame(&world.books[0], &world.consoles[0], &f4),
+        error.NonAsciiGlyphRefused,
+    );
+    ref += 1;
+
+    // 5. FrameSealMismatch
+    var f5 = make_console_frame(0, 0, 0);
+    f5.frame_seal[0] ^= 0xff;
+    expect_err(
+        commit_and_fold_frame(&world.books[0], &world.consoles[0], &f5),
+        error.FrameSealMismatch,
+    );
+    ref += 1;
+
+    // 6. FrameSeqRegression
+    const f6 = make_console_frame(0, 0, 0);
+    commit_and_fold_frame(&world.books[0], &world.consoles[0], &f6) catch
+        unreachable;
+    expect_err(
+        commit_and_fold_frame(&world.books[0], &world.consoles[0], &f6),
+        error.FrameSeqRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[7].s_end = 14;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "AURORA375.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: AuroraSoakError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("AURORA375.CONSOLE.5PIN.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: aurora_375_console_soak -- 375 consoles (15x25), " ++
+            "8 workers, {d} rounds, {d} frames (px_budget={d} drift=0, " ++
+            "{d} guard-ref), fwd==rev, quorum={d}/375, Tally Region " ++
+            "{d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.frames_ok,
+            par_fwd.px_budget_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

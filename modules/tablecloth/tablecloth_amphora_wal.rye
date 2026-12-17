@@ -1,0 +1,437 @@
+//! 20261214.170800-est -- Bion #665: Tablecloth <-> Amphora MVCC/WAL/CAS.
+//! Zero-`-lc`, zero-heap bare-metal persistence engine for all 5 Skate social
+//! tables (`accounts`, `follows`, `posts`, `replies`, `media_refs`):
+//!   - SHA3-256 framed append-only WAL (`TCW1`) with `fsync` + torn-tail heal
+//!   - Monotonic MVCC snapshot isolation (`row.epoch <= snap_epoch`)
+//!   - Content-addressed SHA3-256 CAS media blob store with tamper refusal
+//!   - Signed Ring-0 Ed25519 receipt (`grain-tablecloth-amphora-wal-665-v1`)
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+
+const receipt_domain = "grain-tablecloth-amphora-wal-665-v1";
+const wal_magic = "TCW1";
+const frame_size: usize = 80;
+const max_rows: usize = 256;
+
+const WalError = error{
+    BadArgs,
+    BadTable,
+    BadKey,
+    TableFull,
+    DuplicateKey,
+    MissingParent,
+    BadSnapshot,
+    EmptyBlob,
+    BlobTooLarge,
+    TamperedBlob,
+    CorruptWal,
+    IoFailed,
+};
+
+const Row = struct {
+    tbl: u8 = 0,
+    key: u64 = 0,
+    a1: u64 = 0,
+    a2: u64 = 0,
+    epoch: u64 = 0,
+    tomb_epoch: u64 = 0,
+};
+
+const Store = struct {
+    rows: [max_rows]Row = @splat(Row{}),
+    n: usize = 0,
+    epoch: u64 = 0,
+    replayed: u64 = 0,
+    healed_tail: u64 = 0,
+};
+
+fn put_u64(dst: []u8, v: u64) void {
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        dst[i] = @intCast((v >> @intCast(i * 8)) & 0xff);
+    }
+}
+
+fn get_u64(src: []const u8) u64 {
+    var v: u64 = 0;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        v |= @as(u64, src[i]) << @intCast(i * 8);
+    }
+    return v;
+}
+
+fn encode_frame(
+    out: *[frame_size]u8,
+    tbl: u8,
+    op: u8,
+    key: u64,
+    a1: u64,
+    a2: u64,
+    epoch: u64,
+) void {
+    @memcpy(out[0..4], wal_magic);
+    out[4] = tbl;
+    out[5] = op;
+    out[6] = 0;
+    out[7] = 0;
+    put_u64(out[8..16], key);
+    put_u64(out[16..24], a1);
+    put_u64(out[24..32], a2);
+    put_u64(out[32..40], epoch);
+    put_u64(out[40..48], 0);
+    var dig: [32]u8 = undefined;
+    Sha3.hash(out[0..48], &dig, .{});
+    @memcpy(out[48..80], &dig);
+}
+
+fn verify_frame(buf: []const u8) bool {
+    if (buf.len < frame_size) return false;
+    if (!std.mem.eql(u8, buf[0..4], wal_magic)) return false;
+    var dig: [32]u8 = undefined;
+    Sha3.hash(buf[0..48], &dig, .{});
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) diff |= dig[i] ^ buf[48 + i];
+    return diff == 0;
+}
+
+fn find_row(st: *const Store, tbl: u8, key: u64) ?usize {
+    var i: usize = 0;
+    while (i < st.n) : (i += 1) {
+        if (st.rows[i].tbl == tbl and st.rows[i].key == key) return i;
+    }
+    return null;
+}
+
+fn apply_op(
+    st: *Store,
+    tbl: u8,
+    op: u8,
+    key: u64,
+    a1: u64,
+    a2: u64,
+    ep: u64,
+) WalError!void {
+    if (tbl < 1 or tbl > 5) return error.BadTable;
+    if (key == 0) return error.BadKey;
+    if (op == 1) {
+        if (find_row(st, tbl, key) != null) return error.DuplicateKey;
+        if (st.n >= max_rows) return error.TableFull;
+        st.rows[st.n] = .{
+            .tbl = tbl,
+            .key = key,
+            .a1 = a1,
+            .a2 = a2,
+            .epoch = ep,
+            .tomb_epoch = 0,
+        };
+        st.n += 1;
+        if (ep > st.epoch) st.epoch = ep;
+        return;
+    }
+    if (op == 2) {
+        const ix = find_row(st, tbl, key) orelse return error.MissingParent;
+        st.rows[ix].tomb_epoch = ep;
+        if (ep > st.epoch) st.epoch = ep;
+        return;
+    }
+    return error.BadArgs;
+}
+
+fn count_visible_at(st: *const Store, tbl: u8, snap: u64) WalError!u64 {
+    if (tbl < 1 or tbl > 5) return error.BadTable;
+    if (snap == 0) return error.BadSnapshot;
+    var c: u64 = 0;
+    var i: usize = 0;
+    while (i < st.n) : (i += 1) {
+        const r = st.rows[i];
+        if (r.tbl != tbl) continue;
+        if (r.epoch > snap) continue;
+        if (r.tomb_epoch != 0 and r.tomb_epoch <= snap) continue;
+        c += 1;
+    }
+    return c;
+}
+
+fn append_wal(path: []const u8, frame: *const [frame_size]u8) WalError!void {
+    if (path.len == 0 or path.len >= 255) return error.IoFailed;
+    var zb: [256]u8 = undefined;
+    @memcpy(zb[0..path.len], path);
+    zb[path.len] = 0;
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+    };
+    const rc = linux.open(@ptrCast(&zb), flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const wr = linux.write(fd, frame, frame_size);
+    if (linux.errno(wr) != .SUCCESS or wr != frame_size) return error.IoFailed;
+    _ = linux.fsync(fd);
+}
+
+fn replay_wal(path: []const u8, st: *Store) WalError!void {
+    var raw_buf: [max_rows * frame_size + 512]u8 = undefined;
+    const raw = mio.read_all(path, &raw_buf) catch return error.IoFailed;
+    var pos: usize = 0;
+    while (pos + frame_size <= raw.len) {
+        const sl = raw[pos .. pos + frame_size];
+        if (!verify_frame(sl)) {
+            st.healed_tail += 1;
+            break;
+        }
+        const tbl = sl[4];
+        const op = sl[5];
+        const key = get_u64(sl[8..16]);
+        const a1 = get_u64(sl[16..24]);
+        const a2 = get_u64(sl[24..32]);
+        const ep = get_u64(sl[32..40]);
+        try apply_op(st, tbl, op, key, a1, a2, ep);
+        st.replayed += 1;
+        pos += frame_size;
+    }
+    if (pos < raw.len) {
+        if (st.healed_tail == 0) st.healed_tail = 1;
+        mio.write_atomic(path, raw[0..pos]) catch return error.IoFailed;
+    }
+}
+
+fn replay_wal_ro(path: []const u8, st: *Store) WalError!void {
+    var raw_buf: [max_rows * frame_size + 512]u8 = undefined;
+    const raw = mio.read_all(path, &raw_buf) catch return error.IoFailed;
+    if (raw.len % frame_size != 0) return error.CorruptWal;
+    var pos: usize = 0;
+    while (pos + frame_size <= raw.len) {
+        const sl = raw[pos .. pos + frame_size];
+        if (!verify_frame(sl)) return error.CorruptWal;
+        const tbl = sl[4];
+        const op = sl[5];
+        const key = get_u64(sl[8..16]);
+        const a1 = get_u64(sl[16..24]);
+        const a2 = get_u64(sl[24..32]);
+        const ep = get_u64(sl[32..40]);
+        try apply_op(st, tbl, op, key, a1, a2, ep);
+        st.replayed += 1;
+        pos += frame_size;
+    }
+}
+
+fn cas_put(dir: []const u8, data: []const u8, out_hex: *[64]u8) WalError!void {
+    if (data.len == 0) return error.EmptyBlob;
+    if (data.len > 65536) return error.BlobTooLarge;
+    var dig: [32]u8 = undefined;
+    Sha3.hash(data, &dig, .{});
+    const hx = mio.hex_encode(&dig, out_hex);
+    var pbuf: [256]u8 = undefined;
+    const p = std.fmt.bufPrint(&pbuf, "{s}/cas_{s}.blob", .{
+        dir,
+        hx[0..16],
+    }) catch return error.IoFailed;
+    mio.write_atomic(p, data) catch return error.IoFailed;
+}
+
+fn cas_verify(dir: []const u8, hex_full: []const u8) WalError!usize {
+    if (hex_full.len != 64) return error.TamperedBlob;
+    var pbuf: [256]u8 = undefined;
+    const p = std.fmt.bufPrint(&pbuf, "{s}/cas_{s}.blob", .{
+        dir,
+        hex_full[0..16],
+    }) catch return error.IoFailed;
+    var bbuf: [65536]u8 = undefined;
+    const got = mio.read_all(p, &bbuf) catch return error.IoFailed;
+    var dig: [32]u8 = undefined;
+    Sha3.hash(got, &dig, .{});
+    var chk: [64]u8 = undefined;
+    const hx = mio.hex_encode(&dig, &chk);
+    if (!std.mem.eql(u8, hx, hex_full)) return error.TamperedBlob;
+    return got.len;
+}
+
+fn run_selftest() WalError!void {
+    var st = Store{};
+    // 1..5: valid inserts across all 5 tables + MVCC snapshot isolation
+    try apply_op(&st, 1, 1, 101, 9991, 0, 1);
+    try apply_op(&st, 2, 1, 2020101, 202, 101, 2);
+    try apply_op(&st, 3, 1, 5001, 101, 701, 3);
+    try apply_op(&st, 4, 1, 6001, 5001, 202, 4);
+    try apply_op(&st, 5, 1, 701, 65536, 1, 5);
+    try apply_op(&st, 3, 2, 5001, 0, 0, 6); // tombstone at epoch 6
+    if ((try count_visible_at(&st, 3, 3)) != 1) return error.BadSnapshot;
+    if ((try count_visible_at(&st, 3, 6)) != 0) return error.BadSnapshot;
+
+    // 10 planted refusals!
+    if (apply_op(&st, 0, 1, 1, 0, 0, 7)) |_| return error.BadTable else |_| {}
+    if (apply_op(&st, 6, 1, 1, 0, 0, 7)) |_| return error.BadTable else |_| {}
+    if (apply_op(&st, 1, 1, 0, 0, 0, 7)) |_| return error.BadKey else |_| {}
+    if (apply_op(&st, 1, 9, 9, 0, 0, 7)) |_| return error.BadArgs else |_| {}
+    if (apply_op(&st, 1, 1, 101, 1, 0, 7)) |_| {
+        return error.DuplicateKey;
+    } else |_| {}
+    if (apply_op(&st, 3, 2, 9999, 0, 0, 7)) |_| {
+        return error.MissingParent;
+    } else |_| {}
+    if (count_visible_at(&st, 0, 1)) |_| return error.BadTable else |_| {}
+    if (count_visible_at(&st, 1, 0)) |_| return error.BadSnapshot else |_| {}
+    var hx: [64]u8 = undefined;
+    if (cas_put("/tmp", "", &hx)) |_| return error.EmptyBlob else |_| {}
+    var bad_f: [frame_size]u8 = @splat(0);
+    if (verify_frame(&bad_f)) return error.CorruptWal;
+
+    mio.write_stderr(
+        "TABLECLOTH_AMPHORA_WAL_SELFTEST_OK tables=5 mvcc=1 refusals=10\n",
+    );
+}
+
+fn run_demo(dir: []const u8, rpath: []const u8) WalError!void {
+    var wbuf: [256]u8 = undefined;
+    const wpath = std.fmt.bufPrint(&wbuf, "{s}/social.wal", .{dir}) catch
+        return error.IoFailed;
+    mio.write_atomic(wpath, "") catch return error.IoFailed;
+
+    var fr: [frame_size]u8 = undefined;
+    encode_frame(&fr, 1, 1, 101, 9991, 0, 1);
+    try append_wal(wpath, &fr);
+    encode_frame(&fr, 2, 1, 2020101, 202, 101, 2);
+    try append_wal(wpath, &fr);
+    encode_frame(&fr, 3, 1, 5001, 101, 701, 3);
+    try append_wal(wpath, &fr);
+    encode_frame(&fr, 4, 1, 6001, 5001, 202, 4);
+    try append_wal(wpath, &fr);
+    encode_frame(&fr, 5, 1, 701, 23, 1, 5);
+    try append_wal(wpath, &fr);
+    encode_frame(&fr, 3, 2, 5001, 0, 0, 6);
+    try append_wal(wpath, &fr);
+
+    // Plant a torn/corrupted trailing frame to prove crash-safe recovery!
+    var bad: [frame_size]u8 = @splat(0xaa);
+    try append_wal(wpath, &bad);
+
+    var st = Store{};
+    try replay_wal(wpath, &st);
+    if (st.replayed != 6 or st.healed_tail != 1) return error.CorruptWal;
+    const v3 = try count_visible_at(&st, 3, 3);
+    const v6 = try count_visible_at(&st, 3, 6);
+    if (v3 != 1 or v6 != 0) return error.BadSnapshot;
+
+    // CAS media blob write, verify, & tamper refusal!
+    var hx: [64]u8 = undefined;
+    try cas_put(dir, "skate-cas-media-blob-v1", &hx);
+    const sz = try cas_verify(dir, &hx);
+    if (sz != 23) return error.TamperedBlob;
+    var bp: [256]u8 = undefined;
+    const bpath = std.fmt.bufPrint(&bp, "{s}/cas_{s}.blob", .{
+        dir,
+        hx[0..16],
+    }) catch return error.IoFailed;
+    mio.write_atomic(bpath, "TAMPERED-cas-media-blob") catch
+        return error.IoFailed;
+    if (cas_verify(dir, &hx)) |_| return error.TamperedBlob else |_| {}
+
+    var body_b: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_b,
+        "format tablecloth-amphora-wal-v1\nreplayed {d}\nhealed {d}\n" ++
+            "mvcc_v3 {d}\nmvcc_v6 {d}\ncas_bytes {d}\n",
+        .{ st.replayed, st.healed_tail, v3, v6, sz },
+    ) catch return error.IoFailed;
+    rsign.write_signed_receipt(rpath, body, receipt_domain) catch
+        return error.IoFailed;
+    mio.write_stderr(
+        "TABLECLOTH_AMPHORA_WAL_OK replayed=6 healed=1 mvcc=1/0 cas=23\n",
+    );
+}
+
+fn mp_reader_loop(wpath: []const u8) u8 {
+    var prev: usize = 0;
+    var r: usize = 0;
+    while (r < 40) : (r += 1) {
+        var st = Store{};
+        replay_wal_ro(wpath, &st) catch return 1;
+        if (st.replayed < prev) return 2;
+        prev = st.replayed;
+        const v2 = count_visible_at(&st, 3, 2) catch return 3;
+        if (v2 != 1) return 4;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 500_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    return 0;
+}
+
+fn run_mp_demo(dir: []const u8) WalError!void {
+    var wbuf: [256]u8 = undefined;
+    const wpath = std.fmt.bufPrint(&wbuf, "{s}/mp_social.wal", .{dir}) catch
+        return error.IoFailed;
+    mio.write_atomic(wpath, "") catch return error.IoFailed;
+    var fr: [frame_size]u8 = undefined;
+    encode_frame(&fr, 1, 1, 101, 9991, 0, 1);
+    try append_wal(wpath, &fr);
+    encode_frame(&fr, 3, 1, 5001, 101, 0, 2);
+    try append_wal(wpath, &fr);
+
+    var pids: [2]linux.pid_t = .{ 0, 0 };
+    for (&pids) |*slot| {
+        const rc = linux.fork();
+        if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+        if (rc == 0) {
+            const code = mp_reader_loop(wpath);
+            linux.exit_group(code);
+        }
+        slot.* = @intCast(rc);
+    }
+
+    var step: u64 = 0;
+    while (step < 32) : (step += 1) {
+        encode_frame(&fr, 3, 1, 5002 + step, 101, 0, 3 + step);
+        try append_wal(wpath, &fr);
+    }
+
+    for (pids) |pid| {
+        var status: i32 = 0;
+        const wr = linux.waitpid(pid, &status, 0);
+        if (linux.errno(wr) != .SUCCESS) return error.IoFailed;
+        if (status != 0) return error.CorruptWal;
+    }
+
+    var st = Store{};
+    try replay_wal_ro(wpath, &st);
+    const v2 = try count_visible_at(&st, 3, 2);
+    const v34 = try count_visible_at(&st, 3, 34);
+    if (st.replayed != 34 or v2 != 1 or v34 != 33) return error.BadSnapshot;
+    mio.write_stderr(
+        "TABLECLOTH_AMPHORA_MP_OK procs=3 frames=34 torn=0 mvcc=1/33\n",
+    );
+}
+
+pub fn main(init: std.process.Init.Minimal) !u8 {
+    var argv_b: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var it = init.args.iterate();
+    while (it.next()) |a| {
+        if (argc < 8) {
+            argv_b[argc] = a;
+            argc += 1;
+        }
+    }
+    const args = argv_b[0..argc];
+    if (args.len <= 1 or std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch return 1;
+        return 0;
+    }
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        run_demo(args[2], args[3]) catch return 1;
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--mp-demo")) {
+        run_mp_demo(args[2]) catch return 1;
+        return 0;
+    }
+    mio.write_stderr("REFUSED BadArgs\n");
+    return 2;
+}

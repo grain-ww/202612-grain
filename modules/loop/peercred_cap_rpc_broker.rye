@@ -1,0 +1,1154 @@
+//! Loop Zero-`-lc` Linux `SO_PEERCRED` Capability-Gated `AF_UNIX` RPC Broker!
+//!
+//! Stamp: `20261207.060900` | Leo 1355 | Orbit 41 | Bion #556
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 4-process Linux `AF_UNIX` + `getsockopt(SOL_SOCKET, SO_PEERCRED)`:
+//!   1. Forks a real `AF_UNIX` broker server + `3` OS client processes
+//!      (`Reader`: `CAP_READ`, `Writer`: `CAP_READ|CAP_WRITE`, `Untrusted`: `0`
+//!      caps) alongside the `Admin` parent (`CAP_READ|CAP_WRITE|CAP_ADMIN`).
+//!   2. On every accepted connection, queries kernel-attested `ucred`
+//!      (`pid`, `uid`, `gid`) via `SO_PEERCRED`, rejecting forged `claimed_pid`
+//!      impersonation (`STATUS_PID_SPOOF`, `spoof=1`) and unauthorized ops
+//!      (`STATUS_CAP_DENIED`, `denied=4`) while serving `5` authorized RPCs
+//!      (`allowed=5`, `epoch=2`) with SHA3-256 verified replies!
+//!   3. Reaps all `4` OS children cleanly (`exits=4`), emits a byte-identical
+//!      atomic Ed25519 `.kyri` receipt, & proves `15` selftest refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const broker_version = "20261207.060900";
+pub const max_path_len: usize = 200;
+pub const max_policies: usize = 8;
+pub const num_slots: usize = 4;
+
+pub const cap_zero: u32 = 0;
+pub const cap_read: u32 = 1 << 0;
+pub const cap_write: u32 = 1 << 1;
+pub const cap_admin: u32 = 1 << 2;
+pub const cap_all: u32 = cap_read | cap_write | cap_admin;
+
+pub const op_read: u8 = 1;
+pub const op_write: u8 = 2;
+pub const op_admin_rotate: u8 = 3;
+pub const op_audit: u8 = 4;
+pub const op_stop: u8 = 5;
+
+pub const st_ok: u8 = 0;
+pub const st_pid_spoof: u8 = 1;
+pub const st_uid_mismatch: u8 = 2;
+pub const st_unknown_pid: u8 = 3;
+pub const st_cap_denied: u8 = 4;
+pub const st_bad_op: u8 = 5;
+
+pub const req_bytes: usize = 48;
+pub const resp_bytes: usize = 56;
+
+pub const Ucred = extern struct {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+};
+
+pub const CapError = error{
+    BadArgs,
+    BadPath,
+    PathTooLong,
+    BadMagic,
+    BadOpCode,
+    BadSlot,
+    BadCapMask,
+    PolicyFull,
+    PidSpoofed,
+    UidMismatch,
+    UnknownPeerPid,
+    CapabilityDenied,
+    SocketFailed,
+    KernelFailed,
+    DigestMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const PolicyEntry = struct {
+    pid: i32,
+    caps: u32,
+};
+
+pub const PolicyTable = struct {
+    uid: u32,
+    gid: u32,
+    entries: [max_policies]PolicyEntry,
+    count: usize,
+
+    pub fn init(uid: u32, gid: u32) PolicyTable {
+        return .{
+            .uid = uid,
+            .gid = gid,
+            .entries = @splat(.{ .pid = 0, .caps = 0 }),
+            .count = 0,
+        };
+    }
+
+    pub fn add(self: *PolicyTable, pid: i32, caps: u32) CapError!void {
+        if (pid <= 0) return error.UnknownPeerPid;
+        if ((caps & (~cap_all)) != 0) return error.BadCapMask;
+        if (self.count >= max_policies) return error.PolicyFull;
+        self.entries[self.count] = .{ .pid = pid, .caps = caps };
+        self.count += 1;
+    }
+
+    pub fn required_cap(op: u8) CapError!u32 {
+        return switch (op) {
+            op_read => cap_read,
+            op_write => cap_write,
+            op_admin_rotate, op_audit, op_stop => cap_admin,
+            else => error.BadOpCode,
+        };
+    }
+
+    pub fn authorize(
+        self: *const PolicyTable,
+        cred: Ucred,
+        claimed_pid: i32,
+        op: u8,
+    ) CapError!void {
+        const req = try required_cap(op);
+        if (cred.uid != self.uid or cred.gid != self.gid) {
+            return error.UidMismatch;
+        }
+        if (cred.pid <= 0 or claimed_pid != cred.pid) {
+            return error.PidSpoofed;
+        }
+        for (0..self.count) |i| {
+            if (self.entries[i].pid == cred.pid) {
+                if ((self.entries[i].caps & req) == req) return;
+                return error.CapabilityDenied;
+            }
+        }
+        return error.UnknownPeerPid;
+    }
+};
+
+pub const RpcReq = struct {
+    claimed_pid: i32,
+    op: u8,
+    slot: u8,
+    payload: [32]u8,
+};
+
+pub const RpcResp = struct {
+    status: u8,
+    epoch: u32,
+    allowed: u32,
+    denied: u32,
+    spoofs: u32,
+    digest: [32]u8,
+};
+
+pub const BrokerReport = struct {
+    procs: u32,
+    allowed: u32,
+    denied: u32,
+    spoofs: u32,
+    epoch: u32,
+    peercred_ok: u32,
+    clean_exits: u32,
+    audit_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn slot_seed_val(slot: u8, gen: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CAP-556-SLOT|");
+    var b5: [5]u8 = undefined;
+    b5[0] = slot;
+    std.mem.writeInt(u32, b5[1..5], gen, .little);
+    h.update(&b5);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn reply_digest(slot: u8, epoch: u32, val: [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CAP-556-REPLY|");
+    var b5: [5]u8 = undefined;
+    b5[0] = slot;
+    std.mem.writeInt(u32, b5[1..5], epoch, .little);
+    h.update(&b5);
+    h.update(&val);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn encode_req(r: RpcReq) [req_bytes]u8 {
+    var out: [req_bytes]u8 = @splat(0);
+    @memcpy(out[0..4], "PC56");
+    std.mem.writeInt(i32, out[4..8], r.claimed_pid, .little);
+    out[8] = r.op;
+    out[9] = r.slot;
+    @memcpy(out[16..48], &r.payload);
+    return out;
+}
+
+pub fn decode_req(raw: *const [req_bytes]u8) CapError!RpcReq {
+    if (!std.mem.eql(u8, raw[0..4], "PC56")) return error.BadMagic;
+    if (raw[9] >= num_slots) return error.BadSlot;
+    var p: [32]u8 = undefined;
+    @memcpy(&p, raw[16..48]);
+    return .{
+        .claimed_pid = std.mem.readInt(i32, raw[4..8], .little),
+        .op = raw[8],
+        .slot = raw[9],
+        .payload = p,
+    };
+}
+
+pub fn encode_resp(r: RpcResp) [resp_bytes]u8 {
+    var out: [resp_bytes]u8 = @splat(0);
+    @memcpy(out[0..4], "PR56");
+    out[4] = r.status;
+    std.mem.writeInt(u32, out[8..12], r.epoch, .little);
+    std.mem.writeInt(u32, out[12..16], r.allowed, .little);
+    std.mem.writeInt(u32, out[16..20], r.denied, .little);
+    std.mem.writeInt(u32, out[20..24], r.spoofs, .little);
+    @memcpy(out[24..56], &r.digest);
+    return out;
+}
+
+pub fn decode_resp(raw: *const [resp_bytes]u8) CapError!RpcResp {
+    if (!std.mem.eql(u8, raw[0..4], "PR56")) return error.BadMagic;
+    var d: [32]u8 = undefined;
+    @memcpy(&d, raw[24..56]);
+    return .{
+        .status = raw[4],
+        .epoch = std.mem.readInt(u32, raw[8..12], .little),
+        .allowed = std.mem.readInt(u32, raw[12..16], .little),
+        .denied = std.mem.readInt(u32, raw[16..20], .little),
+        .spoofs = std.mem.readInt(u32, raw[20..24], .little),
+        .digest = d,
+    };
+}
+
+fn write_all_fd(fd: i32, data: []const u8) CapError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_exact_fd(fd: i32, out: []u8) CapError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn make_unix_addr(path: []const u8) CapError!linux.sockaddr.un {
+    if (path.len == 0 or path.len >= 107) return error.PathTooLong;
+    var addr = linux.sockaddr.un{
+        .family = linux.AF.UNIX,
+        .path = std.mem.zeroes([108]u8),
+    };
+    @memcpy(addr.path[0..path.len], path);
+    return addr;
+}
+
+fn unlink_unix(path: []const u8) void {
+    if (path.len == 0 or path.len >= 107) return;
+    var buf: [108]u8 = std.mem.zeroes([108]u8);
+    @memcpy(buf[0..path.len], path);
+    const z: [*:0]const u8 = @ptrCast(&buf);
+    _ = linux.unlink(z);
+}
+
+fn bind_unix_listener(path: []const u8) CapError!i32 {
+    const addr = try make_unix_addr(path);
+    unlink_unix(path);
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const s_rc = linux.socket(linux.AF.UNIX, stype, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&addr),
+        @sizeOf(linux.sockaddr.un),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    return fd;
+}
+
+fn connect_unix(path: []const u8) CapError!i32 {
+    const addr = try make_unix_addr(path);
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const s_rc = linux.socket(linux.AF.UNIX, stype, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    var tries: usize = 0;
+    while (tries < 60) : (tries += 1) {
+        const rc = linux.connect(
+            fd,
+            @ptrCast(&addr),
+            @sizeOf(linux.sockaddr.un),
+        );
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return fd;
+        if (e == .INTR) continue;
+        if (e == .NOENT or e == .CONNREFUSED) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+            _ = linux.nanosleep(&ts, null);
+            continue;
+        }
+        return error.SocketFailed;
+    }
+    return error.SocketFailed;
+}
+
+pub fn query_peer_cred(conn_fd: i32) CapError!Ucred {
+    var cred = Ucred{ .pid = 0, .uid = 0, .gid = 0 };
+    var clen: linux.socklen_t = @sizeOf(Ucred);
+    const rc = linux.getsockopt(
+        conn_fd,
+        linux.SOL.SOCKET,
+        linux.SO.PEERCRED,
+        std.mem.asBytes(&cred).ptr,
+        &clen,
+    );
+    if (linux.errno(rc) != .SUCCESS or clen != @sizeOf(Ucred)) {
+        return error.SocketFailed;
+    }
+    return cred;
+}
+
+fn rpc_call(sock_path: []const u8, req: RpcReq) CapError!RpcResp {
+    const fd = try connect_unix(sock_path);
+    defer _ = linux.close(fd);
+    const wire = encode_req(req);
+    try write_all_fd(fd, &wire);
+    var raw: [resp_bytes]u8 = undefined;
+    try read_exact_fd(fd, &raw);
+    return decode_resp(&raw);
+}
+
+fn run_broker_server(lfd: i32, pol_rd: i32) noreturn {
+    const uid: u32 = linux.getuid();
+    const gid: u32 = linux.getgid();
+    var pol = PolicyTable.init(uid, gid);
+
+    // Receive 4 registered (pid, caps) tuples over control pipe (32 bytes).
+    var pbuf: [32]u8 = undefined;
+    read_exact_fd(pol_rd, &pbuf) catch linux.exit_group(2);
+    _ = linux.close(pol_rd);
+    for (0..4) |i| {
+        const pid = std.mem.readInt(i32, pbuf[i * 8 ..][0..4], .little);
+        const caps = std.mem.readInt(u32, pbuf[i * 8 + 4 ..][0..4], .little);
+        pol.add(pid, caps) catch linux.exit_group(3);
+    }
+
+    var slots: [num_slots][32]u8 = undefined;
+    for (0..num_slots) |i| {
+        slots[i] = slot_seed_val(@intCast(i), 1);
+    }
+
+    var epoch: u32 = 1;
+    var allowed: u32 = 0;
+    var denied: u32 = 0;
+    var spoofs: u32 = 0;
+    var audit = Sha3_256.init(.{});
+    audit.update("CAP-556-AUDIT|");
+
+    var running = true;
+    while (running) {
+        const arc = linux.accept(lfd, null, null);
+        const ae = linux.errno(arc);
+        if (ae == .INTR) continue;
+        if (ae != .SUCCESS) linux.exit_group(4);
+        const cfd: i32 = @intCast(arc);
+        defer _ = linux.close(cfd);
+
+        const cred = query_peer_cred(cfd) catch linux.exit_group(5);
+        var raw: [req_bytes]u8 = undefined;
+        read_exact_fd(cfd, &raw) catch continue;
+        const req = decode_req(&raw) catch continue;
+
+        var resp = RpcResp{
+            .status = st_ok,
+            .epoch = epoch,
+            .allowed = allowed,
+            .denied = denied,
+            .spoofs = spoofs,
+            .digest = @splat(0),
+        };
+
+        if (pol.authorize(cred, req.claimed_pid, req.op)) |_| {
+            if (req.op == op_read) {
+                allowed += 1;
+                resp.digest = reply_digest(req.slot, epoch, slots[req.slot]);
+            } else if (req.op == op_write) {
+                allowed += 1;
+                slots[req.slot] = req.payload;
+                resp.digest = reply_digest(req.slot, epoch, slots[req.slot]);
+            } else if (req.op == op_admin_rotate) {
+                allowed += 1;
+                epoch += 1;
+                resp.epoch = epoch;
+                resp.digest = reply_digest(0, epoch, slots[0]);
+            } else if (req.op == op_audit) {
+                var a_copy = audit;
+                a_copy.final(&resp.digest);
+            } else if (req.op == op_stop) {
+                running = false;
+            }
+            resp.allowed = allowed;
+            resp.denied = denied;
+            resp.spoofs = spoofs;
+        } else |err| {
+            resp.status = switch (err) {
+                error.PidSpoofed => blk: {
+                    spoofs += 1;
+                    break :blk st_pid_spoof;
+                },
+                error.UidMismatch => blk: {
+                    denied += 1;
+                    break :blk st_uid_mismatch;
+                },
+                error.UnknownPeerPid => blk: {
+                    denied += 1;
+                    break :blk st_unknown_pid;
+                },
+                error.CapabilityDenied => blk: {
+                    denied += 1;
+                    break :blk st_cap_denied;
+                },
+                else => st_bad_op,
+            };
+            resp.allowed = allowed;
+            resp.denied = denied;
+            resp.spoofs = spoofs;
+        }
+
+        if (req.op != op_audit and req.op != op_stop) {
+            var ev: [8]u8 = undefined;
+            ev[0] = req.op;
+            ev[1] = req.slot;
+            ev[2] = resp.status;
+            ev[3] = 0;
+            std.mem.writeInt(u32, ev[4..8], epoch, .little);
+            audit.update(&ev);
+        }
+
+        const out = encode_resp(resp);
+        write_all_fd(cfd, &out) catch {};
+    }
+    _ = linux.close(lfd);
+    linux.exit_group(0);
+}
+
+fn run_client_child(
+    role: u8,
+    sock_path: []const u8,
+    go_rd: i32,
+    spoof_pid_rd: i32,
+) noreturn {
+    // Wait for parent barrier + target PID to spoof (4 bytes).
+    var sbuf: [4]u8 = undefined;
+    read_exact_fd(go_rd, &sbuf) catch linux.exit_group(10);
+    _ = linux.close(go_rd);
+    if (spoof_pid_rd >= 0) _ = linux.close(spoof_pid_rd);
+
+    const my_pid: i32 = @intCast(linux.getpid());
+    const writer_pid = std.mem.readInt(i32, &sbuf, .little);
+
+    if (role == 0) {
+        // Reader (`CAP_READ`): read OK, write DENIED, admin DENIED.
+        const r1 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_read,
+            .slot = 1,
+            .payload = @splat(0),
+        }) catch linux.exit_group(11);
+        const want1 = reply_digest(1, 1, slot_seed_val(1, 1));
+        if (r1.status != st_ok or !std.mem.eql(u8, &r1.digest, &want1)) {
+            linux.exit_group(12);
+        }
+        const r2 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_write,
+            .slot = 1,
+            .payload = slot_seed_val(1, 9),
+        }) catch linux.exit_group(13);
+        if (r2.status != st_cap_denied) linux.exit_group(14);
+        const r3 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_admin_rotate,
+            .slot = 0,
+            .payload = @splat(0),
+        }) catch linux.exit_group(15);
+        if (r3.status != st_cap_denied) linux.exit_group(16);
+    } else if (role == 1) {
+        // Writer (`CAP_READ|CAP_WRITE`): write OK, read OK, admin DENIED.
+        const nv = slot_seed_val(1, 2);
+        const r1 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_write,
+            .slot = 1,
+            .payload = nv,
+        }) catch linux.exit_group(21);
+        const want = reply_digest(1, 1, nv);
+        if (r1.status != st_ok or !std.mem.eql(u8, &r1.digest, &want)) {
+            linux.exit_group(22);
+        }
+        const r2 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_read,
+            .slot = 1,
+            .payload = @splat(0),
+        }) catch linux.exit_group(23);
+        if (r2.status != st_ok or !std.mem.eql(u8, &r2.digest, &want)) {
+            linux.exit_group(24);
+        }
+        const r3 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_admin_rotate,
+            .slot = 0,
+            .payload = @splat(0),
+        }) catch linux.exit_group(25);
+        if (r3.status != st_cap_denied) linux.exit_group(26);
+    } else {
+        // Untrusted (`cap_zero`): spoofed PID -> PID_SPOOF, honest -> DENIED.
+        const r1 = rpc_call(sock_path, .{
+            .claimed_pid = writer_pid,
+            .op = op_read,
+            .slot = 1,
+            .payload = @splat(0),
+        }) catch linux.exit_group(31);
+        if (r1.status != st_pid_spoof) linux.exit_group(32);
+        const r2 = rpc_call(sock_path, .{
+            .claimed_pid = my_pid,
+            .op = op_read,
+            .slot = 1,
+            .payload = @splat(0),
+        }) catch linux.exit_group(33);
+        if (r2.status != st_cap_denied) linux.exit_group(34);
+    }
+    linux.exit_group(0);
+}
+
+pub fn validate_path(path: []const u8) CapError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn path_to_z(path: []const u8, buf: []u8) CapError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) CapError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+fn decode_hex(hex: []const u8, out: []u8) CapError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+fn sha3_label(label: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_report_root(rep: *const BrokerReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-PEERCRED-CAP-556-ROOT|");
+    h.update(broker_version);
+    h.update("|");
+    var b28: [28]u8 = undefined;
+    std.mem.writeInt(u32, b28[0..4], rep.procs, .little);
+    std.mem.writeInt(u32, b28[4..8], rep.allowed, .little);
+    std.mem.writeInt(u32, b28[8..12], rep.denied, .little);
+    std.mem.writeInt(u32, b28[12..16], rep.spoofs, .little);
+    std.mem.writeInt(u32, b28[16..20], rep.epoch, .little);
+    std.mem.writeInt(u32, b28[20..24], rep.peercred_ok, .little);
+    std.mem.writeInt(u32, b28[24..28], rep.clean_exits, .little);
+    h.update(&b28);
+    h.update(&rep.audit_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(rep: *BrokerReport) CapError!void {
+    rep.root = compute_report_root(rep);
+    const seed = sha3_label("GRAIN-PEERCRED-CAP-556-SIGN-KEY");
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+    rep.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&rep.root, null) catch return error.BadSignature;
+    rep.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(rep: *const BrokerReport) CapError!void {
+    const want = compute_report_root(rep);
+    if (!std.mem.eql(u8, &want, &rep.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(rep.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(rep.sig);
+    sig.verify(&rep.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(
+    rep: *const BrokerReport,
+    out: []u8,
+) CapError![]const u8 {
+    var ah: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&rep.audit_root, &ah);
+    encode_hex(&rep.root, &rth);
+    encode_hex(&rep.pubkey, &pkh);
+    encode_hex(&rep.sig, &sgh);
+    return std.fmt.bufPrint(
+        out,
+        "grain.peercred_cap_rpc_broker 1\n" ++
+            "version {s}\n" ++
+            "procs {d}\n" ++
+            "allowed {d}\n" ++
+            "denied {d}\n" ++
+            "spoofs {d}\n" ++
+            "epoch {d}\n" ++
+            "peercred_ok {d}\n" ++
+            "clean_exits {d}\n" ++
+            "audit_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            broker_version,
+            rep.procs,
+            rep.allowed,
+            rep.denied,
+            rep.spoofs,
+            rep.epoch,
+            rep.peercred_ok,
+            rep.clean_exits,
+            ah,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_field(val: []const u8) CapError!u32 {
+    return std.fmt.parseInt(u32, val, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(text: []const u8) CapError!BrokerReport {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "grain.peercred_cap_rpc_broker 1")) {
+        return error.BadReceiptFormat;
+    }
+    var rep = BrokerReport{
+        .procs = 0,
+        .allowed = 0,
+        .denied = 0,
+        .spoofs = 0,
+        .epoch = 0,
+        .peercred_ok = 0,
+        .clean_exits = 0,
+        .audit_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, broker_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "procs")) {
+            rep.procs = try parse_u32_field(v);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "allowed")) {
+            rep.allowed = try parse_u32_field(v);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "denied")) {
+            rep.denied = try parse_u32_field(v);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "spoofs")) {
+            rep.spoofs = try parse_u32_field(v);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "epoch")) {
+            rep.epoch = try parse_u32_field(v);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "peercred_ok")) {
+            rep.peercred_ok = try parse_u32_field(v);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "clean_exits")) {
+            rep.clean_exits = try parse_u32_field(v);
+            seen |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "audit_root")) {
+            try decode_hex(v, &rep.audit_root);
+            seen |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &rep.root);
+            seen |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &rep.pubkey);
+            seen |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &rep.sig);
+            seen |= 1 << 11;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 12) - 1)) return error.MissingField;
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    rep: *const BrokerReport,
+) CapError!void {
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(rep, &rbuf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) CapError!BrokerReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+pub fn run_live_broker() CapError!BrokerReport {
+    const parent_pid: i32 = @intCast(linux.getpid());
+    var sbuf: [96]u8 = undefined;
+    const sock_path = std.fmt.bufPrint(
+        &sbuf,
+        "/tmp/grain_cap_556_{d}.sock",
+        .{parent_pid},
+    ) catch return error.PathTooLong;
+    defer unlink_unix(sock_path);
+
+    const lfd = try bind_unix_listener(sock_path);
+    var pol_pipe: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&pol_pipe, .{ .CLOEXEC = true })) != .SUCCESS) {
+        _ = linux.close(lfd);
+        return error.KernelFailed;
+    }
+
+    const srv_frc = linux.fork();
+    if (linux.errno(srv_frc) != .SUCCESS) return error.KernelFailed;
+    if (srv_frc == 0) {
+        _ = linux.close(pol_pipe[1]);
+        run_broker_server(lfd, pol_pipe[0]);
+    }
+    const srv_pid: i32 = @intCast(srv_frc);
+    _ = linux.close(lfd);
+    _ = linux.close(pol_pipe[0]);
+
+    // Fork 3 distinct OS clients (Reader, Writer, Untrusted) behind barriers.
+    var go_pipes: [3][2]i32 = undefined;
+    var cpids: [3]i32 = @splat(0);
+    for (0..3) |r| {
+        if (linux.errno(linux.pipe2(&go_pipes[r], .{ .CLOEXEC = true })) !=
+            .SUCCESS) return error.KernelFailed;
+        const cfrc = linux.fork();
+        if (linux.errno(cfrc) != .SUCCESS) return error.KernelFailed;
+        if (cfrc == 0) {
+            _ = linux.close(pol_pipe[1]);
+            _ = linux.close(go_pipes[r][1]);
+            for (0..r) |prev| _ = linux.close(go_pipes[prev][1]);
+            run_client_child(@intCast(r), sock_path, go_pipes[r][0], -1);
+        }
+        cpids[r] = @intCast(cfrc);
+        _ = linux.close(go_pipes[r][0]);
+    }
+
+    // Send registered (pid, caps) policy table to server over control pipe!
+    var pmsg: [32]u8 = undefined;
+    const entries = [4]PolicyEntry{
+        .{ .pid = parent_pid, .caps = cap_all },
+        .{ .pid = cpids[0], .caps = cap_read },
+        .{ .pid = cpids[1], .caps = cap_read | cap_write },
+        .{ .pid = cpids[2], .caps = cap_zero },
+    };
+    for (entries, 0..) |e, i| {
+        std.mem.writeInt(i32, pmsg[i * 8 ..][0..4], e.pid, .little);
+        std.mem.writeInt(u32, pmsg[i * 8 + 4 ..][0..4], e.caps, .little);
+    }
+    try write_all_fd(pol_pipe[1], &pmsg);
+    _ = linux.close(pol_pipe[1]);
+
+    // Release clients strictly in order (Reader -> Writer -> Untrusted)
+    // so the broker's SHA3 audit log is 100% deterministic across runs!
+    var wpid_b: [4]u8 = undefined;
+    std.mem.writeInt(i32, &wpid_b, cpids[1], .little);
+    var exits: u32 = 0;
+    for (0..3) |r| {
+        try write_all_fd(go_pipes[r][1], &wpid_b);
+        _ = linux.close(go_pipes[r][1]);
+        var ws: i32 = 0;
+        const wrc = linux.waitpid(cpids[r], &ws, 0);
+        if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+        const wu: u32 = @bitCast(ws);
+        if ((wu & 0x7f) != 0 or ((wu >> 8) & 0xff) != 0) {
+            return error.VerifyFailed;
+        }
+        exits += 1;
+    }
+
+    // Admin rotates epoch 1 -> 2, reads updated slot 1, audits, & stops server!
+    const a1 = try rpc_call(sock_path, .{
+        .claimed_pid = parent_pid,
+        .op = op_admin_rotate,
+        .slot = 0,
+        .payload = @splat(0),
+    });
+    if (a1.status != st_ok or a1.epoch != 2) return error.VerifyFailed;
+
+    const a2 = try rpc_call(sock_path, .{
+        .claimed_pid = parent_pid,
+        .op = op_read,
+        .slot = 1,
+        .payload = @splat(0),
+    });
+    const want_final = reply_digest(1, 2, slot_seed_val(1, 2));
+    if (a2.status != st_ok or !std.mem.eql(u8, &a2.digest, &want_final)) {
+        return error.DigestMismatch;
+    }
+
+    const aud = try rpc_call(sock_path, .{
+        .claimed_pid = parent_pid,
+        .op = op_audit,
+        .slot = 0,
+        .payload = @splat(0),
+    });
+    if (aud.status != st_ok) return error.VerifyFailed;
+
+    const stp = try rpc_call(sock_path, .{
+        .claimed_pid = parent_pid,
+        .op = op_stop,
+        .slot = 0,
+        .payload = @splat(0),
+    });
+    if (stp.status != st_ok) return error.VerifyFailed;
+
+    var sws: i32 = 0;
+    const swrc = linux.waitpid(srv_pid, &sws, 0);
+    if (linux.errno(swrc) != .SUCCESS) return error.KernelFailed;
+    const swu: u32 = @bitCast(sws);
+    if ((swu & 0x7f) != 0 or ((swu >> 8) & 0xff) != 0) {
+        return error.VerifyFailed;
+    }
+    exits += 1;
+
+    if (aud.allowed != 5 or aud.denied != 4 or aud.spoofs != 1 or
+        aud.epoch != 2 or exits != 4)
+    {
+        return error.VerifyFailed;
+    }
+
+    var rep = BrokerReport{
+        .procs = 4,
+        .allowed = aud.allowed,
+        .denied = aud.denied,
+        .spoofs = aud.spoofs,
+        .epoch = aud.epoch,
+        .peercred_ok = 1,
+        .clean_exits = exits,
+        .audit_root = aud.digest,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: CapError) CapError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() CapError!void {
+    const rep = try run_live_broker();
+    try verify_report_sig(&rep);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+    // 1..6 Policy & authorization refusals
+    var pol = PolicyTable.init(1000, 100);
+    try expect_err(pol.add(0, cap_read), error.UnknownPeerPid);
+    refusals += 1;
+    try expect_err(pol.add(10, 0x80), error.BadCapMask);
+    refusals += 1;
+    try pol.add(100, cap_read);
+    try expect_err(
+        pol.authorize(.{ .pid = 100, .uid = 999, .gid = 100 }, 100, op_read),
+        error.UidMismatch,
+    );
+    refusals += 1;
+    try expect_err(
+        pol.authorize(.{ .pid = 100, .uid = 1000, .gid = 100 }, 200, op_read),
+        error.PidSpoofed,
+    );
+    refusals += 1;
+    try expect_err(
+        pol.authorize(.{ .pid = 100, .uid = 1000, .gid = 100 }, 100, op_write),
+        error.CapabilityDenied,
+    );
+    refusals += 1;
+    try expect_err(
+        pol.authorize(.{ .pid = 555, .uid = 1000, .gid = 100 }, 555, op_read),
+        error.UnknownPeerPid,
+    );
+    refusals += 1;
+
+    // 7..8 Wire codec refusals
+    var bad_req = encode_req(.{
+        .claimed_pid = 1,
+        .op = op_read,
+        .slot = 0,
+        .payload = @splat(0),
+    });
+    bad_req[0] = 'X';
+    try expect_err(decode_req(&bad_req), error.BadMagic);
+    refusals += 1;
+    bad_req = encode_req(.{
+        .claimed_pid = 1,
+        .op = op_read,
+        .slot = 0,
+        .payload = @splat(0),
+    });
+    bad_req[9] = 9;
+    try expect_err(decode_req(&bad_req), error.BadSlot);
+    refusals += 1;
+
+    // 9..11 Path & hex refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &h4), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    // 12..15 Receipt format, missing field, tamper, & signature refusals
+    try expect_err(parse_receipt("bad.hdr 1\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt(
+            "grain.peercred_cap_rpc_broker 1\nversion 20261207.060900\n",
+        ),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.spoofs += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "PEERCRED_CAP_SELFTEST_OK procs={d} allow={d} deny={d} spoof={d} " ++
+            "epoch={d} cred={d} exits={d} refusals={d} root={s}\n",
+        .{
+            rep.procs,
+            rep.allowed,
+            rep.denied,
+            rep.spoofs,
+            rep.epoch,
+            rep.peercred_ok,
+            rep.clean_exits,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: peercred_cap_rpc_broker selftest | --demo <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) CapError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_broker();
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "PEERCRED_CAP_OK procs={d} allow={d} deny={d} spoof={d} " ++
+                "epoch={d} cred={d} exits={d} atomic=1 root={s}\n",
+            .{
+                rep.procs,
+                rep.allowed,
+                rep.denied,
+                rep.spoofs,
+                rep.epoch,
+                rep.peercred_ok,
+                rep.clean_exits,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "PEERCRED_CAP_VERIFY_OK procs={d} allow={d} deny={d} spoof={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ rep.procs, rep.allowed, rep.denied, rep.spoofs, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

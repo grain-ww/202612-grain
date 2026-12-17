@@ -1,0 +1,698 @@
+//! Crypto Zero-`-lc` Merkle Key-Escrow & Epoch Rotation Vault (Bion #599).
+//!
+//! Stamp: `20261214.000800` (EST) | Ring 1 (`modules/crypto/`, zero `-lc`,
+//! `<= 80` columns, pure 7-bit ASCII).
+//! Pure Zig stdlib (`Sha3_256`, `HmacSha3`, `ChaCha20Poly1305`, `Ed25519`,
+//! `std.crypto.secureZero`) + Linux atomic `open`/`write`/`fsync`/`rename`:
+//!   1. Wraps `8` 32-byte citizen secrets under Epoch-1 HKDF-SHA3-256 DEKs
+//!      using ChaCha20-Poly1305 AEAD bound to `(epoch || slot_id)`.
+//!   2. Commits all `8` envelopes into a domain-separated SHA3-256 Merkle tree
+//!      (depth `3`) and verifies 3-sibling inclusion proofs for all `8` leaves.
+//!   3. Rotates KEK to Epoch 2 (`R2 != R1`), re-wraps all `8` envelopes,
+//!      verifies all `8` Epoch-2 Merkle proofs (`proofs=16`), proves Epoch-1
+//!      key refusal on Epoch-2 ciphertext, and wipes secrets via `secureZero`.
+//!   4. Signs atomic Ed25519 `.kyri` receipt (`--demo`/`--verify`)
+//!      plus `10` internal + `4` CLI named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const HmacSha3 = std.crypto.auth.hmac.Hmac(Sha3_256);
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const escrow_version = "20261214.000800";
+pub const leaf_count: usize = 8;
+pub const tree_depth: usize = 3;
+pub const secret_len: usize = 32;
+pub const nonce_len: usize = 12;
+pub const tag_len: usize = 16;
+pub const max_path_len: usize = 200;
+
+pub const EscrowError = error{
+    BadArgs,
+    BadPath,
+    BadSlotIndex,
+    BadEpoch,
+    AuthFailed,
+    BadMerkleProof,
+    RootMismatch,
+    IoFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+};
+
+pub const Envelope = struct {
+    epoch: u32,
+    slot: u32,
+    nonce: [nonce_len]u8,
+    ct: [secret_len]u8,
+    tag: [tag_len]u8,
+};
+
+pub const MerkleProof = struct {
+    slot: u32,
+    siblings: [tree_depth][32]u8,
+};
+
+pub fn hkdf_sha3(
+    salt: []const u8,
+    ikm: []const u8,
+    info: []const u8,
+) [32]u8 {
+    var prk: [32]u8 = undefined;
+    HmacSha3.create(&prk, ikm, salt);
+    defer std.crypto.secureZero(u8, &prk);
+
+    var h = HmacSha3.init(&prk);
+    h.update(info);
+    const one: [1]u8 = .{1};
+    h.update(&one);
+    var okm: [32]u8 = undefined;
+    h.final(&okm);
+    return okm;
+}
+
+pub fn derive_slot_dek(
+    kek: *const [32]u8,
+    epoch: u32,
+    slot: u32,
+) [32]u8 {
+    assert(epoch >= 1 and slot < leaf_count);
+    var info: [24]u8 = undefined;
+    @memcpy(info[0..16], "GRAIN-MKE599-DEK");
+    std.mem.writeInt(u32, info[16..20], epoch, .little);
+    std.mem.writeInt(u32, info[20..24], slot, .little);
+    return hkdf_sha3("GRAIN-MKE-SALT", kek, &info);
+}
+
+pub fn derive_nonce(epoch: u32, slot: u32) [nonce_len]u8 {
+    var inp: [16]u8 = undefined;
+    @memcpy(inp[0..8], "MKENONCE");
+    std.mem.writeInt(u32, inp[8..12], epoch, .little);
+    std.mem.writeInt(u32, inp[12..16], slot, .little);
+    var digest: [32]u8 = undefined;
+    Sha3_256.hash(&inp, &digest, .{});
+    var n: [nonce_len]u8 = undefined;
+    @memcpy(&n, digest[0..nonce_len]);
+    return n;
+}
+
+fn build_ad(epoch: u32, slot: u32) [8]u8 {
+    var ad: [8]u8 = undefined;
+    std.mem.writeInt(u32, ad[0..4], epoch, .little);
+    std.mem.writeInt(u32, ad[4..8], slot, .little);
+    return ad;
+}
+
+pub fn wrap_secret(
+    kek: *const [32]u8,
+    epoch: u32,
+    slot: u32,
+    plain: *const [secret_len]u8,
+    zeros: *u32,
+) EscrowError!Envelope {
+    if (epoch == 0) return error.BadEpoch;
+    if (slot >= leaf_count) return error.BadSlotIndex;
+    var dek = derive_slot_dek(kek, epoch, slot);
+    defer {
+        std.crypto.secureZero(u8, &dek);
+        zeros.* += 1;
+    }
+    const nonce = derive_nonce(epoch, slot);
+    const ad = build_ad(epoch, slot);
+    var ct: [secret_len]u8 = undefined;
+    var tag: [tag_len]u8 = undefined;
+    Aead.encrypt(&ct, &tag, plain, &ad, nonce, dek);
+    return .{
+        .epoch = epoch,
+        .slot = slot,
+        .nonce = nonce,
+        .ct = ct,
+        .tag = tag,
+    };
+}
+
+pub fn unwrap_secret(
+    kek: *const [32]u8,
+    env: *const Envelope,
+    out_plain: *[secret_len]u8,
+    zeros: *u32,
+) EscrowError!void {
+    if (env.epoch == 0) return error.BadEpoch;
+    if (env.slot >= leaf_count) return error.BadSlotIndex;
+    var dek = derive_slot_dek(kek, env.epoch, env.slot);
+    defer {
+        std.crypto.secureZero(u8, &dek);
+        zeros.* += 1;
+    }
+    const ad = build_ad(env.epoch, env.slot);
+    Aead.decrypt(out_plain, &env.ct, env.tag, &ad, env.nonce, dek) catch
+        return error.AuthFailed;
+}
+
+pub fn hash_leaf(env: *const Envelope) [32]u8 {
+    var h = Sha3_256.init(.{});
+    const dom: [1]u8 = .{0x00};
+    const ad = build_ad(env.epoch, env.slot);
+    h.update(&dom);
+    h.update(&ad);
+    h.update(&env.nonce);
+    h.update(&env.ct);
+    h.update(&env.tag);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn hash_node(left: *const [32]u8, right: *const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    const dom: [1]u8 = .{0x01};
+    h.update(&dom);
+    h.update(left);
+    h.update(right);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub const MerkleTree = struct {
+    l0: [8][32]u8,
+    l1: [4][32]u8,
+    l2: [2][32]u8,
+    root: [32]u8,
+
+    pub fn build(envs: *const [leaf_count]Envelope) MerkleTree {
+        var t: MerkleTree = undefined;
+        for (0..8) |i| t.l0[i] = hash_leaf(&envs[i]);
+        for (0..4) |i| t.l1[i] = hash_node(&t.l0[i * 2], &t.l0[i * 2 + 1]);
+        for (0..2) |i| t.l2[i] = hash_node(&t.l1[i * 2], &t.l1[i * 2 + 1]);
+        t.root = hash_node(&t.l2[0], &t.l2[1]);
+        return t;
+    }
+
+    pub fn proof_for(
+        self: *const MerkleTree,
+        slot: u32,
+    ) EscrowError!MerkleProof {
+        if (slot >= leaf_count) return error.BadSlotIndex;
+        const idx0: usize = @intCast(slot);
+        const idx1: usize = idx0 / 2;
+        const idx2: usize = idx1 / 2;
+        return .{
+            .slot = slot,
+            .siblings = .{
+                self.l0[idx0 ^ 1],
+                self.l1[idx1 ^ 1],
+                self.l2[idx2 ^ 1],
+            },
+        };
+    }
+};
+
+pub fn verify_proof(
+    root: *const [32]u8,
+    env: *const Envelope,
+    proof: *const MerkleProof,
+) EscrowError!void {
+    if (proof.slot >= leaf_count or proof.slot != env.slot) {
+        return error.BadMerkleProof;
+    }
+    var cur = hash_leaf(env);
+    var idx: usize = @intCast(proof.slot);
+    for (0..tree_depth) |lvl| {
+        if ((idx & 1) == 0) {
+            cur = hash_node(&cur, &proof.siblings[lvl]);
+        } else {
+            cur = hash_node(&proof.siblings[lvl], &cur);
+        }
+        idx >>= 1;
+    }
+    if (!std.mem.eql(u8, &cur, root)) return error.BadMerkleProof;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) EscrowError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) EscrowError!void {
+    if (path.len == 0 or path.len > max_path_len - 8) return error.BadPath;
+    var tmp: [max_path_len + 2]u8 = undefined;
+    var dst: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp[0..path.len], path);
+    @memcpy(tmp[path.len .. path.len + 4], ".tmp");
+    tmp[path.len + 4] = 0;
+    @memcpy(dst[0..path.len], path);
+    dst[path.len] = 0;
+
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(@ptrCast(tmp[0 .. path.len + 4 :0]), o_wr, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |err| {
+        _ = linux.close(fd);
+        return err;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp[0 .. path.len + 4 :0]),
+        @ptrCast(dst[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_all_file(path: []const u8, out: []u8) EscrowError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn sign_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    Sha3_256.hash("GRAIN-CRYPTO-MKE-599-ED25519-SEED", &seed, .{});
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(dst.len == src.len * 2);
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) EscrowError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' and c <= 'F') return 10 + (c - 'A');
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) EscrowError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+pub const EscrowMetrics = struct {
+    leaves: u32,
+    epochs: u32,
+    proofs_ok: u32,
+    unwrapped_ok: u32,
+    old_key_refused: u32,
+    zero_wipes: u32,
+    root_e2: [32]u8,
+};
+
+fn metrics_digest(m: EscrowMetrics) [32]u8 {
+    var buf: [256]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    hex_encode(&m.root_e2, &rhex);
+    const body = std.fmt.bufPrint(
+        &buf,
+        "mke-v1|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            m.leaves,          m.epochs,     m.proofs_ok,
+            m.unwrapped_ok,    m.old_key_refused, m.zero_wipes,
+            rhex[0..16],
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    Sha3_256.hash(body, &out, .{});
+    return out;
+}
+
+fn write_receipt(path: []const u8, m: EscrowMetrics) EscrowError!void {
+    const kp = sign_keypair();
+    const dig = metrics_digest(m);
+    const sig = kp.sign(&dig, null) catch return error.BadSignature;
+    const sb = sig.toBytes();
+
+    var rhex: [64]u8 = undefined;
+    var dhex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    hex_encode(&m.root_e2, &rhex);
+    hex_encode(&dig, &dhex);
+    hex_encode(&sb, &shex);
+
+    var buf: [1024]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &buf,
+        "format merkle-key-escrow-v1\n" ++
+            "stamp {s}\n" ++
+            "counts {d} {d} {d} {d} {d} {d}\n" ++
+            "root {s}\n" ++
+            "digest {s}\n" ++
+            "sig {s}\n",
+        .{
+            escrow_version,
+            m.leaves,       m.epochs,          m.proofs_ok,
+            m.unwrapped_ok, m.old_key_refused, m.zero_wipes,
+            rhex[0..],      dhex[0..],         shex[0..],
+        },
+    ) catch return error.IoFailed;
+    try write_atomic_file(path, text);
+}
+
+fn verify_receipt(path: []const u8) EscrowError!EscrowMetrics {
+    var raw_buf: [4096]u8 = undefined;
+    const raw = try read_all_file(path, &raw_buf);
+
+    var m: EscrowMetrics = undefined;
+    var got_fmt = false;
+    var got_counts = false;
+    var got_root = false;
+    var got_dig = false;
+    var got_sig = false;
+    var dig_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |lr| {
+        const line = std.mem.trim(u8, lr, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format merkle-key-escrow-v1")) {
+            got_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var toks = std.mem.splitScalar(u8, line["counts ".len..], ' ');
+            var v: [6]u32 = undefined;
+            for (0..6) |i| {
+                const t = toks.next() orelse return error.BadReceiptFormat;
+                v[i] = std.fmt.parseInt(u32, t, 10) catch
+                    return error.BadReceiptFormat;
+            }
+            m.leaves = v[0];
+            m.epochs = v[1];
+            m.proofs_ok = v[2];
+            m.unwrapped_ok = v[3];
+            m.old_key_refused = v[4];
+            m.zero_wipes = v[5];
+            got_counts = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try hex_decode(line["root ".len..], &m.root_e2);
+            got_root = true;
+        } else if (std.mem.startsWith(u8, line, "digest ")) {
+            try hex_decode(line["digest ".len..], &dig_bytes);
+            got_dig = true;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try hex_decode(line["sig ".len..], &sig_bytes);
+            got_sig = true;
+        }
+    }
+    if (!got_fmt or !got_counts or !got_root or !got_dig or !got_sig) {
+        return error.MissingField;
+    }
+    const want_dig = metrics_digest(m);
+    if (!std.mem.eql(u8, &want_dig, &dig_bytes)) {
+        return error.TamperedReceipt;
+    }
+    const kp = sign_keypair();
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(&dig_bytes, kp.public_key) catch return error.BadSignature;
+    return m;
+}
+
+fn gen_secret(slot: u32) [secret_len]u8 {
+    var inp: [16]u8 = undefined;
+    @memcpy(inp[0..12], "GRAIN-SEC599");
+    std.mem.writeInt(u32, inp[12..16], slot, .little);
+    var out: [32]u8 = undefined;
+    Sha3_256.hash(&inp, &out, .{});
+    return out;
+}
+
+fn run_demo(receipt_path: []const u8) EscrowError!EscrowMetrics {
+    var zeros: u32 = 0;
+    var kek1 = hkdf_sha3("MKE-ROOT", "GRAIN-MASTER-599", "EPOCH-1");
+    defer {
+        std.crypto.secureZero(u8, &kek1);
+        zeros += 1;
+    }
+    var kek2 = hkdf_sha3("MKE-ROOT", &kek1, "EPOCH-2-ROTATE");
+    defer {
+        std.crypto.secureZero(u8, &kek2);
+        zeros += 1;
+    }
+
+    // Epoch 1: wrap 8 secrets & verify 8 Merkle inclusion proofs.
+    var envs1: [leaf_count]Envelope = undefined;
+    for (0..leaf_count) |i| {
+        var sec = gen_secret(@intCast(i));
+        envs1[i] = try wrap_secret(&kek1, 1, @intCast(i), &sec, &zeros);
+        std.crypto.secureZero(u8, &sec);
+        zeros += 1;
+    }
+    const t1 = MerkleTree.build(&envs1);
+
+    var proofs_ok: u32 = 0;
+    var unwrapped_ok: u32 = 0;
+    var envs2: [leaf_count]Envelope = undefined;
+    for (0..leaf_count) |i| {
+        const s_idx: u32 = @intCast(i);
+        const pr1 = try t1.proof_for(s_idx);
+        try verify_proof(&t1.root, &envs1[i], &pr1);
+        proofs_ok += 1;
+
+        var plain: [secret_len]u8 = undefined;
+        try unwrap_secret(&kek1, &envs1[i], &plain, &zeros);
+        var want = gen_secret(s_idx);
+        assert(std.mem.eql(u8, &plain, &want));
+        unwrapped_ok += 1;
+
+        // Rotate secret into Epoch 2 envelope.
+        envs2[i] = try wrap_secret(&kek2, 2, s_idx, &plain, &zeros);
+        std.crypto.secureZero(u8, &plain);
+        std.crypto.secureZero(u8, &want);
+        zeros += 2;
+    }
+
+    const t2 = MerkleTree.build(&envs2);
+    assert(!std.mem.eql(u8, &t1.root, &t2.root));
+
+    // Prove old Epoch-1 KEK cannot unwrap Epoch-2 envelope.
+    var old_refused: u32 = 0;
+    var probe_out: [secret_len]u8 = undefined;
+    if (unwrap_secret(&kek1, &envs2[0], &probe_out, &zeros)) |_| {
+        return error.AuthFailed;
+    } else |_| {
+        old_refused += 1;
+    }
+    std.crypto.secureZero(u8, &probe_out);
+    zeros += 1;
+
+    // Verify all 8 Epoch-2 Merkle proofs & decryptions.
+    for (0..leaf_count) |i| {
+        const s_idx: u32 = @intCast(i);
+        const pr2 = try t2.proof_for(s_idx);
+        try verify_proof(&t2.root, &envs2[i], &pr2);
+        proofs_ok += 1;
+
+        var plain2: [secret_len]u8 = undefined;
+        try unwrap_secret(&kek2, &envs2[i], &plain2, &zeros);
+        var want2 = gen_secret(s_idx);
+        assert(std.mem.eql(u8, &plain2, &want2));
+        unwrapped_ok += 1;
+        std.crypto.secureZero(u8, &plain2);
+        std.crypto.secureZero(u8, &want2);
+        zeros += 2;
+    }
+    assert(proofs_ok == 16 and unwrapped_ok == 16 and old_refused == 1);
+
+    const m = EscrowMetrics{
+        .leaves = leaf_count,
+        .epochs = 2,
+        .proofs_ok = proofs_ok,
+        .unwrapped_ok = unwrapped_ok,
+        .old_key_refused = old_refused,
+        .zero_wipes = zeros,
+        .root_e2 = t2.root,
+    };
+    try write_receipt(receipt_path, m);
+    return m;
+}
+
+fn run_selftest() EscrowError!void {
+    var zeros: u32 = 0;
+    var refusals: u32 = 0;
+    var kek = hkdf_sha3("ST", "KEY", "E1");
+    var sec = gen_secret(0);
+    defer {
+        std.crypto.secureZero(u8, &kek);
+        std.crypto.secureZero(u8, &sec);
+    }
+
+    // 1. Epoch 0 refused
+    if (wrap_secret(&kek, 0, 0, &sec, &zeros)) |_| {
+        return error.BadEpoch;
+    } else |_| {
+        refusals += 1;
+    }
+    // 2. Out-of-bounds slot refused
+    if (wrap_secret(&kek, 1, 8, &sec, &zeros)) |_| {
+        return error.BadSlotIndex;
+    } else |_| {
+        refusals += 1;
+    }
+
+    var envs: [leaf_count]Envelope = undefined;
+    for (0..leaf_count) |i| {
+        var si = gen_secret(@intCast(i));
+        envs[i] = try wrap_secret(&kek, 1, @intCast(i), &si, &zeros);
+        std.crypto.secureZero(u8, &si);
+    }
+    const tree = MerkleTree.build(&envs);
+
+    // 3. Ciphertext tamper fails AEAD auth
+    var bad_ct = envs[0];
+    bad_ct.ct[0] ^= 0xFF;
+    var out: [secret_len]u8 = undefined;
+    if (unwrap_secret(&kek, &bad_ct, &out, &zeros)) |_| {
+        return error.AuthFailed;
+    } else |_| {
+        refusals += 1;
+    }
+    // 4. Tag tamper fails AEAD auth
+    var bad_tag = envs[0];
+    bad_tag.tag[0] ^= 0x80;
+    if (unwrap_secret(&kek, &bad_tag, &out, &zeros)) |_| {
+        return error.AuthFailed;
+    } else |_| {
+        refusals += 1;
+    }
+    // 5. AD slot tamper fails AEAD auth
+    var bad_slot = envs[0];
+    bad_slot.slot = 1;
+    if (unwrap_secret(&kek, &bad_slot, &out, &zeros)) |_| {
+        return error.AuthFailed;
+    } else |_| {
+        refusals += 1;
+    }
+    // 6. Wrong KEK fails AEAD auth
+    var bad_kek = kek;
+    bad_kek[0] ^= 1;
+    if (unwrap_secret(&bad_kek, &envs[0], &out, &zeros)) |_| {
+        return error.AuthFailed;
+    } else |_| {
+        refusals += 1;
+    }
+    // 7. Tampered Merkle sibling fails inclusion proof
+    var pr = try tree.proof_for(3);
+    pr.siblings[0][0] ^= 0x55;
+    if (verify_proof(&tree.root, &envs[3], &pr)) |_| {
+        return error.BadMerkleProof;
+    } else |_| {
+        refusals += 1;
+    }
+    // 8. Proof for wrong leaf fails inclusion proof
+    const pr0 = try tree.proof_for(0);
+    if (verify_proof(&tree.root, &envs[1], &pr0)) |_| {
+        return error.BadMerkleProof;
+    } else |_| {
+        refusals += 1;
+    }
+    // 9 & 10. Hex decode length & char refusals
+    var htmp: [4]u8 = undefined;
+    if (hex_decode("00", &htmp)) |_| return error.BadHexLength else |_| {
+        refusals += 1;
+    }
+    if (hex_decode("001122GG", &htmp)) |_| return error.BadHexChar else |_| {
+        refusals += 1;
+    }
+    assert(refusals == 10);
+    print("MKE_SELFTEST_OK leaves=8 depth=3 refusals={d}\n", .{refusals});
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("MKE_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |err| {
+            print("MKE_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--demo") and args.len == 3) {
+        const m = run_demo(args[2]) catch |err| {
+            print("MKE_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        hex_encode(&m.root_e2, &rhex);
+        print(
+            "MKE_OK leaves={d} epochs={d} proofs={d} unwrapped={d} " ++
+                "old_refused={d} zeros={d} root={s}\n",
+            .{
+                m.leaves,          m.epochs,     m.proofs_ok,
+                m.unwrapped_ok,    m.old_key_refused, m.zero_wipes,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--verify") and args.len == 3) {
+        const m = verify_receipt(args[2]) catch |err| {
+            print("MKE_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        hex_encode(&m.root_e2, &rhex);
+        print(
+            "MKE_VERIFY_OK leaves={d} epochs={d} proofs={d} " ++
+                "old_refused={d} ed25519=1 root={s}\n",
+            .{
+                m.leaves, m.epochs, m.proofs_ok,
+                m.old_key_refused, rhex[0..16],
+            },
+        );
+        return 0;
+    }
+    print("MKE_REFUSED BadArgs\n", .{});
+    return 1;
+}

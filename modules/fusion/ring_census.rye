@@ -1,0 +1,1245 @@
+//! modules/fusion/ring_census.rye -- the rooms, their rings, and the links
+//! that climb from a lower ring to a higher one, held to ceilings that only
+//! fall.
+//!
+//! Stamp: `20261203.052919`
+//! The module door (`modules/README.md`) seats each room in one of five
+//! rings, lowest first. A Rye file imports only its own subtree, so a room
+//! reaches a sibling room through a tracked link, and the links are the
+//! edges between rooms. An edge that climbs makes a lower room lean on a
+//! higher one. This census reads each tracked link (mode 120000) with the
+//! seats of its table and counts, for each pair of rooms:
+//!   up      a link from a room to a room of a higher ring
+//!   loose   a link between two rooms while one of their seats is open
+//! Links that run down, links inside one ring or one room, and links to
+//! places outside the rooms (tools, the cold archive, root pages) are
+//! counted and left free. Each link is read one hop, where its own text
+//! points: a link to a link is two edges, and each is counted where it
+//! stands.
+//!
+//! The table holds four kinds of rows:
+//!   seat ROOM RANK     RANK is spine (beneath ring 0), 0 to 4, or open
+//!   ask ROOM RANK      a seat that waits for the steward's word
+//!   up FROM TO N       the ceiling of the links that climb from FROM to TO
+//!   loose FROM TO N    the ceiling of the links that hang between the two
+//! A room is `modules/NAME`, `languages/NAME`, `terrarium`, the files that
+//! stand directly in `modules/` or `languages/`, or a deeper folder that a
+//! seat row names (the longest seat row that covers a path wins).
+//!
+//!   ring_census selftest
+//!   ring_census census TABLE LIST [ROOT]        each pair, counted
+//!   ring_census list TABLE LIST [ROOT]          each link, up or loose
+//!   ring_census ask TABLE LIST [ROOT]           what each asked seat moves
+//!   ring_census check TABLE LIST [ROOT]         hold each pair to its ceiling
+//!   ring_census emit TABLE STAMP LIST [ROOT]    record the first reading,
+//!                                               and after it each fall
+//!
+//! LIST is the output of `git ls-files -s` (a mode, a hash, a stage, a tab,
+//! and a path).
+//!
+//! `check` reads green only when the tree reads as recorded:
+//!   EdgeRotted      a pair holds more links than its ceiling (a new pair
+//!                   stands under a ceiling of zero)
+//!   EdgeMended      a pair holds fewer, until `emit` records the fall
+//!   RoomUnseated    a room with tracked files that the table gives no seat
+//!   SeatGhost       a seat row that covers zero tracked files
+//!   BadTable        a table that the grammar refuses
+//! `emit` records a fall and refuses a rise, so each count only falls.
+//!
+//! TAME bounds: 64 seats, 16 asked seats, 128 pairs, 128 rooms, 2,048 links,
+//! and 64 findings, all static, with at most 4 MiB read for one file and 512
+//! bytes for one path.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261203.052919";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_seats: usize = 64;
+const max_asks: usize = 16;
+const max_pairs: usize = 128;
+const max_rooms: usize = 128;
+const max_links: usize = 2048;
+const max_findings: usize = 64;
+const max_path: usize = 512;
+const read_cap: usize = 4 << 20;
+const format_name = "ring-census-v1";
+const default_root = ".";
+
+const Class = enum { up, loose };
+
+const Drift = enum {
+    BadTable,
+    EdgeRotted,
+    EdgeMended,
+    RoomUnseated,
+    SeatGhost,
+};
+
+/// A seat: a room and its rank. The spine sits beneath ring 0, so its rank
+/// reads -1; an open seat holds no rank yet.
+const Seat = struct {
+    prefix: []const u8,
+    open: bool,
+    rank: i8,
+};
+
+const Pair = struct {
+    class: Class,
+    from: []const u8,
+    to: []const u8,
+    n: u32,
+};
+
+const Table = struct {
+    seats: [max_seats]Seat,
+    n_seats: usize,
+    asks: [max_asks]Seat,
+    n_asks: usize,
+    pairs: [max_pairs]Pair,
+    n_pairs: usize,
+    has_first: bool,
+    first_rooms: u32,
+    first_links: u32,
+    first_up: u32,
+    first_loose: u32,
+    stamp: []const u8,
+};
+
+const TableError = error{BadTable};
+
+/// What the tree holds now under the seats of one table.
+const Reading = struct {
+    pairs: [max_pairs]Pair,
+    n_pairs: usize,
+    rooms: [max_rooms][]const u8,
+    n_rooms: usize,
+    unseated: [max_rooms][]const u8,
+    n_unseated: usize,
+    seat_files: [max_seats]u32,
+    links: u32,
+    up: u32,
+    loose: u32,
+    down: u32,
+    same: u32,
+    inside: u32,
+    other: u32,
+    outside: u32,
+};
+
+const Finding = struct {
+    drift: Drift,
+    class: Class,
+    a: []const u8,
+    b: []const u8,
+    now: u32,
+    was: u32,
+};
+
+const Sink = struct {
+    items: [max_findings]Finding,
+    n: usize,
+
+    fn add(self: *Sink, f: Finding) void {
+        // invariant: the sink is bounded, and a full sink keeps its first rows.
+        assert(self.n <= max_findings);
+        if (self.n == max_findings) return;
+        self.items[self.n] = f;
+        self.n += 1;
+        // invariant: the count rose by one.
+        assert(self.n >= 1);
+    }
+};
+
+const Env = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+};
+
+// -- pure readers ---------------------------------------------------------
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// True when `path` is `prefix` itself or a path inside the folder `prefix`.
+fn covers(prefix: []const u8, path: []const u8) bool {
+    if (eql(prefix, path)) return true;
+    if (path.len <= prefix.len) return false;
+    return std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/';
+}
+
+fn holds(list: []const []const u8, name: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < list.len) : (i += 1) {
+        if (eql(list[i], name)) return i;
+    }
+    // invariant: the whole list was read.
+    assert(i == list.len);
+    return null;
+}
+
+/// The room of a tracked file by the plain rule: the first two folders under
+/// `modules/` or `languages/`, the root itself for a file that stands
+/// directly in it, and `terrarium` whole. Every other path stands outside
+/// the rooms.
+fn plain_room(path: []const u8) ?[]const u8 {
+    // invariant: a path holds at least one byte.
+    assert(path.len >= 1);
+    const first = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
+    const root = path[0..first];
+    if (eql(root, "terrarium")) return root;
+    if (!eql(root, "modules") and !eql(root, "languages")) return null;
+    if (first == path.len) return root;
+    const rest = path[first + 1 ..];
+    const second = std.mem.indexOfScalar(u8, rest, '/') orelse return root;
+    // invariant: the room is a prefix of the path.
+    assert(first + 1 + second <= path.len);
+    return path[0 .. first + 1 + second];
+}
+
+/// The room of any path, a folder included: a path of two parts is a room
+/// when the tree holds files under it, and a file of the root room
+/// otherwise. The answer is the stable name of the room list.
+fn room_of(rooms: []const []const u8, path: []const u8) ?[]const u8 {
+    if (holds(rooms, path)) |at| return rooms[at];
+    const plain = plain_room(path) orelse return null;
+    const at = holds(rooms, plain) orelse return null;
+    return rooms[at];
+}
+
+/// The seat that covers a path of a room: the longest seat row that names
+/// the room or a folder inside it, and that covers the path.
+fn seat_of(t: *const Table, room: []const u8, path: []const u8) ?usize {
+    // invariant: the table of seats is bounded.
+    assert(t.n_seats <= max_seats);
+    var best: ?usize = null;
+    var best_len: usize = 0;
+    var i: usize = 0;
+    while (i < t.n_seats) : (i += 1) {
+        const p = t.seats[i].prefix;
+        if (!covers(room, p)) continue;
+        if (!covers(p, path)) continue;
+        if (best == null or p.len > best_len) {
+            best = i;
+            best_len = p.len;
+        }
+    }
+    // invariant: every seat was read.
+    assert(i == t.n_seats);
+    return best;
+}
+
+/// Joins the folder of a link with the text of its target and folds each
+/// `..` and `.`, inside `buf`. An absolute target, an empty one, and one that
+/// leaves the tree each answer null.
+fn resolve(link: []const u8, target: []const u8, buf: []u8) ?[]const u8 {
+    if (target.len == 0 or target[0] == '/') return null;
+    var len: usize = 0;
+    if (std.mem.lastIndexOfScalar(u8, link, '/')) |cut| {
+        if (cut > buf.len) return null;
+        @memcpy(buf[0..cut], link[0..cut]);
+        len = cut;
+    }
+    var it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or eql(part, ".")) continue;
+        if (eql(part, "..")) {
+            if (len == 0) return null;
+            len = std.mem.lastIndexOfScalar(u8, buf[0..len], '/') orelse 0;
+            continue;
+        }
+        const slash: usize = if (len > 0) 1 else 0;
+        if (len + slash + part.len > buf.len) return null;
+        if (slash == 1) buf[len] = '/';
+        @memcpy(buf[len + slash ..][0..part.len], part);
+        len += slash + part.len;
+    }
+    // invariant: the folded path stays inside the buffer.
+    assert(len <= buf.len);
+    if (len == 0) return null;
+    return buf[0..len];
+}
+
+fn parse_rank(word: []const u8) ?Seat {
+    if (eql(word, "open")) return .{ .prefix = "", .open = true, .rank = 0 };
+    if (eql(word, "spine")) return .{ .prefix = "", .open = false, .rank = -1 };
+    if (word.len != 1 or word[0] < '0' or word[0] > '4') return null;
+    const rank: i8 = @intCast(word[0] - '0');
+    return .{ .prefix = "", .open = false, .rank = rank };
+}
+
+fn rank_word(seat: Seat) []const u8 {
+    const digits = [_][]const u8{ "0", "1", "2", "3", "4" };
+    if (seat.open) return "open";
+    if (seat.rank < 0) return "spine";
+    // invariant: a ranked seat holds one of the five rings.
+    assert(seat.rank <= 4);
+    return digits[@intCast(seat.rank)];
+}
+
+fn reading_new() Reading {
+    return .{
+        .pairs = undefined,
+        .n_pairs = 0,
+        .rooms = undefined,
+        .n_rooms = 0,
+        .unseated = undefined,
+        .n_unseated = 0,
+        .seat_files = @splat(0),
+        .links = 0,
+        .up = 0,
+        .loose = 0,
+        .down = 0,
+        .same = 0,
+        .inside = 0,
+        .other = 0,
+        .outside = 0,
+    };
+}
+
+fn note_room(r: *Reading, room: []const u8) !void {
+    if (holds(r.rooms[0..r.n_rooms], room) != null) return;
+    if (r.n_rooms == max_rooms) return error.TooManyRooms;
+    r.rooms[r.n_rooms] = room;
+    r.n_rooms += 1;
+    // invariant: the list of rooms stays inside its bound.
+    assert(r.n_rooms <= max_rooms);
+}
+
+/// Counts one tracked path for the seat that covers it, or notes its room
+/// as one that the table gives no seat.
+fn note_file(r: *Reading, t: *const Table, path: []const u8) !void {
+    const room = plain_room(path) orelse return;
+    if (seat_of(t, room, path)) |at| {
+        r.seat_files[at] += 1;
+        return;
+    }
+    const stable = r.rooms[holds(r.rooms[0..r.n_rooms], room) orelse return];
+    if (holds(r.unseated[0..r.n_unseated], stable) != null) return;
+    if (r.n_unseated == max_rooms) return error.TooManyRooms;
+    r.unseated[r.n_unseated] = stable;
+    r.n_unseated += 1;
+    // invariant: an unseated room is one of the rooms.
+    assert(r.n_unseated <= r.n_rooms);
+}
+
+fn pair_slot(
+    r: *Reading,
+    class: Class,
+    from: []const u8,
+    to: []const u8,
+) !usize {
+    // invariant: the table of pairs is bounded.
+    assert(r.n_pairs <= max_pairs);
+    var i: usize = 0;
+    while (i < r.n_pairs) : (i += 1) {
+        const p = r.pairs[i];
+        if (p.class == class and eql(p.from, from) and eql(p.to, to)) return i;
+    }
+    if (r.n_pairs == max_pairs) return error.TooManyPairs;
+    r.pairs[r.n_pairs] = .{ .class = class, .from = from, .to = to, .n = 0 };
+    r.n_pairs += 1;
+    return r.n_pairs - 1;
+}
+
+const End = struct {
+    name: []const u8,
+    open: bool,
+    rank: i8,
+};
+
+/// The seated end of an edge: the room of the path, named by its seat when
+/// one covers it, and open when the table gives it no seat.
+fn end_of(r: *const Reading, t: *const Table, path: []const u8) ?End {
+    const rooms = r.rooms[0..r.n_rooms];
+    const room = room_of(rooms, path) orelse return null;
+    const at = seat_of(t, room, path) orelse
+        return .{ .name = room, .open = true, .rank = 0 };
+    const seat = t.seats[at];
+    return .{ .name = seat.prefix, .open = seat.open, .rank = seat.rank };
+}
+
+/// Counts one link: `target` is the folded path where it lands, or null for
+/// a target that leaves the tree.
+fn count_edge(
+    r: *Reading,
+    t: *const Table,
+    link: []const u8,
+    target: ?[]const u8,
+) !void {
+    const from = end_of(r, t, link) orelse {
+        r.outside += 1;
+        return;
+    };
+    r.links += 1;
+    const landed = target orelse {
+        r.other += 1;
+        return;
+    };
+    const to = end_of(r, t, landed) orelse {
+        r.other += 1;
+        return;
+    };
+    if (eql(from.name, to.name)) {
+        r.inside += 1;
+        return;
+    }
+    if (from.open or to.open) {
+        const at = try pair_slot(r, .loose, from.name, to.name);
+        r.pairs[at].n += 1;
+        r.loose += 1;
+        return;
+    }
+    if (to.rank > from.rank) {
+        const at = try pair_slot(r, .up, from.name, to.name);
+        r.pairs[at].n += 1;
+        r.up += 1;
+    } else if (to.rank == from.rank) {
+        r.same += 1;
+    } else {
+        r.down += 1;
+    }
+    // invariant: each link of a room lands in exactly one count.
+    const sum = r.up + r.loose + r.down + r.same + r.inside + r.other;
+    assert(sum == r.links);
+}
+
+fn pair_less(_: void, a: Pair, b: Pair) bool {
+    if (a.class != b.class) return a.class == .up;
+    const o = std.mem.order(u8, a.from, b.from);
+    if (o != .eq) return o == .lt;
+    return std.mem.order(u8, a.to, b.to) == .lt;
+}
+
+// -- the table ------------------------------------------------------------
+
+fn parse_u32(word: ?[]const u8) TableError!u32 {
+    const w = word orelse return error.BadTable;
+    return std.fmt.parseInt(u32, w, 10) catch return error.BadTable;
+}
+
+fn expect_word(word: ?[]const u8, want: []const u8) TableError!void {
+    const w = word orelse return error.BadTable;
+    if (!eql(w, want)) return error.BadTable;
+}
+
+fn seat_named(list: []const Seat, prefix: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < list.len) : (i += 1) {
+        if (eql(list[i].prefix, prefix)) return i;
+    }
+    // invariant: the whole list was read.
+    assert(i == list.len);
+    return null;
+}
+
+fn parse_seat(
+    list: []Seat,
+    n: *usize,
+    prefix: ?[]const u8,
+    rank: ?[]const u8,
+) TableError!void {
+    const p = prefix orelse return error.BadTable;
+    const w = rank orelse return error.BadTable;
+    if (n.* == list.len) return error.BadTable;
+    if (p.len == 0 or p[p.len - 1] == '/') return error.BadTable;
+    if (seat_named(list[0..n.*], p) != null) return error.BadTable;
+    var seat = parse_rank(w) orelse return error.BadTable;
+    seat.prefix = p;
+    list[n.*] = seat;
+    n.* += 1;
+    // invariant: the list stays inside its bound.
+    assert(n.* <= list.len);
+}
+
+fn parse_pair(
+    t: *Table,
+    class: Class,
+    tok: *std.mem.TokenIterator(u8, .any),
+) TableError!void {
+    if (t.n_pairs == max_pairs) return error.BadTable;
+    const from = tok.next() orelse return error.BadTable;
+    const to = tok.next() orelse return error.BadTable;
+    const n = try parse_u32(tok.next());
+    if (n == 0 or eql(from, to)) return error.BadTable;
+    var i: usize = 0;
+    while (i < t.n_pairs) : (i += 1) {
+        const p = t.pairs[i];
+        if (p.class == class and eql(p.from, from) and eql(p.to, to)) {
+            return error.BadTable;
+        }
+    }
+    t.pairs[t.n_pairs] = .{ .class = class, .from = from, .to = to, .n = n };
+    t.n_pairs += 1;
+    // invariant: the pairs stay inside the table.
+    assert(t.n_pairs <= max_pairs);
+}
+
+fn parse_first(
+    t: *Table,
+    tok: *std.mem.TokenIterator(u8, .any),
+) TableError!void {
+    try expect_word(tok.next(), "rooms");
+    t.first_rooms = try parse_u32(tok.next());
+    try expect_word(tok.next(), "links");
+    t.first_links = try parse_u32(tok.next());
+    try expect_word(tok.next(), "up");
+    t.first_up = try parse_u32(tok.next());
+    try expect_word(tok.next(), "loose");
+    t.first_loose = try parse_u32(tok.next());
+    t.has_first = true;
+}
+
+fn parse_table(text: []const u8, t: *Table) TableError!void {
+    t.n_seats = 0;
+    t.n_asks = 0;
+    t.n_pairs = 0;
+    t.has_first = false;
+    t.first_rooms = 0;
+    t.first_links = 0;
+    t.first_up = 0;
+    t.first_loose = 0;
+    t.stamp = "";
+    var seen_format = false;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        if (eql(verb, "format")) {
+            try expect_word(tok.next(), format_name);
+            seen_format = true;
+        } else if (eql(verb, "stamp")) {
+            t.stamp = tok.next() orelse return error.BadTable;
+        } else if (eql(verb, "voice")) {
+            continue;
+        } else if (eql(verb, "first-reading")) {
+            if (t.has_first) return error.BadTable;
+            try parse_first(t, &tok);
+        } else if (eql(verb, "seat")) {
+            const p = tok.next();
+            try parse_seat(&t.seats, &t.n_seats, p, tok.next());
+        } else if (eql(verb, "ask")) {
+            const p = tok.next();
+            try parse_seat(&t.asks, &t.n_asks, p, tok.next());
+        } else if (eql(verb, "up")) {
+            try parse_pair(t, .up, &tok);
+        } else if (eql(verb, "loose")) {
+            try parse_pair(t, .loose, &tok);
+        } else {
+            return error.BadTable;
+        }
+        if (tok.next() != null) return error.BadTable;
+    }
+    if (!seen_format or t.n_seats == 0) return error.BadTable;
+    // invariant: the rows stay inside the table.
+    assert(t.n_seats <= max_seats and t.n_pairs <= max_pairs);
+}
+
+fn ceiling(t: *const Table, p: Pair) u32 {
+    var i: usize = 0;
+    while (i < t.n_pairs) : (i += 1) {
+        const q = t.pairs[i];
+        if (q.class == p.class and eql(q.from, p.from) and eql(q.to, p.to)) {
+            return q.n;
+        }
+    }
+    // invariant: a pair that the table lacks stands under zero.
+    assert(i == t.n_pairs);
+    return 0;
+}
+
+fn counted(r: *const Reading, p: Pair) u32 {
+    var i: usize = 0;
+    while (i < r.n_pairs) : (i += 1) {
+        const q = r.pairs[i];
+        if (q.class == p.class and eql(q.from, p.from) and eql(q.to, p.to)) {
+            return q.n;
+        }
+    }
+    // invariant: a pair that the tree lacks counts zero.
+    assert(i == r.n_pairs);
+    return 0;
+}
+
+fn compare(r: *const Reading, t: *const Table, sink: *Sink) void {
+    // invariant: both sides are bounded.
+    assert(r.n_pairs <= max_pairs and t.n_pairs <= max_pairs);
+    var i: usize = 0;
+    while (i < r.n_unseated) : (i += 1) {
+        sink.add(.{
+            .drift = .RoomUnseated,
+            .class = .up,
+            .a = r.unseated[i],
+            .b = "",
+            .now = 0,
+            .was = 0,
+        });
+    }
+    i = 0;
+    while (i < t.n_seats) : (i += 1) {
+        if (r.seat_files[i] != 0) continue;
+        sink.add(.{
+            .drift = .SeatGhost,
+            .class = .up,
+            .a = t.seats[i].prefix,
+            .b = "",
+            .now = 0,
+            .was = 0,
+        });
+    }
+    i = 0;
+    while (i < r.n_pairs) : (i += 1) {
+        const p = r.pairs[i];
+        const was = ceiling(t, p);
+        if (p.n == was) continue;
+        sink.add(.{
+            .drift = if (p.n > was) .EdgeRotted else .EdgeMended,
+            .class = p.class,
+            .a = p.from,
+            .b = p.to,
+            .now = p.n,
+            .was = was,
+        });
+    }
+    var k: usize = 0;
+    while (k < t.n_pairs) : (k += 1) {
+        const q = t.pairs[k];
+        if (counted(r, q) != 0) continue;
+        sink.add(.{
+            .drift = .EdgeMended,
+            .class = q.class,
+            .a = q.from,
+            .b = q.to,
+            .now = 0,
+            .was = q.n,
+        });
+    }
+    // invariant: every pair of the tree and of the table was read.
+    assert(i == r.n_pairs and k == t.n_pairs);
+}
+
+fn teach(drift: Drift) []const u8 {
+    return switch (drift) {
+        .BadTable => "the table is malformed",
+        .EdgeRotted => "more links climb or hang loose than the ceiling " ++
+            "allows; a lower room should stand free of a higher one (list " ++
+            "shows each link)",
+        .EdgeMended => "fewer links stand; record the fall with emit",
+        .RoomUnseated => "a room with tracked files holds no seat; give it " ++
+            "a seat row (a rank, or open while the steward is asked)",
+        .SeatGhost => "a seat row covers zero tracked files; drop the row " ++
+            "or mend its path",
+    };
+}
+
+fn print_finding(f: Finding) void {
+    switch (f.drift) {
+        .EdgeRotted, .EdgeMended => print(
+            "REFUSED {s} class={s} from={s} to={s} now={d} recorded={d}: " ++
+                "{s}{c}",
+            .{
+                @tagName(f.drift), @tagName(f.class), f.a, f.b,
+                f.now,             f.was,             teach(f.drift),
+                nl,
+            },
+        ),
+        else => print("REFUSED {s} room={s}: {s}{c}", .{
+            @tagName(f.drift), f.a, teach(f.drift), nl,
+        }),
+    }
+}
+
+fn print_findings(sink: *const Sink) void {
+    // invariant: the sink is bounded.
+    assert(sink.n <= max_findings);
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) print_finding(sink.items[i]);
+    // invariant: every finding was printed.
+    assert(i == sink.n);
+}
+
+// -- the reading ----------------------------------------------------------
+
+/// The path of one row of the list, and whether the row is a link.
+const Listed = struct { path: []const u8, link: bool };
+
+fn listed(raw: []const u8) ?Listed {
+    if (raw.len == 0) return null;
+    const cut = std.mem.indexOfScalar(u8, raw, tab) orelse
+        return .{ .path = raw, .link = false };
+    if (cut + 1 >= raw.len) return null;
+    return .{
+        .path = raw[cut + 1 ..],
+        .link = std.mem.startsWith(u8, raw, "120000 "),
+    };
+}
+
+fn read_link(env: *const Env, rel: []const u8, buf: []u8) ?[]const u8 {
+    var full_buf: [max_path * 2]u8 = undefined;
+    const full = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{
+        env.root, rel,
+    }) catch return null;
+    const n = std.Io.Dir.cwd().readLink(env.io, full, buf) catch return null;
+    // invariant: the target fits the buffer that received it.
+    assert(n <= buf.len);
+    return buf[0..n];
+}
+
+fn take(env: *const Env, t: *const Table, list_path: []const u8) !?*Reading {
+    const list_text = std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        list_path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: ring_census -- the list {s} is unreadable.{c}", .{
+            list_path, nl,
+        });
+        return null;
+    };
+    const r = try env.a.create(Reading);
+    r.* = reading_new();
+    // First the rooms, so that a link to a folder finds its room.
+    var it = std.mem.splitScalar(u8, list_text, nl);
+    while (it.next()) |raw| {
+        const row = listed(raw) orelse continue;
+        if (plain_room(row.path)) |room| try note_room(r, room);
+    }
+    // Then each tracked path under its seat, and each link as an edge.
+    var n_links: usize = 0;
+    var target_buf: [max_path]u8 = undefined;
+    var folded_buf: [max_path]u8 = undefined;
+    it = std.mem.splitScalar(u8, list_text, nl);
+    while (it.next()) |raw| {
+        const row = listed(raw) orelse continue;
+        try note_file(r, t, row.path);
+        if (!row.link) continue;
+        if (n_links == max_links) return error.TooManyLinks;
+        n_links += 1;
+        const target = read_link(env, row.path, &target_buf) orelse {
+            print("RED: ring_census -- the link {s} is unreadable under " ++
+                "{s}.{c}", .{ row.path, env.root, nl });
+            return null;
+        };
+        try count_edge(r, t, row.path, resolve(row.path, target, &folded_buf));
+    }
+    std.mem.sort(Pair, r.pairs[0..r.n_pairs], {}, pair_less);
+    // invariant: each link was read once, inside its bound.
+    assert(n_links <= max_links and r.links + r.outside == n_links);
+    return r;
+}
+
+fn load_table(env: *const Env, path: []const u8, t: *Table) bool {
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        path,
+        env.a,
+        .limited(read_cap),
+    ) catch {
+        print("RED: ring_census -- the table {s} is unreadable.{c}", .{
+            path, nl,
+        });
+        return false;
+    };
+    parse_table(text, t) catch {
+        print("REFUSED BadTable {s}: {s}{c}", .{ path, teach(.BadTable), nl });
+        print("RED: ring_census -- 1 refusal(s){c}", .{nl});
+        return false;
+    };
+    return true;
+}
+
+fn print_totals(r: *const Reading) void {
+    print("total rooms {d} links {d} up {d} loose {d} down {d} same {d} " ++
+        "inside {d} other {d}; {d} links start outside the rooms{c}", .{
+        r.n_rooms, r.links, r.up,      r.loose, r.down, r.same,
+        r.inside,  r.other, r.outside, nl,
+    });
+}
+
+fn cmd_census(env: *const Env, table_path: []const u8, list: []const u8) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    const r = (try take(env, t, list)) orelse return 2;
+    var i: usize = 0;
+    while (i < r.n_pairs) : (i += 1) {
+        const p = r.pairs[i];
+        print("{s} {s} {s} {d}{c}", .{
+            @tagName(p.class), p.from, p.to, p.n, nl,
+        });
+    }
+    print_totals(r);
+    // invariant: every pair was printed.
+    assert(i == r.n_pairs);
+    return 0;
+}
+
+/// Prints each link that climbs or hangs loose, by a second walk of the
+/// list with the same seats.
+fn cmd_list(env: *const Env, table_path: []const u8, list: []const u8) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    const r = (try take(env, t, list)) orelse return 2;
+    const text = try std.Io.Dir.cwd().readFileAlloc(
+        env.io,
+        list,
+        env.a,
+        .limited(read_cap),
+    );
+    var target_buf: [max_path]u8 = undefined;
+    var folded_buf: [max_path]u8 = undefined;
+    var shown: u32 = 0;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const row = listed(raw) orelse continue;
+        if (!row.link) continue;
+        const target = read_link(env, row.path, &target_buf) orelse continue;
+        const landed = resolve(row.path, target, &folded_buf) orelse continue;
+        const from = end_of(r, t, row.path) orelse continue;
+        const to = end_of(r, t, landed) orelse continue;
+        if (eql(from.name, to.name)) continue;
+        const hangs = from.open or to.open;
+        if (!hangs and to.rank <= from.rank) continue;
+        const word: []const u8 = if (hangs) "loose" else "up";
+        print("{s} {s} -> {s}{c}", .{ word, row.path, landed, nl });
+        shown += 1;
+    }
+    // invariant: the list holds the links that the census counted.
+    assert(shown == r.up + r.loose);
+    return 0;
+}
+
+/// A copy of the table where one asked seat, or every asked seat, holds.
+fn with_asks(t: *const Table, alt: *Table, which: ?usize) !void {
+    alt.* = t.*;
+    var i: usize = 0;
+    while (i < t.n_asks) : (i += 1) {
+        if (which) |w| {
+            if (w != i) continue;
+        }
+        const ask = t.asks[i];
+        if (seat_named(alt.seats[0..alt.n_seats], ask.prefix)) |at| {
+            alt.seats[at] = ask;
+            continue;
+        }
+        if (alt.n_seats == max_seats) return error.TooManySeats;
+        alt.seats[alt.n_seats] = ask;
+        alt.n_seats += 1;
+    }
+    // invariant: an asked seat replaces a seat or adds one.
+    assert(alt.n_seats >= t.n_seats and alt.n_seats <= max_seats);
+}
+
+fn cmd_ask(env: *const Env, table_path: []const u8, list: []const u8) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    const now = (try take(env, t, list)) orelse return 2;
+    print("today: up {d} loose {d} ({d} seats wait for the steward){c}", .{
+        now.up, now.loose, t.n_asks, nl,
+    });
+    const alt = try env.a.create(Table);
+    var i: usize = 0;
+    while (i < t.n_asks) : (i += 1) {
+        try with_asks(t, alt, i);
+        const r = (try take(env, alt, list)) orelse return 2;
+        const ask = t.asks[i];
+        var held: []const u8 = "a part of its room";
+        if (seat_named(t.seats[0..t.n_seats], ask.prefix)) |at| {
+            held = rank_word(t.seats[at]);
+        }
+        print("ask {s} {s} (today: {s}): up {d} loose {d}{c}", .{
+            ask.prefix, rank_word(ask), held, r.up, r.loose, nl,
+        });
+    }
+    try with_asks(t, alt, null);
+    const all = (try take(env, alt, list)) orelse return 2;
+    print("all {d} asked seats together: up {d} loose {d}{c}", .{
+        t.n_asks, all.up, all.loose, nl,
+    });
+    // invariant: every asked seat was read.
+    assert(i == t.n_asks);
+    return 0;
+}
+
+fn cmd_check(env: *const Env, table_path: []const u8, list: []const u8) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    if (!t.has_first) {
+        print("REFUSED BadTable {s}: the first reading waits for emit{c}", .{
+            table_path, nl,
+        });
+        print("RED: ring_census -- 1 refusal(s){c}", .{nl});
+        return 1;
+    }
+    const r = (try take(env, t, list)) orelse return 2;
+    const sink = try env.a.create(Sink);
+    sink.n = 0;
+    compare(r, t, sink);
+    if (sink.n > 0) {
+        print_findings(sink);
+        print("RED: ring_census -- {d} refusal(s){c}", .{ sink.n, nl });
+        return 1;
+    }
+    const fell = if (t.first_up >= r.up) t.first_up - r.up else 0;
+    print("GREEN: ring_census -- {d} rooms under {d} seats, {d} links of " ++
+        "the rooms read: {d} climb to a higher ring and {d} hang loose, in " ++
+        "{d} pairs, each at its ceiling ({d} below the first reading of " ++
+        "{d}); {d} seats wait for the steward.{c}", .{
+        r.n_rooms, t.n_seats, r.links,    r.up,     r.loose,
+        r.n_pairs, fell,      t.first_up, t.n_asks, nl,
+    });
+    return 0;
+}
+
+const head_fmt = "format {s}\nstamp {s}\nvoice Kyri\n" ++
+    "# The rooms, their rings, and the tracked links that climb from a\n" ++
+    "# lower ring to a higher one. The seats follow the ring table of\n" ++
+    "# modules/README.md; an open seat and an ask row wait for the\n" ++
+    "# steward's word. Read the pairs with the verb census of ring_census,\n" ++
+    "# hold them with check, list each link with list, read what an asked\n" ++
+    "# seat would move with ask, and record a fall with emit. Each ceiling\n" ++
+    "# only falls.\n" ++
+    "#   seat ROOM RANK    spine (beneath ring 0), 0 to 4, or open\n" ++
+    "#   ask ROOM RANK     a seat that waits for the steward's word\n" ++
+    "#   up FROM TO N      links from a room to a room of a higher ring\n" ++
+    "#   loose FROM TO N   links between two rooms while a seat is open\n" ++
+    "first-reading rooms {d} links {d} up {d} loose {d}\n";
+
+fn write_table(
+    env: *const Env,
+    r: *const Reading,
+    t: *const Table,
+    stamp: []const u8,
+) ![]const u8 {
+    // invariant: a stamp is given, and the table is bounded.
+    assert(stamp.len > 0 and t.n_seats <= max_seats);
+    var first = [_]u32{ @intCast(r.n_rooms), r.links, r.up, r.loose };
+    if (t.has_first) {
+        first = .{ t.first_rooms, t.first_links, t.first_up, t.first_loose };
+    }
+    var out = try std.fmt.allocPrint(env.a, head_fmt, .{
+        format_name, stamp, first[0], first[1], first[2], first[3],
+    });
+    var i: usize = 0;
+    while (i < t.n_seats) : (i += 1) {
+        const row = try std.fmt.allocPrint(env.a, "seat {s} {s}\n", .{
+            t.seats[i].prefix, rank_word(t.seats[i]),
+        });
+        out = try std.mem.concat(env.a, u8, &.{ out, row });
+    }
+    i = 0;
+    while (i < t.n_asks) : (i += 1) {
+        const row = try std.fmt.allocPrint(env.a, "ask {s} {s}\n", .{
+            t.asks[i].prefix, rank_word(t.asks[i]),
+        });
+        out = try std.mem.concat(env.a, u8, &.{ out, row });
+    }
+    i = 0;
+    while (i < r.n_pairs) : (i += 1) {
+        const p = r.pairs[i];
+        const row = try std.fmt.allocPrint(env.a, "{s} {s} {s} {d}\n", .{
+            @tagName(p.class), p.from, p.to, p.n,
+        });
+        out = try std.mem.concat(env.a, u8, &.{ out, row });
+    }
+    // invariant: every pair wrote one row.
+    assert(i == r.n_pairs);
+    return out;
+}
+
+fn cmd_emit(
+    env: *const Env,
+    table_path: []const u8,
+    stamp: []const u8,
+    list: []const u8,
+) !u8 {
+    const t = try env.a.create(Table);
+    if (!load_table(env, table_path, t)) return 1;
+    const r = (try take(env, t, list)) orelse return 2;
+    // An emit records the first reading, and after it a fall alone.
+    const sink = try env.a.create(Sink);
+    sink.n = 0;
+    compare(r, t, sink);
+    var losses: u32 = 0;
+    var k: usize = 0;
+    while (k < sink.n) : (k += 1) {
+        const f = sink.items[k];
+        if (f.drift == .EdgeMended) continue;
+        if (f.drift == .EdgeRotted and !t.has_first) continue;
+        print_finding(f);
+        losses += 1;
+    }
+    if (losses > 0) {
+        print("RED: ring_census emit -- {d} refusal(s) stand; each ceiling " ++
+            "only falls.{c}", .{ losses, nl });
+        return 1;
+    }
+    const out = try write_table(env, r, t, stamp);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(env.io, .{ .sub_path = table_path, .data = out });
+    print("GREEN: ring_census emit -- {d} pairs, {d} links that climb and " ++
+        "{d} that hang loose recorded in {s}.{c}", .{
+        r.n_pairs, r.up, r.loose, table_path, nl,
+    });
+    return 0;
+}
+
+// -- selftest -------------------------------------------------------------
+
+fn expect_fold(link: []const u8, target: []const u8, want: ?[]const u8) !void {
+    var buf: [max_path]u8 = undefined;
+    const got = resolve(link, target, &buf);
+    if (want) |w| {
+        const g = got orelse return error.SelftestFold;
+        if (!eql(g, w)) return error.SelftestFold;
+    } else if (got != null) return error.SelftestFold;
+}
+
+fn expect_table(text: []const u8) !void {
+    var t: Table = undefined;
+    if (parse_table(text, &t)) |_| {
+        return error.SelftestTableAccepted;
+    } else |err| {
+        if (err != error.BadTable) return error.SelftestWrongError;
+    }
+}
+
+fn expect_drift(sink: *const Sink, drift: Drift, a: []const u8) !void {
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) {
+        const f = sink.items[i];
+        if (f.drift == drift and eql(f.a, a)) return;
+    }
+    return error.SelftestFindingMissed;
+}
+
+const selftest_checks: u32 = 44;
+
+const pen_table = "format ring-census-v1\n" ++
+    "first-reading rooms 6 links 7 up 2 loose 1\n" ++
+    "seat modules/low 0\nseat modules/mid 2\nseat modules/high 4\n" ++
+    "seat languages/tongue spine\nseat terrarium open\nseat modules open\n" ++
+    "ask modules/mid/top 4\nask terrarium 0\n" ++
+    "up modules/low modules/high 1\nup languages/tongue modules/low 1\n" ++
+    "loose terrarium modules/low 1\n";
+
+fn pen_reading(t: *const Table, r: *Reading) !void {
+    r.* = reading_new();
+    const files = [_][]const u8{
+        "modules/low/a.rye",       "modules/mid/b.rye",
+        "modules/mid/top/c.rye",   "modules/high/d.rye",
+        "languages/tongue/e.rye",  "terrarium/src/f.rye",
+        "modules/README.md",       "tools/x.rish",
+    };
+    for (files) |f| {
+        if (plain_room(f)) |room| try note_room(r, room);
+    }
+    for (files) |f| try note_file(r, t, f);
+}
+
+fn selftest_readers() !u32 {
+    var n: u32 = 0;
+    // Folding a link: a sibling room, a deeper climb, a dot, a link that
+    // leaves the tree, an absolute target, and a link at the root.
+    try expect_fold("modules/a/x.rye", "../tally/k.rye", "modules/tally/k.rye");
+    try expect_fold("modules/a/b/c.rye", "../../b/./d.rye", "modules/b/d.rye");
+    try expect_fold("modules/a/x.rye", "y.rye", "modules/a/y.rye");
+    try expect_fold("modules/x", "../tools/y", "tools/y");
+    try expect_fold("a", "../x", null);
+    try expect_fold("modules/a/x.rye", "/etc/passwd", null);
+    try expect_fold("x", "modules/tally", "modules/tally");
+    n += 7;
+    // Plain rooms: two folders, a file of the root room, terrarium, and a
+    // path outside the rooms.
+    if (!eql(plain_room("modules/tally/src/a.rye").?, "modules/tally"))
+        return error.SelftestRoom;
+    if (!eql(plain_room("modules/README.md").?, "modules"))
+        return error.SelftestRoom;
+    if (!eql(plain_room("terrarium/src/a.rye").?, "terrarium"))
+        return error.SelftestRoom;
+    if (plain_room("tools/a.rish") != null or plain_room("README.md") != null)
+        return error.SelftestRoom;
+    n += 4;
+    // A link to a folder finds the room of that folder, even in a tree
+    // whose root room holds zero files of its own.
+    const two = [_][]const u8{ "modules/high", "modules/low" };
+    const folder = room_of(&two, "modules/high") orelse
+        return error.SelftestRoom;
+    if (!eql(folder, "modules/high")) return error.SelftestRoom;
+    if (room_of(&two, "modules/README.md") != null) return error.SelftestRoom;
+    n += 1;
+    // Ranks: the spine beneath ring 0, five rings, an open seat, and words
+    // that the grammar refuses.
+    if (parse_rank("spine").?.rank != -1 or !parse_rank("open").?.open)
+        return error.SelftestRank;
+    if (parse_rank("0").?.rank != 0 or parse_rank("4").?.rank != 4)
+        return error.SelftestRank;
+    if (parse_rank("5") != null or parse_rank("ring") != null)
+        return error.SelftestRank;
+    if (!eql(rank_word(parse_rank("spine").?), "spine"))
+        return error.SelftestRank;
+    n += 4;
+    return n;
+}
+
+fn selftest_edges() !u32 {
+    var n: u32 = 0;
+    var t: Table = undefined;
+    try parse_table(pen_table, &t);
+    var r: Reading = undefined;
+    try pen_reading(&t, &r);
+    // Six rooms, each under a seat; the tools file stands outside.
+    if (r.n_rooms != 6 or r.n_unseated != 0) return error.SelftestEdges;
+    // A folder inside a room rests under the seat of its room.
+    if (seat_of(&t, "modules/mid", "modules/mid/top/c.rye") == null)
+        return error.SelftestEdges;
+    n += 2;
+    // Seven links of the rooms, one of each kind, and one that starts
+    // outside them.
+    try count_edge(&r, &t, "modules/low/l1", "modules/high/d.rye");
+    try count_edge(&r, &t, "languages/tongue/l2", "modules/low/a.rye");
+    try count_edge(&r, &t, "terrarium/src/l3", "modules/low/a.rye");
+    try count_edge(&r, &t, "modules/high/l4", "modules/mid/b.rye");
+    try count_edge(&r, &t, "modules/mid/l5", "modules/mid/top/c.rye");
+    try count_edge(&r, &t, "modules/low/l6", "tools/x.rish");
+    try count_edge(&r, &t, "modules/low/l7", null);
+    try count_edge(&r, &t, "tools/l8", "modules/high/d.rye");
+    if (r.links != 7 or r.outside != 1) return error.SelftestEdges;
+    if (r.up != 2 or r.loose != 1 or r.down != 1) return error.SelftestEdges;
+    if (r.inside != 1 or r.other != 2 or r.same != 0)
+        return error.SelftestEdges;
+    n += 3;
+    // The pen stands at its ceilings.
+    var sink: Sink = undefined;
+    sink.n = 0;
+    compare(&r, &t, &sink);
+    if (sink.n != 0) return error.SelftestCompare;
+    n += 1;
+    // A second link climbs in a recorded pair, a link climbs in a new pair,
+    // and a link to a folder finds the room of that folder.
+    try count_edge(&r, &t, "modules/low/l9", "modules/high/d.rye");
+    try count_edge(&r, &t, "modules/mid/l10", "modules/high");
+    sink.n = 0;
+    compare(&r, &t, &sink);
+    try expect_drift(&sink, .EdgeRotted, "modules/low");
+    try expect_drift(&sink, .EdgeRotted, "modules/mid");
+    if (sink.n != 2) return error.SelftestCompare;
+    n += 3;
+    // A pair that lost its links reads mended, by its row.
+    var fresh: Reading = undefined;
+    try pen_reading(&t, &fresh);
+    try count_edge(&fresh, &t, "languages/tongue/l2", "modules/low/a.rye");
+    try count_edge(&fresh, &t, "terrarium/src/l3", "modules/low/a.rye");
+    sink.n = 0;
+    compare(&fresh, &t, &sink);
+    try expect_drift(&sink, .EdgeMended, "modules/low");
+    if (sink.n != 1) return error.SelftestCompare;
+    n += 2;
+    // A room that the table lacks, and a seat that covers zero files.
+    var odd: Reading = undefined;
+    odd = reading_new();
+    try note_room(&odd, "modules/new");
+    try note_file(&odd, &t, "modules/new/z.rye");
+    sink.n = 0;
+    compare(&odd, &t, &sink);
+    try expect_drift(&sink, .RoomUnseated, "modules/new");
+    try expect_drift(&sink, .SeatGhost, "modules/low");
+    n += 2;
+    // An asked seat moves the reading: the folder of the middle room rises
+    // to ring 4, so a link from it to the high room runs level.
+    var alt: Table = undefined;
+    try with_asks(&t, &alt, 0);
+    if (alt.n_seats != t.n_seats + 1) return error.SelftestAsk;
+    var asked: Reading = undefined;
+    try pen_reading(&alt, &asked);
+    try count_edge(&asked, &alt, "modules/mid/top/l11", "modules/high/d.rye");
+    if (asked.up != 0 or asked.same != 1) return error.SelftestAsk;
+    try with_asks(&t, &alt, null);
+    if (alt.seats[seat_named(alt.seats[0..alt.n_seats], "terrarium").?].open)
+        return error.SelftestAsk;
+    n += 3;
+    return n;
+}
+
+fn selftest_tables() !u32 {
+    var n: u32 = 0;
+    const head = "format ring-census-v1\nseat modules/a 0\nseat modules/b 1\n";
+    var t: Table = undefined;
+    try parse_table(head ++ "# a comment\n\nup modules/a modules/b 2\n", &t);
+    if (t.n_seats != 2 or t.n_pairs != 1 or t.has_first)
+        return error.SelftestTable;
+    n += 1;
+    // Tables that the grammar refuses: a missing format, zero seats, a
+    // rank past the rings, a twin seat, a seat with a slash at its end, a
+    // pair of one room, a ceiling of zero, a twin pair, an extra word, an
+    // unknown verb, and a second first reading.
+    try expect_table("seat modules/a 0\n");
+    try expect_table("format ring-census-v1\n");
+    try expect_table(head ++ "seat modules/c 7\n");
+    try expect_table(head ++ "seat modules/a 2\n");
+    try expect_table(head ++ "seat modules/c/ 2\n");
+    try expect_table(head ++ "up modules/a modules/a 1\n");
+    try expect_table(head ++ "up modules/a modules/b 0\n");
+    const pair = "up modules/a modules/b ";
+    try expect_table(head ++ pair ++ "1\n" ++ pair ++ "2\n");
+    try expect_table(head ++ "up modules/a modules/b 1 extra\n");
+    try expect_table(head ++ "rooms x\n");
+    const first = "first-reading rooms 2 links 1 up 1 loose 0\n";
+    try expect_table(head ++ first ++ first);
+    n += 11;
+    return n;
+}
+
+fn run_selftest() !u32 {
+    var n: u32 = 0;
+    n += try selftest_readers();
+    n += try selftest_edges();
+    n += try selftest_tables();
+    // invariant: the count in the closing line equals the checks run.
+    assert(n == selftest_checks);
+    return n;
+}
+
+fn usage() u8 {
+    print("usage: ring_census [selftest |{c}", .{nl});
+    print("       census TABLE LIST [ROOT] | list TABLE LIST [ROOT] |{c}", .{
+        nl,
+    });
+    print("       ask TABLE LIST [ROOT] | check TABLE LIST [ROOT] |{c}", .{nl});
+    print("       emit TABLE STAMP LIST [ROOT]]{c}", .{nl});
+    return 2;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or eql(args[1], "selftest")) {
+        const n = try run_selftest();
+        print("GREEN: ring_census selftest -- {d} checks: folds, rooms, " ++
+            "ranks, edges, asked seats, tables, and each drift by name.{c}", .{
+            n, nl,
+        });
+        return 0;
+    }
+    var env = Env{ .io = init.io, .a = garden, .root = default_root };
+    const cmd = args[1];
+    if (eql(cmd, "emit") and args.len >= 5) {
+        if (args.len >= 6) env.root = args[5];
+        return cmd_emit(&env, args[2], args[3], args[4]);
+    }
+    if (args.len < 4) return usage();
+    if (args.len >= 5) env.root = args[4];
+    if (eql(cmd, "census")) return cmd_census(&env, args[2], args[3]);
+    if (eql(cmd, "list")) return cmd_list(&env, args[2], args[3]);
+    if (eql(cmd, "ask")) return cmd_ask(&env, args[2], args[3]);
+    if (eql(cmd, "check")) return cmd_check(&env, args[2], args[3]);
+    return usage();
+}

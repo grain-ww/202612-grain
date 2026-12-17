@@ -1,0 +1,1070 @@
+//! Comlink Zero-`-lc` Live 3-Node Loopback TCP Raft-Quorum Consensus Daemon!
+//!
+//! Stamp: `20261207.035200` | Aquarius 1331 | Orbit 39 | Bion #543
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 3-process Linux `AF_INET` TCP + `epoll` + `timerfd` Raft cluster:
+//!   1. Term-1 election (`2/3` quorum) over loopback TCP + `8` SHA3-chained
+//!      replicated log entries committed across all 3 OS node processes.
+//!   2. Real `SIGKILL` failover of Term-1 leader (`WIFSIGNALED` reaped) +
+//!      Term-2 re-election across surviving `2/3` quorum + `4` more committed
+//!      entries (`12` total) + minority refusal (`1/3 -> NoQuorum`).
+//!   3. Byte-identical log digest across survivors + atomic Ed25519 `.kyri`
+//!      receipt (`--demo` / `--verify`) + 15 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const raft_version = "20261207.035200";
+pub const max_path_len: usize = 200;
+pub const node_count: usize = 3;
+pub const max_log: usize = 32;
+
+const tag_listen: u64 = 1;
+const tag_tick: u64 = 2;
+
+pub const RaftError = error{
+    BadArgs,
+    BadPath,
+    BadNodeId,
+    BadTerm,
+    StaleTerm,
+    AlreadyVoted,
+    StaleLog,
+    LogGap,
+    LogFull,
+    PrevTermMismatch,
+    NoQuorum,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    SocketFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const Role = enum(u8) {
+    follower = 0,
+    candidate = 1,
+    leader = 2,
+};
+
+pub const LogEntry = struct {
+    term: u32,
+    index: u32,
+    payload_id: u32,
+    chain_hash: [32]u8,
+};
+
+pub fn entry_hash(
+    prev: [32]u8,
+    term: u32,
+    index: u32,
+    payload_id: u32,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("RAFT-543-ENTRY|");
+    h.update(&prev);
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, term, .little);
+    h.update(&b4);
+    std.mem.writeInt(u32, &b4, index, .little);
+    h.update(&b4);
+    std.mem.writeInt(u32, &b4, payload_id, .little);
+    h.update(&b4);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn genesis_hash() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("RAFT-543-GENESIS");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn quorum_check(acks: u32, total: u32) RaftError!void {
+    if (total == 0 or acks * 2 <= total) return error.NoQuorum;
+}
+
+pub const RaftNode = struct {
+    node_id: u8,
+    term: u32,
+    voted_for: i8,
+    role: Role,
+    log_len: u32,
+    commit_index: u32,
+    entries: [max_log]LogEntry,
+
+    pub fn init(id: u8) RaftError!RaftNode {
+        if (id >= node_count) return error.BadNodeId;
+        return .{
+            .node_id = id,
+            .term = 0,
+            .voted_for = -1,
+            .role = .follower,
+            .log_len = 0,
+            .commit_index = 0,
+            .entries = undefined,
+        };
+    }
+
+    pub fn last_index(self: *const RaftNode) u32 {
+        return self.log_len;
+    }
+
+    pub fn last_term(self: *const RaftNode) u32 {
+        if (self.log_len == 0) return 0;
+        return self.entries[self.log_len - 1].term;
+    }
+
+    pub fn tip_hash(self: *const RaftNode) [32]u8 {
+        if (self.log_len == 0) return genesis_hash();
+        return self.entries[self.log_len - 1].chain_hash;
+    }
+
+    pub fn handle_request_vote(
+        self: *RaftNode,
+        cand_term: u32,
+        cand_id: u8,
+        cand_last_idx: u32,
+        cand_last_term: u32,
+    ) RaftError!void {
+        if (cand_term == 0) return error.BadTerm;
+        if (cand_id >= node_count) return error.BadNodeId;
+        if (cand_term < self.term) return error.StaleTerm;
+        if (cand_term > self.term) {
+            self.term = cand_term;
+            self.voted_for = -1;
+            self.role = .follower;
+        }
+        const my_lt = self.last_term();
+        const my_li = self.last_index();
+        const up_to_date = (cand_last_term > my_lt) or
+            (cand_last_term == my_lt and cand_last_idx >= my_li);
+        if (!up_to_date) return error.StaleLog;
+        const cid: i8 = @intCast(cand_id);
+        if (self.voted_for != -1 and self.voted_for != cid) {
+            return error.AlreadyVoted;
+        }
+        self.voted_for = cid;
+    }
+
+    pub fn handle_append(
+        self: *RaftNode,
+        ldr_term: u32,
+        ldr_id: u8,
+        prev_idx: u32,
+        prev_term: u32,
+        entry_idx: u32,
+        payload_id: u32,
+        ldr_commit: u32,
+    ) RaftError!void {
+        if (ldr_term == 0) return error.BadTerm;
+        if (ldr_id >= node_count) return error.BadNodeId;
+        if (ldr_term < self.term) return error.StaleTerm;
+        if (ldr_term > self.term) {
+            self.term = ldr_term;
+            self.voted_for = -1;
+            self.role = .follower;
+        }
+        if (prev_idx > self.log_len) return error.LogGap;
+        if (prev_idx > 0) {
+            if (self.entries[prev_idx - 1].term != prev_term) {
+                return error.PrevTermMismatch;
+            }
+        } else if (prev_term != 0) {
+            return error.PrevTermMismatch;
+        }
+        if (entry_idx > 0) {
+            if (entry_idx != prev_idx + 1) return error.LogGap;
+            if (entry_idx > max_log) return error.LogFull;
+            const prev_h = if (prev_idx == 0)
+                genesis_hash()
+            else
+                self.entries[prev_idx - 1].chain_hash;
+            const ch = entry_hash(prev_h, ldr_term, entry_idx, payload_id);
+            self.entries[entry_idx - 1] = .{
+                .term = ldr_term,
+                .index = entry_idx,
+                .payload_id = payload_id,
+                .chain_hash = ch,
+            };
+            self.log_len = entry_idx;
+        }
+        if (ldr_commit > self.commit_index) {
+            self.commit_index = if (ldr_commit <= self.log_len)
+                ldr_commit
+            else
+                self.log_len;
+        }
+    }
+};
+
+pub const RaftReport = struct {
+    procs: u32,
+    terms: u32,
+    entries: u32,
+    killed: u32,
+    quorum_ok: u32,
+    minority_ref: u32,
+    digest_eq: u32,
+    log_tip: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) RaftError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn deterministic_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("raft-quorum-543-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_root(r: *const RaftReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("raft-quorum-543-root-v1|");
+    const vals = [7]u32{
+        r.procs,
+        r.terms,
+        r.entries,
+        r.killed,
+        r.quorum_ok,
+        r.minority_ref,
+        r.digest_eq,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    h.update(&r.log_tip);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_report(r: *RaftReport, kp: Ed25519.KeyPair) void {
+    r.root = compute_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const RaftReport) RaftError!void {
+    const exp = compute_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) RaftError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) RaftError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const RaftReport, buf: []u8) RaftError![]const u8 {
+    var thex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.log_tip, &thex);
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+    return std.fmt.bufPrint(
+        buf,
+        "format raft-quorum-543-v1\n" ++
+            "stamp {s}\n" ++
+            "procs {d}\n" ++
+            "terms {d}\n" ++
+            "entries {d}\n" ++
+            "killed {d}\n" ++
+            "quorum_ok {d}\n" ++
+            "minority_ref {d}\n" ++
+            "digest_eq {d}\n" ++
+            "log_tip {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            raft_version,
+            r.procs,
+            r.terms,
+            r.entries,
+            r.killed,
+            r.quorum_ok,
+            r.minority_ref,
+            r.digest_eq,
+            thex,
+            rhex,
+            phex,
+            shex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_field(s: []const u8) RaftError!u32 {
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) RaftError!RaftReport {
+    var r = RaftReport{
+        .procs = 0,
+        .terms = 0,
+        .entries = 0,
+        .killed = 0,
+        .quorum_ok = 0,
+        .minority_ref = 0,
+        .digest_eq = 0,
+        .log_tip = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen_fmt = false;
+    var mask: u32 = 0;
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format raft-quorum-543-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "procs ")) {
+            r.procs = try parse_u32_field(line[6..]);
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "terms ")) {
+            r.terms = try parse_u32_field(line[6..]);
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "entries ")) {
+            r.entries = try parse_u32_field(line[8..]);
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "killed ")) {
+            r.killed = try parse_u32_field(line[7..]);
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "quorum_ok ")) {
+            r.quorum_ok = try parse_u32_field(line[10..]);
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "minority_ref ")) {
+            r.minority_ref = try parse_u32_field(line[13..]);
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "digest_eq ")) {
+            r.digest_eq = try parse_u32_field(line[10..]);
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "log_tip ")) {
+            try decode_hex(line[8..], &r.log_tip);
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 8;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 9;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 10;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x07ff) return error.MissingField;
+    return r;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) RaftError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic(path: []const u8, data: []const u8) RaftError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) {
+            _ = linux.close(fd);
+            _ = linux.unlink(tmp);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_small(path: []const u8, out: []u8) RaftError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+fn write_all_fd(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return false;
+        off += w;
+    }
+    return true;
+}
+
+fn read_line_fd(fd: i32, buf: []u8) usize {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = linux.read(fd, buf[n..].ptr, 1);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS or r == 0) break;
+        n += 1;
+        if (buf[n - 1] == '\n') break;
+    }
+    return n;
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn bind_loopback_tcp(nonblock: bool) RaftError!BoundSock {
+    const nb: u32 = if (nonblock) linux.SOCK.NONBLOCK else 0;
+    const s = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | nb | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(s) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(s);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    var addr = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const grc = linux.getsockname(fd, @ptrCast(&addr), &alen);
+    if (linux.errno(grc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.port) };
+}
+
+fn connect_loopback(port: u16) ?i32 {
+    const s = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(s) != .SUCCESS) return null;
+    const fd: i32 = @intCast(s);
+    const addr = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const rc = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(rc) != .SUCCESS) {
+        _ = linux.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn rpc_roundtrip(port: u16, req: []const u8, resp_buf: []u8) ?[]const u8 {
+    const fd = connect_loopback(port) orelse return null;
+    defer _ = linux.close(fd);
+    if (!write_all_fd(fd, req)) return null;
+    const n = read_line_fd(fd, resp_buf);
+    if (n == 0) return null;
+    return std.mem.trimEnd(u8, resp_buf[0..n], "\r\n");
+}
+
+fn parse_tok_u32(it: *std.mem.TokenIterator(u8, .scalar)) ?u32 {
+    const tok = it.next() orelse return null;
+    return std.fmt.parseInt(u32, tok, 10) catch null;
+}
+
+fn run_node_child(id: u8, listen_fd: i32) noreturn {
+    var node = RaftNode.init(id) catch linux.exit_group(10);
+    const ep = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep) != .SUCCESS) linux.exit_group(11);
+    const epfd: i32 = @intCast(ep);
+
+    const tf = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .NONBLOCK = true, .CLOEXEC = true },
+    );
+    if (linux.errno(tf) != .SUCCESS) linux.exit_group(12);
+    const tfd: i32 = @intCast(tf);
+    const its = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 25 * 1_000_000 },
+        .it_value = .{ .sec = 0, .nsec = 25 * 1_000_000 },
+    };
+    _ = linux.timerfd_settime(tfd, .{}, &its, null);
+
+    var ev_l = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_listen },
+    };
+    var ev_t = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_tick },
+    };
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, listen_fd, &ev_l);
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, tfd, &ev_t);
+
+    var events: [8]linux.epoll_event = undefined;
+    var ticks: u32 = 0;
+    var alive = true;
+    while (alive) {
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 1000);
+        if (linux.errno(nrc) == .INTR) continue;
+        if (linux.errno(nrc) != .SUCCESS) break;
+        const n: usize = @intCast(nrc);
+        for (0..n) |i| {
+            if (events[i].data.u64 == tag_tick) {
+                var exp: u64 = 0;
+                _ = linux.read(tfd, std.mem.asBytes(&exp).ptr, 8);
+                ticks += 1;
+                if (ticks > 200) alive = false;
+            } else if (events[i].data.u64 == tag_listen) {
+                while (true) {
+                    const arc = linux.accept4(
+                        listen_fd,
+                        null,
+                        null,
+                        linux.SOCK.CLOEXEC,
+                    );
+                    const ae = linux.errno(arc);
+                    if (ae == .AGAIN) break;
+                    if (ae != .SUCCESS) break;
+                    const cfd: i32 = @intCast(arc);
+                    var rbuf: [256]u8 = undefined;
+                    const rlen = read_line_fd(cfd, &rbuf);
+                    const line = std.mem.trimEnd(u8, rbuf[0..rlen], "\r\n");
+                    var wbuf: [256]u8 = undefined;
+                    var it = std.mem.tokenizeScalar(u8, line, ' ');
+                    const verb = it.next() orelse "";
+                    if (std.mem.eql(u8, verb, "RV")) {
+                        const ct = parse_tok_u32(&it) orelse 0;
+                        const ci = parse_tok_u32(&it) orelse 99;
+                        const li = parse_tok_u32(&it) orelse 0;
+                        const lt = parse_tok_u32(&it) orelse 0;
+                        const res = node.handle_request_vote(
+                            ct,
+                            @intCast(@min(ci, 255)),
+                            li,
+                            lt,
+                        );
+                        const reply = if (res) |_|
+                            std.fmt.bufPrint(
+                                &wbuf,
+                                "VOTE_OK term={d}\n",
+                                .{node.term},
+                            ) catch "ERR\n"
+                        else |e|
+                            std.fmt.bufPrint(
+                                &wbuf,
+                                "VOTE_NO {s}\n",
+                                .{@errorName(e)},
+                            ) catch "ERR\n";
+                        _ = write_all_fd(cfd, reply);
+                    } else if (std.mem.eql(u8, verb, "AE")) {
+                        const lt = parse_tok_u32(&it) orelse 0;
+                        const lid = parse_tok_u32(&it) orelse 99;
+                        const pi = parse_tok_u32(&it) orelse 0;
+                        const pt = parse_tok_u32(&it) orelse 0;
+                        const ei = parse_tok_u32(&it) orelse 0;
+                        const pid = parse_tok_u32(&it) orelse 0;
+                        const lc = parse_tok_u32(&it) orelse 0;
+                        const res = node.handle_append(
+                            lt,
+                            @intCast(@min(lid, 255)),
+                            pi,
+                            pt,
+                            ei,
+                            pid,
+                            lc,
+                        );
+                        const reply = if (res) |_|
+                            std.fmt.bufPrint(
+                                &wbuf,
+                                "AE_OK term={d} commit={d}\n",
+                                .{ node.term, node.commit_index },
+                            ) catch "ERR\n"
+                        else |e|
+                            std.fmt.bufPrint(
+                                &wbuf,
+                                "AE_NO {s}\n",
+                                .{@errorName(e)},
+                            ) catch "ERR\n";
+                        _ = write_all_fd(cfd, reply);
+                    } else if (std.mem.eql(u8, verb, "STAT")) {
+                        var thex: [64]u8 = undefined;
+                        const tip = node.tip_hash();
+                        encode_hex(&tip, &thex);
+                        const reply = std.fmt.bufPrint(
+                            &wbuf,
+                            "STAT term={d} commit={d} tip={s}\n",
+                            .{ node.term, node.commit_index, thex },
+                        ) catch "ERR\n";
+                        _ = write_all_fd(cfd, reply);
+                    } else if (std.mem.eql(u8, verb, "QUIT")) {
+                        _ = write_all_fd(cfd, "BYE\n");
+                        alive = false;
+                    }
+                    _ = linux.close(cfd);
+                }
+            }
+        }
+    }
+    _ = linux.close(tfd);
+    _ = linux.close(epfd);
+    _ = linux.close(listen_fd);
+    linux.exit_group(0);
+}
+
+fn run_live_cluster() RaftError!RaftReport {
+    var socks: [node_count]BoundSock = undefined;
+    var opened: usize = 0;
+    errdefer {
+        for (0..opened) |i| _ = linux.close(socks[i].fd);
+    }
+    for (0..node_count) |i| {
+        socks[i] = try bind_loopback_tcp(true);
+        opened += 1;
+    }
+
+    var pids: [node_count]linux.pid_t = .{ 0, 0, 0 };
+    for (0..node_count) |i| {
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        if (frc == 0) {
+            for (0..node_count) |j| {
+                if (j != i) _ = linux.close(socks[j].fd);
+            }
+            run_node_child(@intCast(i), socks[i].fd);
+        }
+        pids[i] = @intCast(frc);
+    }
+    for (0..node_count) |i| _ = linux.close(socks[i].fd);
+    opened = 0;
+
+    var rbuf: [256]u8 = undefined;
+    var qbuf: [128]u8 = undefined;
+
+    // Phase 1: Term-1 Leader Election over TCP (node 0 asks all 3 nodes)
+    var votes1: u32 = 0;
+    for (0..node_count) |i| {
+        const req = "RV 1 0 0 0\n";
+        if (rpc_roundtrip(socks[i].port, req, &rbuf)) |rep| {
+            if (std.mem.startsWith(u8, rep, "VOTE_OK")) votes1 += 1;
+        }
+    }
+    try quorum_check(votes1, node_count);
+
+    // Phase 2: Replicate & commit 8 SHA3-chained entries in Term 1
+    var prev_idx: u32 = 0;
+    var prev_term: u32 = 0;
+    var idx: u32 = 1;
+    while (idx <= 8) : (idx += 1) {
+        const payload: u32 = 54300 + idx;
+        const req = std.fmt.bufPrint(
+            &qbuf,
+            "AE 1 0 {d} {d} {d} {d} {d}\n",
+            .{ prev_idx, prev_term, idx, payload, idx },
+        ) catch return error.IoFailed;
+        var acks: u32 = 0;
+        for (0..node_count) |i| {
+            if (rpc_roundtrip(socks[i].port, req, &rbuf)) |rep| {
+                if (std.mem.startsWith(u8, rep, "AE_OK")) acks += 1;
+            }
+        }
+        try quorum_check(acks, node_count);
+        prev_idx = idx;
+        prev_term = 1;
+    }
+
+    // Phase 3: Real SIGKILL failover of Term-1 leader (node 0)
+    if (linux.errno(linux.kill(pids[0], linux.SIG.KILL)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    var st0: i32 = 0;
+    _ = linux.waitpid(pids[0], &st0, 0);
+    const wu0: u32 = @bitCast(st0);
+    const killed_ok: u32 = if (linux.W.IFSIGNALED(wu0)) 1 else 0;
+    if (killed_ok != 1) return error.KernelFailed;
+
+    // Confirm dead node 0 refuses TCP connections
+    if (rpc_roundtrip(socks[0].port, "STAT\n", &rbuf) != null) {
+        return error.KernelFailed;
+    }
+
+    // Phase 4: Term-2 Re-Election across surviving nodes 1 & 2 (2/3 majority!)
+    var votes2: u32 = 0;
+    const rv2 = "RV 2 1 8 1\n";
+    for (1..node_count) |i| {
+        if (rpc_roundtrip(socks[i].port, rv2, &rbuf)) |rep| {
+            if (std.mem.startsWith(u8, rep, "VOTE_OK")) votes2 += 1;
+        }
+    }
+    try quorum_check(votes2, node_count);
+
+    // Replicate 4 more Term-2 entries (indices 9..12) across surviving 2/3
+    while (idx <= 12) : (idx += 1) {
+        const payload: u32 = 54300 + idx;
+        const req = std.fmt.bufPrint(
+            &qbuf,
+            "AE 2 1 {d} {d} {d} {d} {d}\n",
+            .{ prev_idx, prev_term, idx, payload, idx },
+        ) catch return error.IoFailed;
+        var acks: u32 = 0;
+        for (1..node_count) |i| {
+            if (rpc_roundtrip(socks[i].port, req, &rbuf)) |rep| {
+                if (std.mem.startsWith(u8, rep, "AE_OK")) acks += 1;
+            }
+        }
+        try quorum_check(acks, node_count);
+        prev_idx = idx;
+        prev_term = 2;
+    }
+
+    // Phase 5: Split-brain minority refusal + survivor digest parity + shutdown
+    var minority_ref: u32 = 0;
+    if (quorum_check(1, node_count)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        if (e == error.NoQuorum) minority_ref = 1;
+    }
+
+    var s1buf: [256]u8 = undefined;
+    var s2buf: [256]u8 = undefined;
+    const st1 = rpc_roundtrip(socks[1].port, "STAT\n", &s1buf) orelse {
+        return error.SocketFailed;
+    };
+    const st2 = rpc_roundtrip(socks[2].port, "STAT\n", &s2buf) orelse {
+        return error.SocketFailed;
+    };
+    if (!std.mem.eql(u8, st1, st2)) return error.VerifyFailed;
+    const tip_mark = "tip=";
+    const tpos = std.mem.indexOf(u8, st1, tip_mark) orelse {
+        return error.VerifyFailed;
+    };
+    var tip: [32]u8 = undefined;
+    try decode_hex(st1[tpos + tip_mark.len ..], &tip);
+
+    for (1..node_count) |i| {
+        _ = rpc_roundtrip(socks[i].port, "QUIT\n", &rbuf);
+        var stx: i32 = 0;
+        _ = linux.waitpid(pids[i], &stx, 0);
+    }
+
+    var rep = RaftReport{
+        .procs = node_count,
+        .terms = 2,
+        .entries = 12,
+        .killed = killed_ok,
+        .quorum_ok = 1,
+        .minority_ref = minority_ref,
+        .digest_eq = 1,
+        .log_tip = tip,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    const kp = deterministic_keypair("raft-quorum-543-prod");
+    sign_report(&rep, kp);
+    try verify_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: RaftError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest() RaftError!void {
+    const rep = try run_live_cluster();
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    try verify_report(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rep.root));
+
+    var refs: u32 = 0;
+    var n = try RaftNode.init(0);
+
+    // R1: BadNodeId on init
+    expect_err(RaftNode.init(3), error.BadNodeId);
+    refs += 1;
+
+    // R2: BadTerm (0) on RequestVote
+    expect_err(n.handle_request_vote(0, 1, 0, 0), error.BadTerm);
+    refs += 1;
+
+    // R3: BadNodeId on RequestVote
+    expect_err(n.handle_request_vote(1, 9, 0, 0), error.BadNodeId);
+    refs += 1;
+
+    // Grant Term-1 vote to node 1, then test AlreadyVoted + StaleTerm
+    try n.handle_request_vote(1, 1, 0, 0);
+
+    // R4: AlreadyVoted in same term for different candidate
+    expect_err(n.handle_request_vote(1, 2, 0, 0), error.AlreadyVoted);
+    refs += 1;
+
+    // Advance node to term 2 with 1 entry
+    try n.handle_append(2, 1, 0, 0, 1, 100, 1);
+
+    // R5: StaleTerm on RequestVote
+    expect_err(n.handle_request_vote(1, 2, 1, 2), error.StaleTerm);
+    refs += 1;
+
+    // R6: StaleLog on RequestVote (candidate log behind node)
+    expect_err(n.handle_request_vote(3, 2, 0, 0), error.StaleLog);
+    refs += 1;
+
+    // R7: StaleTerm on AppendEntries
+    expect_err(n.handle_append(1, 0, 1, 2, 2, 101, 2), error.StaleTerm);
+    refs += 1;
+
+    // R8: LogGap on AppendEntries
+    expect_err(n.handle_append(3, 1, 5, 2, 6, 101, 6), error.LogGap);
+    refs += 1;
+
+    // R9: PrevTermMismatch on AppendEntries
+    expect_err(n.handle_append(3, 1, 1, 1, 2, 101, 2), error.PrevTermMismatch);
+    refs += 1;
+
+    // R10: NoQuorum on split-brain minority
+    expect_err(quorum_check(1, 3), error.NoQuorum);
+    refs += 1;
+
+    // R11: Empty path refusal
+    expect_err(validate_path(""), error.BadPath);
+    refs += 1;
+
+    // R12: BadHexLength
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    refs += 1;
+
+    // R13: BadHexChar
+    expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refs += 1;
+
+    // R14: TamperedReceipt
+    var bad_r = rep;
+    bad_r.entries = 99;
+    expect_err(verify_report(&bad_r), error.TamperedReceipt);
+    refs += 1;
+
+    // R15: BadSignature
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0xff;
+    expect_err(verify_report(&bad_s), error.BadSignature);
+    refs += 1;
+
+    assert(refs == 15);
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rep.root, &rhex);
+    print(
+        "RAFT_QUORUM_SELFTEST_OK procs={d} terms={d} entries={d} " ++
+            "killed={d} minority_ref={d} digest_eq={d} refusals={d} root={s}\n",
+        .{
+            rep.procs,
+            rep.terms,
+            rep.entries,
+            rep.killed,
+            rep.minority_ref,
+            rep.digest_eq,
+            refs,
+            rhex[0..16],
+        },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs\n", .{});
+        return 1;
+    }
+
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "selftest") or
+        std.mem.eql(u8, args[1], "--selftest")))
+    {
+        run_selftest() catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rep = run_live_cluster() catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rbuf: [1024]u8 = undefined;
+        const txt = format_receipt(&rep, &rbuf) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        write_atomic(args[2], txt) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rep.root, &rhex);
+        print(
+            "RAFT_QUORUM_OK procs={d} terms={d} entries={d} killed={d} " ++
+                "quorum_ok={d} minority_ref={d} digest_eq={d} atomic=1 " ++
+                "root={s}\n",
+            .{
+                rep.procs,
+                rep.terms,
+                rep.entries,
+                rep.killed,
+                rep.quorum_ok,
+                rep.minority_ref,
+                rep.digest_eq,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_small(args[2], &rbuf) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rep = parse_receipt(txt) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        verify_report(&rep) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rep.root, &rhex);
+        print(
+            "RAFT_QUORUM_VERIFY_OK procs={d} terms={d} entries={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ rep.procs, rep.terms, rep.entries, rhex[0..16] },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

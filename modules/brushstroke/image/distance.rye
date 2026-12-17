@@ -1,0 +1,534 @@
+//! image/distance.rye -- give every foreground pixel of
+//! an RGBA mask its DISTANCE to the nearest background
+//! pixel: the field whose ridge the medial axis rides,
+//! the floor a distance-based erode/dilate, a watershed,
+//! and a shape-thickness reader all descend from (Chapter
+//! G, the Lila sibling image/label.rye named beside a
+//! region reader and a disk-element builder).
+//!
+//! Chapter G (Open Media Primitives) -- image/label.rye
+//! partitions a mask into its connected pieces (a GLOBAL
+//! topology). This rung reads a mask's METRIC structure:
+//! for each pixel it measures how deep inside the
+//! foreground it lies, as the length of the shortest path
+//! of unit steps out to the nearest background pixel.
+//! Background pixels are 0; a foreground pixel one step
+//! from the edge is small, the heart of a thick shape is
+//! large -- so the local maxima of this field trace a
+//! shape's spine, exactly what image/skeleton.rye and
+//! image/zhang_suen.rye thin a shape down toward.
+//!
+//! The algorithm is the classic CHAMFER distance transform
+//! (Borgefors, 1986), a two-pass integer approximation of
+//! the Euclidean distance that needs no floating point and
+//! no square root. It weights an ORTHOGONAL step 3 and a
+//! DIAGONAL step 4 -- the 3-4 mask, whose ratio
+//! 4/3 = 1.33 approximates sqrt(2) = 1.41 far better
+//! than the 1/1 city-block metric, at one third the true
+//! scale (a true unit distance reads as 3). A FORWARD
+//! raster pass relaxes each pixel against its four
+//! already-visited neighbors (W, NW, N, NE); a BACKWARD
+//! reverse-raster pass relaxes against the other four
+//! (E, SE, S, SW). Two passes suffice because every
+//! shortest chamfer path is monotone in one of the two
+//! sweep directions, so the second pass carries in
+//! exactly the distances the first could not see (a
+//! background pixel down-and-right of a mark reaches it
+//! only on the backward sweep -- the pass's reason to
+//! exist).
+//!
+//! Compose not braid. This rung OWNS only the chamfer
+//! weights, the two-pass min-relaxation sweep, and the
+//! render ramp. The binary meaning of a pixel --
+//! foreground at or above the shared on-threshold -- is
+//! read through image/branch.rye's `is_on`, the one door
+//! image/label.rye, hitmiss, endpoints, and zhang_suen
+//! all read; image/qoi.rye owns the RGBA buffer;
+//! image/color.rye's `mix` blends the render ramp.
+//! `colorize` paints the field into a fresh Pixmap
+//! (background black, depth ramped dark-to-bright) so a
+//! distance map is a real image the open QOI codec
+//! round-trips byte-for-byte. No new gather, no blend,
+//! no codec, no color math beyond the shared ramp.
+//!
+//! Everything is bounded before a byte is allocated. The
+//! distance buffer is sized to the pixel count and holds
+//! u32; a chamfer distance can never exceed
+//! `dist_diagonal * max(width, height)` <= 4 * 8192 =
+//! 32768, so `dist_far` (the "no background reached yet"
+//! sentinel) sits far above any real distance and far
+//! below `maxInt(u32)`, leaving room to add a step weight
+//! without overflow. An empty source refuses BY NAME
+//! before any allocation -- all-or-nothing, never a
+//! half-measured map. No network, no key, no funds --
+//! the depth a surface reads the day it asks how thick a
+//! mark is, on our own open geometry.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/distance.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const branch = @import("branch.rye");
+
+pub const distance_version = "20260818.134545";
+
+/// The most pixels a mask may hold -- the image
+/// module's own pixel ceiling, bounding node count.
+pub const dist_max_pixels: u32 = qoi.qoi_max_pixels;
+
+/// The 3-4 chamfer weights (Borgefors, 1986): ORTHO
+/// step 3, DIAGONAL step 4. Ratio 4/3 approximates
+/// sqrt(2) at one third the true scale -- integer,
+/// deterministic, no square root.
+pub const dist_orthogonal: u32 = 3;
+pub const dist_diagonal: u32 = 4;
+
+/// The "no background reached yet" sentinel: larger
+/// than any real chamfer distance (max 4 * 8192 =
+/// 32768), yet half of maxInt(u32), so relaxing by a
+/// step weight never overflows. A pixel left at
+/// `dist_far` after both passes had no background
+/// anywhere -- honest "unbounded depth".
+pub const dist_far: u32 = std.math.maxInt(u32) / 2;
+
+pub const DistanceError = error{
+    EmptySource,
+};
+
+/// A distance field over a mask: `dist[y*w + x]` is 0
+/// for background, else the chamfer 3-4 distance to the
+/// nearest background pixel. `max_distance` is the
+/// largest finite distance (0 when no foreground). A
+/// pixel equal to `dist_far` had no background anywhere.
+pub const DistanceMap = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    max_distance: u32 = 0,
+    dist: []u32 = &[_]u32{},
+
+    /// Distance at (x,y) -- 0 for background, else
+    /// chamfer distance to nearest background pixel.
+    pub fn at(self: *const DistanceMap, x: u32, y: u32) u32 {
+        // invariant: the read stays inside the distance buffer on both axes.
+        assert(x < self.width);
+        assert(y < self.height);
+        return self.dist[
+            @as(usize, y) * @as(usize, self.width) +
+                @as(usize, x)
+        ];
+    }
+};
+
+/// Relax `dist[pi]` toward `dist[ni] + w`, keeping
+/// the smaller -- one min-step of a chamfer pass.
+fn relax(current: u32, neighbor: u32, w: u32) u32 {
+    // invariant: neighbor <= sentinel, so +w never overflows u32.
+    assert(neighbor <= dist_far);
+    const candidate: u32 = neighbor + w;
+    return if (candidate < current) candidate else current;
+}
+
+/// Measure every foreground pixel of `src` to the
+/// nearest background pixel by the chamfer 3-4
+/// transform, into a fresh DistanceMap the caller
+/// owns. Background maps to 0; foreground maps to
+/// its chamfer distance; no-background maps to
+/// `dist_far`.
+pub fn distance_chamfer(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !DistanceMap {
+    // invariant: real source has extent on both axes.
+    if (src.width == 0 or src.height == 0) return error.EmptySource;
+
+    const w: u32 = src.width;
+    const h: u32 = src.height;
+    const npix: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: source within pixel ceiling.
+    assert(npix <= dist_max_pixels);
+    const count_pixels: u32 = @intCast(npix);
+    // invariant: buffer is one RGBA pixel per pixel.
+    assert(
+        src.pixels.len == @as(usize, count_pixels) * 4
+    );
+
+    const dist = try allocator.alloc(
+        u32,
+        @as(usize, count_pixels),
+    );
+
+    // --- init: background 0; foreground starts at sentinel
+    var i: usize = 0;
+    while (i < @as(usize, count_pixels)) : (i += 1) {
+        dist[i] = if (branch.is_on(
+            src.pixels,
+            i * 4,
+        )) dist_far else 0;
+    }
+
+    // --- forward pass: raster, relaxing W NW N NE ---
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const pi: usize = @as(usize, y) * @as(usize, w) + @as(usize, x);
+            var d: u32 = dist[pi];
+            if (d == 0) continue; // background
+            if (x > 0) // W
+                d = relax(d, dist[pi - 1], dist_orthogonal);
+            if (x > 0 and y > 0) // NW
+                d = relax(
+                    d,
+                    dist[pi - @as(usize, w) - 1],
+                    dist_diagonal,
+                );
+            if (y > 0) // N
+                d = relax(
+                    d,
+                    dist[pi - @as(usize, w)],
+                    dist_orthogonal,
+                );
+            if (x + 1 < w and y > 0) // NE
+                d = relax(
+                    d,
+                    dist[pi - @as(usize, w) + 1],
+                    dist_diagonal,
+                );
+            dist[pi] = d;
+        }
+    }
+
+    // --- backward pass: reverse raster, E SE S SW ---
+    y = h;
+    while (y > 0) {
+        y -= 1;
+        var x: u32 = w;
+        while (x > 0) {
+            x -= 1;
+            const pi: usize = @as(usize, y) * @as(usize, w) + @as(usize, x);
+            var d: u32 = dist[pi];
+            if (d == 0) continue; // background
+            if (x + 1 < w) // E
+                d = relax(d, dist[pi + 1], dist_orthogonal);
+            if (x + 1 < w and y + 1 < h) // SE
+                d = relax(
+                    d,
+                    dist[pi + @as(usize, w) + 1],
+                    dist_diagonal,
+                );
+            if (y + 1 < h) // S
+                d = relax(
+                    d,
+                    dist[pi + @as(usize, w)],
+                    dist_orthogonal,
+                );
+            if (x > 0 and y + 1 < h) // SW
+                d = relax(
+                    d,
+                    dist[pi + @as(usize, w) - 1],
+                    dist_diagonal,
+                );
+            dist[pi] = d;
+        }
+    }
+
+    // --- largest finite depth (ramp ceiling) ----------
+    var max_distance: u32 = 0;
+    i = 0;
+    while (i < @as(usize, count_pixels)) : (i += 1) {
+        const d = dist[i];
+        if (d != dist_far and d > max_distance) max_distance = d;
+    }
+
+    return DistanceMap{
+        .width = w,
+        .height = h,
+        .max_distance = max_distance,
+        .dist = dist,
+    };
+}
+
+/// Display color of a distance: opaque BLACK for
+/// background (0), else grayscale depth ramped dark
+/// to bright by the pixel's share of `max_distance`.
+/// `dist_far` renders full bright; max_distance 0
+/// means no foreground to ramp, so all black.
+pub fn distance_color(
+    d: u32,
+    max_distance: u32,
+) color.Rgba {
+    const black = color.Rgba{
+        .r = 0, .g = 0, .b = 0, .a = 255,
+    };
+    const white = color.Rgba{
+        .r = 255, .g = 255, .b = 255, .a = 255,
+    };
+    if (d == 0 or max_distance == 0) return black;
+    // invariant: clamp to ramp ceiling, blend in u32.
+    const capped: u32 = if (d > max_distance) max_distance else d;
+    const t: u32 = capped * 255 / max_distance;
+    // invariant: the ramp parameter stays a valid u8 blend fraction.
+    assert(t <= 255);
+    return color.mix(black, white, @intCast(t));
+}
+
+/// Paint a distance field into a fresh RGBA Pixmap:
+/// background black, foreground grayscale dark-to-
+/// bright. The open QOI codec round-trips it.
+pub fn colorize(
+    allocator: std.mem.Allocator,
+    map: *const DistanceMap,
+) !qoi.Pixmap {
+    // invariant: a real field has extent on both axes.
+    if (map.width == 0 or map.height == 0) return error.EmptySource;
+    const n: usize = @as(usize, map.width) * @as(usize, map.height);
+    // invariant: the distance buffer holds exactly one measure per pixel.
+    assert(map.dist.len == n);
+
+    const out = try allocator.alloc(u8, n * 4);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const c = distance_color(map.dist[i], map.max_distance);
+        out[i * 4] = c.r;
+        out[i * 4 + 1] = c.g;
+        out[i * 4 + 2] = c.b;
+        out[i * 4 + 3] = 255; // alpha opaque
+    }
+    // invariant: every alpha byte pinned to 255.
+    assert(out[3] == 255);
+    return qoi.Pixmap{
+        .width = map.width,
+        .height = map.height,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = out,
+    };
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas for the selftest.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: canvas within pixel ceiling.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one pixel's RGBA at (x, y).
+fn set_pixel(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    c: color.Rgba,
+) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = c.r;
+    img.pixels[di + 1] = c.g;
+    img.pixels[di + 2] = c.b;
+    img.pixels[di + 3] = c.a;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    const black = color.Rgba{
+        .r = 0, .g = 0, .b = 0, .a = 255,
+    };
+    const white = color.Rgba{
+        .r = 255, .g = 255, .b = 255, .a = 255,
+    };
+
+    // --- DEFINITION crux: 3x3 foreground block on
+    //     black border; ring=3, center=6 ----------
+    var block = try make_canvas(garden, 5, 5, black);
+    var by: u32 = 1;
+    while (by <= 3) : (by += 1) {
+        var bx: u32 = 1;
+        while (bx <= 3) : (bx += 1)
+            set_pixel(&block, bx, by, white);
+    }
+    const bm = try distance_chamfer(garden, &block);
+    // invariant: border is background -> distance 0.
+    if (bm.at(0, 0) != 0)
+        return error.BackgroundNotZero;
+    if (bm.at(2, 0) != 0) return error.BackgroundNotZero;
+    if (bm.at(1, 1) != 3) // block corner: 1 ortho
+        return error.RingNotThree;
+    if (bm.at(2, 1) != 3) // block edge-mid
+        return error.RingNotThree;
+    if (bm.at(1, 2) != 3)
+        return error.RingNotThree;
+    if (bm.at(2, 2) != 6) // center: 2 ortho (3+3)
+        return error.CenterNotSix;
+    if (bm.max_distance != 6) return error.MaxDistanceWrong;
+
+    // --- DIAGONAL-WEIGHT crux: 4x4 foreground with
+    //     one background hole at (0,0). (1,1) touches
+    //     it only at corner -> diagonal step (4).
+    //     (1,0) and (0,1) touch orthogonally (3). ----
+    var holetl = try make_canvas(garden, 4, 4, white);
+    set_pixel(&holetl, 0, 0, black); // hole top-left
+    const htl = try distance_chamfer(garden, &holetl);
+    if (htl.at(0, 0) != 0)
+        return error.HoleNotZero;
+    if (htl.at(1, 0) != 3) // W of hole: ortho
+        return error.OrthoNeighborNotThree;
+    if (htl.at(0, 1) != 3) // N of hole: ortho
+        return error.OrthoNeighborNotThree;
+    if (htl.at(1, 1) != 4) // corner: diagonal
+        return error.DiagNeighborNotFour;
+
+    // --- BACKWARD-PASS crux: hole at bottom-right.
+    //     Forward pass looks up-and-left only, so
+    //     (2,2) reaches distance 4 only on backward
+    //     sweep. Without it (2,2) stays sentinel. ----
+    var holebr = try make_canvas(garden, 4, 4, white);
+    set_pixel(&holebr, 3, 3, black); // hole BR
+    const hbr = try distance_chamfer(garden, &holebr);
+    if (hbr.at(3, 3) != 0)
+        return error.HoleNotZero;
+    if (hbr.at(2, 3) != 3) // E-adjacent: backward
+        return error.OrthoNeighborNotThree;
+    if (hbr.at(3, 2) != 3) // S-adjacent
+        return error.OrthoNeighborNotThree;
+    if (hbr.at(2, 2) != 4) // corner via backward
+        return error.BackwardPassMissed;
+    if (hbr.at(0, 0) == dist_far) // far corner
+        return error.CornerUnreached;
+
+    // --- faint pixel: RED channel, not alpha.
+    //     branch.is_on reads the binary door. --------
+    const faint_bg = color.Rgba{
+        .r = 0, .g = 0, .b = 0, .a = 40,
+    };
+    var faint = try make_canvas(garden, 3, 3, faint_bg);
+    const faint_fg = color.Rgba{
+        .r = 255, .g = 255, .b = 255, .a = 30,
+    };
+    set_pixel(&faint, 1, 1, faint_fg);
+    const fm = try distance_chamfer(garden, &faint);
+    if (fm.at(1, 1) != 3) // lone fg: 1 ortho
+        return error.FaintMarkNotMeasured;
+
+    // --- DEGENERATE: all-background -> 0 everywhere --
+    var blank = try make_canvas(garden, 4, 4, black);
+    const blankm = try distance_chamfer(garden, &blank);
+    if (blankm.max_distance != 0)
+        return error.BlankMaxNotZero;
+    if (blankm.at(2, 2) != 0)
+        return error.BlankPixelNotZero;
+
+    // --- COLORIZE: background black, deep brighter
+    //     than shallow, QOI round-trip. --------------
+    const painted = try colorize(garden, &bm);
+    const p0 = color.Rgba{
+        .r = painted.pixels[0],
+        .g = painted.pixels[1],
+        .b = painted.pixels[2],
+        .a = painted.pixels[3],
+    };
+    if (!p0.eql(black))
+        return error.BackgroundNotBlack;
+    const ring_i = (@as(usize, 1) *
+        @as(usize, bm.width) + 1) * 4;
+    const center_i = (@as(usize, 2) *
+        @as(usize, bm.width) + 2) * 4;
+    if (!(painted.pixels[center_i] >
+        painted.pixels[ring_i]))
+        return error.DeepNotBrighter;
+    if (painted.pixels[center_i] != 255)
+        return error.MaxNotFullBright;
+    const cap = qoi.encoded_bound(
+        painted.pixel_count(),
+    );
+    const dst = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&painted, dst);
+    const backimg = try qoi.decode(
+        garden,
+        dst[0..enc.len],
+    );
+    if (!backimg.same_bytes(&painted))
+        return error.ColorizeDidNotRoundTrip;
+
+    // --- refusal: empty source, no allocation --------
+    var empty_src = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (distance_chamfer(garden, &empty_src)) |_|
+        return error.EmptySourceNotRefused
+    else |err| {
+        if (err != error.EmptySource)
+            return error.WrongEmptyError;
+    }
+
+    // --- determinism: same mask -> same field --------
+    const a = try distance_chamfer(garden, &block);
+    const b = try distance_chamfer(garden, &block);
+    if (a.max_distance != b.max_distance)
+        return error.MaxNotDeterministic;
+    var i: usize = 0;
+    while (i < a.dist.len) : (i += 1) {
+        if (a.dist[i] != b.dist[i]) return error.FieldNotDeterministic;
+    }
+
+    print("GREEN image-distance: chamfer 3-4" ++
+        " two-pass transform (Borgefors) --" ++
+        " 3x3 block ring=3 center=6," ++
+        " diagonal corner=4 not 3," ++
+        " backward-pass reaches bottom-" ++
+        "right hole," ++
+        " faint mark via branch.is_on," ++
+        " all-background max_distance=0;" ++
+        " colorize renders to real image" ++
+        " (QOI round-trip);" ++
+        " empty source refuses by name;" ++
+        " deterministic\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: distance selftest\n", .{});
+    return 1;
+}

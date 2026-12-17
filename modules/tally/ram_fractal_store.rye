@@ -1,0 +1,455 @@
+//! modules/tally/ram_fractal_store.rye -- Bion #462 (Fractal Storage 1/4).
+//!
+//! Ring-0 4-tier cache-line-aligned RAM-only fractal storage carved from one
+//! Tally `Region` (`region.rye`, zero heap after boot, zero `-lc`, <= 80 cols):
+//!   Tier 0: Cell   (64 B)   -- 48 B payload + 8 B key + 4 B meta + 4 B tag
+//!   Tier 1: Page   (4 KiB)  -- 64 Cells, O(1) u64 occupancy bitset
+//!   Tier 2: Stripe (64 KiB) -- 16 Pages, O(1) u16 non-full bitset + epoch seal
+//!   Tier 3: Garden (1 MiB)  -- 16 Stripes = 16,384 Cells + u32 gen table
+//!
+//! Safety: generation-counted handles stop ABA & use-after-free; free zeroizes
+//! cell bytes; every read checks per-cell integrity tag; sealed stripes refuse
+//! writes (`ReadOnlyEpoch`). Performance: 3-instruction O(1) hierarchical ctz
+//! allocation & zero-copy slice reads. Ready for Layer 2/4 VN-Mode WAL.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const reg = @import("region.rye");
+
+pub const store_version = "20261206.145800";
+
+pub const cell_bytes: usize = 64;
+pub const max_payload: usize = 48;
+pub const cells_per_page: usize = 64;
+pub const pages_per_stripe: usize = 16;
+pub const stripes_per_garden: usize = 16;
+pub const total_pages: usize = stripes_per_garden * pages_per_stripe;
+pub const total_cells: usize = total_pages * cells_per_page; // 16,384
+pub const garden_bytes: usize = total_cells * cell_bytes; // 1,048,576 B (1 MiB)
+
+pub const StoreError = error{
+    GardenFull,
+    StaleGeneration,
+    InvalidHandle,
+    PayloadTooLarge,
+    ReadOnlyEpoch,
+    ChecksumMismatch,
+    BadArgs,
+};
+
+pub const FractalHandle = struct {
+    slot: u16,
+    gen: u32,
+
+    pub fn stripe_idx(self: FractalHandle) usize {
+        return @as(usize, self.slot) >> 10;
+    }
+
+    pub fn page_idx(self: FractalHandle) usize {
+        return (@as(usize, self.slot) >> 6) & 0x0f;
+    }
+
+    pub fn cell_idx(self: FractalHandle) usize {
+        return @as(usize, self.slot) & 0x3f;
+    }
+};
+
+fn compute_cell_tag(
+    slot: u16,
+    gen: u32,
+    key: u64,
+    len: u16,
+    payload: []const u8,
+) u32 {
+    // FNV-1a 32-bit over header + live payload (fast, zero-branch, Ring 0).
+    var h: u32 = 2166136261;
+    const hdr = [_]u8{
+        @truncate(slot),
+        @truncate(slot >> 8),
+        @truncate(gen),
+        @truncate(gen >> 8),
+        @truncate(gen >> 16),
+        @truncate(gen >> 24),
+        @truncate(len),
+        @truncate(len >> 8),
+        @truncate(key),
+        @truncate(key >> 8),
+        @truncate(key >> 16),
+        @truncate(key >> 24),
+        @truncate(key >> 32),
+        @truncate(key >> 40),
+        @truncate(key >> 48),
+        @truncate(key >> 56),
+    };
+    for (hdr) |b| {
+        h ^= b;
+        h *%= 16777619;
+    }
+    for (payload) |b| {
+        h ^= b;
+        h *%= 16777619;
+    }
+    return h;
+}
+
+pub const RamFractalGarden = struct {
+    region: reg.Region,
+    backing: []u8,
+    // Tier 1: 256 pages, each bit=1 means cell occupied.
+    page_occ: [total_pages]u64,
+    // Tier 2: 16 stripes, each bit=1 means page has >= 1 free cell.
+    stripe_avail: [stripes_per_garden]u16,
+    // Tier 2: read-only seal & epoch counter per stripe.
+    stripe_sealed: [stripes_per_garden]bool,
+    stripe_epoch: [stripes_per_garden]u32,
+    // Tier 3: bit=1 means stripe has >= 1 free cell and is unsealed.
+    garden_avail: u16,
+    // Generation table for ABA / use-after-free protection.
+    gens: [total_cells]u32,
+    live_count: u32,
+
+    pub fn init(self: *RamFractalGarden, backing_buf: []u8) !void {
+        // invariant: backing holds exact 1 MiB fractal garden.
+        assert(backing_buf.len >= garden_bytes);
+        self.region = reg.Region.init(backing_buf);
+        self.backing = try self.region.alloc(garden_bytes);
+        @memset(self.backing, 0);
+        self.page_occ = std.mem.zeroes([total_pages]u64);
+        @memset(&self.stripe_avail, 0xffff);
+        self.stripe_sealed = std.mem.zeroes([stripes_per_garden]bool);
+        self.stripe_epoch = std.mem.zeroes([stripes_per_garden]u32);
+        self.garden_avail = 0xffff;
+        var i: usize = 0;
+        while (i < total_cells) : (i += 1) {
+            self.gens[i] = 1;
+        }
+        self.live_count = 0;
+    }
+
+    fn cell_slice(self: *RamFractalGarden, slot: usize) []u8 {
+        const off = slot * cell_bytes;
+        return self.backing[off .. off + cell_bytes];
+    }
+
+    fn cell_slice_const(self: *const RamFractalGarden, slot: usize) []const u8 {
+        const off = slot * cell_bytes;
+        return self.backing[off .. off + cell_bytes];
+    }
+
+    fn is_live(self: *const RamFractalGarden, slot: usize) bool {
+        const gpage = slot >> 6;
+        const cbit: u6 = @intCast(slot & 0x3f);
+        return (self.page_occ[gpage] & (@as(u64, 1) << cbit)) != 0;
+    }
+
+    fn refresh_garden_bit(self: *RamFractalGarden, s: usize) void {
+        const sbit: u4 = @intCast(s);
+        if (!self.stripe_sealed[s] and self.stripe_avail[s] != 0) {
+            self.garden_avail |= (@as(u16, 1) << sbit);
+        } else {
+            self.garden_avail &= ~(@as(u16, 1) << sbit);
+        }
+    }
+
+    /// O(1) 3-level hardware ctz allocation across 16,384 cache-aligned cells.
+    pub fn alloc_put(
+        self: *RamFractalGarden,
+        key: u64,
+        payload: []const u8,
+    ) StoreError!FractalHandle {
+        if (payload.len > max_payload) return error.PayloadTooLarge;
+        if (self.garden_avail == 0) return error.GardenFull;
+
+        const s: usize = @ctz(self.garden_avail);
+        assert(s < stripes_per_garden and !self.stripe_sealed[s]);
+        const p: usize = @ctz(self.stripe_avail[s]);
+        assert(p < pages_per_stripe);
+        const gpage = (s << 4) | p;
+        const free_mask = ~self.page_occ[gpage];
+        assert(free_mask != 0);
+        const c: usize = @ctz(free_mask);
+        const slot: u16 = @intCast((gpage << 6) | c);
+
+        // Mark occupied and cascade upward in O(1).
+        self.page_occ[gpage] |= (@as(u64, 1) << @as(u6, @intCast(c)));
+        if (self.page_occ[gpage] == std.math.maxInt(u64)) {
+            self.stripe_avail[s] &= ~(@as(u16, 1) << @as(u4, @intCast(p)));
+            self.refresh_garden_bit(s);
+        }
+
+        const gen = self.gens[slot];
+        const cell = self.cell_slice(slot);
+        @memset(cell, 0);
+        const len_u16: u16 = @intCast(payload.len);
+        std.mem.writeInt(u64, cell[0..8], key, .little);
+        std.mem.writeInt(u16, cell[8..10], len_u16, .little);
+        std.mem.writeInt(u16, cell[10..12], 1, .little); // active flag
+        const tag = compute_cell_tag(slot, gen, key, len_u16, payload);
+        std.mem.writeInt(u32, cell[12..16], tag, .little);
+        if (payload.len > 0) {
+            @memcpy(cell[16 .. 16 + payload.len], payload);
+        }
+
+        self.live_count += 1;
+        return .{ .slot = slot, .gen = gen };
+    }
+
+    /// Zero-copy verified read returning a slice directly inside the 64B cell.
+    pub fn read_view(
+        self: *const RamFractalGarden,
+        h: FractalHandle,
+    ) StoreError![]const u8 {
+        if (h.slot >= total_cells or h.gen == 0) return error.InvalidHandle;
+        if (self.gens[h.slot] != h.gen) return error.StaleGeneration;
+        if (!self.is_live(h.slot)) return error.InvalidHandle;
+
+        const cell = self.cell_slice_const(h.slot);
+        const key = std.mem.readInt(u64, cell[0..8], .little);
+        const len_u16 = std.mem.readInt(u16, cell[8..10], .little);
+        const stored_tag = std.mem.readInt(u32, cell[12..16], .little);
+        if (len_u16 > max_payload) return error.ChecksumMismatch;
+        const view = cell[16 .. 16 + len_u16];
+        const want = compute_cell_tag(h.slot, h.gen, key, len_u16, view);
+        if (stored_tag != want) return error.ChecksumMismatch;
+        return view;
+    }
+
+    pub fn update(
+        self: *RamFractalGarden,
+        h: FractalHandle,
+        key: u64,
+        payload: []const u8,
+    ) StoreError!void {
+        if (payload.len > max_payload) return error.PayloadTooLarge;
+        if (h.slot >= total_cells or h.gen == 0) return error.InvalidHandle;
+        if (self.gens[h.slot] != h.gen) return error.StaleGeneration;
+        if (!self.is_live(h.slot)) return error.InvalidHandle;
+        const s = h.stripe_idx();
+        if (self.stripe_sealed[s]) return error.ReadOnlyEpoch;
+
+        const cell = self.cell_slice(h.slot);
+        @memset(cell, 0);
+        const len_u16: u16 = @intCast(payload.len);
+        std.mem.writeInt(u64, cell[0..8], key, .little);
+        std.mem.writeInt(u16, cell[8..10], len_u16, .little);
+        std.mem.writeInt(u16, cell[10..12], 1, .little);
+        const tag = compute_cell_tag(h.slot, h.gen, key, len_u16, payload);
+        std.mem.writeInt(u32, cell[12..16], tag, .little);
+        if (payload.len > 0) {
+            @memcpy(cell[16 .. 16 + payload.len], payload);
+        }
+    }
+
+    /// O(1) free: zeroizes cell payload, bumps generation (blocks ABA/UAF).
+    pub fn free(self: *RamFractalGarden, h: FractalHandle) StoreError!void {
+        if (h.slot >= total_cells or h.gen == 0) return error.InvalidHandle;
+        if (self.gens[h.slot] != h.gen) return error.StaleGeneration;
+        if (!self.is_live(h.slot)) return error.InvalidHandle;
+        const s = h.stripe_idx();
+        if (self.stripe_sealed[s]) return error.ReadOnlyEpoch;
+
+        const p = h.page_idx();
+        const c = h.cell_idx();
+        const gpage = (s << 4) | p;
+
+        // Zeroize cell before returning slot to free bitset.
+        @memset(self.cell_slice(h.slot), 0);
+        self.page_occ[gpage] &= ~(@as(u64, 1) << @as(u6, @intCast(c)));
+        self.stripe_avail[s] |= (@as(u16, 1) << @as(u4, @intCast(p)));
+        self.refresh_garden_bit(s);
+
+        // Advance generation (never 0) so old handles read StaleGeneration.
+        var next_gen = self.gens[h.slot] +% 1;
+        if (next_gen == 0) next_gen = 1;
+        self.gens[h.slot] = next_gen;
+        self.live_count -= 1;
+    }
+
+    pub fn seal_stripe(self: *RamFractalGarden, stripe: usize) StoreError!u32 {
+        if (stripe >= stripes_per_garden) return error.InvalidHandle;
+        self.stripe_sealed[stripe] = true;
+        self.stripe_epoch[stripe] += 1;
+        self.refresh_garden_bit(stripe);
+        return self.stripe_epoch[stripe];
+    }
+
+    pub fn unseal_stripe(
+        self: *RamFractalGarden,
+        stripe: usize,
+    ) StoreError!void {
+        if (stripe >= stripes_per_garden) return error.InvalidHandle;
+        self.stripe_sealed[stripe] = false;
+        self.refresh_garden_bit(stripe);
+    }
+
+    /// Deterministic SHA3-256 epoch root over all live cells canonically.
+    pub fn epoch_root(self: *const RamFractalGarden) [32]u8 {
+        var sha = Sha3_256.init(.{});
+        var hdr: [8]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], self.live_count, .little);
+        std.mem.writeInt(u32, hdr[4..8], @intCast(total_cells), .little);
+        sha.update(&hdr);
+
+        var slot: usize = 0;
+        while (slot < total_cells) : (slot += 1) {
+            if (!self.is_live(slot)) continue;
+            var meta: [6]u8 = undefined;
+            std.mem.writeInt(u16, meta[0..2], @intCast(slot), .little);
+            std.mem.writeInt(u32, meta[2..6], self.gens[slot], .little);
+            sha.update(&meta);
+            sha.update(self.cell_slice_const(slot));
+        }
+        var out: [32]u8 = undefined;
+        sha.final(&out);
+        return out;
+    }
+};
+
+fn run_selftest(garden_alloc: std.mem.Allocator) !void {
+    const raw = try garden_alloc.alloc(u8, garden_bytes);
+    const store = try garden_alloc.create(RamFractalGarden);
+    try store.init(raw);
+
+    // 1. Put, zero-copy read, update, and deterministic epoch root.
+    const h1 = try store.alloc_put(101, "tally-fractal-cell-0");
+    const h2 = try store.alloc_put(102, "ram-only-zero-copy-1");
+    assert(std.mem.eql(u8, try store.read_view(h1), "tally-fractal-cell-0"));
+    assert(std.mem.eql(u8, try store.read_view(h2), "ram-only-zero-copy-1"));
+    try store.update(h1, 101, "tally-fractal-updated");
+    assert(std.mem.eql(u8, try store.read_view(h1), "tally-fractal-updated"));
+    const root_a = store.epoch_root();
+    const root_b = store.epoch_root();
+    assert(std.mem.eql(u8, &root_a, &root_b));
+
+    // 2. Named refusal 1: StaleGeneration (ABA / use-after-free stopped!).
+    var refusals: u32 = 0;
+    try store.free(h2);
+    if (store.read_view(h2)) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.StaleGeneration);
+        refusals += 1;
+    }
+    // Re-alloc reuses slot 1 with bumped gen=2; stale gen=1 still refused!
+    const h2_new = try store.alloc_put(202, "reborn-slot-gen-2");
+    assert(h2_new.slot == h2.slot and h2_new.gen == h2.gen + 1);
+    if (store.read_view(h2)) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.StaleGeneration);
+        refusals += 1;
+    }
+
+    // 3. Named refusal 2: InvalidHandle (slot out of range).
+    const bad_h = FractalHandle{ .slot = total_cells + 5, .gen = 1 };
+    if (store.read_view(bad_h)) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.InvalidHandle);
+        refusals += 1;
+    }
+
+    // 4. Named refusal 3: PayloadTooLarge (> 48 B).
+    var big: [max_payload + 1]u8 = undefined;
+    @memset(&big, 'x');
+    if (store.alloc_put(9, &big)) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.PayloadTooLarge);
+        refusals += 1;
+    }
+
+    // 5. Named refusal 4: ReadOnlyEpoch (sealed stripe stops update & free).
+    const ep = try store.seal_stripe(0);
+    assert(ep == 1);
+    if (store.update(h1, 101, "blocked")) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.ReadOnlyEpoch);
+        refusals += 1;
+    }
+    if (store.free(h1)) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.ReadOnlyEpoch);
+        refusals += 1;
+    }
+    // Alloc automatically cascades into Stripe 1 while Stripe 0 stays sealed!
+    const h_s1 = try store.alloc_put(301, "cascaded-to-stripe-1");
+    assert(h_s1.stripe_idx() == 1);
+    try store.unseal_stripe(0);
+
+    // 6. Named refusal 5: ChecksumMismatch (1-bit memory flip caught!).
+    store.backing[h_s1.slot * cell_bytes + 16] ^= 0x01;
+    if (store.read_view(h_s1)) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.ChecksumMismatch);
+        refusals += 1;
+    }
+    // Restore bit and free cleanly.
+    store.backing[h_s1.slot * cell_bytes + 16] ^= 0x01;
+    try store.free(h_s1);
+    try store.free(h2_new);
+    try store.free(h1);
+    assert(store.live_count == 0);
+
+    // 7. Named refusal 6: GardenFull (fill all 16,384 cells across 16 stripes).
+    var i: usize = 0;
+    while (i < total_cells) : (i += 1) {
+        _ = try store.alloc_put(@intCast(i), "fill");
+    }
+    assert(store.live_count == total_cells and store.garden_avail == 0);
+    if (store.alloc_put(99999, "overflow")) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.GardenFull);
+        refusals += 1;
+    }
+
+    const final_root = store.epoch_root();
+    const hex = std.fmt.bytesToHex(final_root[0..8], .lower);
+    print(
+        "GREEN: ram_fractal_store -- 4 tiers (64B/4KiB/64KiB/1MiB), " ++
+            "{d} cells filled, O(1) bitset, gen-safe, sha3={s}, " ++
+            "{d} refusals.\n",
+        .{ total_cells, hex, refusals },
+    );
+}
+
+fn run_bench(garden_alloc: std.mem.Allocator, ops: u32) !void {
+    const raw = try garden_alloc.alloc(u8, garden_bytes);
+    const store = try garden_alloc.create(RamFractalGarden);
+    try store.init(raw);
+
+    var i: u32 = 0;
+    while (i < ops) : (i += 1) {
+        const h = try store.alloc_put(i, "bench-ram-fractal-cell-64b");
+        const v = try store.read_view(h);
+        assert(v.len == 26);
+        try store.free(h);
+    }
+    assert(store.live_count == 0);
+    const root = store.epoch_root();
+    const hex = std.fmt.bytesToHex(root[0..8], .lower);
+    print(
+        "GREEN: ram_fractal_bench -- {d} alloc/read/verify/free cycles, " ++
+            "live=0, heap_allocs=0, sha3={s}.\n",
+        .{ ops, hex },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        try run_selftest(garden);
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--bench")) {
+        const ops = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadArgs\n", .{});
+            return 1;
+        };
+        if (ops == 0 or ops > 1_000_000) {
+            print("REFUSED BadArgs\n", .{});
+            return 1;
+        }
+        try run_bench(garden, ops);
+        return 0;
+    }
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

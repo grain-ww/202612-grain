@@ -1,0 +1,1023 @@
+//! Crypto Zero-`-lc` HKDF-SHA3 + X25519 Double-Ratchet Session Engine (#591)
+//!
+//! Stamp: `20261213.172523` | Aquarius 1421 | Orbit 45 | Bion #591
+//! Ring 1 (`modules/crypto/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Production Signal-style Double Ratchet over pure Zig stdlib primitives:
+//!   1. HKDF-SHA3-256 (`KDF_RK`, `KDF_CK`) + X25519 asymmetric DH ratchet +
+//!      symmetric chain ratchet + ChaCha20-Poly1305 AEAD bound to 40-byte
+//!      message header AD (`dh_pub || pn || n`).
+//!   2. Bounded skipped-message key cache (`max_skipped=16`) supporting
+//!      out-of-order decryption with immediate `secureZero` key eviction,
+//!      replay refusal, header/ciphertext tamper refusal, and post-compromise
+//!      self-healing across 4 DH ratchet turns (12 messages, 5 out-of-order).
+//!   3. Atomic `fsync`+`rename` Ed25519 `.kyri` receipt (`--demo`/`--verify`)
+//!      + 15 named selftest refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const HmacSha3 = std.crypto.auth.hmac.Hmac(Sha3_256);
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const dr_version = "20261213.172523";
+pub const max_path_len: usize = 200;
+pub const max_payload_len: usize = 128;
+pub const header_len: usize = 40;
+pub const tag_len: usize = 16;
+pub const max_skipped: usize = 16;
+pub const max_skip_jump: u32 = 8;
+
+pub const DrError = error{
+    BadArgs,
+    BadPath,
+    EmptyPayload,
+    PayloadTooLarge,
+    WeakX25519Key,
+    BadHeaderLen,
+    BadCiphertext,
+    TagMismatch,
+    HeaderTampered,
+    ReplayDetected,
+    MaxSkipExceeded,
+    SkippedCacheFull,
+    MissingField,
+    BadFormat,
+    BadHexChar,
+    DigestMismatch,
+    BadSignature,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const DhPair = struct {
+    sk: [32]u8,
+    pk: [32]u8,
+};
+
+pub const Header = struct {
+    dh_pub: [32]u8,
+    pn: u32,
+    n: u32,
+
+    pub fn encode(self: *const Header) [header_len]u8 {
+        var out: [header_len]u8 = undefined;
+        @memcpy(out[0..32], &self.dh_pub);
+        std.mem.writeInt(u32, out[32..36], self.pn, .little);
+        std.mem.writeInt(u32, out[36..40], self.n, .little);
+        return out;
+    }
+
+    pub fn decode(raw: []const u8) DrError!Header {
+        if (raw.len != header_len) return error.BadHeaderLen;
+        return .{
+            .dh_pub = raw[0..32].*,
+            .pn = std.mem.readInt(u32, raw[32..36], .little),
+            .n = std.mem.readInt(u32, raw[36..40], .little),
+        };
+    }
+};
+
+pub const Packet = struct {
+    hdr_raw: [header_len]u8,
+    ct_len: usize,
+    ct: [max_payload_len]u8,
+    tag: [tag_len]u8,
+};
+
+const SkippedSlot = struct {
+    used: bool = false,
+    dh_pub: [32]u8 = @splat(0),
+    n: u32 = 0,
+    mk: [32]u8 = @splat(0),
+};
+
+pub const RatchetState = struct {
+    dh_self: DhPair,
+    dh_remote: [32]u8,
+    has_remote: bool,
+    rk: [32]u8,
+    ck_s: [32]u8,
+    has_ck_s: bool,
+    ck_r: [32]u8,
+    has_ck_r: bool,
+    ns: u32,
+    nr: u32,
+    pn: u32,
+    dh_steps: u32,
+    zero_ops: u32,
+    seed_seq: u32,
+    role_tag: u8,
+    skipped: [max_skipped]SkippedSlot,
+
+    pub fn wipe(self: *RatchetState) void {
+        std.crypto.secureZero(u8, &self.dh_self.sk);
+        std.crypto.secureZero(u8, &self.rk);
+        std.crypto.secureZero(u8, &self.ck_s);
+        std.crypto.secureZero(u8, &self.ck_r);
+        self.zero_ops += 4;
+        for (&self.skipped) |*slot| {
+            if (slot.used) {
+                std.crypto.secureZero(u8, &slot.mk);
+                slot.used = false;
+                self.zero_ops += 1;
+            }
+        }
+    }
+};
+
+pub const SessionReport = struct {
+    peers: u32,
+    dh_steps: u32,
+    msgs: u32,
+    ooo: u32,
+    replays: u32,
+    tampers: u32,
+    ad_tampers: u32,
+    zero_ops: u32,
+    transcript: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+fn sha3_label(label: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hkdf_extract(salt: []const u8, ikm: []const u8) [32]u8 {
+    var prk: [32]u8 = undefined;
+    HmacSha3.create(&prk, ikm, salt);
+    return prk;
+}
+
+fn hkdf_expand_32(prk: *const [32]u8, info: []const u8, ctr: u8) [32]u8 {
+    var h = HmacSha3.init(prk);
+    h.update(info);
+    const c = [1]u8{ctr};
+    h.update(&c);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn derive_dh_pair(role_tag: u8, seq: u32) DrError!DhPair {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-DR-591-DH|");
+    const rb = [1]u8{role_tag};
+    h.update(&rb);
+    var sb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sb, seq, .little);
+    h.update(&sb);
+    var sk: [32]u8 = undefined;
+    h.final(&sk);
+    sk[0] &= 248;
+    sk[31] &= 127;
+    sk[31] |= 64;
+    const pk = X25519.recoverPublicKey(sk);
+    return .{ .sk = sk, .pk = pk };
+}
+
+fn kdf_rk(
+    rk: *const [32]u8,
+    dh_out: *const [32]u8,
+) struct { rk: [32]u8, ck: [32]u8 } {
+    var prk = hkdf_extract(rk, dh_out);
+    defer std.crypto.secureZero(u8, &prk);
+    const next_rk = hkdf_expand_32(&prk, "DR-591-RK", 1);
+    const next_ck = hkdf_expand_32(&prk, "DR-591-CK", 2);
+    return .{ .rk = next_rk, .ck = next_ck };
+}
+
+fn kdf_ck(ck: *const [32]u8) struct { ck: [32]u8, mk: [32]u8 } {
+    var next_ck: [32]u8 = undefined;
+    var mk: [32]u8 = undefined;
+    HmacSha3.create(&next_ck, "DR-591-CHAIN-STEP", ck);
+    HmacSha3.create(&mk, "DR-591-MSG-KEY", ck);
+    return .{ .ck = next_ck, .mk = mk };
+}
+
+fn derive_nonce(mk: *const [32]u8, hdr_raw: *const [header_len]u8) [12]u8 {
+    var h = HmacSha3.init(mk);
+    h.update("DR-591-NONCE|");
+    h.update(hdr_raw);
+    var full: [32]u8 = undefined;
+    h.final(&full);
+    defer std.crypto.secureZero(u8, &full);
+    return full[0..12].*;
+}
+
+pub fn init_alice(
+    shared_secret: [32]u8,
+    bob_dh_pub: [32]u8,
+) DrError!RatchetState {
+    const dh_self = try derive_dh_pair('A', 1);
+    var dh_out = X25519.scalarmult(dh_self.sk, bob_dh_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer std.crypto.secureZero(u8, &dh_out);
+    const step = kdf_rk(&shared_secret, &dh_out);
+    return .{
+        .dh_self = dh_self,
+        .dh_remote = bob_dh_pub,
+        .has_remote = true,
+        .rk = step.rk,
+        .ck_s = step.ck,
+        .has_ck_s = true,
+        .ck_r = @splat(0),
+        .has_ck_r = false,
+        .ns = 0,
+        .nr = 0,
+        .pn = 0,
+        .dh_steps = 1,
+        .zero_ops = 1,
+        .seed_seq = 1,
+        .role_tag = 'A',
+        .skipped = @splat(.{}),
+    };
+}
+
+pub fn init_bob(shared_secret: [32]u8, bob_dh: DhPair) RatchetState {
+    return .{
+        .dh_self = bob_dh,
+        .dh_remote = @splat(0),
+        .has_remote = false,
+        .rk = shared_secret,
+        .ck_s = @splat(0),
+        .has_ck_s = false,
+        .ck_r = @splat(0),
+        .has_ck_r = false,
+        .ns = 0,
+        .nr = 0,
+        .pn = 0,
+        .dh_steps = 0,
+        .zero_ops = 0,
+        .seed_seq = 1,
+        .role_tag = 'B',
+        .skipped = @splat(.{}),
+    };
+}
+
+pub fn encrypt_msg(
+    st: *RatchetState,
+    plaintext: []const u8,
+) DrError!Packet {
+    if (plaintext.len == 0) return error.EmptyPayload;
+    if (plaintext.len > max_payload_len) return error.PayloadTooLarge;
+    if (!st.has_ck_s) return error.BadFormat;
+
+    const step = kdf_ck(&st.ck_s);
+    std.crypto.secureZero(u8, &st.ck_s);
+    st.ck_s = step.ck;
+    st.zero_ops += 1;
+
+    var mk = step.mk;
+    defer {
+        std.crypto.secureZero(u8, &mk);
+        st.zero_ops += 1;
+    }
+
+    const hdr = Header{
+        .dh_pub = st.dh_self.pk,
+        .pn = st.pn,
+        .n = st.ns,
+    };
+    const hdr_raw = hdr.encode();
+    const nonce = derive_nonce(&mk, &hdr_raw);
+    st.ns += 1;
+
+    var pkt = Packet{
+        .hdr_raw = hdr_raw,
+        .ct_len = plaintext.len,
+        .ct = @splat(0),
+        .tag = @splat(0),
+    };
+    Aead.encrypt(
+        pkt.ct[0..plaintext.len],
+        &pkt.tag,
+        plaintext,
+        &pkt.hdr_raw,
+        nonce,
+        mk,
+    );
+    return pkt;
+}
+
+fn try_skipped_decrypt(
+    st: *RatchetState,
+    hdr: *const Header,
+    pkt: *const Packet,
+    out: []u8,
+) DrError!?usize {
+    for (&st.skipped) |*slot| {
+        if (!slot.used) continue;
+        if (slot.n == hdr.n and std.mem.eql(u8, &slot.dh_pub, &hdr.dh_pub)) {
+            const nonce = derive_nonce(&slot.mk, &pkt.hdr_raw);
+            Aead.decrypt(
+                out[0..pkt.ct_len],
+                pkt.ct[0..pkt.ct_len],
+                pkt.tag,
+                &pkt.hdr_raw,
+                nonce,
+                slot.mk,
+            ) catch return error.TagMismatch;
+            std.crypto.secureZero(u8, &slot.mk);
+            slot.used = false;
+            st.zero_ops += 1;
+            return pkt.ct_len;
+        }
+    }
+    return null;
+}
+
+fn store_skipped_key(
+    st: *RatchetState,
+    dh_pub: [32]u8,
+    n: u32,
+    mk: [32]u8,
+) DrError!void {
+    for (&st.skipped) |*slot| {
+        if (!slot.used) {
+            slot.used = true;
+            slot.dh_pub = dh_pub;
+            slot.n = n;
+            slot.mk = mk;
+            return;
+        }
+    }
+    return error.SkippedCacheFull;
+}
+
+fn skip_message_keys(st: *RatchetState, until: u32) DrError!void {
+    if (!st.has_ck_r) return;
+    if (until < st.nr) return error.ReplayDetected;
+    if (until - st.nr > max_skip_jump) return error.MaxSkipExceeded;
+    while (st.nr < until) {
+        const step = kdf_ck(&st.ck_r);
+        std.crypto.secureZero(u8, &st.ck_r);
+        st.ck_r = step.ck;
+        st.zero_ops += 1;
+        try store_skipped_key(st, st.dh_remote, st.nr, step.mk);
+        st.nr += 1;
+    }
+}
+
+fn dh_ratchet_step(st: *RatchetState, remote_pub: [32]u8) DrError!void {
+    st.pn = st.ns;
+    st.ns = 0;
+    st.nr = 0;
+    st.dh_remote = remote_pub;
+    st.has_remote = true;
+
+    var dh_in = X25519.scalarmult(st.dh_self.sk, remote_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer {
+        std.crypto.secureZero(u8, &dh_in);
+        st.zero_ops += 1;
+    }
+    const r_step = kdf_rk(&st.rk, &dh_in);
+    std.crypto.secureZero(u8, &st.rk);
+    if (st.has_ck_r) std.crypto.secureZero(u8, &st.ck_r);
+    st.rk = r_step.rk;
+    st.ck_r = r_step.ck;
+    st.has_ck_r = true;
+    st.zero_ops += 1;
+
+    std.crypto.secureZero(u8, &st.dh_self.sk);
+    st.zero_ops += 1;
+    st.seed_seq += 1;
+    st.dh_self = try derive_dh_pair(st.role_tag, st.seed_seq);
+
+    var dh_out = X25519.scalarmult(st.dh_self.sk, remote_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer {
+        std.crypto.secureZero(u8, &dh_out);
+        st.zero_ops += 1;
+    }
+    const s_step = kdf_rk(&st.rk, &dh_out);
+    std.crypto.secureZero(u8, &st.rk);
+    if (st.has_ck_s) std.crypto.secureZero(u8, &st.ck_s);
+    st.rk = s_step.rk;
+    st.ck_s = s_step.ck;
+    st.has_ck_s = true;
+    st.dh_steps += 1;
+    st.zero_ops += 1;
+}
+
+pub fn decrypt_msg(
+    st: *RatchetState,
+    pkt: *const Packet,
+    out: []u8,
+    used_skipped: *bool,
+) DrError!usize {
+    if (pkt.ct_len == 0 or pkt.ct_len > max_payload_len or
+        out.len < pkt.ct_len)
+    {
+        return error.BadCiphertext;
+    }
+    const hdr = try Header.decode(&pkt.hdr_raw);
+    used_skipped.* = false;
+
+    if (try try_skipped_decrypt(st, &hdr, pkt, out)) |n| {
+        used_skipped.* = true;
+        return n;
+    }
+
+    const same_dh = st.has_remote and
+        std.mem.eql(u8, &st.dh_remote, &hdr.dh_pub);
+    if (!same_dh) {
+        if (st.has_ck_r) {
+            if (hdr.pn < st.nr) return error.HeaderTampered;
+            try skip_message_keys(st, hdr.pn);
+        }
+        try dh_ratchet_step(st, hdr.dh_pub);
+    }
+
+    if (hdr.n < st.nr) return error.ReplayDetected;
+    if (hdr.n > st.nr) try skip_message_keys(st, hdr.n);
+
+    const step = kdf_ck(&st.ck_r);
+    var mk = step.mk;
+    defer {
+        std.crypto.secureZero(u8, &mk);
+        st.zero_ops += 1;
+    }
+    const nonce = derive_nonce(&mk, &pkt.hdr_raw);
+    Aead.decrypt(
+        out[0..pkt.ct_len],
+        pkt.ct[0..pkt.ct_len],
+        pkt.tag,
+        &pkt.hdr_raw,
+        nonce,
+        mk,
+    ) catch return error.TagMismatch;
+
+    std.crypto.secureZero(u8, &st.ck_r);
+    st.ck_r = step.ck;
+    st.nr += 1;
+    st.zero_ops += 1;
+    return pkt.ct_len;
+}
+
+pub fn validate_path(path: []const u8) DrError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn compute_report_root(r: *const SessionReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-DR-591-ROOT|");
+    h.update(dr_version);
+    h.update("|");
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.peers, .little);
+    std.mem.writeInt(u32, buf[4..8], r.dh_steps, .little);
+    std.mem.writeInt(u32, buf[8..12], r.msgs, .little);
+    std.mem.writeInt(u32, buf[12..16], r.ooo, .little);
+    std.mem.writeInt(u32, buf[16..20], r.replays, .little);
+    std.mem.writeInt(u32, buf[20..24], r.tampers, .little);
+    std.mem.writeInt(u32, buf[24..28], r.ad_tampers, .little);
+    std.mem.writeInt(u32, buf[28..32], r.zero_ops, .little);
+    h.update(&buf);
+    h.update(&r.transcript);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *SessionReport) DrError!void {
+    r.root = compute_report_root(r);
+    const seed = sha3_label("GRAIN-DR-591-ED25519-KEY");
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const SessionReport) DrError!void {
+    const want = compute_report_root(r);
+    if (!std.mem.eql(u8, &want, &r.root)) return error.DigestMismatch;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) DrError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+fn decode_hex(hex: []const u8, out: []u8) DrError!void {
+    if (hex.len != out.len * 2) return error.BadFormat;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const SessionReport, buf: []u8) DrError![]const u8 {
+    var tr: [64]u8 = undefined;
+    var rt: [64]u8 = undefined;
+    var pk: [64]u8 = undefined;
+    var sg: [128]u8 = undefined;
+    encode_hex(&r.transcript, &tr);
+    encode_hex(&r.root, &rt);
+    encode_hex(&r.pubkey, &pk);
+    encode_hex(&r.sig, &sg);
+    return std.fmt.bufPrint(
+        buf,
+        "grain.dr 1\n" ++
+            "v {s}\n" ++
+            "m {d} {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "transcript {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "ed25519_sig {s}\n",
+        .{
+            dr_version,
+            r.peers,
+            r.dh_steps,
+            r.msgs,
+            r.ooo,
+            r.replays,
+            r.tampers,
+            r.ad_tampers,
+            r.zero_ops,
+            tr,
+            rt,
+            pk,
+            sg,
+        },
+    ) catch return error.BadFormat;
+}
+
+fn parse_u32(v: []const u8) DrError!u32 {
+    return std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) DrError!u32 {
+    return parse_u32(it.next() orelse return error.BadFormat);
+}
+
+pub fn parse_receipt(txt: []const u8) DrError!SessionReport {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadFormat;
+    if (!std.mem.eql(u8, hdr, "grain.dr 1")) return error.BadFormat;
+    var r: SessionReport = std.mem.zeroes(SessionReport);
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, dr_version)) return error.BadFormat;
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "m")) {
+            var mit = std.mem.splitScalar(u8, v, ' ');
+            r.peers = try next_u32(&mit);
+            r.dh_steps = try next_u32(&mit);
+            r.msgs = try next_u32(&mit);
+            r.ooo = try next_u32(&mit);
+            r.replays = try next_u32(&mit);
+            r.tampers = try next_u32(&mit);
+            r.ad_tampers = try next_u32(&mit);
+            r.zero_ops = try next_u32(&mit);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "transcript")) {
+            try decode_hex(v, &r.transcript);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "ed25519_sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 5;
+        } else {
+            return error.BadFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 6) - 1)) return error.MissingField;
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) DrError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_all_fd(fd: i32, data: []const u8) DrError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoWriteFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const SessionReport,
+) DrError!void {
+    var raw_buf: [1024]u8 = undefined;
+    const raw = try format_receipt(r, &raw_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, raw);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoWriteFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) DrError!SessionReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [1024]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoReadFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn deliver_and_check(
+    peer: *RatchetState,
+    pkt: *const Packet,
+    want: []const u8,
+    tr: *Sha3_256,
+    ooo_cnt: *u32,
+) DrError!void {
+    var out: [max_payload_len]u8 = undefined;
+    var sk: bool = false;
+    const n = try decrypt_msg(peer, pkt, &out, &sk);
+    if (n != want.len or !std.mem.eql(u8, out[0..n], want)) {
+        return error.VerifyFailed;
+    }
+    if (sk) ooo_cnt.* += 1;
+    tr.update(&pkt.hdr_raw);
+    tr.update(out[0..n]);
+}
+
+pub fn run_session_demo() DrError!SessionReport {
+    const shared = sha3_label("GRAIN-DR-591-X3DH-SHARED-SECRET");
+    const bob_init = try derive_dh_pair('B', 1);
+    var alice = try init_alice(shared, bob_init.pk);
+    var bob = init_bob(shared, bob_init);
+
+    var tr = Sha3_256.init(.{});
+    tr.update("DR-591-TRANSCRIPT|");
+    var ooo: u32 = 0;
+
+    // Turn 1: Alice -> Bob (4 msgs, delivered out-of-order [0, 3, 1, 2])
+    const t1_msgs = [4][]const u8{
+        "turn1-msg0-aquarius-seed",
+        "turn1-msg1-delayed-cedar",
+        "turn1-msg2-delayed-loam",
+        "turn1-msg3-jump-ahead",
+    };
+    var t1_pkts: [4]Packet = undefined;
+    for (0..4) |i| t1_pkts[i] = try encrypt_msg(&alice, t1_msgs[i]);
+    const t1_ord = [4]usize{ 0, 3, 1, 2 };
+    for (t1_ord) |i| {
+        try deliver_and_check(&bob, &t1_pkts[i], t1_msgs[i], &tr, &ooo);
+    }
+
+    // Turn 2: Bob -> Alice (DH ratchet + 3 msgs, delivered [2, 0, 1])
+    const t2_msgs = [3][]const u8{
+        "turn2-bob-delayed-0",
+        "turn2-bob-delayed-1",
+        "turn2-bob-jump-2",
+    };
+    var t2_pkts: [3]Packet = undefined;
+    for (0..3) |i| t2_pkts[i] = try encrypt_msg(&bob, t2_msgs[i]);
+    const t2_ord = [3]usize{ 2, 0, 1 };
+    for (t2_ord) |i| {
+        try deliver_and_check(&alice, &t2_pkts[i], t2_msgs[i], &tr, &ooo);
+    }
+
+    // Turn 3: Alice -> Bob (DH ratchet + 3 msgs in order [0, 1, 2])
+    const t3_msgs = [3][]const u8{
+        "turn3-alice-post-compromise-0",
+        "turn3-alice-post-compromise-1",
+        "turn3-alice-post-compromise-2",
+    };
+    var t3_pkts: [3]Packet = undefined;
+    for (0..3) |i| t3_pkts[i] = try encrypt_msg(&alice, t3_msgs[i]);
+    for (0..3) |i| {
+        try deliver_and_check(&bob, &t3_pkts[i], t3_msgs[i], &tr, &ooo);
+    }
+
+    // Turn 4: Bob -> Alice (DH ratchet + 2 msgs reversed [1, 0])
+    const t4_msgs = [2][]const u8{
+        "turn4-bob-closing-0",
+        "turn4-bob-closing-1",
+    };
+    var t4_pkts: [2]Packet = undefined;
+    for (0..2) |i| t4_pkts[i] = try encrypt_msg(&bob, t4_msgs[i]);
+    try deliver_and_check(&alice, &t4_pkts[1], t4_msgs[1], &tr, &ooo);
+    try deliver_and_check(&alice, &t4_pkts[0], t4_msgs[0], &tr, &ooo);
+
+    // Live attack refusals: replay, ciphertext tamper, header AD tamper!
+    var tmp_out: [max_payload_len]u8 = undefined;
+    var tmp_sk: bool = false;
+    var replays: u32 = 0;
+    if (decrypt_msg(&alice, &t4_pkts[0], &tmp_out, &tmp_sk)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.ReplayDetected) return error.VerifyFailed;
+        replays += 1;
+    }
+
+    var bad_ct = try encrypt_msg(&bob, "tamper-target-ct");
+    bad_ct.ct[0] ^= 0x01;
+    var tampers: u32 = 0;
+    if (decrypt_msg(&alice, &bad_ct, &tmp_out, &tmp_sk)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.TagMismatch) return error.VerifyFailed;
+        tampers += 1;
+    }
+
+    // Fresh valid message with mutated header AD byte (pn field)
+    var bad_ad = try encrypt_msg(&bob, "tamper-target-ad");
+    bad_ad.hdr_raw[32] ^= 0x01;
+    var ad_tampers: u32 = 0;
+    if (decrypt_msg(&alice, &bad_ad, &tmp_out, &tmp_sk)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.TagMismatch) return error.VerifyFailed;
+        ad_tampers += 1;
+    }
+
+    const dh_steps = alice.dh_steps + bob.dh_steps;
+    alice.wipe();
+    bob.wipe();
+    const zero_ops = alice.zero_ops + bob.zero_ops;
+
+    var tr_digest: [32]u8 = undefined;
+    tr.final(&tr_digest);
+
+    var rep = SessionReport{
+        .peers = 2,
+        .dh_steps = dh_steps,
+        .msgs = 12,
+        .ooo = ooo,
+        .replays = replays,
+        .tampers = tampers,
+        .ad_tampers = ad_tampers,
+        .zero_ops = zero_ops,
+        .transcript = tr_digest,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: DrError) DrError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() DrError!void {
+    const rep = try run_session_demo();
+    var rbuf: [1024]u8 = undefined;
+    const raw = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(raw);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    const shared = sha3_label("GRAIN-DR-591-ST-SHARED");
+    const bob_dh = try derive_dh_pair('B', 9);
+    var a = try init_alice(shared, bob_dh.pk);
+    var b = init_bob(shared, bob_dh);
+    defer a.wipe();
+    defer b.wipe();
+
+    var out: [max_payload_len]u8 = undefined;
+    var sk: bool = false;
+    var refusals: u32 = 0;
+
+    // 1. BadPath
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    // 2. EmptyPayload
+    try expect_err(encrypt_msg(&a, ""), error.EmptyPayload);
+    refusals += 1;
+    // 3. PayloadTooLarge
+    var huge: [max_payload_len + 1]u8 = @splat('x');
+    try expect_err(encrypt_msg(&a, &huge), error.PayloadTooLarge);
+    refusals += 1;
+    // 4. WeakX25519Key (all-zero low-order public key)
+    const zero_pk: [32]u8 = @splat(0);
+    try expect_err(init_alice(shared, zero_pk), error.WeakX25519Key);
+    refusals += 1;
+    // 5. BadHeaderLen
+    try expect_err(Header.decode("short"), error.BadHeaderLen);
+    refusals += 1;
+    // 6. BadCiphertext
+    var empty_pkt = try encrypt_msg(&a, "m0");
+    empty_pkt.ct_len = 0;
+    try expect_err(decrypt_msg(&b, &empty_pkt, &out, &sk), error.BadCiphertext);
+    refusals += 1;
+    // 7. TagMismatch
+    const p1 = try encrypt_msg(&a, "m1");
+    var p1_bad = p1;
+    p1_bad.tag[0] ^= 0x55;
+    try expect_err(decrypt_msg(&b, &p1_bad, &out, &sk), error.TagMismatch);
+    refusals += 1;
+    // 8. ReplayDetected
+    _ = try decrypt_msg(&b, &p1, &out, &sk);
+    try expect_err(decrypt_msg(&b, &p1, &out, &sk), error.ReplayDetected);
+    refusals += 1;
+    // 9. HeaderTampered (pn < nr on new DH key)
+    var p_fake = p1;
+    p_fake.hdr_raw[0] ^= 0x01;
+    std.mem.writeInt(u32, p_fake.hdr_raw[32..36], 0, .little);
+    try expect_err(decrypt_msg(&b, &p_fake, &out, &sk), error.HeaderTampered);
+    refusals += 1;
+    // 10. MaxSkipExceeded (skip > max_skip_jump)
+    var p_jump = try encrypt_msg(&a, "jump");
+    std.mem.writeInt(u32, p_jump.hdr_raw[36..40], 50, .little);
+    try expect_err(
+        decrypt_msg(&b, &p_jump, &out, &sk),
+        error.MaxSkipExceeded,
+    );
+    refusals += 1;
+    // 11. SkippedCacheFull
+    var c_st = init_bob(shared, bob_dh);
+    defer c_st.wipe();
+    for (0..max_skipped) |i| {
+        try store_skipped_key(&c_st, bob_dh.pk, @intCast(i), shared);
+    }
+    try expect_err(
+        store_skipped_key(&c_st, bob_dh.pk, 99, shared),
+        error.SkippedCacheFull,
+    );
+    refusals += 1;
+    // 12. DigestMismatch
+    var bad_d = rep;
+    bad_d.msgs = 99;
+    try expect_err(verify_report_sig(&bad_d), error.DigestMismatch);
+    refusals += 1;
+    // 13. BadSignature
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x01;
+    try expect_err(verify_report_sig(&bad_s), error.BadSignature);
+    refusals += 1;
+    // 14. MissingField
+    try expect_err(
+        parse_receipt("grain.dr 1\nv 20261213.172523\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+    // 15. BadHexChar
+    var hb: [4]u8 = undefined;
+    try expect_err(decode_hex("012345zz", &hb), error.BadHexChar);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "DR_SELFTEST_OK peers={d} dh={d} msgs={d} ooo={d} " ++
+            "refusals={d} root={s}\n",
+        .{ rep.peers, rep.dh_steps, rep.msgs, rep.ooo, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) DrError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_session_demo();
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "DR_OK peers={d} dh={d} msgs={d} ooo={d} rep={d} " ++
+                "tamp={d} ad={d} zero={d} atomic=1 root={s}\n",
+            .{
+                rep.peers,
+                rep.dh_steps,
+                rep.msgs,
+                rep.ooo,
+                rep.replays,
+                rep.tampers,
+                rep.ad_tampers,
+                rep.zero_ops,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "DR_VERIFY_OK peers={d} dh={d} msgs={d} ooo={d} " ++
+                "zero={d} ed25519=1 root={s}\n",
+            .{
+                rep.peers,
+                rep.dh_steps,
+                rep.msgs,
+                rep.ooo,
+                rep.zero_ops,
+                rhex,
+            },
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("DR_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("DR_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

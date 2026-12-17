@@ -1,0 +1,882 @@
+//! Comlink Zero-`-lc` Linux SO_REUSEPORT Multi-Process TCP Load-Balanced Pool!
+//!
+//! Stamp: `20261207.041400` | Taurus 1337 | Orbit 40 | Bion #546
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 4-worker Linux `SO_REUSEPORT` + `epoll` kernel load-balanced TCP:
+//!   1. Forks `4` real OS worker processes each binding its own independent
+//!      `SO_REUSEPORT` listening socket to ONE shared ephemeral loopback port.
+//!   2. Proves kernel `EADDRINUSE` refusal when a socket omits `SO_REUSEPORT`,
+//!      then fires `32` real loopback TCP requests verified by SHA3-256 echo.
+//!   3. Proves real kernel multi-worker load spread (`>= 2` distinct worker
+//!      PIDs serving live connections, `0` drops, clean `EPOLLHUP` shutdown),
+//!      byte-identical atomic Ed25519 `.kyri` receipt, & `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const pool_version = "20261207.041400";
+pub const max_path_len: usize = 200;
+pub const default_workers: u32 = 4;
+pub const max_workers: usize = 8;
+pub const default_reqs: u32 = 32;
+pub const max_reqs: u32 = 128;
+
+const tag_listen: u64 = 1;
+const tag_stop: u64 = 2;
+
+pub const PoolError = error{
+    BadArgs,
+    BadPath,
+    BadWorkerCount,
+    BadRequestCount,
+    BadSeq,
+    BadReply,
+    SpreadFailed,
+    ReuseGuardFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    SocketFailed,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const PoolConfig = struct {
+    workers: u32,
+    requests: u32,
+
+    pub fn canonical() PoolConfig {
+        return .{ .workers = default_workers, .requests = default_reqs };
+    }
+
+    pub fn validate(self: *const PoolConfig) PoolError!void {
+        if (self.workers < 2 or self.workers > max_workers) {
+            return error.BadWorkerCount;
+        }
+        if (self.requests < 8 or self.requests > max_reqs) {
+            return error.BadRequestCount;
+        }
+    }
+};
+
+pub const PoolReport = struct {
+    workers: u32,
+    requests: u32,
+    served: u32,
+    drops: u32,
+    spread_ok: u32,
+    reuse_guard: u32,
+    clean_exits: u32,
+    echo_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) PoolError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn echo_digest(seq: u32, payload: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("REUSEPORT-546-ECHO|");
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, seq, .little);
+    h.update(&b4);
+    h.update("|");
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) PoolError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) PoolError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn deterministic_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("reuseport-546-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_root(r: *const PoolReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("reuseport-546-root-v1|");
+    const vals = [7]u32{
+        r.workers,
+        r.requests,
+        r.served,
+        r.drops,
+        r.spread_ok,
+        r.reuse_guard,
+        r.clean_exits,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    h.update(&r.echo_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_report(r: *PoolReport, kp: Ed25519.KeyPair) void {
+    r.root = compute_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const PoolReport) PoolError!void {
+    const exp = compute_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const PoolReport, buf: []u8) PoolError![]const u8 {
+    var ehex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.echo_root, &ehex);
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+    return std.fmt.bufPrint(
+        buf,
+        "format reuseport-546-v1\n" ++
+            "stamp {s}\n" ++
+            "workers {d}\n" ++
+            "requests {d}\n" ++
+            "served {d}\n" ++
+            "drops {d}\n" ++
+            "spread_ok {d}\n" ++
+            "reuse_guard {d}\n" ++
+            "clean_exits {d}\n" ++
+            "echo_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            pool_version,
+            r.workers,
+            r.requests,
+            r.served,
+            r.drops,
+            r.spread_ok,
+            r.reuse_guard,
+            r.clean_exits,
+            ehex,
+            rhex,
+            phex,
+            shex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_field(s: []const u8) PoolError!u32 {
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) PoolError!PoolReport {
+    var r = PoolReport{
+        .workers = 0,
+        .requests = 0,
+        .served = 0,
+        .drops = 0,
+        .spread_ok = 0,
+        .reuse_guard = 0,
+        .clean_exits = 0,
+        .echo_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen_fmt = false;
+    var mask: u32 = 0;
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format reuseport-546-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "workers ")) {
+            r.workers = try parse_u32_field(line[8..]);
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "requests ")) {
+            r.requests = try parse_u32_field(line[9..]);
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "served ")) {
+            r.served = try parse_u32_field(line[7..]);
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "drops ")) {
+            r.drops = try parse_u32_field(line[6..]);
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "spread_ok ")) {
+            r.spread_ok = try parse_u32_field(line[10..]);
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "reuse_guard ")) {
+            r.reuse_guard = try parse_u32_field(line[12..]);
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "clean_exits ")) {
+            r.clean_exits = try parse_u32_field(line[12..]);
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "echo_root ")) {
+            try decode_hex(line[10..], &r.echo_root);
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 8;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 9;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 10;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x07ff) return error.MissingField;
+    return r;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) PoolError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS or w == 0) return false;
+        off += w;
+    }
+    return true;
+}
+
+fn read_line_fd(fd: i32, buf: []u8) usize {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = linux.read(fd, buf[n..].ptr, 1);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS or r == 0) break;
+        n += 1;
+        if (buf[n - 1] == '\n') break;
+    }
+    return n;
+}
+
+fn write_atomic(path: []const u8, data: []const u8) PoolError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    if (!write_all_fd(fd, data)) {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_small(path: []const u8, out: []u8) PoolError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn bind_reuseport(
+    port: u16,
+    nonblock: bool,
+    do_listen: bool,
+    use_reuseport: bool,
+) PoolError!BoundSock {
+    const nb: u32 = if (nonblock) linux.SOCK.NONBLOCK else 0;
+    const s = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | nb | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(s) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(s);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    if (use_reuseport) {
+        const rp = linux.setsockopt(
+            fd,
+            linux.SOL.SOCKET,
+            linux.SO.REUSEPORT,
+            std.mem.asBytes(&one),
+            @sizeOf(i32),
+        );
+        if (linux.errno(rp) != .SUCCESS) return error.SocketFailed;
+    }
+    var addr = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) return error.SocketFailed;
+    if (do_listen) {
+        if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) {
+            return error.SocketFailed;
+        }
+    }
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const grc = linux.getsockname(fd, @ptrCast(&addr), &alen);
+    if (linux.errno(grc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.port) };
+}
+
+fn connect_loopback(port: u16) ?i32 {
+    const s = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(s) != .SUCCESS) return null;
+    const fd: i32 = @intCast(s);
+    const addr = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const rc = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(rc) != .SUCCESS) {
+        _ = linux.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn worker_child(
+    wid: u8,
+    shared_port: u16,
+    ready_wr: i32,
+    stop_rd: i32,
+) noreturn {
+    const bs = bind_reuseport(shared_port, true, true, true) catch {
+        linux.exit_group(11);
+    };
+    const ep = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep) != .SUCCESS) linux.exit_group(12);
+    const epfd: i32 = @intCast(ep);
+
+    var ev_l = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_listen },
+    };
+    var ev_s = linux.epoll_event{
+        .events = linux.EPOLL.IN | linux.EPOLL.HUP,
+        .data = .{ .u64 = tag_stop },
+    };
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, bs.fd, &ev_l);
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, stop_rd, &ev_s);
+
+    const rb = [1]u8{wid};
+    if (!write_all_fd(ready_wr, &rb)) linux.exit_group(13);
+    _ = linux.close(ready_wr);
+
+    const my_pid = linux.getpid();
+    var events: [8]linux.epoll_event = undefined;
+    var alive = true;
+    while (alive) {
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 2000);
+        if (linux.errno(nrc) == .INTR) continue;
+        if (linux.errno(nrc) != .SUCCESS) break;
+        const n: usize = @intCast(nrc);
+        if (n == 0) break;
+        for (0..n) |i| {
+            if (events[i].data.u64 == tag_stop) {
+                alive = false;
+            } else if (events[i].data.u64 == tag_listen) {
+                while (true) {
+                    const arc = linux.accept4(
+                        bs.fd,
+                        null,
+                        null,
+                        linux.SOCK.CLOEXEC,
+                    );
+                    const ae = linux.errno(arc);
+                    if (ae == .AGAIN) break;
+                    if (ae != .SUCCESS) break;
+                    const cfd: i32 = @intCast(arc);
+                    var rbuf: [160]u8 = undefined;
+                    const rlen = read_line_fd(cfd, &rbuf);
+                    const line = std.mem.trimEnd(u8, rbuf[0..rlen], "\r\n");
+                    var it = std.mem.tokenizeScalar(u8, line, ' ');
+                    const verb = it.next() orelse "";
+                    if (std.mem.eql(u8, verb, "REQ")) {
+                        const s_tok = it.next() orelse "0";
+                        const pay = it.next() orelse "";
+                        const seq = std.fmt.parseInt(u32, s_tok, 10) catch 0;
+                        const dig = echo_digest(seq, pay);
+                        var dh: [64]u8 = undefined;
+                        encode_hex(&dig, &dh);
+                        var wbuf: [160]u8 = undefined;
+                        const rep = std.fmt.bufPrint(
+                            &wbuf,
+                            "OK {d} {d} {d} {s}\n",
+                            .{ wid, my_pid, seq, dh[0..16] },
+                        ) catch "ERR\n";
+                        _ = write_all_fd(cfd, rep);
+                    }
+                    _ = linux.close(cfd);
+                }
+            }
+        }
+    }
+    _ = linux.close(stop_rd);
+    _ = linux.close(epfd);
+    _ = linux.close(bs.fd);
+    linux.exit_group(0);
+}
+
+pub fn run_live_pool(cfg: PoolConfig) PoolError!PoolReport {
+    try cfg.validate();
+
+    // Reserve a shared ephemeral loopback port with SO_REUSEPORT (bind only!)
+    const probe = try bind_reuseport(0, true, false, true);
+    var probe_open = true;
+    errdefer {
+        if (probe_open) _ = linux.close(probe.fd);
+    }
+
+    var ready_pipe: [2]i32 = .{ -1, -1 };
+    var stop_pipe: [2]i32 = .{ -1, -1 };
+    const p_cl = linux.O{ .CLOEXEC = true };
+    if (linux.errno(linux.pipe2(&ready_pipe, p_cl)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    if (linux.errno(linux.pipe2(&stop_pipe, p_cl)) != .SUCCESS) {
+        _ = linux.close(ready_pipe[0]);
+        _ = linux.close(ready_pipe[1]);
+        return error.KernelFailed;
+    }
+
+    var pids: [max_workers]linux.pid_t = @splat(0);
+    for (0..cfg.workers) |i| {
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        if (frc == 0) {
+            _ = linux.close(probe.fd);
+            _ = linux.close(ready_pipe[0]);
+            _ = linux.close(stop_pipe[1]);
+            worker_child(@intCast(i), probe.port, ready_pipe[1], stop_pipe[0]);
+        }
+        pids[i] = @intCast(frc);
+    }
+    _ = linux.close(ready_pipe[1]);
+    _ = linux.close(stop_pipe[0]);
+
+    // Wait for all N workers to bind & listen on shared port
+    var got_ready: usize = 0;
+    while (got_ready < cfg.workers) {
+        var b: [1]u8 = undefined;
+        const r = linux.read(ready_pipe[0], &b, 1);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS or r == 0) return error.KernelFailed;
+        got_ready += 1;
+    }
+    _ = linux.close(ready_pipe[0]);
+    _ = linux.close(probe.fd);
+    probe_open = false;
+
+    // Prove non-SO_REUSEPORT bind on the active port is refused (EADDRINUSE)!
+    var reuse_guard: u32 = 0;
+    if (bind_reuseport(probe.port, true, false, false)) |bad_s| {
+        _ = linux.close(bad_s.fd);
+        return error.ReuseGuardFailed;
+    } else |_| {
+        reuse_guard = 1;
+    }
+
+    // Fire 32 real loopback TCP client connections distributed by the kernel!
+    var hits: [max_workers]u32 = @splat(0);
+    var seen_pids: [max_workers]linux.pid_t = @splat(0);
+    var served: u32 = 0;
+    var drops: u32 = 0;
+    var xor_acc: [32]u8 = @splat(0);
+
+    var seq: u32 = 1;
+    while (seq <= cfg.requests) : (seq += 1) {
+        var pbuf: [64]u8 = undefined;
+        const pay = std.fmt.bufPrint(&pbuf, "grain-rp-546-req-{d:0>3}", .{
+            seq,
+        }) catch return error.IoFailed;
+        var qbuf: [128]u8 = undefined;
+        const req = std.fmt.bufPrint(&qbuf, "REQ {d} {s}\n", .{
+            seq,
+            pay,
+        }) catch return error.IoFailed;
+
+        const cfd = connect_loopback(probe.port) orelse {
+            drops += 1;
+            continue;
+        };
+        defer _ = linux.close(cfd);
+        if (!write_all_fd(cfd, req)) {
+            drops += 1;
+            continue;
+        }
+        var rbuf: [160]u8 = undefined;
+        const rlen = read_line_fd(cfd, &rbuf);
+        const line = std.mem.trimEnd(u8, rbuf[0..rlen], "\r\n");
+        var it = std.mem.tokenizeScalar(u8, line, ' ');
+        const ok_tok = it.next() orelse "";
+        const wid_tok = it.next() orelse "";
+        const pid_tok = it.next() orelse "";
+        const seq_tok = it.next() orelse "";
+        const hex_tok = it.next() orelse "";
+        if (!std.mem.eql(u8, ok_tok, "OK")) return error.BadReply;
+        const wid = std.fmt.parseInt(usize, wid_tok, 10) catch {
+            return error.BadReply;
+        };
+        const rpid = std.fmt.parseInt(linux.pid_t, pid_tok, 10) catch {
+            return error.BadReply;
+        };
+        const rseq = std.fmt.parseInt(u32, seq_tok, 10) catch {
+            return error.BadReply;
+        };
+        if (wid >= cfg.workers or rpid != pids[wid] or rseq != seq) {
+            return error.BadReply;
+        }
+        const exp = echo_digest(seq, pay);
+        var eh: [64]u8 = undefined;
+        encode_hex(&exp, &eh);
+        if (!std.mem.eql(u8, hex_tok, eh[0..16])) return error.BadReply;
+
+        hits[wid] += 1;
+        seen_pids[wid] = rpid;
+        served += 1;
+        for (&xor_acc, exp) |*xa, b| xa.* ^= b;
+    }
+
+    // Signal clean EPOLLHUP shutdown & reap all 4 workers
+    _ = linux.close(stop_pipe[1]);
+    var clean_exits: u32 = 0;
+    for (0..cfg.workers) |i| {
+        var st: i32 = 0;
+        while (true) {
+            const wrc = linux.waitpid(pids[i], &st, 0);
+            if (linux.errno(wrc) == .INTR) continue;
+            if (linux.errno(wrc) != .SUCCESS) break;
+            const wu: u32 = @bitCast(st);
+            if (linux.W.IFEXITED(wu) and linux.W.EXITSTATUS(wu) == 0) {
+                clean_exits += 1;
+            }
+            break;
+        }
+    }
+
+    var distinct: u32 = 0;
+    for (0..cfg.workers) |i| {
+        if (hits[i] > 0 and seen_pids[i] == pids[i]) distinct += 1;
+    }
+    if (served != cfg.requests or drops != 0 or distinct < 2) {
+        return error.SpreadFailed;
+    }
+
+    var rep = PoolReport{
+        .workers = cfg.workers,
+        .requests = cfg.requests,
+        .served = served,
+        .drops = drops,
+        .spread_ok = 1,
+        .reuse_guard = reuse_guard,
+        .clean_exits = clean_exits,
+        .echo_root = xor_acc,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    const kp = deterministic_keypair("reuseport-546-prod");
+    sign_report(&rep, kp);
+    try verify_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: PoolError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest() PoolError!void {
+    const rep = try run_live_pool(PoolConfig.canonical());
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    try verify_report(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rep.root));
+
+    var refs: u32 = 0;
+
+    // R1..R2: BadWorkerCount low & high
+    const c1 = PoolConfig{ .workers = 1, .requests = 32 };
+    expect_err(c1.validate(), error.BadWorkerCount);
+    refs += 1;
+    const c2 = PoolConfig{ .workers = 16, .requests = 32 };
+    expect_err(c2.validate(), error.BadWorkerCount);
+    refs += 1;
+
+    // R3..R4: BadRequestCount low & high
+    const c3 = PoolConfig{ .workers = 4, .requests = 4 };
+    expect_err(c3.validate(), error.BadRequestCount);
+    refs += 1;
+    const c4 = PoolConfig{ .workers = 4, .requests = 512 };
+    expect_err(c4.validate(), error.BadRequestCount);
+    refs += 1;
+
+    // R5..R7: Path validation
+    expect_err(validate_path(""), error.BadPath);
+    refs += 1;
+    expect_err(validate_path("/tmp/a\nb"), error.BadPath);
+    refs += 1;
+    var longp: [210]u8 = @splat('a');
+    expect_err(validate_path(&longp), error.BadPath);
+    refs += 1;
+
+    // R8..R9: Hex decode errors
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    refs += 1;
+    expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refs += 1;
+
+    // R10..R11: Receipt parse errors
+    expect_err(parse_receipt("format bogus\n"), error.BadReceiptFormat);
+    refs += 1;
+    expect_err(parse_receipt("format reuseport-546-v1\n"), error.MissingField);
+    refs += 1;
+
+    // R12: BadReceiptFormat on non-integer field
+    expect_err(
+        parse_receipt("format reuseport-546-v1\nworkers xyz\n"),
+        error.BadReceiptFormat,
+    );
+    refs += 1;
+
+    // R13: TamperedReceipt
+    var bad_r = rep;
+    bad_r.served = 31;
+    expect_err(verify_report(&bad_r), error.TamperedReceipt);
+    refs += 1;
+
+    // R14: BadSignature
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0xff;
+    expect_err(verify_report(&bad_s), error.BadSignature);
+    refs += 1;
+
+    // R15: Wrong pubkey -> BadSignature
+    var bad_p = rep;
+    const rogue = deterministic_keypair("rogue");
+    bad_p.pubkey = rogue.public_key.toBytes();
+    expect_err(verify_report(&bad_p), error.BadSignature);
+    refs += 1;
+
+    assert(refs == 15);
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rep.root, &rhex);
+    print(
+        "REUSEPORT_POOL_SELFTEST_OK workers={d} reqs={d} served={d} " ++
+            "drops={d} spread={d} guard={d} exits={d} refusals={d} root={s}\n",
+        .{
+            rep.workers,
+            rep.requests,
+            rep.served,
+            rep.drops,
+            rep.spread_ok,
+            rep.reuse_guard,
+            rep.clean_exits,
+            refs,
+            rhex[0..16],
+        },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs\n", .{});
+        return 1;
+    }
+
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "selftest") or
+        std.mem.eql(u8, args[1], "--selftest")))
+    {
+        run_selftest() catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rep = run_live_pool(PoolConfig.canonical()) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rbuf: [1024]u8 = undefined;
+        const txt = format_receipt(&rep, &rbuf) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        write_atomic(args[2], txt) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rep.root, &rhex);
+        print(
+            "REUSEPORT_POOL_OK workers={d} reqs={d} served={d} drops={d} " ++
+                "spread={d} guard={d} exits={d} atomic=1 root={s}\n",
+            .{
+                rep.workers,
+                rep.requests,
+                rep.served,
+                rep.drops,
+                rep.spread_ok,
+                rep.reuse_guard,
+                rep.clean_exits,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_small(args[2], &rbuf) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rep = parse_receipt(txt) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        verify_report(&rep) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rep.root, &rhex);
+        print(
+            "REUSEPORT_POOL_VERIFY_OK workers={d} served={d} ed25519=1 " ++
+                "root={s}\n",
+            .{ rep.workers, rep.served, rhex[0..16] },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

@@ -1,0 +1,718 @@
+//! Caravan Zero-`-lc` Linux User/PID/UTS Namespace Container -- BION #537!
+//!
+//! Stamp: `20261207.025300` | Aries 1321 | Orbit 39 | Bion #537
+//! Ring 1 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Unprivileged Linux namespace isolation container on bare kernel syscalls:
+//!   1. Isolated launcher child calls `unshare(CLONE_NEWUSER | CLONE_NEWPID |
+//!      CLONE_NEWUTS)`, writes `"deny\n"` to `/proc/self/setgroups`, and maps
+//!      host UID/GID onto container root (`0 <host_id> 1`) via `uid_map` &
+//!      `gid_map`.
+//!   2. Sets isolated UTS hostname `"grain-ns-537"` via raw `sethostname(2)`
+//!      without altering the host UTS namespace.
+//!   3. Forks container init proving real kernel `getpid() == 1`, `getppid()
+//!      == 0`, `getuid() == 0`, `getgid() == 0`, distinct `/proc/self/ns/pid`
+//!      & `/proc/self/ns/uts` links, byte-identical atomic Ed25519 `.kyri`
+//!      receipt, & 15 + 4 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const ns_version = "20261207.025300";
+pub const default_host = "grain-ns-537";
+pub const max_host_len: usize = 32;
+pub const max_path_len: usize = 200;
+
+pub const NsError = error{
+    BadArgs,
+    BadPath,
+    BadHostname,
+    EmptyHostname,
+    HostnameTooLong,
+    BadIdMap,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    UnshareFailed,
+    MapFailed,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const ContainerProbe = struct {
+    inner_pid: i32,
+    inner_ppid: i32,
+    inner_uid: u32,
+    inner_gid: u32,
+    host_len: u8,
+    host_buf: [max_host_len]u8,
+    pid_ns_len: u8,
+    pid_ns: [48]u8,
+    uts_ns_len: u8,
+    uts_ns: [48]u8,
+};
+
+pub const NsReceipt = struct {
+    procs: u32,
+    inner_pid: u32,
+    inner_ppid: u32,
+    inner_uid: u32,
+    inner_gid: u32,
+    uts_isolated: u32,
+    pid_ns_distinct: u32,
+    uts_ns_distinct: u32,
+    host_len: u8,
+    host_buf: [max_host_len]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+
+    pub fn host_slice(self: *const NsReceipt) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+};
+
+pub fn validate_path(path: []const u8) NsError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn validate_hostname(host: []const u8) NsError!void {
+    if (host.len == 0) return error.EmptyHostname;
+    if (host.len > max_host_len) return error.HostnameTooLong;
+    if (host[0] == '-' or host[host.len - 1] == '-') return error.BadHostname;
+    for (host) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '-';
+        if (!ok) return error.BadHostname;
+    }
+}
+
+pub fn format_id_map(
+    inner_id: u32,
+    outer_id: u32,
+    count: u32,
+    out: []u8,
+) NsError![]const u8 {
+    if (count == 0 or count > 65536) return error.BadIdMap;
+    return std.fmt.bufPrint(
+        out,
+        "{d} {d} {d}\n",
+        .{ inner_id, outer_id, count },
+    ) catch return error.BadIdMap;
+}
+
+pub fn deterministic_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("userns-537-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_root(r: *const NsReceipt) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("userns-537-root-v1|");
+    const vals = [8]u32{
+        r.procs,
+        r.inner_pid,
+        r.inner_ppid,
+        r.inner_uid,
+        r.inner_gid,
+        r.uts_isolated,
+        r.pid_ns_distinct,
+        r.uts_ns_distinct,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    h.update(r.host_slice());
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_receipt(r: *NsReceipt, kp: Ed25519.KeyPair) void {
+    r.root = compute_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_receipt(r: *const NsReceipt) NsError!void {
+    try validate_hostname(r.host_slice());
+    const exp = compute_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) NsError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) NsError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const NsReceipt, buf: []u8) NsError![]const u8 {
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+    return std.fmt.bufPrint(
+        buf,
+        "format userns-537-v1\n" ++
+            "stamp {s}\n" ++
+            "procs {d}\n" ++
+            "inner_pid {d}\n" ++
+            "inner_ppid {d}\n" ++
+            "inner_uid {d}\n" ++
+            "inner_gid {d}\n" ++
+            "uts_isolated {d}\n" ++
+            "pid_ns_distinct {d}\n" ++
+            "uts_ns_distinct {d}\n" ++
+            "hostname {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            ns_version,
+            r.procs,
+            r.inner_pid,
+            r.inner_ppid,
+            r.inner_uid,
+            r.inner_gid,
+            r.uts_isolated,
+            r.pid_ns_distinct,
+            r.uts_ns_distinct,
+            r.host_slice(),
+            rhex,
+            phex,
+            shex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(txt: []const u8) NsError!NsReceipt {
+    var seen_fmt = false;
+    var mask: u16 = 0;
+    var r = NsReceipt{
+        .procs = 0,
+        .inner_pid = 0,
+        .inner_ppid = 0,
+        .inner_uid = 0,
+        .inner_gid = 0,
+        .uts_isolated = 0,
+        .pid_ns_distinct = 0,
+        .uts_ns_distinct = 0,
+        .host_len = 0,
+        .host_buf = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format userns-537-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "procs ")) {
+            r.procs = std.fmt.parseInt(u32, line[6..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "inner_pid ")) {
+            r.inner_pid = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "inner_ppid ")) {
+            r.inner_ppid = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "inner_uid ")) {
+            r.inner_uid = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "inner_gid ")) {
+            r.inner_gid = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "uts_isolated ")) {
+            r.uts_isolated = std.fmt.parseInt(u32, line[13..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "pid_ns_distinct ")) {
+            r.pid_ns_distinct = std.fmt.parseInt(u32, line[16..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "uts_ns_distinct ")) {
+            r.uts_ns_distinct = std.fmt.parseInt(u32, line[16..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "hostname ")) {
+            const hv = line[9..];
+            try validate_hostname(hv);
+            r.host_len = @intCast(hv.len);
+            @memcpy(r.host_buf[0..hv.len], hv);
+            mask |= 1 << 8;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 9;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 10;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 11;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x0fff) return error.MissingField;
+    return r;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) NsError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return false;
+        off += w;
+    }
+    return true;
+}
+
+fn write_proc_file(path: [*:0]const u8, data: []const u8) bool {
+    const orc = linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return false;
+    const fd: i32 = @intCast(orc);
+    const ok = write_all_fd(fd, data);
+    _ = linux.close(fd);
+    return ok;
+}
+
+fn write_atomic(path: []const u8, data: []const u8) NsError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    if (!write_all_fd(fd, data)) {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_small(path: []const u8, out: []u8) NsError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+fn read_uts_nodename(out: *[65]u8) usize {
+    var uts: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&uts)) != .SUCCESS) return 0;
+    var n: usize = 0;
+    while (n < uts.nodename.len and uts.nodename[n] != 0) : (n += 1) {
+        out[n] = uts.nodename[n];
+    }
+    return n;
+}
+
+fn read_ns_link(path: [*:0]const u8, out: *[48]u8) u8 {
+    const rc = linux.readlink(path, out, out.len);
+    if (linux.errno(rc) != .SUCCESS or rc == 0 or rc > out.len) return 0;
+    return @intCast(rc);
+}
+
+fn reap_child(pid: i32) bool {
+    var status: i32 = 0;
+    while (true) {
+        const rc = linux.waitpid(pid, &status, 0);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const st: u32 = @bitCast(status);
+        return linux.W.IFEXITED(st) and linux.W.EXITSTATUS(st) == 0;
+    }
+}
+
+fn run_namespace_launcher(
+    outer_uid: u32,
+    outer_gid: u32,
+    target_host: []const u8,
+    wfd: i32,
+) noreturn {
+    const flags: usize = linux.CLONE.NEWUSER |
+        linux.CLONE.NEWPID |
+        linux.CLONE.NEWUTS;
+    if (linux.errno(linux.unshare(flags)) != .SUCCESS) linux.exit_group(10);
+
+    if (!write_proc_file("/proc/self/setgroups", "deny\n")) {
+        linux.exit_group(11);
+    }
+    var ub: [48]u8 = undefined;
+    var gb: [48]u8 = undefined;
+    const umap = format_id_map(0, outer_uid, 1, &ub) catch linux.exit_group(12);
+    const gmap = format_id_map(0, outer_gid, 1, &gb) catch linux.exit_group(12);
+    if (!write_proc_file("/proc/self/uid_map", umap)) linux.exit_group(13);
+    if (!write_proc_file("/proc/self/gid_map", gmap)) linux.exit_group(14);
+
+    const sh_rc = linux.syscall2(
+        .sethostname,
+        @intFromPtr(target_host.ptr),
+        target_host.len,
+    );
+    if (linux.errno(sh_rc) != .SUCCESS) linux.exit_group(15);
+
+    const init_fork = linux.fork();
+    if (linux.errno(init_fork) != .SUCCESS) linux.exit_group(16);
+    if (init_fork == 0) {
+        var pr = ContainerProbe{
+            .inner_pid = linux.getpid(),
+            .inner_ppid = linux.getppid(),
+            .inner_uid = linux.getuid(),
+            .inner_gid = linux.getgid(),
+            .host_len = 0,
+            .host_buf = @splat(0),
+            .pid_ns_len = 0,
+            .pid_ns = @splat(0),
+            .uts_ns_len = 0,
+            .uts_ns = @splat(0),
+        };
+        var htmp: [65]u8 = undefined;
+        const hn = read_uts_nodename(&htmp);
+        const cp = @min(hn, max_host_len);
+        pr.host_len = @intCast(cp);
+        @memcpy(pr.host_buf[0..cp], htmp[0..cp]);
+        pr.pid_ns_len = read_ns_link("/proc/self/ns/pid", &pr.pid_ns);
+        pr.uts_ns_len = read_ns_link("/proc/self/ns/uts", &pr.uts_ns);
+
+        _ = write_all_fd(wfd, std.mem.asBytes(&pr));
+        _ = linux.close(wfd);
+        linux.exit_group(0);
+    }
+
+    _ = linux.close(wfd);
+    const init_pid: i32 = @intCast(init_fork);
+    if (!reap_child(init_pid)) linux.exit_group(17);
+    linux.exit_group(0);
+}
+
+pub fn run_live_container(target_host: []const u8) NsError!NsReceipt {
+    try validate_hostname(target_host);
+
+    const host_uid = linux.getuid();
+    const host_gid = linux.getgid();
+    var host_pre: [65]u8 = undefined;
+    const host_pre_n = read_uts_nodename(&host_pre);
+    if (host_pre_n == 0) return error.KernelFailed;
+
+    var host_pid_ns: [48]u8 = @splat(0);
+    var host_uts_ns: [48]u8 = @splat(0);
+    const h_pns_n = read_ns_link("/proc/self/ns/pid", &host_pid_ns);
+    const h_uns_n = read_ns_link("/proc/self/ns/uts", &host_uts_ns);
+    if (h_pns_n == 0 or h_uns_n == 0) return error.KernelFailed;
+
+    var pfds: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&pfds, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    const lfork = linux.fork();
+    if (linux.errno(lfork) != .SUCCESS) {
+        _ = linux.close(pfds[0]);
+        _ = linux.close(pfds[1]);
+        return error.KernelFailed;
+    }
+    if (lfork == 0) {
+        _ = linux.close(pfds[0]);
+        run_namespace_launcher(host_uid, host_gid, target_host, pfds[1]);
+    }
+    const lpid: i32 = @intCast(lfork);
+    _ = linux.close(pfds[1]);
+
+    var pr: ContainerProbe = std.mem.zeroes(ContainerProbe);
+    const pbytes = std.mem.asBytes(&pr);
+    var got: usize = 0;
+    while (got < pbytes.len) {
+        const r = linux.read(pfds[0], pbytes[got..].ptr, pbytes.len - got);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS or r == 0) break;
+        got += r;
+    }
+    _ = linux.close(pfds[0]);
+
+    const ok_reap = reap_child(lpid);
+    if (!ok_reap or got != pbytes.len) return error.UnshareFailed;
+
+    var host_post: [65]u8 = undefined;
+    const host_post_n = read_uts_nodename(&host_post);
+    const host_intact = host_post_n == host_pre_n and
+        std.mem.eql(u8, host_pre[0..host_pre_n], host_post[0..host_post_n]);
+
+    const child_host = pr.host_buf[0..pr.host_len];
+    const host_match = std.mem.eql(u8, child_host, target_host);
+    const pid_dist = pr.pid_ns_len > 0 and
+        !std.mem.eql(u8, host_pid_ns[0..h_pns_n], pr.pid_ns[0..pr.pid_ns_len]);
+    const uts_dist = pr.uts_ns_len > 0 and
+        !std.mem.eql(u8, host_uts_ns[0..h_uns_n], pr.uts_ns[0..pr.uts_ns_len]);
+
+    if (pr.inner_pid != 1 or pr.inner_ppid != 0 or
+        pr.inner_uid != 0 or pr.inner_gid != 0 or
+        !host_match or !host_intact or !pid_dist or !uts_dist)
+    {
+        return error.VerifyFailed;
+    }
+
+    var rec = NsReceipt{
+        .procs = 3,
+        .inner_pid = 1,
+        .inner_ppid = 0,
+        .inner_uid = 0,
+        .inner_gid = 0,
+        .uts_isolated = 1,
+        .pid_ns_distinct = 1,
+        .uts_ns_distinct = 1,
+        .host_len = @intCast(target_host.len),
+        .host_buf = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    @memcpy(rec.host_buf[0..target_host.len], target_host);
+    const kp = deterministic_keypair("caravan-userns-537");
+    sign_receipt(&rec, kp);
+    try verify_receipt(&rec);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: NsError) void {
+    if (res) |_| {
+        unreachable;
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+fn run_selftest() NsError!u8 {
+    const rec = try run_live_container(default_host);
+
+    var rbuf: [1024]u8 = undefined;
+    const ktxt = try format_receipt(&rec, &rbuf);
+    const parsed = try parse_receipt(ktxt);
+    try verify_receipt(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rec.root));
+
+    // Fifteen named refusal checks!
+    expect_err(validate_hostname(""), error.EmptyHostname);
+    const long_h: [max_host_len + 1]u8 = @splat('a');
+    expect_err(validate_hostname(&long_h), error.HostnameTooLong);
+    expect_err(validate_hostname("-bad"), error.BadHostname);
+    expect_err(validate_hostname("bad-"), error.BadHostname);
+    expect_err(validate_hostname("BAD_HOST"), error.BadHostname);
+
+    var mb: [32]u8 = undefined;
+    expect_err(format_id_map(0, 1000, 0, &mb), error.BadIdMap);
+    expect_err(format_id_map(0, 1000, 70000, &mb), error.BadIdMap);
+
+    expect_err(validate_path(""), error.BadPath);
+    expect_err(validate_path("/tmp/a\nb"), error.BadPath);
+
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    expect_err(
+        parse_receipt("format userns-537-v1\nprocs 3\n"),
+        error.MissingField,
+    );
+
+    var bad_t = rec;
+    bad_t.inner_pid = 2;
+    expect_err(verify_receipt(&bad_t), error.TamperedReceipt);
+
+    var bad_s = rec;
+    bad_s.sig[0] ^= 0x80;
+    expect_err(verify_receipt(&bad_s), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "USERNS_PID_SELFTEST_OK procs={d} pid={d} ppid={d} uid={d} " ++
+            "uts=1 pid_ns=1 uts_ns=1 refusals=15 root={s}\n",
+        .{
+            rec.procs,
+            rec.inner_pid,
+            rec.inner_ppid,
+            rec.inner_uid,
+            rhex[0..16],
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        validate_path(args[2]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const rec = run_live_container(default_host) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rbuf: [1024]u8 = undefined;
+        const ktxt = format_receipt(&rec, &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        write_atomic(args[2], ktxt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rec.root, &rhex);
+        print(
+            "USERNS_PID_OK procs={d} pid={d} ppid={d} uid={d} gid={d} " ++
+                "uts=1 pid_ns=1 uts_ns=1 atomic=1 root={s}\n",
+            .{
+                rec.procs,
+                rec.inner_pid,
+                rec.inner_ppid,
+                rec.inner_uid,
+                rec.inner_gid,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_small(args[2], &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const parsed = parse_receipt(txt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        verify_receipt(&parsed) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&parsed.root, &rhex);
+        print(
+            "USERNS_PID_VERIFY_OK procs={d} pid={d} uid={d} uts=1 " ++
+                "ed25519=1 root={s}\n",
+            .{ parsed.procs, parsed.inner_pid, parsed.inner_uid, rhex[0..16] },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

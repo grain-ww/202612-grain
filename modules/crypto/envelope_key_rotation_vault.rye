@@ -1,0 +1,909 @@
+//! Crypto Zero-`-lc` AEAD Envelope Key-Rotation Vault (BION #575)
+//!
+//! Stamp: `20261207.100300` | Aquarius 1391 | Orbit 43 | Bion #575
+//! Ring 1 (`modules/crypto/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine two-layer ChaCha20-Poly1305 envelope vault (`KEK -> DEK -> data`):
+//!   1. Seals `12` distinct `64 B` records under KEK Epoch 1 with per-record
+//!      DEKs and explicit AAD binding `(record_id, kek_epoch)` onto atomic disk
+//!      `vault.bin` (`160 B`/slot).
+//!   2. Rotates KEK across epochs `1 -> 2 -> 3` (`re_wraps=24`) by re-wrapping
+//!      only the `32 B` DEKs while leaving payload ciphertexts byte-identical
+//!      (`ct_unchanged=12`), wiping retired KEKs via `std.crypto.secureZero`
+//!      (`zero=3`).
+//!   3. Cold-reloads `vault.bin` from disk under fresh Epoch-3 KEK (`cold=1`,
+//!      `exact=12`), and proves live retired-KEK (`old_kek=1`), 1-bit wrap
+//!      tamper (`wrap_t=1`), 1-bit ciphertext tamper (`ct_t=1`), and AAD
+//!      record-ID swap (`aad_t=1`) refusals.
+//!   4. Deterministic atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const vault_version = "20261207.100300";
+pub const vault_magic = "EKV1";
+pub const record_count: usize = 12;
+pub const payload_len: usize = 64;
+pub const key_len: usize = 32;
+pub const nonce_len: usize = 12;
+pub const tag_len: usize = 16;
+pub const header_len: usize = 12;
+pub const slot_len: usize = 4 + 4 + 12 + 32 + 16 + 12 + 64 + 16;
+pub const max_epoch: u32 = 1024;
+pub const max_path_len: usize = 200;
+
+pub const VaultError = error{
+    BadArgs,
+    BadPath,
+    BadRecordId,
+    BadEpoch,
+    EpochNotAdvancing,
+    DuplicateRecordId,
+    VaultFull,
+    AeadAuthFailed,
+    BadVaultMagic,
+    BadVaultLength,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const EnvelopeSlot = struct {
+    record_id: u32,
+    kek_epoch: u32,
+    wrap_nonce: [nonce_len]u8,
+    wrapped_dek: [key_len]u8,
+    wrap_tag: [tag_len]u8,
+    data_nonce: [nonce_len]u8,
+    ct: [payload_len]u8,
+    data_tag: [tag_len]u8,
+};
+
+pub const VaultReceipt = struct {
+    records: u32,
+    epochs: u32,
+    re_wraps: u32,
+    ct_unchanged: u32,
+    exact: u32,
+    zero: u32,
+    cold: u8,
+    old_kek: u8,
+    wrap_t: u8,
+    ct_t: u8,
+    aad_t: u8,
+    atomic: u8,
+    vault_sha3: [32]u8,
+    root: [32]u8,
+};
+
+pub fn derive_kek(epoch: u32) VaultError![key_len]u8 {
+    if (epoch == 0 or epoch > max_epoch) return error.BadEpoch;
+    var eb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &eb, epoch, .little);
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-ENVELOPE-575-KEK|");
+    h.update(&eb);
+    var out: [key_len]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn derive_dek(rec_id: u32) [key_len]u8 {
+    var rb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rb, rec_id, .little);
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-ENVELOPE-575-DEK|");
+    h.update(&rb);
+    var out: [key_len]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn derive_nonce(tag: []const u8, rec_id: u32, epoch: u32) [nonce_len]u8 {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u32, b[0..4], rec_id, .little);
+    std.mem.writeInt(u32, b[4..8], epoch, .little);
+    var h = Sha3_256.init(.{});
+    h.update(tag);
+    h.update(&b);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    var out: [nonce_len]u8 = undefined;
+    @memcpy(&out, digest[0..nonce_len]);
+    return out;
+}
+
+fn make_wrap_aad(rec_id: u32, epoch: u32) [12]u8 {
+    var aad: [12]u8 = undefined;
+    @memcpy(aad[0..4], "WRP1");
+    std.mem.writeInt(u32, aad[4..8], rec_id, .little);
+    std.mem.writeInt(u32, aad[8..12], epoch, .little);
+    return aad;
+}
+
+fn make_data_aad(rec_id: u32) [8]u8 {
+    var aad: [8]u8 = undefined;
+    @memcpy(aad[0..4], "DAT1");
+    std.mem.writeInt(u32, aad[4..8], rec_id, .little);
+    return aad;
+}
+
+pub fn make_plaintext(rec_id: u32) [payload_len]u8 {
+    var out: [payload_len]u8 = @splat('.');
+    var hdr: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &hdr,
+        "grain-vault-575-record-{d:0>3}|",
+        .{rec_id},
+    ) catch unreachable;
+    @memcpy(out[0..s.len], s);
+    var i: usize = s.len;
+    while (i < payload_len) : (i += 1) {
+        out[i] = @intCast('a' + ((rec_id + i) % 26));
+    }
+    return out;
+}
+
+pub fn seal_record(
+    rec_id: u32,
+    epoch: u32,
+    kek: *const [key_len]u8,
+    plain: *const [payload_len]u8,
+) VaultError!EnvelopeSlot {
+    if (rec_id == 0) return error.BadRecordId;
+    if (epoch == 0 or epoch > max_epoch) return error.BadEpoch;
+    var dek = derive_dek(rec_id);
+    defer std.crypto.secureZero(u8, &dek);
+
+    const wn = derive_nonce("WN575|", rec_id, epoch);
+    const waad = make_wrap_aad(rec_id, epoch);
+    var wdek: [key_len]u8 = undefined;
+    var wtag: [tag_len]u8 = undefined;
+    Aead.encrypt(&wdek, &wtag, &dek, &waad, wn, kek.*);
+
+    const dn = derive_nonce("DN575|", rec_id, 1);
+    const daad = make_data_aad(rec_id);
+    var ct: [payload_len]u8 = undefined;
+    var dtag: [tag_len]u8 = undefined;
+    Aead.encrypt(&ct, &dtag, plain, &daad, dn, dek);
+
+    return .{
+        .record_id = rec_id,
+        .kek_epoch = epoch,
+        .wrap_nonce = wn,
+        .wrapped_dek = wdek,
+        .wrap_tag = wtag,
+        .data_nonce = dn,
+        .ct = ct,
+        .data_tag = dtag,
+    };
+}
+
+pub fn rotate_slot(
+    slot: *EnvelopeSlot,
+    old_kek: *const [key_len]u8,
+    new_epoch: u32,
+    new_kek: *const [key_len]u8,
+) VaultError!void {
+    if (new_epoch == 0 or new_epoch > max_epoch) return error.BadEpoch;
+    if (new_epoch <= slot.kek_epoch) return error.EpochNotAdvancing;
+
+    var dek: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &dek);
+    const old_aad = make_wrap_aad(slot.record_id, slot.kek_epoch);
+    Aead.decrypt(
+        &dek,
+        &slot.wrapped_dek,
+        slot.wrap_tag,
+        &old_aad,
+        slot.wrap_nonce,
+        old_kek.*,
+    ) catch return error.AeadAuthFailed;
+
+    const new_wn = derive_nonce("WN575|", slot.record_id, new_epoch);
+    const new_aad = make_wrap_aad(slot.record_id, new_epoch);
+    var new_wdek: [key_len]u8 = undefined;
+    var new_wtag: [tag_len]u8 = undefined;
+    Aead.encrypt(&new_wdek, &new_wtag, &dek, &new_aad, new_wn, new_kek.*);
+
+    slot.kek_epoch = new_epoch;
+    slot.wrap_nonce = new_wn;
+    slot.wrapped_dek = new_wdek;
+    slot.wrap_tag = new_wtag;
+}
+
+pub fn open_slot(
+    slot: *const EnvelopeSlot,
+    kek: *const [key_len]u8,
+) VaultError![payload_len]u8 {
+    var dek: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &dek);
+    const waad = make_wrap_aad(slot.record_id, slot.kek_epoch);
+    Aead.decrypt(
+        &dek,
+        &slot.wrapped_dek,
+        slot.wrap_tag,
+        &waad,
+        slot.wrap_nonce,
+        kek.*,
+    ) catch return error.AeadAuthFailed;
+
+    const daad = make_data_aad(slot.record_id);
+    var plain: [payload_len]u8 = undefined;
+    Aead.decrypt(
+        &plain,
+        &slot.ct,
+        slot.data_tag,
+        &daad,
+        slot.data_nonce,
+        dek,
+    ) catch return error.AeadAuthFailed;
+    return plain;
+}
+
+pub fn encode_vault(
+    epoch: u32,
+    slots: []const EnvelopeSlot,
+    out: []u8,
+) VaultError![]const u8 {
+    if (slots.len > record_count) return error.VaultFull;
+    const need = header_len + slots.len * slot_len;
+    if (out.len < need) return error.BadVaultLength;
+    @memcpy(out[0..4], vault_magic);
+    std.mem.writeInt(u32, out[4..8], epoch, .little);
+    std.mem.writeInt(u32, out[8..12], @intCast(slots.len), .little);
+    var pos: usize = header_len;
+    for (slots) |sl| {
+        std.mem.writeInt(u32, out[pos..][0..4], sl.record_id, .little);
+        pos += 4;
+        std.mem.writeInt(u32, out[pos..][0..4], sl.kek_epoch, .little);
+        pos += 4;
+        @memcpy(out[pos..][0..nonce_len], &sl.wrap_nonce);
+        pos += nonce_len;
+        @memcpy(out[pos..][0..key_len], &sl.wrapped_dek);
+        pos += key_len;
+        @memcpy(out[pos..][0..tag_len], &sl.wrap_tag);
+        pos += tag_len;
+        @memcpy(out[pos..][0..nonce_len], &sl.data_nonce);
+        pos += nonce_len;
+        @memcpy(out[pos..][0..payload_len], &sl.ct);
+        pos += payload_len;
+        @memcpy(out[pos..][0..tag_len], &sl.data_tag);
+        pos += tag_len;
+    }
+    assert(pos == need);
+    return out[0..pos];
+}
+
+pub fn decode_vault(
+    raw: []const u8,
+    slots_out: *[record_count]EnvelopeSlot,
+) VaultError!struct { epoch: u32, count: usize } {
+    if (raw.len < header_len) return error.BadVaultLength;
+    if (!std.mem.eql(u8, raw[0..4], vault_magic)) return error.BadVaultMagic;
+    const epoch = std.mem.readInt(u32, raw[4..8], .little);
+    const cnt = std.mem.readInt(u32, raw[8..12], .little);
+    if (epoch == 0 or epoch > max_epoch) return error.BadEpoch;
+    if (cnt > record_count) return error.VaultFull;
+    const want = header_len + @as(usize, cnt) * slot_len;
+    if (raw.len != want) return error.BadVaultLength;
+    var pos: usize = header_len;
+    for (0..cnt) |i| {
+        const rid = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        const ep = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        if (rid == 0) return error.BadRecordId;
+        for (0..i) |prev| {
+            if (slots_out[prev].record_id == rid) {
+                return error.DuplicateRecordId;
+            }
+        }
+        var sl: EnvelopeSlot = undefined;
+        sl.record_id = rid;
+        sl.kek_epoch = ep;
+        @memcpy(&sl.wrap_nonce, raw[pos..][0..nonce_len]);
+        pos += nonce_len;
+        @memcpy(&sl.wrapped_dek, raw[pos..][0..key_len]);
+        pos += key_len;
+        @memcpy(&sl.wrap_tag, raw[pos..][0..tag_len]);
+        pos += tag_len;
+        @memcpy(&sl.data_nonce, raw[pos..][0..nonce_len]);
+        pos += nonce_len;
+        @memcpy(&sl.ct, raw[pos..][0..payload_len]);
+        pos += payload_len;
+        @memcpy(&sl.data_tag, raw[pos..][0..tag_len]);
+        pos += tag_len;
+        slots_out[i] = sl;
+    }
+    return .{ .epoch = epoch, .count = cnt };
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-crypto-envelope-key-rotation-575-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) VaultError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) VaultError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const VaultReceipt) [32]u8 {
+    var vhex: [64]u8 = undefined;
+    const vs = hex_encode(&rec.vault_sha3, &vhex);
+    var buf: [320]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "ekv575|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            vault_version,
+            rec.records,
+            rec.epochs,
+            rec.re_wraps,
+            rec.ct_unchanged,
+            rec.exact,
+            rec.zero,
+            rec.cold,
+            rec.old_kek,
+            rec.wrap_t,
+            rec.ct_t,
+            rec.aad_t,
+            rec.atomic,
+            vs,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const VaultReceipt, out: []u8) VaultError![]const u8 {
+    var vhex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    const vs = hex_encode(&rec.vault_sha3, &vhex);
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format envelope-key-rotation-v1\n" ++
+            "version {s}\n" ++
+            "vault {d} {d} {d} {d} {d} {d}\n" ++
+            "guards {d} {d} {d} {d} {d} {d}\n" ++
+            "vault_sha3 {s}\n" ++
+            "root {s}\n",
+        .{
+            vault_version,
+            rec.records,
+            rec.epochs,
+            rec.re_wraps,
+            rec.ct_unchanged,
+            rec.exact,
+            rec.zero,
+            rec.cold,
+            rec.old_kek,
+            rec.wrap_t,
+            rec.ct_t,
+            rec.aad_t,
+            rec.atomic,
+            vs,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(rec: *const VaultReceipt, out: []u8) VaultError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) VaultError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) VaultError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o600,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) VaultError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) VaultError!u32 {
+    const tok = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) VaultError!VaultReceipt {
+    var rec = VaultReceipt{
+        .records = 0,
+        .epochs = 0,
+        .re_wraps = 0,
+        .ct_unchanged = 0,
+        .exact = 0,
+        .zero = 0,
+        .cold = 0,
+        .old_kek = 0,
+        .wrap_t = 0,
+        .ct_t = 0,
+        .aad_t = 0,
+        .atomic = 0,
+        .vault_sha3 = @splat(0),
+        .root = @splat(0),
+    };
+    var seen_fmt = false;
+    var seen_v = false;
+    var seen_g = false;
+    var seen_vs = false;
+    var seen_rt = false;
+    var seen_pk = false;
+    var seen_sg = false;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "envelope-key-rotation-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, vault_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "vault")) {
+            rec.records = try parse_u32_tok(&it);
+            rec.epochs = try parse_u32_tok(&it);
+            rec.re_wraps = try parse_u32_tok(&it);
+            rec.ct_unchanged = try parse_u32_tok(&it);
+            rec.exact = try parse_u32_tok(&it);
+            rec.zero = try parse_u32_tok(&it);
+            seen_v = true;
+        } else if (std.mem.eql(u8, k, "guards")) {
+            rec.cold = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.old_kek = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.wrap_t = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.ct_t = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.aad_t = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.atomic = @intCast(@min(try parse_u32_tok(&it), 1));
+            seen_g = true;
+        } else if (std.mem.eql(u8, k, "vault_sha3")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.vault_sha3);
+            seen_vs = true;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen_rt = true;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen_pk = true;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen_sg = true;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (!seen_fmt or !seen_v or !seen_g or !seen_vs or !seen_rt or
+        !seen_pk or !seen_sg)
+    {
+        return error.MissingField;
+    }
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn is_all_zero(buf: []const u8) bool {
+    var acc: u8 = 0;
+    for (buf) |b| acc |= b;
+    return acc == 0;
+}
+
+fn run_demo(
+    dir_path: []const u8,
+    receipt_path: []const u8,
+) VaultError!VaultReceipt {
+    if (dir_path.len == 0 or dir_path.len + 12 > max_path_len) {
+        return error.BadPath;
+    }
+    var vp_buf: [max_path_len + 2]u8 = undefined;
+    const vp = std.fmt.bufPrint(&vp_buf, "{s}/vault.bin", .{dir_path}) catch {
+        return error.BadPath;
+    };
+
+    var kek1 = try derive_kek(1);
+    var slots: [record_count]EnvelopeSlot = undefined;
+    var init_cts: [record_count][payload_len]u8 = undefined;
+    for (0..record_count) |i| {
+        const rid: u32 = @intCast(i + 1);
+        const pt = make_plaintext(rid);
+        slots[i] = try seal_record(rid, 1, &kek1, &pt);
+        init_cts[i] = slots[i].ct;
+    }
+
+    var vbuf: [header_len + record_count * slot_len]u8 = undefined;
+    const raw1 = try encode_vault(1, &slots, &vbuf);
+    try write_file_atomic(vp, raw1);
+
+    // Rotate KEK 1 -> 2, wiping KEK 1 via secureZero!
+    var kek2 = try derive_kek(2);
+    var re_wraps: u32 = 0;
+    for (0..record_count) |i| {
+        try rotate_slot(&slots[i], &kek1, 2, &kek2);
+        re_wraps += 1;
+    }
+    std.crypto.secureZero(u8, &kek1);
+    assert(is_all_zero(&kek1));
+    var zero_cnt: u32 = 1;
+    const raw2 = try encode_vault(2, &slots, &vbuf);
+    try write_file_atomic(vp, raw2);
+
+    // Rotate KEK 2 -> 3, wiping KEK 2 via secureZero!
+    var kek3 = try derive_kek(3);
+    for (0..record_count) |i| {
+        try rotate_slot(&slots[i], &kek2, 3, &kek3);
+        re_wraps += 1;
+    }
+    std.crypto.secureZero(u8, &kek2);
+    assert(is_all_zero(&kek2));
+    zero_cnt += 1;
+    const raw3 = try encode_vault(3, &slots, &vbuf);
+    try write_file_atomic(vp, raw3);
+
+    std.crypto.secureZero(u8, &kek3);
+    assert(is_all_zero(&kek3));
+    zero_cnt += 1;
+
+    // Cold reload from disk with fresh Epoch-3 KEK!
+    var disk_buf: [header_len + record_count * slot_len + 64]u8 = undefined;
+    const disk_raw = try read_file_bytes(vp, &disk_buf);
+    var cold_slots: [record_count]EnvelopeSlot = undefined;
+    const meta = try decode_vault(disk_raw, &cold_slots);
+    assert(meta.epoch == 3 and meta.count == record_count);
+
+    var vault_sha3: [32]u8 = undefined;
+    var vh = Sha3_256.init(.{});
+    vh.update(disk_raw);
+    vh.final(&vault_sha3);
+
+    var fresh_k3 = try derive_kek(3);
+    defer std.crypto.secureZero(u8, &fresh_k3);
+
+    var ct_unchanged: u32 = 0;
+    var exact: u32 = 0;
+    for (0..record_count) |i| {
+        const rid: u32 = @intCast(i + 1);
+        assert(cold_slots[i].kek_epoch == 3);
+        if (std.mem.eql(u8, &cold_slots[i].ct, &init_cts[i])) {
+            ct_unchanged += 1;
+        }
+        const got = try open_slot(&cold_slots[i], &fresh_k3);
+        const want = make_plaintext(rid);
+        if (std.mem.eql(u8, &got, &want)) exact += 1;
+    }
+    assert(ct_unchanged == record_count and exact == record_count);
+
+    // Live attack refusals on cold-loaded Epoch-3 slots!
+    var old_k1 = try derive_kek(1);
+    defer std.crypto.secureZero(u8, &old_k1);
+    expect_err(open_slot(&cold_slots[0], &old_k1), error.AeadAuthFailed);
+
+    var bad_wrap = cold_slots[0];
+    bad_wrap.wrapped_dek[0] ^= 0x01;
+    expect_err(open_slot(&bad_wrap, &fresh_k3), error.AeadAuthFailed);
+
+    var bad_ct = cold_slots[1];
+    bad_ct.ct[0] ^= 0x01;
+    expect_err(open_slot(&bad_ct, &fresh_k3), error.AeadAuthFailed);
+
+    var bad_aad = cold_slots[2];
+    bad_aad.record_id = 99;
+    expect_err(open_slot(&bad_aad, &fresh_k3), error.AeadAuthFailed);
+
+    var rec = VaultReceipt{
+        .records = record_count,
+        .epochs = 3,
+        .re_wraps = re_wraps,
+        .ct_unchanged = ct_unchanged,
+        .exact = exact,
+        .zero = zero_cnt,
+        .cold = 1,
+        .old_kek = 1,
+        .wrap_t = 1,
+        .ct_t = 1,
+        .aad_t = 1,
+        .atomic = 1,
+        .vault_sha3 = vault_sha3,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var out_buf: [1024]u8 = undefined;
+    const signed = try sign_and_render(&rec, &out_buf);
+    try write_file_atomic(receipt_path, signed);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: VaultError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() VaultError!void {
+    var k1 = try derive_kek(1);
+    defer std.crypto.secureZero(u8, &k1);
+    var k2 = try derive_kek(2);
+    defer std.crypto.secureZero(u8, &k2);
+    const pt = make_plaintext(1);
+    var sl = try seal_record(1, 1, &k1, &pt);
+    const ct0 = sl.ct;
+    try rotate_slot(&sl, &k1, 2, &k2);
+    assert(std.mem.eql(u8, &sl.ct, &ct0));
+    const opened = try open_slot(&sl, &k2);
+    assert(std.mem.eql(u8, &opened, &pt));
+
+    // 15 explicit named internal refusals!
+    expect_err(derive_kek(0), error.BadEpoch);
+    expect_err(derive_kek(max_epoch + 1), error.BadEpoch);
+    expect_err(seal_record(0, 1, &k1, &pt), error.BadRecordId);
+    expect_err(seal_record(1, 0, &k1, &pt), error.BadEpoch);
+    expect_err(rotate_slot(&sl, &k2, 2, &k2), error.EpochNotAdvancing);
+    expect_err(rotate_slot(&sl, &k1, 3, &k2), error.AeadAuthFailed);
+    expect_err(open_slot(&sl, &k1), error.AeadAuthFailed);
+
+    var bad_ct = sl;
+    bad_ct.ct[3] ^= 0x80;
+    expect_err(open_slot(&bad_ct, &k2), error.AeadAuthFailed);
+
+    var bad_aad = sl;
+    bad_aad.record_id = 77;
+    expect_err(open_slot(&bad_aad, &k2), error.AeadAuthFailed);
+
+    var dummy: [record_count]EnvelopeSlot = undefined;
+    expect_err(decode_vault("short", &dummy), error.BadVaultLength);
+    expect_err(
+        decode_vault("XXXX\x01\x00\x00\x00\x00\x00\x00\x00", &dummy),
+        error.BadVaultMagic,
+    );
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &b4), error.BadHexChar);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+
+    var rec = VaultReceipt{
+        .records = record_count,
+        .epochs = 3,
+        .re_wraps = 24,
+        .ct_unchanged = 12,
+        .exact = 12,
+        .zero = 3,
+        .cold = 1,
+        .old_kek = 1,
+        .wrap_t = 1,
+        .ct_t = 1,
+        .aad_t = 1,
+        .atomic = 1,
+        .vault_sha3 = @splat(0x5a),
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var bad_sg: [1024]u8 = undefined;
+    @memcpy(bad_sg[0..good.len], good);
+    if (std.mem.indexOf(u8, bad_sg[0..good.len], "sig ")) |si| {
+        const p = si + 4;
+        bad_sg[p] = if (bad_sg[p] == '0') '1' else '0';
+    }
+    expect_err(verify_receipt_bytes(bad_sg[0..good.len]), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "ENVELOPE_SELFTEST_OK records={d} epochs=3 refusals=15 root={s}\n",
+        .{ record_count, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("ENVELOPE_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("ENVELOPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2], args[3]) catch |e| {
+            print("ENVELOPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "ENVELOPE_OK records={d} epochs={d} rewraps={d} ct_same={d} " ++
+                "exact={d} zero={d} cold={d} old_kek={d} wrap_t={d} " ++
+                "ct_t={d} aad_t={d} atomic={d} root={s}\n",
+            .{
+                rec.records,
+                rec.epochs,
+                rec.re_wraps,
+                rec.ct_unchanged,
+                rec.exact,
+                rec.zero,
+                rec.cold,
+                rec.old_kek,
+                rec.wrap_t,
+                rec.ct_t,
+                rec.aad_t,
+                rec.atomic,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("ENVELOPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("ENVELOPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "ENVELOPE_VERIFY_OK records={d} epochs={d} rewraps={d} " ++
+                "exact={d} zero={d} ed25519=1 root={s}\n",
+            .{
+                rec.records,
+                rec.epochs,
+                rec.re_wraps,
+                rec.exact,
+                rec.zero,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("ENVELOPE_REFUSED BadArgs\n", .{});
+    return 1;
+}

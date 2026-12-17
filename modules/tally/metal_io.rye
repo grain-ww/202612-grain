@@ -1,0 +1,154 @@
+//! 20261214.093300-est -- Tally Shared Zero-Libc Metal I/O & Hex Library (R0).
+//!
+//! Single-strand Ring-0 zero-`-lc`, zero-heap utility foundation eliminating
+//! duplicated `hex_encode` / `hex_decode` / `write_atomic` / `read_all` /
+//! `write_stderr` / `write_exact` / `read_exact` boilerplate across `modules/`:
+//!   - `hex_encode`, `hex_nibble`, `hex_decode` (lowercase ASCII hex)
+//!   - `write_exact`, `read_exact`, `write_fd`, `write_stdout`, `write_stderr`
+//!   - `write_atomic` (`open(CREAT|TRUNC)` + `write` + `fsync` + `rename`)
+//!   - `read_all` (bounded stack-buffer Linux `open` + `read`)
+//!   - `ct_eql32` (constant-time 32-byte digest comparison)
+
+const std = @import("std");
+const linux = std.os.linux;
+
+pub const MetalIoError = error{
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+};
+
+pub fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+pub fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+pub fn hex_decode(src: []const u8, dst: []u8) MetalIoError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+pub fn ct_eql32(a: *const [32]u8, b: *const [32]u8) bool {
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+pub fn write_exact(fd: i32, data: []const u8) MetalIoError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        off += rc;
+    }
+}
+
+pub fn read_exact(fd: i32, out: []u8) MetalIoError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        off += rc;
+    }
+}
+
+pub fn write_fd(fd: i32, msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(fd, msg[off..].ptr, msg.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+pub fn write_stdout(msg: []const u8) void {
+    write_fd(1, msg);
+}
+
+pub fn write_stderr(msg: []const u8) void {
+    write_fd(2, msg);
+}
+
+pub fn write_atomic(path: []const u8, data: []const u8) MetalIoError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(wrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_all(path: []const u8, out: []u8) MetalIoError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const e = linux.errno(rrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}

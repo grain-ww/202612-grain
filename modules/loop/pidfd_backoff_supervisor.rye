@@ -1,0 +1,970 @@
+//! Loop Zero-`-lc` Linux `pidfd_open` + `epoll` Multi-Worker Supervisor!
+//!
+//! Stamp: `20261207.072230` | Taurus 1367 | Orbit 42 | Bion #562
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux `pidfd_open` + `pidfd_send_signal` + `timerfd` + `epoll`
+//! multi-worker circuit supervisor proving:
+//!   1. Supervises `3` forked OS workers simultaneously via `pidfd_open` and
+//!      per-slot `CLOCK_MONOTONIC` backoff `timerfd` inside ONE `epoll_wait`:
+//!        - Slot 0 (`steady`): stays live (`0` crashes, `0` restarts).
+//!        - Slot 1 (`transient`): exits `42` once, sleeps `10 ms` backoff
+//!          via kernel `timerfd`, restarts & recovers live (`recovered=1`).
+//!        - Slot 2 (`chronic`): exits `77` three times across `10 ms` and
+//!          `20 ms` exponential backoff (`backoff_ms=40`), tripping the circuit
+//!          quarantine fence at `max_crashes=3` (`quarantined=1`).
+//!   2. Sends genuine `pidfd_send_signal(pfd, .TERM)` teardown to surviving
+//!      workers (`teardown=2`), confirming clean exit `0` via `signalfd` +
+//!      `waitpid` and monotonic clock advance (`mono=1`).
+//!   3. Byte-identical atomic Ed25519 `.kyri` receipt + `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const sup_version = "20261207.072230";
+pub const max_path_len: usize = 200;
+pub const num_slots: usize = 3;
+pub const default_max_crashes: u32 = 3;
+pub const max_crashes_limit: u32 = 8;
+pub const default_base_ms: u32 = 10;
+pub const min_base_ms: u32 = 5;
+pub const max_base_ms: u32 = 200;
+pub const default_cap_ms: u32 = 80;
+
+const tag_pid_base: u64 = 100;
+const tag_tmr_base: u64 = 200;
+
+pub const role_steady: u8 = 1;
+pub const role_transient: u8 = 2;
+pub const role_chronic: u8 = 3;
+
+pub const state_idle: u8 = 0;
+pub const state_running: u8 = 1;
+pub const state_backoff: u8 = 2;
+pub const state_quarantined: u8 = 3;
+pub const state_stopped: u8 = 4;
+
+pub const SupError = error{
+    BadArgs,
+    BadPath,
+    BadMaxCrashes,
+    BadBaseMs,
+    BadCapMs,
+    BadSlotId,
+    BadRole,
+    ZeroAttempt,
+    SlotQuarantined,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const SupConfig = struct {
+    max_crashes: u32,
+    base_ms: u32,
+    cap_ms: u32,
+
+    pub fn canonical() SupConfig {
+        return .{
+            .max_crashes = default_max_crashes,
+            .base_ms = default_base_ms,
+            .cap_ms = default_cap_ms,
+        };
+    }
+
+    pub fn validate(self: *const SupConfig) SupError!void {
+        if (self.max_crashes == 0 or self.max_crashes > max_crashes_limit) {
+            return error.BadMaxCrashes;
+        }
+        if (self.base_ms < min_base_ms or self.base_ms > max_base_ms) {
+            return error.BadBaseMs;
+        }
+        if (self.cap_ms < self.base_ms or self.cap_ms > 2000) {
+            return error.BadCapMs;
+        }
+    }
+};
+
+pub fn compute_backoff_ms(cfg: SupConfig, crash_num: u32) SupError!u32 {
+    try cfg.validate();
+    if (crash_num == 0) return error.ZeroAttempt;
+    if (crash_num >= cfg.max_crashes) return error.SlotQuarantined;
+    const shift: u5 = @intCast(@min(crash_num - 1, 16));
+    const raw: u64 = @as(u64, cfg.base_ms) << shift;
+    return @intCast(@min(raw, @as(u64, cfg.cap_ms)));
+}
+
+pub const WorkerSlot = struct {
+    id: u32,
+    role: u8,
+    state: u8,
+    pid: i32,
+    pidfd: i32,
+    tfd: i32,
+    attempt: u32,
+    crashes: u32,
+    restarts: u32,
+    backoff_ms: u32,
+    last_code: u32,
+    clean_stop: u32,
+
+    pub fn init(id: u32, role: u8, tfd: i32) SupError!WorkerSlot {
+        if (id >= num_slots) return error.BadSlotId;
+        if (role != role_steady and role != role_transient and
+            role != role_chronic)
+        {
+            return error.BadRole;
+        }
+        return .{
+            .id = id,
+            .role = role,
+            .state = state_idle,
+            .pid = -1,
+            .pidfd = -1,
+            .tfd = tfd,
+            .attempt = 0,
+            .crashes = 0,
+            .restarts = 0,
+            .backoff_ms = 0,
+            .last_code = 0,
+            .clean_stop = 0,
+        };
+    }
+};
+
+pub const SupReport = struct {
+    workers: u32,
+    spawns: u32,
+    crashes: u32,
+    restarts: u32,
+    backoff_ms: u32,
+    recovered: u32,
+    quarantined: u32,
+    teardown: u32,
+    mono: u32,
+    sup_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) SupError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) SupError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) SupError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) SupError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() SupError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("PIDFD-SUPERVISOR-562-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const SupReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("PIDFD-SUPERVISOR-562-ROOT|");
+    h.update(sup_version);
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.workers, .little);
+    std.mem.writeInt(u32, buf[4..8], r.spawns, .little);
+    std.mem.writeInt(u32, buf[8..12], r.crashes, .little);
+    std.mem.writeInt(u32, buf[12..16], r.restarts, .little);
+    std.mem.writeInt(u32, buf[16..20], r.backoff_ms, .little);
+    std.mem.writeInt(u32, buf[20..24], r.recovered, .little);
+    std.mem.writeInt(u32, buf[24..28], r.quarantined, .little);
+    std.mem.writeInt(u32, buf[28..32], r.teardown, .little);
+    std.mem.writeInt(u32, buf[32..36], r.mono, .little);
+    h.update(&buf);
+    h.update(&r.sup_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *SupReport) SupError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const SupReport) SupError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const SupReport, out: []u8) SupError![]u8 {
+    var sh_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.sup_root, &sh_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.pidfd_backoff_supervisor 1\n" ++
+            "version {s}\n" ++
+            "workers {d}\n" ++
+            "spawns {d}\n" ++
+            "crashes {d}\n" ++
+            "restarts {d}\n" ++
+            "backoff_ms {d}\n" ++
+            "recovered {d}\n" ++
+            "quarantined {d}\n" ++
+            "teardown {d}\n" ++
+            "mono {d}\n" ++
+            "sup_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            sup_version,
+            r.workers,
+            r.spawns,
+            r.crashes,
+            r.restarts,
+            r.backoff_ms,
+            r.recovered,
+            r.quarantined,
+            r.teardown,
+            r.mono,
+            sh_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) SupError!SupReport {
+    var r: SupReport = std.mem.zeroes(SupReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.pidfd_backoff_supervisor")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, sup_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "workers")) {
+            r.workers = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "spawns")) {
+            r.spawns = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "crashes")) {
+            r.crashes = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "restarts")) {
+            r.restarts = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "backoff_ms")) {
+            r.backoff_ms = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "recovered")) {
+            r.recovered = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "quarantined")) {
+            r.quarantined = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "teardown")) {
+            r.teardown = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "mono")) {
+            r.mono = try parse_u32(v);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "sup_root")) {
+            try decode_hex(v, &r.sup_root);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 12;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 13) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) SupError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) SupError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const SupReport,
+) SupError!void {
+    try validate_path(path);
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) SupError!SupReport {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn mono_now_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(ts.sec);
+    const n: u64 = @intCast(ts.nsec);
+    return s * 1_000_000 + n / 1_000;
+}
+
+fn child_worker_main(
+    role: u8,
+    attempt: u32,
+    ready_wr: i32,
+    mask: *const linux.sigset_t,
+) noreturn {
+    const should_crash = (role == role_chronic) or
+        (role == role_transient and attempt == 1);
+    if (should_crash) {
+        _ = linux.close(ready_wr);
+        const code: i32 = if (role == role_transient) 42 else 77;
+        linux.exit_group(code);
+    }
+
+    const s_rc = linux.signalfd(-1, mask, linux.SFD.CLOEXEC);
+    if (linux.errno(s_rc) != .SUCCESS) linux.exit_group(11);
+    const sfd: i32 = @intCast(s_rc);
+
+    const b: [1]u8 = .{'R'};
+    _ = linux.write(ready_wr, &b, 1);
+    _ = linux.close(ready_wr);
+
+    var info: linux.signalfd_siginfo = undefined;
+    while (true) {
+        const r_rc = linux.read(
+            sfd,
+            @ptrCast(&info),
+            @sizeOf(linux.signalfd_siginfo),
+        );
+        const err = linux.errno(r_rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or r_rc != @sizeOf(linux.signalfd_siginfo)) {
+            _ = linux.close(sfd);
+            linux.exit_group(12);
+        }
+        if (info.signo == @intFromEnum(linux.SIG.TERM)) {
+            _ = linux.close(sfd);
+            linux.exit_group(0);
+        }
+    }
+}
+
+fn spawn_slot(
+    slot: *WorkerSlot,
+    epfd: i32,
+    mask: *const linux.sigset_t,
+) SupError!void {
+    if (slot.state == state_quarantined) return error.SlotQuarantined;
+    slot.attempt += 1;
+
+    var p_fds: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&p_fds, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) {
+        _ = linux.close(p_fds[0]);
+        _ = linux.close(p_fds[1]);
+        return error.KernelFailed;
+    }
+    const pid: i32 = @intCast(pid_rc);
+    if (pid == 0) {
+        _ = linux.close(p_fds[0]);
+        child_worker_main(slot.role, slot.attempt, p_fds[1], mask);
+    }
+    _ = linux.close(p_fds[1]);
+
+    // Wait for either 'R' ready byte (healthy) or pipe EOF (immediate crash).
+    var rb: [1]u8 = .{0};
+    while (true) {
+        const rc = linux.read(p_fds[0], &rb, 1);
+        if (linux.errno(rc) == .INTR) continue;
+        break;
+    }
+    _ = linux.close(p_fds[0]);
+
+    const pfd_rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(pfd_rc) != .SUCCESS) {
+        var st: i32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+        return error.KernelFailed;
+    }
+    const pfd: i32 = @intCast(pfd_rc);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_pid_base + slot.id },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        pfd,
+        &ev,
+    )) != .SUCCESS) {
+        _ = linux.close(pfd);
+        return error.KernelFailed;
+    }
+
+    slot.pid = pid;
+    slot.pidfd = pfd;
+    slot.state = state_running;
+}
+
+fn arm_oneshot_timer(tfd: i32, ms: u32) SupError!void {
+    const nsecs: isize = @intCast(@as(u64, ms) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 0 },
+        .it_value = .{ .sec = 0, .nsec = nsecs },
+    };
+    if (linux.errno(linux.timerfd_settime(tfd, .{}, &spec, null)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+}
+
+fn drain_timer(tfd: i32) SupError!void {
+    var val: u64 = 0;
+    const rc = linux.read(tfd, @ptrCast(&val), 8);
+    if (linux.errno(rc) != .SUCCESS or rc != 8 or val == 0) {
+        return error.KernelFailed;
+    }
+}
+
+fn decode_exit_code(wstatus: i32) u32 {
+    const u: u32 = @bitCast(wstatus);
+    return (u >> 8) & 0xff;
+}
+
+pub fn run_live_supervisor(cfg: SupConfig) SupError!SupReport {
+    try cfg.validate();
+
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .TERM);
+    var old_mask = linux.sigemptyset();
+    if (linux.errno(linux.sigprocmask(
+        linux.SIG.BLOCK,
+        &mask,
+        &old_mask,
+    )) != .SUCCESS) return error.KernelFailed;
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const roles = [num_slots]u8{ role_steady, role_transient, role_chronic };
+    var slots: [num_slots]WorkerSlot = undefined;
+    var idx: usize = 0;
+    while (idx < num_slots) : (idx += 1) {
+        const t_rc = linux.timerfd_create(
+            .MONOTONIC,
+            .{ .CLOEXEC = true, .NONBLOCK = true },
+        );
+        if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+        const tfd: i32 = @intCast(t_rc);
+        slots[idx] = try WorkerSlot.init(@intCast(idx), roles[idx], tfd);
+
+        var ev_t = linux.epoll_event{
+            .events = linux.EPOLL.IN,
+            .data = .{ .u64 = tag_tmr_base + idx },
+        };
+        if (linux.errno(linux.epoll_ctl(
+            epfd,
+            linux.EPOLL.CTL_ADD,
+            tfd,
+            &ev_t,
+        )) != .SUCCESS) return error.KernelFailed;
+    }
+    defer {
+        var ci: usize = 0;
+        while (ci < num_slots) : (ci += 1) {
+            if (slots[ci].pidfd >= 0) {
+                _ = linux.pidfd_send_signal(slots[ci].pidfd, .KILL, null, 0);
+                var st: i32 = 0;
+                _ = linux.waitpid(slots[ci].pid, &st, 0);
+                _ = linux.close(slots[ci].pidfd);
+                slots[ci].pidfd = -1;
+            }
+            if (slots[ci].tfd >= 0) _ = linux.close(slots[ci].tfd);
+        }
+    }
+
+    const t0_us = mono_now_us();
+    var spawns: u32 = 0;
+    idx = 0;
+    while (idx < num_slots) : (idx += 1) {
+        try spawn_slot(&slots[idx], epfd, &mask);
+        spawns += 1;
+    }
+
+    // Drive epoll_wait until Slot 1 recovers (attempt==2, running) AND
+    // Slot 2 trips circuit quarantine (state_quarantined).
+    var evs: [8]linux.epoll_event = undefined;
+    var steps: u32 = 0;
+    while (steps < 64) : (steps += 1) {
+        const s1_ready = slots[1].state == state_running and
+            slots[1].attempt == 2;
+        const s2_fenced = slots[2].state == state_quarantined;
+        if (s1_ready and s2_fenced) break;
+
+        const n_rc = linux.epoll_wait(epfd, &evs, evs.len, 1000);
+        const err = linux.errno(n_rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or n_rc == 0) return error.KernelFailed;
+
+        const n: usize = @intCast(n_rc);
+        var ei: usize = 0;
+        while (ei < n) : (ei += 1) {
+            const tag = evs[ei].data.u64;
+            if (tag >= tag_pid_base and tag < tag_pid_base + num_slots) {
+                const sid: usize = @intCast(tag - tag_pid_base);
+                const sl = &slots[sid];
+                _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, sl.pidfd, null);
+                _ = linux.close(sl.pidfd);
+                sl.pidfd = -1;
+
+                var wst: i32 = 0;
+                if (linux.errno(linux.waitpid(sl.pid, &wst, 0)) != .SUCCESS) {
+                    return error.KernelFailed;
+                }
+                sl.pid = -1;
+                sl.last_code = decode_exit_code(wst);
+                sl.crashes += 1;
+
+                if (sl.crashes >= cfg.max_crashes) {
+                    sl.state = state_quarantined;
+                } else {
+                    const delay = try compute_backoff_ms(cfg, sl.crashes);
+                    sl.backoff_ms += delay;
+                    sl.state = state_backoff;
+                    try arm_oneshot_timer(sl.tfd, delay);
+                }
+            } else if (tag >= tag_tmr_base and tag < tag_tmr_base + num_slots) {
+                const sid: usize = @intCast(tag - tag_tmr_base);
+                const sl = &slots[sid];
+                try drain_timer(sl.tfd);
+                if (sl.state == state_backoff) {
+                    sl.restarts += 1;
+                    try spawn_slot(sl, epfd, &mask);
+                    spawns += 1;
+                }
+            }
+        }
+    }
+
+    // Clean pidfd_send_signal(.TERM) teardown of surviving workers (0 & 1)!
+    var teardown: u32 = 0;
+    idx = 0;
+    while (idx < num_slots) : (idx += 1) {
+        const sl = &slots[idx];
+        if (sl.state == state_running and sl.pidfd >= 0) {
+            if (linux.errno(linux.pidfd_send_signal(
+                sl.pidfd,
+                .TERM,
+                null,
+                0,
+            )) != .SUCCESS) return error.KernelFailed;
+
+            var wst: i32 = 0;
+            if (linux.errno(linux.waitpid(sl.pid, &wst, 0)) != .SUCCESS) {
+                return error.KernelFailed;
+            }
+            _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, sl.pidfd, null);
+            _ = linux.close(sl.pidfd);
+            sl.pidfd = -1;
+            sl.pid = -1;
+            if (wst != 0) return error.VerifyFailed;
+            sl.clean_stop = 1;
+            sl.state = state_stopped;
+            teardown += 1;
+        }
+    }
+
+    const t1_us = mono_now_us();
+    const mono_ok: u32 = if (t1_us > t0_us) 1 else 0;
+
+    // Deterministic slot-ordered digest independent of OS timer interleaving!
+    var sh = Sha3_256.init(.{});
+    sh.update("PIDFD-SUPERVISOR-562-SLOTS|");
+    var total_crashes: u32 = 0;
+    var total_restarts: u32 = 0;
+    var total_backoff: u32 = 0;
+    var recovered: u32 = 0;
+    var quarantined: u32 = 0;
+
+    idx = 0;
+    while (idx < num_slots) : (idx += 1) {
+        const sl = &slots[idx];
+        total_crashes += sl.crashes;
+        total_restarts += sl.restarts;
+        total_backoff += sl.backoff_ms;
+        if (sl.role == role_transient and sl.crashes == 1 and
+            sl.restarts == 1 and sl.clean_stop == 1)
+        {
+            recovered += 1;
+        }
+        if (sl.state == state_quarantined) quarantined += 1;
+
+        var sbuf: [28]u8 = undefined;
+        std.mem.writeInt(u32, sbuf[0..4], sl.id, .little);
+        std.mem.writeInt(u32, sbuf[4..8], sl.role, .little);
+        std.mem.writeInt(u32, sbuf[8..12], sl.state, .little);
+        std.mem.writeInt(u32, sbuf[12..16], sl.crashes, .little);
+        std.mem.writeInt(u32, sbuf[16..20], sl.restarts, .little);
+        std.mem.writeInt(u32, sbuf[20..24], sl.backoff_ms, .little);
+        std.mem.writeInt(u32, sbuf[24..28], sl.last_code, .little);
+        sh.update(&sbuf);
+    }
+
+    if (spawns != 6 or total_crashes != 4 or total_restarts != 3) {
+        return error.VerifyFailed;
+    }
+    if (total_backoff != 40 or recovered != 1 or quarantined != 1) {
+        return error.VerifyFailed;
+    }
+    if (teardown != 2 or mono_ok != 1) return error.VerifyFailed;
+
+    var sup_root: [32]u8 = undefined;
+    sh.final(&sup_root);
+
+    var rep = SupReport{
+        .workers = num_slots,
+        .spawns = spawns,
+        .crashes = total_crashes,
+        .restarts = total_restarts,
+        .backoff_ms = total_backoff,
+        .recovered = recovered,
+        .quarantined = quarantined,
+        .teardown = teardown,
+        .mono = mono_ok,
+        .sup_root = sup_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: SupError) SupError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() SupError!void {
+    const cfg = SupConfig.canonical();
+    const rep = try run_live_supervisor(cfg);
+
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(rtxt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+
+    // 1..5 Config & path refusals
+    const bad_mc = SupConfig{ .max_crashes = 0, .base_ms = 10, .cap_ms = 80 };
+    try expect_err(bad_mc.validate(), error.BadMaxCrashes);
+    refusals += 1;
+    const hi_mc = SupConfig{ .max_crashes = 99, .base_ms = 10, .cap_ms = 80 };
+    try expect_err(hi_mc.validate(), error.BadMaxCrashes);
+    refusals += 1;
+    const bad_bm = SupConfig{ .max_crashes = 3, .base_ms = 2, .cap_ms = 80 };
+    try expect_err(bad_bm.validate(), error.BadBaseMs);
+    refusals += 1;
+    const bad_cp = SupConfig{ .max_crashes = 3, .base_ms = 20, .cap_ms = 10 };
+    try expect_err(bad_cp.validate(), error.BadCapMs);
+    refusals += 1;
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // 6..11 Backoff, slot, role, & quarantine fence refusals
+    try expect_err(compute_backoff_ms(cfg, 0), error.ZeroAttempt);
+    refusals += 1;
+    try expect_err(compute_backoff_ms(cfg, 3), error.SlotQuarantined);
+    refusals += 1;
+    try expect_err(WorkerSlot.init(9, role_steady, -1), error.BadSlotId);
+    refusals += 1;
+    try expect_err(WorkerSlot.init(0, 99, -1), error.BadRole);
+    refusals += 1;
+
+    var qslot = try WorkerSlot.init(2, role_chronic, -1);
+    qslot.state = state_quarantined;
+    var dummy_m = linux.sigemptyset();
+    try expect_err(spawn_slot(&qslot, -1, &dummy_m), error.SlotQuarantined);
+    refusals += 1;
+
+    // Verify backoff clamping (cap=30 -> crash 1 gives 10, crash 3 gives 30)
+    const cap_cfg = SupConfig{ .max_crashes = 5, .base_ms = 10, .cap_ms = 30 };
+    if ((try compute_backoff_ms(cap_cfg, 1)) != 10) return error.VerifyFailed;
+    if ((try compute_backoff_ms(cap_cfg, 3)) != 30) return error.VerifyFailed;
+    try expect_err(compute_backoff_ms(cap_cfg, 5), error.SlotQuarantined);
+    refusals += 1;
+
+    // 12..15 Receipt format, hex, tampered receipt, & bad Ed25519 signature
+    try expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.crashes += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "PIDFD_SUP_SELFTEST_OK workers={d} spawns={d} crashes={d} " ++
+            "restarts={d} backoff={d} rec={d} quar={d} tear={d} mono={d} " ++
+            "refusals={d} root={s}\n",
+        .{
+            rep.workers,
+            rep.spawns,
+            rep.crashes,
+            rep.restarts,
+            rep.backoff_ms,
+            rep.recovered,
+            rep.quarantined,
+            rep.teardown,
+            rep.mono,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: pidfd_backoff_supervisor selftest | --demo <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) SupError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_supervisor(SupConfig.canonical());
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "PIDFD_SUP_OK workers={d} spawns={d} crashes={d} restarts={d} " ++
+                "backoff={d} rec={d} quar={d} tear={d} mono={d} atomic=1 " ++
+                "root={s}\n",
+            .{
+                rep.workers,
+                rep.spawns,
+                rep.crashes,
+                rep.restarts,
+                rep.backoff_ms,
+                rep.recovered,
+                rep.quarantined,
+                rep.teardown,
+                rep.mono,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "PIDFD_SUP_VERIFY_OK workers={d} restarts={d} quar={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ rep.workers, rep.restarts, rep.quarantined, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

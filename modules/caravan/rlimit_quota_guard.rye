@@ -1,0 +1,802 @@
+//! modules/caravan/rlimit_quota_guard.rye -- Pure Zero-`-lc` Linux `prlimit64`
+//! Resource-Quota Sandbox (`CORE=0`, `NOFILE`, `FSIZE`, & `AS` Live Proofs)!
+//!
+//! Stamp: `20261207.014200` | Taurus 1307 | Orbit 38 | Milestone Bion #530
+//! Ring 1 (`modules/caravan/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Enforces four hard Linux kernel resource quotas via `prlimit64(2)` across
+//! four isolated forked child processes on Linux `6.18.52`:
+//!   1. Child 1: `RLIMIT_CORE=0` (+ hard-ceiling `-EPERM` raise refusal) and
+//!      `RLIMIT_NOFILE=16` hitting real kernel `-EMFILE` on pipe allocation.
+//!   2. Child 2: `RLIMIT_FSIZE=4096` (`SIG_IGN`) hitting real kernel `-EFBIG`.
+//!   3. Child 3: `RLIMIT_FSIZE=4096` (`SIG_DFL`) trapped by kernel `SIGXFSZ`.
+//!   4. Child 4: `RLIMIT_AS=64 MiB` hitting real kernel `-ENOMEM` on `128 MiB`.
+//!   5. Deterministic byte-identical atomic Ed25519 `.kyri` receipt + 15 ref!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const min_nofile: u64 = 8;
+pub const max_nofile: u64 = 4096;
+pub const min_fsize: u64 = 4096;
+pub const max_fsize: u64 = 64 * 1024 * 1024;
+pub const min_as: u64 = 16 * 1024 * 1024;
+pub const max_as: u64 = 4 * 1024 * 1024 * 1024;
+pub const max_path_len: usize = 200;
+
+pub const QuotaError = error{
+    CoreDumpNotZero,
+    NofileOutOfRange,
+    FsizeOutOfRange,
+    AsOutOfRange,
+    SoftExceedsHard,
+    PrlimitFailed,
+    ForkFailed,
+    ChildFailed,
+    IoFailed,
+    BadPath,
+    BadArgs,
+    BadReceipt,
+    TamperedReceipt,
+    VerifyFailed,
+    QuotaNotEnforced,
+};
+
+pub const QuotaProfile = struct {
+    core_cur: u64,
+    core_max: u64,
+    nofile_cur: u64,
+    nofile_max: u64,
+    fsize_cur: u64,
+    fsize_max: u64,
+    as_cur: u64,
+    as_max: u64,
+
+    pub fn canonical() QuotaProfile {
+        return QuotaProfile{
+            .core_cur = 0,
+            .core_max = 0,
+            .nofile_cur = 16,
+            .nofile_max = 16,
+            .fsize_cur = 4096,
+            .fsize_max = 4096,
+            .as_cur = 64 * 1024 * 1024,
+            .as_max = 64 * 1024 * 1024,
+        };
+    }
+
+    pub fn validate(self: *const QuotaProfile) QuotaError!void {
+        if (self.core_cur > self.core_max or
+            self.nofile_cur > self.nofile_max or
+            self.fsize_cur > self.fsize_max or
+            self.as_cur > self.as_max)
+        {
+            return error.SoftExceedsHard;
+        }
+        if (self.core_cur != 0 or self.core_max != 0) {
+            return error.CoreDumpNotZero;
+        }
+        if (self.nofile_cur < min_nofile or self.nofile_max > max_nofile) {
+            return error.NofileOutOfRange;
+        }
+        if (self.fsize_cur < min_fsize or self.fsize_max > max_fsize) {
+            return error.FsizeOutOfRange;
+        }
+        if (self.as_cur < min_as or self.as_max > max_as) {
+            return error.AsOutOfRange;
+        }
+    }
+
+    pub fn digest(self: *const QuotaProfile) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("CARAVAN-RLIMIT-PROFILE-530|");
+        const vals = [_]u64{
+            self.core_cur,
+            self.core_max,
+            self.nofile_cur,
+            self.nofile_max,
+            self.fsize_cur,
+            self.fsize_max,
+            self.as_cur,
+            self.as_max,
+        };
+        var b8: [8]u8 = undefined;
+        for (vals) |v| {
+            std.mem.writeInt(u64, &b8, v, .little);
+            h.update(&b8);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+pub const QuotaStats = struct {
+    core_zero_ok: u8,
+    eperm_raise_ok: u8,
+    emfile_ok: u8,
+    efbig_ok: u8,
+    sigxfsz_ok: u8,
+    enomem_ok: u8,
+    root: [32]u8,
+};
+
+pub const VerifiedReceipt = struct {
+    stats: QuotaStats,
+    pub_key: [32]u8,
+};
+
+fn close_fd(fd: i32) void {
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+fn unlink_z(path: [:0]const u8) void {
+    _ = linux.unlink(path.ptr);
+}
+
+fn validate_path(p: []const u8) QuotaError!void {
+    if (p.len == 0 or p.len > max_path_len) return error.BadPath;
+    for (p) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn fmt_z(
+    buf: []u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) QuotaError![:0]const u8 {
+    @memset(buf, 0);
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch {
+        return error.BadPath;
+    };
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+fn set_rlimit(res: linux.rlimit_resource, cur: u64, max: u64) QuotaError!void {
+    if (cur > max) return error.SoftExceedsHard;
+    const lim = linux.rlimit{ .cur = cur, .max = max };
+    const r = linux.prlimit(0, res, &lim, null);
+    if (linux.errno(r) != .SUCCESS) return error.PrlimitFailed;
+}
+
+fn get_rlimit(res: linux.rlimit_resource) QuotaError!linux.rlimit {
+    var got = linux.rlimit{ .cur = 0, .max = 0 };
+    const r = linux.prlimit(0, res, null, &got);
+    if (linux.errno(r) != .SUCCESS) return error.PrlimitFailed;
+    return got;
+}
+
+fn probe_core_and_nofile(prof: *const QuotaProfile) QuotaError!void {
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) return error.ForkFailed;
+    const pid: i32 = @intCast(fk);
+    if (pid == 0) {
+        // 1. Lock RLIMIT_CORE=0 and confirm readback + -EPERM on raise attempt!
+        set_rlimit(.CORE, prof.core_cur, prof.core_max) catch {
+            linux.exit_group(11);
+        };
+        const got = get_rlimit(.CORE) catch linux.exit_group(12);
+        if (got.cur != 0 or got.max != 0) linux.exit_group(13);
+        const higher = linux.rlimit{ .cur = 4096, .max = 4096 };
+        const rr = linux.prlimit(0, .CORE, &higher, null);
+        if (linux.errno(rr) != .PERM) linux.exit_group(14);
+
+        // 2. Lock RLIMIT_NOFILE and allocate pipes until kernel returns EMFILE!
+        set_rlimit(.NOFILE, prof.nofile_cur, prof.nofile_max) catch {
+            linux.exit_group(15);
+        };
+        var opened: [64]i32 = @splat(-1);
+        var count: usize = 0;
+        var hit_emfile = false;
+        var i: usize = 0;
+        while (i < 32) : (i += 1) {
+            var pfd: [2]i32 = .{ -1, -1 };
+            const pr = linux.pipe2(&pfd, linux.O{ .CLOEXEC = true });
+            const e = linux.errno(pr);
+            if (e == .MFILE) {
+                hit_emfile = true;
+                break;
+            }
+            if (e != .SUCCESS) linux.exit_group(16);
+            if (count + 2 <= opened.len) {
+                opened[count] = pfd[0];
+                opened[count + 1] = pfd[1];
+                count += 2;
+            }
+        }
+        var j: usize = 0;
+        while (j < count) : (j += 1) close_fd(opened[j]);
+        if (!hit_emfile) linux.exit_group(17);
+        linux.exit_group(0);
+    }
+    var st: i32 = 0;
+    const wp = linux.waitpid(pid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if ((stu & 0x7f) != 0 or ((stu >> 8) & 0xff) != 0) {
+        return error.QuotaNotEnforced;
+    }
+}
+
+fn probe_fsize_efbig(
+    prof: *const QuotaProfile,
+    path: [:0]const u8,
+) QuotaError!void {
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) return error.ForkFailed;
+    const pid: i32 = @intCast(fk);
+    if (pid == 0) {
+        const sa = linux.Sigaction{
+            .handler = .{ .handler = linux.SIG.IGN },
+            .mask = linux.sigemptyset(),
+            .flags = 0,
+        };
+        _ = linux.sigaction(linux.SIG.XFSZ, &sa, null);
+        set_rlimit(.FSIZE, prof.fsize_cur, prof.fsize_max) catch {
+            linux.exit_group(21);
+        };
+        const fl = linux.O{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .CLOEXEC = true,
+        };
+        const orv = linux.openat(linux.AT.FDCWD, path.ptr, fl, 0o600);
+        if (linux.errno(orv) != .SUCCESS) linux.exit_group(22);
+        const fd: i32 = @intCast(orv);
+        var blk: [4096]u8 = @splat(0x41);
+        const w1 = linux.write(fd, &blk, blk.len);
+        if (linux.errno(w1) != .SUCCESS or w1 != 4096) linux.exit_group(23);
+        const extra = [_]u8{0x42};
+        const w2 = linux.write(fd, &extra, 1);
+        const e2 = linux.errno(w2);
+        close_fd(fd);
+        if (e2 != .FBIG) linux.exit_group(24);
+        linux.exit_group(0);
+    }
+    var st: i32 = 0;
+    const wp = linux.waitpid(pid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if ((stu & 0x7f) != 0 or ((stu >> 8) & 0xff) != 0) {
+        return error.QuotaNotEnforced;
+    }
+}
+
+fn probe_fsize_sigxfsz(
+    prof: *const QuotaProfile,
+    path: [:0]const u8,
+) QuotaError!void {
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) return error.ForkFailed;
+    const pid: i32 = @intCast(fk);
+    if (pid == 0) {
+        const sa = linux.Sigaction{
+            .handler = .{ .handler = linux.SIG.DFL },
+            .mask = linux.sigemptyset(),
+            .flags = 0,
+        };
+        _ = linux.sigaction(linux.SIG.XFSZ, &sa, null);
+        set_rlimit(.FSIZE, prof.fsize_cur, prof.fsize_max) catch {
+            linux.exit_group(31);
+        };
+        const fl = linux.O{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .CLOEXEC = true,
+        };
+        const orv = linux.openat(linux.AT.FDCWD, path.ptr, fl, 0o600);
+        if (linux.errno(orv) != .SUCCESS) linux.exit_group(32);
+        const fd: i32 = @intCast(orv);
+        var blk: [4096]u8 = @splat(0x43);
+        const w1 = linux.write(fd, &blk, blk.len);
+        if (linux.errno(w1) != .SUCCESS or w1 != 4096) linux.exit_group(33);
+        const extra = [_]u8{0x44};
+        _ = linux.write(fd, &extra, 1);
+        close_fd(fd);
+        linux.exit_group(34);
+    }
+    var st: i32 = 0;
+    const wp = linux.waitpid(pid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if ((stu & 0x7f) != @intFromEnum(linux.SIG.XFSZ)) {
+        return error.QuotaNotEnforced;
+    }
+}
+
+fn probe_as_enomem(prof: *const QuotaProfile) QuotaError!void {
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) return error.ForkFailed;
+    const pid: i32 = @intCast(fk);
+    if (pid == 0) {
+        set_rlimit(.AS, prof.as_cur, prof.as_max) catch linux.exit_group(41);
+        const req: usize = @intCast(prof.as_max * 2);
+        const m = linux.mmap(
+            null,
+            req,
+            linux.PROT{ .READ = true, .WRITE = true },
+            linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        if (linux.errno(m) != .NOMEM) linux.exit_group(42);
+        linux.exit_group(0);
+    }
+    var st: i32 = 0;
+    const wp = linux.waitpid(pid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if ((stu & 0x7f) != 0 or ((stu >> 8) & 0xff) != 0) {
+        return error.QuotaNotEnforced;
+    }
+}
+
+pub fn compute_quota_root(prof_hash: *const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-RLIMIT-ROOT-530|1|1|1|1|1|1|");
+    h.update(prof_hash);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn run_live_quotas() QuotaError!QuotaStats {
+    const prof = QuotaProfile.canonical();
+    try prof.validate();
+    const p_hash = prof.digest();
+
+    const pid_val: u32 = @intCast(linux.getpid());
+    var b_f1: [96]u8 = undefined;
+    var b_f2: [96]u8 = undefined;
+    const f1 = try fmt_z(&b_f1, "/tmp/rl_530_efbig_{d}.dat", .{pid_val});
+    const f2 = try fmt_z(&b_f2, "/tmp/rl_530_xfsz_{d}.dat", .{pid_val});
+    defer {
+        unlink_z(f1);
+        unlink_z(f2);
+    }
+
+    try probe_core_and_nofile(&prof);
+    try probe_fsize_efbig(&prof, f1);
+    try probe_fsize_sigxfsz(&prof, f2);
+    try probe_as_enomem(&prof);
+
+    return QuotaStats{
+        .core_zero_ok = 1,
+        .eperm_raise_ok = 1,
+        .emfile_ok = 1,
+        .efbig_ok = 1,
+        .sigxfsz_ok = 1,
+        .enomem_ok = 1,
+        .root = compute_quota_root(&p_hash),
+    };
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    assert(dst.len >= src.len * 2);
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) QuotaError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) QuotaError!void {
+    if (src.len != dst.len * 2) return error.BadReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn signer_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-RLIMIT-SIGNER-530");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn format_receipt_kyri(st: QuotaStats, out: []u8) QuotaError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    var body_buf: [320]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "rlimit_quota_receipt 20261207.014200\n" ++
+            "core_zero_ok {d}\n" ++
+            "eperm_raise_ok {d}\n" ++
+            "emfile_ok {d}\n" ++
+            "efbig_ok {d}\n" ++
+            "sigxfsz_ok {d}\n" ++
+            "enomem_ok {d}\n" ++
+            "root {s}\n",
+        .{
+            st.core_zero_ok,
+            st.eperm_raise_ok,
+            st.emfile_ok,
+            st.efbig_ok,
+            st.sigxfsz_ok,
+            st.enomem_ok,
+            rs,
+        },
+    ) catch return error.IoFailed;
+
+    const kp = signer_keypair();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+
+    return std.fmt.bufPrint(
+        out,
+        "{s}pk {s}\nsig {s}\n",
+        .{ body, pks, sigs },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u8_field(line: []const u8, key: []const u8) QuotaError!u8 {
+    if (!std.mem.startsWith(u8, line, key)) return error.BadReceipt;
+    return std.fmt.parseInt(u8, line[key.len..], 10) catch {
+        return error.BadReceipt;
+    };
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) QuotaError!VerifiedReceipt {
+    const pk_mark = "\npk ";
+    const pk_pos = std.mem.indexOf(u8, txt, pk_mark) orelse {
+        return error.BadReceipt;
+    };
+    const body = txt[0 .. pk_pos + 1];
+    const tail = txt[pk_pos + 1 ..];
+
+    var it = std.mem.splitScalar(u8, body, '\n');
+    const hdr = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, hdr, "rlimit_quota_receipt ")) {
+        return error.BadReceipt;
+    }
+    const core_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "core_zero_ok ",
+    );
+    const eperm_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "eperm_raise_ok ",
+    );
+    const emfile_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "emfile_ok ",
+    );
+    const efbig_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "efbig_ok ",
+    );
+    const xfsz_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "sigxfsz_ok ",
+    );
+    const enomem_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "enomem_ok ",
+    );
+    const rline = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, rline, "root ")) return error.BadReceipt;
+    var root: [32]u8 = undefined;
+    try hex_decode(rline["root ".len..], &root);
+
+    var tit = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = tit.next() orelse return error.BadReceipt;
+    const sig_line = tit.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, pk_line, "pk ")) return error.BadReceipt;
+    if (!std.mem.startsWith(u8, sig_line, "sig ")) return error.BadReceipt;
+
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    try hex_decode(pk_line["pk ".len..], &pk_bytes);
+    try hex_decode(sig_line["sig ".len..], &sig_bytes);
+
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch {
+        return error.TamperedReceipt;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(body, pk) catch return error.TamperedReceipt;
+
+    if (core_ok != 1 or eperm_ok != 1 or emfile_ok != 1 or
+        efbig_ok != 1 or xfsz_ok != 1 or enomem_ok != 1)
+    {
+        return error.VerifyFailed;
+    }
+    return VerifiedReceipt{
+        .stats = .{
+            .core_zero_ok = core_ok,
+            .eperm_raise_ok = eperm_ok,
+            .emfile_ok = emfile_ok,
+            .efbig_ok = efbig_ok,
+            .sigxfsz_ok = xfsz_ok,
+            .enomem_ok = enomem_ok,
+            .root = root,
+        },
+        .pub_key = pk_bytes,
+    };
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) QuotaError!void {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    var tbuf: [240]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const tz = try fmt_z(&tbuf, "{s}.tmp.{d}", .{ path, linux.getpid() });
+
+    const fl = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const r = linux.openat(linux.AT.FDCWD, tz.ptr, fl, 0o644);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) {
+            close_fd(fd);
+            unlink_z(tz);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    _ = linux.fsync(fd);
+    close_fd(fd);
+    const rn = linux.rename(tz.ptr, pz.ptr);
+    if (linux.errno(rn) != .SUCCESS) {
+        unlink_z(tz);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) QuotaError![]const u8 {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const fl = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, pz.ptr, fl, 0);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = linux.read(fd, out.ptr + off, out.len - off);
+        if (linux.errno(n) != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        off += n;
+    }
+    return out[0..off];
+}
+
+fn expect_err(comptime T: type, res: QuotaError!T, want: QuotaError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest() QuotaError!void {
+    const st = try run_live_quotas();
+    assert(st.core_zero_ok == 1 and st.eperm_raise_ok == 1);
+    assert(st.emfile_ok == 1 and st.efbig_ok == 1);
+    assert(st.sigxfsz_ok == 1 and st.enomem_ok == 1);
+
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(st, &kbuf);
+    const vr = try verify_receipt_kyri(ktxt);
+    assert(std.mem.eql(u8, &vr.stats.root, &st.root));
+
+    var refusals: u32 = 0;
+
+    // R1: Non-zero core dump limit
+    var p1 = QuotaProfile.canonical();
+    p1.core_cur = 1024;
+    p1.core_max = 1024;
+    expect_err(void, p1.validate(), error.CoreDumpNotZero);
+    refusals += 1;
+
+    // R2: Soft core > hard core
+    var p2 = QuotaProfile.canonical();
+    p2.core_cur = 1;
+    p2.core_max = 0;
+    expect_err(void, p2.validate(), error.SoftExceedsHard);
+    refusals += 1;
+
+    // R3: NOFILE below floor
+    var p3 = QuotaProfile.canonical();
+    p3.nofile_cur = 4;
+    expect_err(void, p3.validate(), error.NofileOutOfRange);
+    refusals += 1;
+
+    // R4: NOFILE above cap
+    var p4 = QuotaProfile.canonical();
+    p4.nofile_max = 8192;
+    expect_err(void, p4.validate(), error.NofileOutOfRange);
+    refusals += 1;
+
+    // R5: NOFILE soft > hard
+    var p5 = QuotaProfile.canonical();
+    p5.nofile_cur = 32;
+    p5.nofile_max = 16;
+    expect_err(void, p5.validate(), error.SoftExceedsHard);
+    refusals += 1;
+
+    // R6: FSIZE below floor
+    var p6 = QuotaProfile.canonical();
+    p6.fsize_cur = 512;
+    expect_err(void, p6.validate(), error.FsizeOutOfRange);
+    refusals += 1;
+
+    // R7: FSIZE above cap
+    var p7 = QuotaProfile.canonical();
+    p7.fsize_max = max_fsize + 4096;
+    expect_err(void, p7.validate(), error.FsizeOutOfRange);
+    refusals += 1;
+
+    // R8: AS below floor
+    var p8 = QuotaProfile.canonical();
+    p8.as_cur = 1024 * 1024;
+    expect_err(void, p8.validate(), error.AsOutOfRange);
+    refusals += 1;
+
+    // R9: AS above cap
+    var p9 = QuotaProfile.canonical();
+    p9.as_max = max_as + 4096;
+    expect_err(void, p9.validate(), error.AsOutOfRange);
+    refusals += 1;
+
+    // R10: set_rlimit with soft > hard
+    expect_err(void, set_rlimit(.CORE, 10, 5), error.SoftExceedsHard);
+    refusals += 1;
+
+    // R11: Empty path
+    expect_err(void, validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // R12: Path with newline
+    expect_err(void, validate_path("/tmp/x\ny"), error.BadPath);
+    refusals += 1;
+
+    // R13: Receipt missing pk marker
+    expect_err(VerifiedReceipt, verify_receipt_kyri("bad"), error.BadReceipt);
+    refusals += 1;
+
+    // R14: Receipt tampered header
+    var bad: [640]u8 = undefined;
+    @memcpy(bad[0..ktxt.len], ktxt);
+    bad[0] = 'Z';
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.BadReceipt,
+    );
+    refusals += 1;
+
+    // R15: Receipt tampered field -> Ed25519 TamperedReceipt
+    @memcpy(bad[0..ktxt.len], ktxt);
+    if (std.mem.indexOf(u8, bad[0..ktxt.len], "enomem_ok 1")) |pos| {
+        bad[pos + "enomem_ok ".len] = '0';
+    }
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.TamperedReceipt,
+    );
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    print(
+        "RLIMIT_QUOTA_SELFTEST_OK core0=1 emfile=1 efbig=1 xfsz=1 " ++
+            "enomem=1 refusals={d} root={s}\n",
+        .{ refusals, rs[0..16] },
+    );
+}
+
+fn print_refusal(e: QuotaError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const st = run_live_quotas() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [640]u8 = undefined;
+        const ktxt = format_receipt_kyri(st, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&st.root, &rh);
+        print(
+            "RLIMIT_QUOTA_OK core0=1 eperm=1 emfile=1 efbig=1 xfsz=1 " ++
+                "enomem=1 atomic=1 root={s}\n",
+            .{rs[0..16]},
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&rec.stats.root, &rh);
+        print(
+            "RLIMIT_QUOTA_VERIFY_OK core0=1 emfile=1 efbig=1 xfsz=1 " ++
+                "enomem=1 ed25519=1 root={s}\n",
+            .{rs[0..16]},
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

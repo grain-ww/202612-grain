@@ -1,0 +1,266 @@
+//! 20261214.201800-est -- Bion #723: Live Multi-Pier Loopback TCP Federation.
+//!
+//! Zero-`-lc`, zero-heap, zero-symlink Ring-3 bare-metal orchestrator directly
+//! `@import`ing 5 pure `.glow` Mirror-Rye twins across 4 rooms (`amphora`,
+//! `comlink`, `blaze`, `skislope`), running a live 2-process loopback TCP WAL
+//! replication + anti-entropy Merkle sync + Blaze DAG + SkiSlope WOOD compute
+//! + zero-dust patronage clearing cycle with SHA3-256 & Ed25519 receipt!
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const rep = @import("../amphora/rye/wal_replica_core.rye");
+const ae = @import("../comlink/rye/anti_entropy_sync.rye");
+const blz = @import("../blaze/rye/dag_wave_scheduler.rye");
+const wd = @import("rye/wood_dispatch_core.rye");
+const pat = @import("rye/patronage_clear_wood.rye");
+
+const FedErr = error{
+    SocketFailed,
+    IoFailed,
+    ChildFailed,
+    StageFailed,
+    CheckFailed,
+    ReceiptFailed,
+};
+
+const Bound = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral() FedErr!Bound {
+    const st: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, st, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    const addr = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&addr),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.SocketFailed;
+    var act: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&act),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, act.port) };
+}
+
+fn write_exact(fd: i32, data: []const u8) FedErr!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) return error.IoFailed;
+        off += w;
+    }
+}
+
+fn read_exact(fd: i32, out: []u8) FedErr!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const r = linux.read(fd, out[off..].ptr, out.len - off);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) return error.IoFailed;
+        off += r;
+    }
+}
+
+fn run_follower(lfd: i32) u8 {
+    var sa: linux.sockaddr.in = undefined;
+    var sl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const arc = linux.accept(lfd, @ptrCast(&sa), &sl);
+    if (linux.errno(arc) != .SUCCESS) return 2;
+    const cfd: i32 = @intCast(arc);
+    defer _ = linux.close(cfd);
+
+    // Receive 5 u64 words: pay1, pay2, pay3, bkt1_dig, bkt4_dig
+    var req: [40]u8 = undefined;
+    read_exact(cfd, &req) catch return 3;
+    const p1 = std.mem.readInt(u64, req[0..8], .little);
+    const p2 = std.mem.readInt(u64, req[8..16], .little);
+    const p3 = std.mem.readInt(u64, req[16..24], .little);
+    const d1 = std.mem.readInt(u64, req[24..32], .little);
+    const d4 = std.mem.readInt(u64, req[32..40], .little);
+
+    var fr = rep.init_rep(1) catch return 4;
+    _ = rep.append_entry(&fr, 1, p1, 0) catch return 5;
+    _ = rep.append_entry(&fr, 1, p2, 0) catch return 6;
+    const flsn = rep.append_entry(&fr, 1, p3, 0) catch return 7;
+
+    var pb = ae.init_ring() catch return 8;
+    _ = ae.put_bucket(&pb, 1, d1, 0) catch return 9;
+    const rt = ae.put_bucket(&pb, 4, d4, 0) catch return 10;
+
+    var ack: [24]u8 = undefined;
+    std.mem.writeInt(u64, ack[0..8], flsn, .little);
+    std.mem.writeInt(u64, ack[8..16], fr.hash, .little);
+    std.mem.writeInt(u64, ack[16..24], rt, .little);
+    write_exact(cfd, &ack) catch return 11;
+    return 0;
+}
+
+fn run_live() FedErr!void {
+    const bnd = try bind_ephemeral();
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.close(bnd.fd);
+        return error.ChildFailed;
+    }
+    const pid: i32 = @intCast(frc);
+    if (pid == 0) {
+        const ec = run_follower(bnd.fd);
+        _ = linux.close(bnd.fd);
+        linux.exit_group(ec);
+    }
+    _ = linux.close(bnd.fd);
+
+    // 1. Schedule 4-node Blaze DAG & dispatch 3 SkiSlope WOOD jobs
+    var dg = blz.init_dag() catch return error.StageFailed;
+    _ = blz.add_edge(&dg, 2, 0, 0) catch return error.StageFailed;
+    _ = blz.add_edge(&dg, 2, 1, 0) catch return error.StageFailed;
+    _ = blz.add_edge(&dg, 3, 2, 0) catch return error.StageFailed;
+    const w1 = blz.run_wave(&dg, 2, 4, 0) catch return error.StageFailed;
+    const w2 = blz.run_wave(&dg, 2, 4, 0) catch return error.StageFailed;
+    const w3 = blz.run_wave(&dg, 2, 4, 0) catch return error.StageFailed;
+    if (w1 != 2 or w2 != 1 or w3 != 1 or dg.done != 15) {
+        return error.CheckFailed;
+    }
+
+    var pool = wd.init_pool(8) catch return error.StageFailed;
+    const j1 = wd.submit_job(&pool, 4, 500, 100) catch return error.StageFailed;
+    const j2 = wd.submit_job(&pool, 3, 500, 100) catch return error.StageFailed;
+    const j3 = wd.submit_job(&pool, 2, 500, 100) catch return error.StageFailed;
+    _ = wd.finish_job(&pool, j1, 4, 0) catch return error.StageFailed;
+    _ = wd.finish_job(&pool, j2, 3, 0) catch return error.StageFailed;
+    _ = wd.finish_job(&pool, j3, 2, 0) catch return error.StageFailed;
+
+    // 2. Append 3 WAL entries + mutate 2 anti-entropy buckets on Leader Pier
+    var lr = rep.init_rep(1) catch return error.StageFailed;
+    _ = rep.append_entry(&lr, 1, 7231, 0) catch return error.StageFailed;
+    _ = rep.append_entry(&lr, 1, 7232, 0) catch return error.StageFailed;
+    const lsn = rep.append_entry(&lr, 1, 7233, 0) catch {
+        return error.StageFailed;
+    };
+    var pa = ae.init_ring() catch return error.StageFailed;
+    _ = ae.put_bucket(&pa, 1, 97231, 0) catch return error.StageFailed;
+    const lrt = ae.put_bucket(&pa, 4, 97234, 0) catch return error.StageFailed;
+
+    // 3. Replicate over live loopback TCP to Follower Pier & verify ACK
+    const st: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const src = linux.socket(linux.AF.INET, st, 0);
+    if (linux.errno(src) != .SUCCESS) return error.SocketFailed;
+    const sfd: i32 = @intCast(src);
+    defer _ = linux.close(sfd);
+    const addr = loopback_addr(bnd.port);
+    if (linux.errno(linux.connect(
+        sfd,
+        @ptrCast(&addr),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    var req: [40]u8 = undefined;
+    std.mem.writeInt(u64, req[0..8], 7231, .little);
+    std.mem.writeInt(u64, req[8..16], 7232, .little);
+    std.mem.writeInt(u64, req[16..24], 7233, .little);
+    std.mem.writeInt(u64, req[24..32], 97231, .little);
+    std.mem.writeInt(u64, req[32..40], 97234, .little);
+    try write_exact(sfd, &req);
+
+    var ack: [24]u8 = undefined;
+    try read_exact(sfd, &ack);
+    const flsn = std.mem.readInt(u64, ack[0..8], .little);
+    const fhsh = std.mem.readInt(u64, ack[8..16], .little);
+    const frt = std.mem.readInt(u64, ack[16..24], .little);
+
+    var wst: i32 = 0;
+    _ = linux.waitpid(pid, &wst, 0);
+    if ((wst & 0xff) != 0 or ((wst >> 8) & 0xff) != 0) {
+        return error.ChildFailed;
+    }
+    if (flsn != lsn or fhsh != lr.hash or frt != lrt) return error.CheckFailed;
+
+    // 4. Advance quorum commit & clear WOOD patronage with exact conservation
+    _ = rep.ack_follower(&lr, 1, 1, flsn) catch return error.StageFailed;
+    const cmt = rep.ack_follower(&lr, 2, 1, flsn) catch {
+        return error.StageFailed;
+    };
+    if (cmt != 3) return error.CheckFailed;
+
+    var ldgr = pat.init_ledger(10000) catch return error.StageFailed;
+    _ = pat.settle_job(&ldgr, 1, 2500, 0) catch return error.StageFailed;
+    _ = pat.settle_job(&ldgr, 2, 3333, 0) catch return error.StageFailed;
+    _ = pat.settle_job(&ldgr, 3, 1167, 0) catch return error.StageFailed;
+    const okc = pat.check_cons(ldgr, 10000, 0, 0) catch {
+        return error.StageFailed;
+    };
+    const sj = pat.seal_epoch(&ldgr) catch return error.StageFailed;
+    if (okc != 1 or sj != 3) return error.CheckFailed;
+
+    var h = Sha3.init(.{});
+    var mb: [32]u8 = undefined;
+    std.mem.writeInt(u64, mb[0..8], cmt, .little);
+    std.mem.writeInt(u64, mb[8..16], lr.hash, .little);
+    std.mem.writeInt(u64, mb[16..24], lrt, .little);
+    std.mem.writeInt(
+        u64,
+        mb[24..32],
+        ldgr.work + ldgr.stew + ldgr.com,
+        .little,
+    );
+    h.update(&mb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var hex: [16]u8 = undefined;
+    const hx = "0123456789abcdef";
+    var k: usize = 0;
+    while (k < 8) : (k += 1) {
+        hex[k * 2] = hx[dig[k] >> 4];
+        hex[k * 2 + 1] = hx[dig[k] & 0x0f];
+    }
+
+    var out: [144]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &out,
+        "SKISLOPE_FED_PIER_LIVE_OK procs=2 mirrors=5 cmt=3 conv=1 " ++
+            "cons=10000 merkle={s}\n",
+        .{hex},
+    ) catch return error.StageFailed;
+    rsign.write_signed_receipt(
+        "/tmp/skislope_fed_pier_live_723.kyri",
+        line,
+        "grain-skislope-fed-pier-live-bion-723-v1",
+    ) catch return error.ReceiptFailed;
+    mio.write_stderr(line);
+}
+
+pub fn main() void {
+    run_live() catch {
+        mio.write_stderr("SKISLOPE_FED_PIER_LIVE_FAIL\n");
+        std.process.exit(1);
+    };
+}

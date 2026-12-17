@@ -1,0 +1,1474 @@
+//! Comlink Zero-`-lc` Ed25519+X25519+AEAD Multi-Peer Loopback TCP Gossip Mesh!
+//!
+//! Stamp: `20261207.055200` | Gemini 1353 | Orbit 41 | Milestone Bion #555
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 4-process encrypted peer-to-peer anti-entropy gossip mesh on Linux:
+//!   1. Forks `4` real OS loopback TCP peer daemons (`127.0.0.1:0`), each
+//!      holding a distinct Ed25519 identity and disjoint initial 4-entry slice
+//!      of a 16-entry SHA3 universe (`peer p` starts with `4*p..4*p+3`).
+//!   2. Drives 2 gossip rounds across 4 peer-to-peer loopback TCP edges
+//!      (`0<->1`, `2<->3`, `1<->2`, `3<->0`): every edge runs mutual Ed25519 +
+//!      X25519 handshake, ChaCha20-Poly1305 bidirectional push-pull delta sync
+//!      (`48` encrypted transfers), & `secureZero` wipe of shared/ephemeral
+//!      secrets -> all `4/4` peers converge to bit-identical `16/16` state!
+//!   3. Proves live 1-bit wire ciphertext tamper rejection (`tamper=1`,
+//!      `AeadAuthFailed`), clean exit of all `4` daemons (`exits=4`),
+//!      byte-identical atomic Ed25519 `.kyri` receipt, & `15` refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const mesh_version = "20261207.055200";
+pub const num_peers: usize = 4;
+pub const coord_id: u8 = 4;
+pub const total_identities: usize = 5;
+pub const total_entries: usize = 16;
+pub const full_mask: u16 = 0xffff;
+
+pub const hello_len: usize = 104;
+pub const hdr_len: usize = 12;
+pub const max_plain_len: usize = 96;
+pub const tag_len: usize = 16;
+pub const max_path_len: usize = 200;
+
+const role_client: u8 = 1;
+const role_server: u8 = 2;
+
+const dir_c2s: u8 = 1;
+const dir_s2c: u8 = 2;
+
+const op_gossip_mask: u8 = 1;
+const op_gossip_entry: u8 = 2;
+const op_gossip_done: u8 = 3;
+const op_do_gossip: u8 = 10;
+const op_do_gossip_ok: u8 = 11;
+const op_query: u8 = 12;
+const op_query_ok: u8 = 13;
+const op_stop: u8 = 14;
+const op_stop_ok: u8 = 15;
+
+pub const MeshError = error{
+    BadArgs,
+    BadPath,
+    BadPeerId,
+    BadRole,
+    BadMagic,
+    BadFrameLen,
+    BadSeq,
+    BadHandshakeSig,
+    WeakX25519Key,
+    AeadAuthFailed,
+    DivergentMesh,
+    TamperUncaught,
+    SocketFailed,
+    KernelFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const OpenedFrame = struct {
+    op: u8,
+    len: usize,
+};
+
+pub const SessionKeys = struct {
+    k_c2s: [32]u8,
+    k_s2c: [32]u8,
+};
+
+pub const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+pub const PeerState = struct {
+    peer_id: u8,
+    mask: u16,
+    entries: [total_entries][32]u8,
+    zeroed: u32,
+    tamper_rej: u32,
+
+    pub fn init_disjoint(pid: u8) PeerState {
+        var st = PeerState{
+            .peer_id = pid,
+            .mask = 0,
+            .entries = @splat(@splat(0)),
+            .zeroed = 0,
+            .tamper_rej = 0,
+        };
+        const base: usize = @as(usize, pid) * 4;
+        for (0..4) |k| {
+            const idx = base + k;
+            st.entries[idx] = entry_digest(@intCast(idx));
+            st.mask |= @as(u16, 1) << @intCast(idx);
+        }
+        return st;
+    }
+
+    pub fn merge_entry(self: *PeerState, idx: u8, dig: [32]u8) bool {
+        if (idx >= total_entries) return false;
+        const bit: u16 = @as(u16, 1) << @intCast(idx);
+        if ((self.mask & bit) != 0) return false;
+        self.entries[idx] = dig;
+        self.mask |= bit;
+        return true;
+    }
+
+    pub fn state_root(self: *const PeerState) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("GOSSIP-555-STATE|");
+        var b2: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b2, self.mask, .little);
+        h.update(&b2);
+        for (0..total_entries) |i| {
+            const bit: u16 = @as(u16, 1) << @intCast(i);
+            if ((self.mask & bit) != 0) {
+                h.update(&self.entries[i]);
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+pub const MeshReport = struct {
+    peers: u32,
+    entries: u32,
+    rounds: u32,
+    edges: u32,
+    transfers: u32,
+    converged: u32,
+    tamper_rej: u32,
+    zeroed: u32,
+    clean_exits: u32,
+    mesh_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+fn sha3_bytes(label: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn entry_digest(idx: u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GOSSIP-555-ENTRY|");
+    const b = [1]u8{idx};
+    h.update(&b);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn oracle_full_root() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GOSSIP-555-STATE|");
+    var b2: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b2, full_mask, .little);
+    h.update(&b2);
+    for (0..total_entries) |i| {
+        const d = entry_digest(@intCast(i));
+        h.update(&d);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn identity_keypair(id: u8) MeshError!Ed25519.KeyPair {
+    if (id >= total_identities) return error.BadPeerId;
+    var h = Sha3_256.init(.{});
+    h.update("GOSSIP-555-ID|");
+    const b = [1]u8{id};
+    h.update(&b);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+fn ephemeral_x25519(id: u8, role: u8, nonce_ctr: u32) X25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("GOSSIP-555-X25519|");
+    var b6: [6]u8 = undefined;
+    b6[0] = id;
+    b6[1] = role;
+    std.mem.writeInt(u32, b6[2..6], nonce_ctr, .little);
+    h.update(&b6);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return X25519.KeyPair.generateDeterministic(seed);
+}
+
+pub fn build_hello(
+    peer_id: u8,
+    role: u8,
+    xpub: [32]u8,
+    id_kp: Ed25519.KeyPair,
+) MeshError![hello_len]u8 {
+    if (peer_id >= total_identities) return error.BadPeerId;
+    if (role != role_client and role != role_server) return error.BadRole;
+    var out: [hello_len]u8 = undefined;
+    @memcpy(out[0..4], "GMH1");
+    out[4] = role;
+    out[5] = peer_id;
+    out[6] = 0;
+    out[7] = 0;
+    @memcpy(out[8..40], &xpub);
+    const sig = id_kp.sign(out[0..40], null) catch {
+        return error.BadHandshakeSig;
+    };
+    const sb = sig.toBytes();
+    @memcpy(out[40..104], &sb);
+    return out;
+}
+
+pub const VerifiedHello = struct {
+    peer_id: u8,
+    xpub: [32]u8,
+};
+
+pub fn verify_hello(
+    pkt: []const u8,
+    want_role: u8,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+) MeshError!VerifiedHello {
+    if (pkt.len != hello_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, pkt[0..4], "GMH1")) return error.BadMagic;
+    if (pkt[4] != want_role) return error.BadRole;
+    const pid = pkt[5];
+    if (pid >= total_identities) return error.BadPeerId;
+    var sb: [64]u8 = undefined;
+    @memcpy(&sb, pkt[40..104]);
+    const sig = Ed25519.Signature.fromBytes(sb);
+    sig.verify(pkt[0..40], pubkeys[pid]) catch return error.BadHandshakeSig;
+    var xpub: [32]u8 = undefined;
+    @memcpy(&xpub, pkt[8..40]);
+    return .{ .peer_id = pid, .xpub = xpub };
+}
+
+pub fn derive_session_keys(
+    my_sec: [32]u8,
+    peer_pub: [32]u8,
+    c_hello: *const [hello_len]u8,
+    s_hello: *const [hello_len]u8,
+) MeshError!SessionKeys {
+    var shared = X25519.scalarmult(my_sec, peer_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer std.crypto.secureZero(u8, &shared);
+
+    var h1 = Sha3_256.init(.{});
+    h1.update("GOSSIP-555-C2S|");
+    h1.update(&shared);
+    h1.update(c_hello);
+    h1.update(s_hello);
+    var k_c2s: [32]u8 = undefined;
+    h1.final(&k_c2s);
+
+    var h2 = Sha3_256.init(.{});
+    h2.update("GOSSIP-555-S2C|");
+    h2.update(&shared);
+    h2.update(c_hello);
+    h2.update(s_hello);
+    var k_s2c: [32]u8 = undefined;
+    h2.final(&k_s2c);
+
+    return .{ .k_c2s = k_c2s, .k_s2c = k_s2c };
+}
+
+fn make_nonce(dir: u8, seq: u32) [12]u8 {
+    var n: [12]u8 = @splat(0);
+    n[0] = 'G';
+    n[1] = 'M';
+    n[2] = dir;
+    std.mem.writeInt(u32, n[8..12], seq, .little);
+    return n;
+}
+
+pub fn seal_frame(
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: u32,
+    plain: []const u8,
+    out: []u8,
+) MeshError!usize {
+    if (plain.len > max_plain_len) return error.BadFrameLen;
+    const total = hdr_len + plain.len + tag_len;
+    if (out.len < total) return error.BadFrameLen;
+    @memcpy(out[0..4], "GMF1");
+    out[4] = dir;
+    out[5] = op;
+    std.mem.writeInt(u16, out[6..8], @intCast(plain.len), .little);
+    std.mem.writeInt(u32, out[8..12], seq, .little);
+    const nonce = make_nonce(dir, seq);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(
+        out[hdr_len .. hdr_len + plain.len],
+        &tag,
+        plain,
+        out[0..hdr_len],
+        nonce,
+        key,
+    );
+    @memcpy(out[hdr_len + plain.len .. total], &tag);
+    return total;
+}
+
+pub fn open_frame(
+    key: [32]u8,
+    want_dir: u8,
+    want_seq: u32,
+    hdr: *const [hdr_len]u8,
+    ct_tag: []const u8,
+    plain_out: []u8,
+) MeshError!OpenedFrame {
+    if (!std.mem.eql(u8, hdr[0..4], "GMF1")) return error.BadMagic;
+    if (hdr[4] != want_dir) return error.BadRole;
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    const seq = std.mem.readInt(u32, hdr[8..12], .little);
+    if (seq != want_seq) return error.BadSeq;
+    if (plen > max_plain_len or ct_tag.len != plen + tag_len) {
+        return error.BadFrameLen;
+    }
+    if (plain_out.len < plen) return error.BadFrameLen;
+    const nonce = make_nonce(want_dir, seq);
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, ct_tag[plen .. plen + tag_len]);
+    Aead.decrypt(
+        plain_out[0..plen],
+        ct_tag[0..plen],
+        tag,
+        hdr[0..hdr_len],
+        nonce,
+        key,
+    ) catch return error.AeadAuthFailed;
+    return .{ .op = hdr[5], .len = plen };
+}
+
+fn write_all_fd(fd: i32, data: []const u8) MeshError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_exact_fd(fd: i32, out: []u8) MeshError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn send_enc(
+    fd: i32,
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: *u32,
+    plain: []const u8,
+) MeshError!void {
+    var wire: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+    const n = try seal_frame(key, dir, op, seq.*, plain, &wire);
+    seq.* += 1;
+    try write_all_fd(fd, wire[0..n]);
+}
+
+fn recv_enc(
+    fd: i32,
+    key: [32]u8,
+    want_dir: u8,
+    seq: *u32,
+    plain_out: []u8,
+) MeshError!OpenedFrame {
+    var hdr: [hdr_len]u8 = undefined;
+    try read_exact_fd(fd, &hdr);
+    if (!std.mem.eql(u8, hdr[0..4], "GMF1")) return error.BadMagic;
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    if (plen > max_plain_len) return error.BadFrameLen;
+    var ct_tag: [max_plain_len + tag_len]u8 = undefined;
+    try read_exact_fd(fd, ct_tag[0 .. plen + tag_len]);
+    const res = try open_frame(
+        key,
+        want_dir,
+        seq.*,
+        &hdr,
+        ct_tag[0 .. plen + tag_len],
+        plain_out,
+    );
+    seq.* += 1;
+    return res;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral_tcp() MeshError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    const ra = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    if (linux.errno(ra) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn tcp_connect(port: u16) MeshError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+const HandshakeRes = struct {
+    peer_id: u8,
+    keys: SessionKeys,
+};
+
+fn client_handshake(
+    fd: i32,
+    my_id: u8,
+    my_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    ctr: u32,
+) MeshError!HandshakeRes {
+    var xkp = ephemeral_x25519(my_id, role_client, ctr);
+    defer std.crypto.secureZero(u8, &xkp.secret_key);
+
+    const ch = try build_hello(my_id, role_client, xkp.public_key, my_kp);
+    try write_all_fd(fd, &ch);
+
+    var sh: [hello_len]u8 = undefined;
+    try read_exact_fd(fd, &sh);
+    const vh = try verify_hello(&sh, role_server, pubkeys);
+    const keys = try derive_session_keys(xkp.secret_key, vh.xpub, &ch, &sh);
+    return .{ .peer_id = vh.peer_id, .keys = keys };
+}
+
+fn server_handshake(
+    fd: i32,
+    my_id: u8,
+    my_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    ctr: u32,
+) MeshError!HandshakeRes {
+    var xkp = ephemeral_x25519(my_id, role_server, ctr);
+    defer std.crypto.secureZero(u8, &xkp.secret_key);
+
+    var ch: [hello_len]u8 = undefined;
+    try read_exact_fd(fd, &ch);
+    const vh = try verify_hello(&ch, role_client, pubkeys);
+
+    const sh = try build_hello(my_id, role_server, xkp.public_key, my_kp);
+    try write_all_fd(fd, &sh);
+
+    const keys = try derive_session_keys(xkp.secret_key, vh.xpub, &ch, &sh);
+    return .{ .peer_id = vh.peer_id, .keys = keys };
+}
+
+fn run_outbound_gossip(
+    st: *PeerState,
+    my_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    target_port: u16,
+    ctr: u32,
+) MeshError!u32 {
+    const fd = try tcp_connect(target_port);
+    defer _ = linux.close(fd);
+
+    var hs = try client_handshake(fd, st.peer_id, my_kp, pubkeys, ctr);
+    defer {
+        std.crypto.secureZero(u8, &hs.keys.k_c2s);
+        std.crypto.secureZero(u8, &hs.keys.k_s2c);
+        st.zeroed += 1;
+    }
+
+    var cseq: u32 = 1;
+    var sseq: u32 = 1;
+    var m_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &m_buf, st.mask, .little);
+    try send_enc(fd, hs.keys.k_c2s, dir_c2s, op_gossip_mask, &cseq, &m_buf);
+
+    var pbuf: [max_plain_len]u8 = undefined;
+    const sm = try recv_enc(fd, hs.keys.k_s2c, dir_s2c, &sseq, &pbuf);
+    if (sm.op != op_gossip_mask or sm.len != 2) return error.BadFrameLen;
+    const peer_mask = std.mem.readInt(u16, pbuf[0..2], .little);
+
+    var xfers: u32 = 0;
+    const to_push: u16 = st.mask & (~peer_mask);
+    for (0..total_entries) |i| {
+        const bit: u16 = @as(u16, 1) << @intCast(i);
+        if ((to_push & bit) != 0) {
+            var eb: [33]u8 = undefined;
+            eb[0] = @intCast(i);
+            @memcpy(eb[1..33], &st.entries[i]);
+            try send_enc(
+                fd,
+                hs.keys.k_c2s,
+                dir_c2s,
+                op_gossip_entry,
+                &cseq,
+                &eb,
+            );
+            xfers += 1;
+        }
+    }
+    try send_enc(fd, hs.keys.k_c2s, dir_c2s, op_gossip_done, &cseq, &.{});
+
+    while (true) {
+        const fr = try recv_enc(fd, hs.keys.k_s2c, dir_s2c, &sseq, &pbuf);
+        if (fr.op == op_gossip_done) break;
+        if (fr.op != op_gossip_entry or fr.len != 33) return error.BadFrameLen;
+        var dig: [32]u8 = undefined;
+        @memcpy(&dig, pbuf[1..33]);
+        if (st.merge_entry(pbuf[0], dig)) {
+            xfers += 1;
+        }
+    }
+    return xfers;
+}
+
+fn run_peer_daemon(
+    peer_id: u8,
+    listen_fd: i32,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+) noreturn {
+    const my_kp = identity_keypair(peer_id) catch linux.exit_group(2);
+    var st = PeerState.init_disjoint(peer_id);
+    var sess_ctr: u32 = 1;
+    var running = true;
+
+    while (running) {
+        const arc = linux.accept(listen_fd, null, null);
+        const ae = linux.errno(arc);
+        if (ae == .INTR) continue;
+        if (ae != .SUCCESS) linux.exit_group(3);
+        const cfd: i32 = @intCast(arc);
+        defer _ = linux.close(cfd);
+
+        sess_ctr += 1;
+        var hs = server_handshake(cfd, peer_id, my_kp, pubkeys, sess_ctr) catch
+            continue;
+        defer {
+            std.crypto.secureZero(u8, &hs.keys.k_c2s);
+            std.crypto.secureZero(u8, &hs.keys.k_s2c);
+            st.zeroed += 1;
+        }
+
+        var cseq: u32 = 1;
+        var sseq: u32 = 1;
+        var pbuf: [max_plain_len]u8 = undefined;
+        const f1 = recv_enc(
+            cfd,
+            hs.keys.k_c2s,
+            dir_c2s,
+            &cseq,
+            &pbuf,
+        ) catch |err| {
+            if (err == error.AeadAuthFailed) {
+                st.tamper_rej += 1;
+                _ = linux.write(cfd, "AEAD", 4);
+            }
+            continue;
+        };
+
+        if (f1.op == op_gossip_mask and f1.len == 2) {
+            const cli_mask = std.mem.readInt(u16, pbuf[0..2], .little);
+            const my_before = st.mask;
+            var mb: [2]u8 = undefined;
+            std.mem.writeInt(u16, &mb, my_before, .little);
+            send_enc(
+                cfd,
+                hs.keys.k_s2c,
+                dir_s2c,
+                op_gossip_mask,
+                &sseq,
+                &mb,
+            ) catch continue;
+
+            while (true) {
+                const fr = recv_enc(
+                    cfd,
+                    hs.keys.k_c2s,
+                    dir_c2s,
+                    &cseq,
+                    &pbuf,
+                ) catch break;
+                if (fr.op == op_gossip_done) break;
+                if (fr.op == op_gossip_entry and fr.len == 33) {
+                    var dig: [32]u8 = undefined;
+                    @memcpy(&dig, pbuf[1..33]);
+                    _ = st.merge_entry(pbuf[0], dig);
+                }
+            }
+            const to_send: u16 = my_before & (~cli_mask);
+            for (0..total_entries) |i| {
+                const bit: u16 = @as(u16, 1) << @intCast(i);
+                if ((to_send & bit) != 0) {
+                    var eb: [33]u8 = undefined;
+                    eb[0] = @intCast(i);
+                    @memcpy(eb[1..33], &st.entries[i]);
+                    send_enc(
+                        cfd,
+                        hs.keys.k_s2c,
+                        dir_s2c,
+                        op_gossip_entry,
+                        &sseq,
+                        &eb,
+                    ) catch break;
+                }
+            }
+            send_enc(
+                cfd,
+                hs.keys.k_s2c,
+                dir_s2c,
+                op_gossip_done,
+                &sseq,
+                &.{},
+            ) catch continue;
+        } else if (f1.op == op_do_gossip and f1.len == 2) {
+            const tport = std.mem.readInt(u16, pbuf[0..2], .little);
+            sess_ctr += 1;
+            const xfers = run_outbound_gossip(
+                &st,
+                my_kp,
+                pubkeys,
+                tport,
+                sess_ctr,
+            ) catch continue;
+            var resp: [6]u8 = undefined;
+            std.mem.writeInt(u32, resp[0..4], xfers, .little);
+            std.mem.writeInt(u16, resp[4..6], st.mask, .little);
+            send_enc(
+                cfd,
+                hs.keys.k_s2c,
+                dir_s2c,
+                op_do_gossip_ok,
+                &sseq,
+                &resp,
+            ) catch continue;
+        } else if (f1.op == op_query) {
+            var qbuf: [42]u8 = undefined;
+            std.mem.writeInt(u16, qbuf[0..2], st.mask, .little);
+            std.mem.writeInt(u32, qbuf[2..6], st.tamper_rej, .little);
+            std.mem.writeInt(u32, qbuf[6..10], st.zeroed, .little);
+            const sr = st.state_root();
+            @memcpy(qbuf[10..42], &sr);
+            send_enc(
+                cfd,
+                hs.keys.k_s2c,
+                dir_s2c,
+                op_query_ok,
+                &sseq,
+                &qbuf,
+            ) catch continue;
+        } else if (f1.op == op_stop) {
+            send_enc(cfd, hs.keys.k_s2c, dir_s2c, op_stop_ok, &sseq, &.{}) catch
+                {};
+            running = false;
+        }
+    }
+    _ = linux.close(listen_fd);
+    linux.exit_group(0);
+}
+
+fn coord_trigger_gossip(
+    src_port: u16,
+    dst_port: u16,
+    coord_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    ctr: u32,
+) MeshError!u32 {
+    const fd = try tcp_connect(src_port);
+    defer _ = linux.close(fd);
+    var hs = try client_handshake(fd, coord_id, coord_kp, pubkeys, ctr);
+    defer {
+        std.crypto.secureZero(u8, &hs.keys.k_c2s);
+        std.crypto.secureZero(u8, &hs.keys.k_s2c);
+    }
+    var cseq: u32 = 1;
+    var sseq: u32 = 1;
+    var pb: [2]u8 = undefined;
+    std.mem.writeInt(u16, &pb, dst_port, .little);
+    try send_enc(fd, hs.keys.k_c2s, dir_c2s, op_do_gossip, &cseq, &pb);
+    var out: [max_plain_len]u8 = undefined;
+    const fr = try recv_enc(fd, hs.keys.k_s2c, dir_s2c, &sseq, &out);
+    if (fr.op != op_do_gossip_ok or fr.len != 6) return error.BadFrameLen;
+    return std.mem.readInt(u32, out[0..4], .little);
+}
+
+const QueryRes = struct {
+    mask: u16,
+    tamper_rej: u32,
+    zeroed: u32,
+    root: [32]u8,
+};
+
+fn coord_query_peer(
+    port: u16,
+    coord_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    ctr: u32,
+) MeshError!QueryRes {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+    var hs = try client_handshake(fd, coord_id, coord_kp, pubkeys, ctr);
+    defer {
+        std.crypto.secureZero(u8, &hs.keys.k_c2s);
+        std.crypto.secureZero(u8, &hs.keys.k_s2c);
+    }
+    var cseq: u32 = 1;
+    var sseq: u32 = 1;
+    try send_enc(fd, hs.keys.k_c2s, dir_c2s, op_query, &cseq, &.{});
+    var out: [max_plain_len]u8 = undefined;
+    const fr = try recv_enc(fd, hs.keys.k_s2c, dir_s2c, &sseq, &out);
+    if (fr.op != op_query_ok or fr.len != 42) return error.BadFrameLen;
+    var r: [32]u8 = undefined;
+    @memcpy(&r, out[10..42]);
+    return .{
+        .mask = std.mem.readInt(u16, out[0..2], .little),
+        .tamper_rej = std.mem.readInt(u32, out[2..6], .little),
+        .zeroed = std.mem.readInt(u32, out[6..10], .little),
+        .root = r,
+    };
+}
+
+fn coord_tamper_probe(
+    port: u16,
+    coord_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    ctr: u32,
+) MeshError!void {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+    var hs = try client_handshake(fd, coord_id, coord_kp, pubkeys, ctr);
+    defer {
+        std.crypto.secureZero(u8, &hs.keys.k_c2s);
+        std.crypto.secureZero(u8, &hs.keys.k_s2c);
+    }
+    var wire: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+    const n = try seal_frame(
+        hs.keys.k_c2s,
+        dir_c2s,
+        op_query,
+        1,
+        "probe",
+        &wire,
+    );
+    // Flip 1 ciphertext bit on the wire ahead of sending!
+    wire[hdr_len] ^= 0x01;
+    try write_all_fd(fd, wire[0..n]);
+    var ack: [4]u8 = undefined;
+    try read_exact_fd(fd, &ack);
+    if (!std.mem.eql(u8, &ack, "AEAD")) return error.TamperUncaught;
+}
+
+fn coord_stop_peer(
+    port: u16,
+    coord_kp: Ed25519.KeyPair,
+    pubkeys: *const [total_identities]Ed25519.PublicKey,
+    ctr: u32,
+) MeshError!void {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+    var hs = try client_handshake(fd, coord_id, coord_kp, pubkeys, ctr);
+    defer {
+        std.crypto.secureZero(u8, &hs.keys.k_c2s);
+        std.crypto.secureZero(u8, &hs.keys.k_s2c);
+    }
+    var cseq: u32 = 1;
+    var sseq: u32 = 1;
+    try send_enc(fd, hs.keys.k_c2s, dir_c2s, op_stop, &cseq, &.{});
+    var out: [max_plain_len]u8 = undefined;
+    const fr = try recv_enc(fd, hs.keys.k_s2c, dir_s2c, &sseq, &out);
+    if (fr.op != op_stop_ok) return error.VerifyFailed;
+}
+
+pub fn validate_path(path: []const u8) MeshError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn path_to_z(path: []const u8, buf: []u8) MeshError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) MeshError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+fn decode_hex(hex: []const u8, out: []u8) MeshError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn compute_report_root(rep: *const MeshReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-GOSSIP-MESH-555-ROOT|");
+    h.update(mesh_version);
+    h.update("|");
+    var b36: [36]u8 = undefined;
+    std.mem.writeInt(u32, b36[0..4], rep.peers, .little);
+    std.mem.writeInt(u32, b36[4..8], rep.entries, .little);
+    std.mem.writeInt(u32, b36[8..12], rep.rounds, .little);
+    std.mem.writeInt(u32, b36[12..16], rep.edges, .little);
+    std.mem.writeInt(u32, b36[16..20], rep.transfers, .little);
+    std.mem.writeInt(u32, b36[20..24], rep.converged, .little);
+    std.mem.writeInt(u32, b36[24..28], rep.tamper_rej, .little);
+    std.mem.writeInt(u32, b36[28..32], rep.zeroed, .little);
+    std.mem.writeInt(u32, b36[32..36], rep.clean_exits, .little);
+    h.update(&b36);
+    h.update(&rep.mesh_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(rep: *MeshReport) MeshError!void {
+    rep.root = compute_report_root(rep);
+    const seed = sha3_bytes("GRAIN-GOSSIP-MESH-555-SIGN-KEY");
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+    rep.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&rep.root, null) catch return error.BadSignature;
+    rep.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(rep: *const MeshReport) MeshError!void {
+    const want = compute_report_root(rep);
+    if (!std.mem.eql(u8, &want, &rep.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(rep.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(rep.sig);
+    sig.verify(&rep.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(
+    rep: *const MeshReport,
+    out: []u8,
+) MeshError![]const u8 {
+    var mh: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&rep.mesh_root, &mh);
+    encode_hex(&rep.root, &rth);
+    encode_hex(&rep.pubkey, &pkh);
+    encode_hex(&rep.sig, &sgh);
+    return std.fmt.bufPrint(
+        out,
+        "grain.encrypted_gossip_mesh 1\n" ++
+            "version {s}\n" ++
+            "peers {d}\n" ++
+            "entries {d}\n" ++
+            "rounds {d}\n" ++
+            "edges {d}\n" ++
+            "transfers {d}\n" ++
+            "converged {d}\n" ++
+            "tamper_rej {d}\n" ++
+            "zeroed {d}\n" ++
+            "clean_exits {d}\n" ++
+            "mesh_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            mesh_version,
+            rep.peers,
+            rep.entries,
+            rep.rounds,
+            rep.edges,
+            rep.transfers,
+            rep.converged,
+            rep.tamper_rej,
+            rep.zeroed,
+            rep.clean_exits,
+            mh,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_field(val: []const u8) MeshError!u32 {
+    return std.fmt.parseInt(u32, val, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(text: []const u8) MeshError!MeshReport {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "grain.encrypted_gossip_mesh 1")) {
+        return error.BadReceiptFormat;
+    }
+    var rep = MeshReport{
+        .peers = 0,
+        .entries = 0,
+        .rounds = 0,
+        .edges = 0,
+        .transfers = 0,
+        .converged = 0,
+        .tamper_rej = 0,
+        .zeroed = 0,
+        .clean_exits = 0,
+        .mesh_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, mesh_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "peers")) {
+            rep.peers = try parse_u32_field(v);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "entries")) {
+            rep.entries = try parse_u32_field(v);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "rounds")) {
+            rep.rounds = try parse_u32_field(v);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "edges")) {
+            rep.edges = try parse_u32_field(v);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "transfers")) {
+            rep.transfers = try parse_u32_field(v);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "converged")) {
+            rep.converged = try parse_u32_field(v);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "tamper_rej")) {
+            rep.tamper_rej = try parse_u32_field(v);
+            seen |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "zeroed")) {
+            rep.zeroed = try parse_u32_field(v);
+            seen |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "clean_exits")) {
+            rep.clean_exits = try parse_u32_field(v);
+            seen |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "mesh_root")) {
+            try decode_hex(v, &rep.mesh_root);
+            seen |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &rep.root);
+            seen |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &rep.pubkey);
+            seen |= 1 << 12;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &rep.sig);
+            seen |= 1 << 13;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 14) - 1)) return error.MissingField;
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    rep: *const MeshReport,
+) MeshError!void {
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(rep, &rbuf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) MeshError!MeshReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+pub fn run_live_mesh() MeshError!MeshReport {
+    var pubkeys: [total_identities]Ed25519.PublicKey = undefined;
+    for (0..total_identities) |i| {
+        const kp = try identity_keypair(@intCast(i));
+        pubkeys[i] = kp.public_key;
+    }
+    const coord_kp = try identity_keypair(coord_id);
+
+    var socks: [num_peers]BoundSock = undefined;
+    var bound_cnt: usize = 0;
+    errdefer {
+        for (0..bound_cnt) |i| _ = linux.close(socks[i].fd);
+    }
+    for (0..num_peers) |i| {
+        socks[i] = try bind_ephemeral_tcp();
+        bound_cnt += 1;
+    }
+
+    var pids: [num_peers]i32 = @splat(0);
+    for (0..num_peers) |i| {
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        if (frc == 0) {
+            for (0..num_peers) |j| {
+                if (j != i) _ = linux.close(socks[j].fd);
+            }
+            run_peer_daemon(@intCast(i), socks[i].fd, &pubkeys);
+        }
+        pids[i] = @intCast(frc);
+    }
+    for (0..num_peers) |i| _ = linux.close(socks[i].fd);
+
+    var ctr: u32 = 100;
+    var total_xfers: u32 = 0;
+
+    // Round 1: Ring edges (0 <-> 1) and (2 <-> 3)
+    ctr += 1;
+    total_xfers += try coord_trigger_gossip(
+        socks[0].port,
+        socks[1].port,
+        coord_kp,
+        &pubkeys,
+        ctr,
+    );
+    ctr += 1;
+    total_xfers += try coord_trigger_gossip(
+        socks[2].port,
+        socks[3].port,
+        coord_kp,
+        &pubkeys,
+        ctr,
+    );
+
+    // Round 2: Cross edges (1 <-> 2) and (3 <-> 0) -> full 4-peer convergence!
+    ctr += 1;
+    total_xfers += try coord_trigger_gossip(
+        socks[1].port,
+        socks[2].port,
+        coord_kp,
+        &pubkeys,
+        ctr,
+    );
+    ctr += 1;
+    total_xfers += try coord_trigger_gossip(
+        socks[3].port,
+        socks[0].port,
+        coord_kp,
+        &pubkeys,
+        ctr,
+    );
+
+    // Live 1-bit wire ciphertext tamper probe on peer 0!
+    ctr += 1;
+    try coord_tamper_probe(socks[0].port, coord_kp, &pubkeys, ctr);
+
+    // Verify all 4/4 peers converged to bit-identical 16/16 oracle root!
+    const oracle = oracle_full_root();
+    var converged: u32 = 0;
+    var tamper_sum: u32 = 0;
+    var zeroed_peers: u32 = 0;
+    for (0..num_peers) |i| {
+        ctr += 1;
+        const qr = try coord_query_peer(socks[i].port, coord_kp, &pubkeys, ctr);
+        if (qr.mask != full_mask or !std.mem.eql(u8, &qr.root, &oracle)) {
+            return error.DivergentMesh;
+        }
+        converged += 1;
+        tamper_sum += qr.tamper_rej;
+        if (qr.zeroed > 0) zeroed_peers += 1;
+    }
+
+    // Stop & reap all 4 peer daemons cleanly!
+    for (0..num_peers) |i| {
+        ctr += 1;
+        try coord_stop_peer(socks[i].port, coord_kp, &pubkeys, ctr);
+    }
+    var exits: u32 = 0;
+    for (0..num_peers) |i| {
+        var ws: i32 = 0;
+        const wrc = linux.waitpid(pids[i], &ws, 0);
+        if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+        const wu: u32 = @bitCast(ws);
+        if ((wu & 0x7f) == 0 and ((wu >> 8) & 0xff) == 0) {
+            exits += 1;
+        }
+    }
+    if (converged != num_peers or tamper_sum != 1 or exits != num_peers) {
+        return error.VerifyFailed;
+    }
+
+    var rep = MeshReport{
+        .peers = num_peers,
+        .entries = total_entries,
+        .rounds = 2,
+        .edges = 4,
+        .transfers = total_xfers,
+        .converged = converged,
+        .tamper_rej = tamper_sum,
+        .zeroed = zeroed_peers,
+        .clean_exits = exits,
+        .mesh_root = oracle,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: MeshError) MeshError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() MeshError!void {
+    const rep = try run_live_mesh();
+    try verify_report_sig(&rep);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var pubkeys: [total_identities]Ed25519.PublicKey = undefined;
+    for (0..total_identities) |i| {
+        pubkeys[i] = (try identity_keypair(@intCast(i))).public_key;
+    }
+    const kp0 = try identity_keypair(0);
+    const x0 = ephemeral_x25519(0, role_client, 1);
+
+    var refusals: u32 = 0;
+    // 1..5 Identity & Hello handshake refusals
+    try expect_err(identity_keypair(9), error.BadPeerId);
+    refusals += 1;
+    try expect_err(
+        build_hello(0, 9, x0.public_key, kp0),
+        error.BadRole,
+    );
+    refusals += 1;
+
+    var h0 = try build_hello(0, role_client, x0.public_key, kp0);
+    try expect_err(
+        verify_hello(h0[0..50], role_client, &pubkeys),
+        error.BadFrameLen,
+    );
+    refusals += 1;
+
+    var hbad_sig = h0;
+    hbad_sig[50] ^= 0x01;
+    try expect_err(
+        verify_hello(&hbad_sig, role_client, &pubkeys),
+        error.BadHandshakeSig,
+    );
+    refusals += 1;
+
+    var hbad_mag = h0;
+    hbad_mag[0] = 'X';
+    try expect_err(
+        verify_hello(&hbad_mag, role_client, &pubkeys),
+        error.BadMagic,
+    );
+    refusals += 1;
+
+    // 6..7 AEAD tamper & sequence mismatch refusals
+    const k = sha3_bytes("TEST-KEY-555");
+    var wire: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+    const wlen = try seal_frame(k, dir_c2s, op_query, 1, "hello", &wire);
+    var plain: [max_plain_len]u8 = undefined;
+    wire[hdr_len] ^= 0x02;
+    try expect_err(
+        open_frame(
+            k,
+            dir_c2s,
+            1,
+            wire[0..hdr_len],
+            wire[hdr_len..wlen],
+            &plain,
+        ),
+        error.AeadAuthFailed,
+    );
+    refusals += 1;
+
+    wire[hdr_len] ^= 0x02;
+    try expect_err(
+        open_frame(
+            k,
+            dir_c2s,
+            2,
+            wire[0..hdr_len],
+            wire[hdr_len..wlen],
+            &plain,
+        ),
+        error.BadSeq,
+    );
+    refusals += 1;
+
+    // 8..9 Path refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(validate_path("/tmp/bad\npath"), error.BadPath);
+    refusals += 1;
+
+    // 10..11 Hex decoder refusals
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &h4), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    // 12..15 Receipt format, missing field, tamper, & signature refusals
+    try expect_err(parse_receipt("bad.hdr 1\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt(
+            "grain.encrypted_gossip_mesh 1\nversion 20261207.055200\n",
+        ),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.transfers += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "GOSSIP_MESH_SELFTEST_OK peers={d} entries={d} rounds={d} " ++
+            "edges={d} xfers={d} conv={d} tamper={d} zero={d} exits={d} " ++
+            "refusals={d} root={s}\n",
+        .{
+            rep.peers,
+            rep.entries,
+            rep.rounds,
+            rep.edges,
+            rep.transfers,
+            rep.converged,
+            rep.tamper_rej,
+            rep.zeroed,
+            rep.clean_exits,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: encrypted_gossip_mesh selftest | --demo <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) MeshError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_mesh();
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "GOSSIP_MESH_OK peers={d} entries={d} rounds={d} edges={d} " ++
+                "xfers={d} conv={d} tamper={d} zero={d} exits={d} " ++
+                "atomic=1 root={s}\n",
+            .{
+                rep.peers,
+                rep.entries,
+                rep.rounds,
+                rep.edges,
+                rep.transfers,
+                rep.converged,
+                rep.tamper_rej,
+                rep.zeroed,
+                rep.clean_exits,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "GOSSIP_MESH_VERIFY_OK peers={d} entries={d} conv={d} " ++
+                "tamper={d} ed25519=1 root={s}\n",
+            .{
+                rep.peers,
+                rep.entries,
+                rep.converged,
+                rep.tamper_rej,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

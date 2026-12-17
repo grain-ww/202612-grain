@@ -1,0 +1,606 @@
+//! image/region_partition.rye -- given a query
+//! RECTANGLE, PARTITION the scene's objects into
+//! three disjoint classes: CONTAINED (every fg
+//! pixel inside), CLIPPED (some in, some out --
+//! objects a crop would cut), and OUTSIDE (none
+//! in). WINDOW-versus-CROSSING selection every
+//! editor surface offers. Exact integers, NO
+//! float and NO tolerance.
+//!
+//! Chapter G (Open Media Primitives) --
+//! region_select names EVERY object a rectangle
+//! CROSSES. This rung splits that crossing set
+//! by CONTAINMENT: `contained_in_rect` names
+//! objects the rectangle holds WHOLE,
+//! `clipped_in_rect` those held only in PART,
+//! `partition_counts` reads all three class
+//! sizes at once. Composes over region_select
+//! for crossing and scene_manifest boxes for
+//! the containment test.
+//!
+//! The DECISIVE crux -- the EXACT INVERSION of
+//! region_select's lesson. region_select proved
+//! a bounding box that OVERLAPS the rectangle
+//! is NECESSARY but NOT SUFFICIENT for crossing:
+//! box over-counts, only the label map
+//! arbitrates. For CONTAINMENT the tight box is
+//! the EXACT arbiter: object lies wholly inside
+//! IFF its box does, because the box is the
+//! pixels' own min/max envelope. Consequence:
+//! `contained_in_rect` needs NO pixel scan,
+//! reading containment from boxes alone. Two
+//! facts on metal say it:
+//!
+//!   THE BOX IS EXACT FOR CONTAINMENT --
+//!   rect_contains_bbox agrees pixel-for-pixel
+//!   with a full scan. No concavity gap, no
+//!   hole gap, no over-count. A holed ring
+//!   wholly inside is CONTAINED by its box
+//!   exactly, hole irrelevant.
+//!
+//!   THE CLIP SET IS WHERE THE TWO MODES
+//!   DIVERGE -- CONTAINED is a subset of
+//!   CROSSING, so CLIPPED = CROSSING minus
+//!   CONTAINED is exactly what a window select
+//!   drops and a crossing select keeps.
+//!   CONTAINED + CLIPPED + OUTSIDE always sums
+//!   to the component count.
+//!
+//! Compose not braid. This rung OWNS only the
+//! containment split. region_select owns the
+//! crossing decision and QueryRect;
+//! scene_manifest owns per-object rows and
+//! bounding boxes; label.rye owns the map.
+//!
+//! Everything bounded before a byte: containment
+//! scan runs `components` times, bounded by
+//! label_max_pixels; clip scan over crossing
+//! set, no longer than component count. Malformed
+//! rectangle refuses BadRect. Rectangle off the
+//! map is valid all-OUTSIDE. No network, no key,
+//! no funds -- on our own open geometry.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig
+//!   rye/bin/rye run
+//!   image/region_partition.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const scene_manifest = @import("scene_manifest.rye");
+const region_select = @import("region_select.rye");
+
+pub const region_partition_version = "20260819.042935";
+
+pub const RegionPartitionError = error{
+    BadRect,
+};
+
+/// Partition class sizes -- CONTAINED (whole),
+/// CLIPPED (partly in), OUTSIDE (none in).
+/// Three always sum to the component count.
+pub const PartitionCounts = struct {
+    contained: u32 = 0,
+    clipped: u32 = 0,
+    outside: u32 = 0,
+
+    /// Total objects -- invariant sum to
+    /// cross-check against component count.
+    pub fn total(self: *const PartitionCounts) u32 {
+        return self.contained + self.clipped + self.outside;
+    }
+};
+
+/// TRUE when object box lies WHOLLY inside
+/// the query rectangle -- EXACT containment
+/// arbiter. Box is the object's min/max pixel
+/// envelope. Corners inclusive on both sides.
+pub fn rect_contains_bbox(
+    entry: scene_manifest.ObjectEntry,
+    rect: region_select.QueryRect,
+) bool {
+    // invariant: box is well-formed on both axes
+    assert(entry.max_x >= entry.min_x);
+    assert(entry.max_y >= entry.min_y);
+    // invariant: rect well-formed before judging
+    assert(rect.max_x >= rect.min_x);
+    assert(rect.max_y >= rect.min_y);
+    return rect.min_x <= entry.min_x
+        and entry.max_x <= rect.max_x
+        and rect.min_y <= entry.min_y
+        and entry.max_y <= rect.max_y;
+}
+
+/// Ascending SET of labels the rectangle holds
+/// WHOLE -- read from boxes ALONE, no pixel
+/// scan. Refuses BadRect for malformed rect.
+pub fn contained_in_rect(
+    allocator: std.mem.Allocator,
+    manifest: scene_manifest.Manifest,
+    rect: region_select.QueryRect,
+) ![]u32 {
+    // invariant: one row per component
+    assert(manifest.objects.len ==
+        @as(usize, manifest.components));
+    // invariant: bounded by pixel ceiling
+    assert(manifest.components <=
+        label.label_max_pixels);
+    if (!rect.is_well_formed()) return error.BadRect;
+
+    const scratch = try allocator.alloc(
+        u32, @as(usize, manifest.components));
+    var found: u32 = 0;
+    var i: usize = 0;
+    while (i < manifest.objects.len) : (i += 1) {
+        const entry = manifest.objects[i];
+        if (rect_contains_bbox(entry, rect)) {
+            scratch[@as(usize, found)] = entry.label;
+            found += 1;
+        }
+    }
+    // invariant: found <= component count
+    assert(found <= manifest.components);
+
+    const contained = try allocator.alloc(
+        u32, @as(usize, found));
+    var k: usize = 0;
+    while (k < contained.len) : (k += 1) contained[k] = scratch[k];
+    // invariant: result is strictly ascending
+    var v: usize = 1;
+    // invariant: every kept point is inside
+    while (v < contained.len) : (v += 1)
+        assert(contained[v] > contained[v - 1]);
+    return contained;
+}
+
+/// Ascending SET of labels the rectangle holds
+/// only in PART -- objects a crop would CUT.
+/// CROSSING minus CONTAINED. Refuses BadRect.
+pub fn clipped_in_rect(
+    allocator: std.mem.Allocator,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    rect: region_select.QueryRect,
+) ![]u32 {
+    // invariant: same scene, one row per component
+    assert(manifest.objects.len ==
+        @as(usize, manifest.components));
+    assert(manifest.components == map.count);
+    if (!rect.is_well_formed()) return error.BadRect;
+
+    const crossing =
+        try region_select.select_in_rect(
+            allocator, manifest, map, rect);
+    const scratch = try allocator.alloc(
+        u32, crossing.len);
+    var found: u32 = 0;
+    var i: usize = 0;
+    while (i < crossing.len) : (i += 1) {
+        const entry = try scene_manifest
+            .object_of(manifest, crossing[i]);
+        // invariant: not-contained = clipped
+        if (!rect_contains_bbox(entry, rect)) {
+            scratch[@as(usize, found)] = crossing[i];
+            found += 1;
+        }
+    }
+    // invariant: clipped subset of crossing
+    assert(found <=
+        @as(u32, @intCast(crossing.len)));
+
+    const clipped = try allocator.alloc(
+        u32, @as(usize, found));
+    var k: usize = 0;
+    while (k < clipped.len) : (k += 1) clipped[k] = scratch[k];
+    return clipped;
+}
+
+/// Three class SIZES at once -- CONTAINED,
+/// CLIPPED, OUTSIDE -- summing to component
+/// count. Refuses BadRect for malformed rect.
+pub fn partition_counts(
+    allocator: std.mem.Allocator,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    rect: region_select.QueryRect,
+) !PartitionCounts {
+    // invariant: manifest and map same scene
+    assert(manifest.objects.len ==
+        @as(usize, manifest.components));
+    assert(manifest.components == map.count);
+    if (!rect.is_well_formed()) return error.BadRect;
+
+    const crossing =
+        try region_select.select_in_rect(
+            allocator, manifest, map, rect,
+        );
+    const contained = try contained_in_rect(allocator, manifest, rect);
+    const crossing_n: u32 =
+        @as(u32, @intCast(crossing.len));
+    const contained_n: u32 =
+        @as(u32, @intCast(contained.len));
+    // invariant: contained subset of crossing
+    assert(contained_n <= crossing_n);
+    // invariant: crossing bounded by scene
+    assert(crossing_n <= manifest.components);
+
+    const counts = PartitionCounts{
+        .contained = contained_n,
+        .clipped = crossing_n - contained_n,
+        .outside = manifest.components - crossing_n,
+    };
+    // invariant: three classes partition the scene
+    assert(counts.total() == manifest.components);
+    return counts;
+}
+
+/// TRUE when `want` appears in ascending set.
+pub fn is_in(set: []const u32, want: u32) bool {
+    // invariant: foreground label, not background
+    assert(want >= 1);
+    var i: usize = 0;
+    while (i < set.len) : (i += 1) {
+        if (set[i] == want) return true;
+    }
+    return false;
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32, h: u32, fill: u8,
+) !qoi.Pixmap {
+    // invariant: canvas has real extent
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: within pixel ceiling
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w, .height = h,
+        .channels = 4, .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: write inside buffer
+    assert(x < img.width);
+    assert(y < img.height);
+    const di =
+        (@as(usize, y) * @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Clear one pixel back to background.
+fn clear_dot(
+    img: *qoi.Pixmap, x: u32, y: u32,
+) void {
+    // invariant: write inside buffer
+    assert(x < img.width);
+    assert(y < img.height);
+    const di =
+        (@as(usize, y) * @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 0;
+    img.pixels[di + 1] = 0;
+    img.pixels[di + 2] = 0;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid bw x bh foreground block.
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32, y: u32, bw: u32, bh: u32,
+) void {
+    // invariant: block inside buffer
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+/// Full pixel scan: every fg pixel of `want`
+/// inside `rect`? Ground-truth containment.
+fn all_pixels_inside(
+    map: *const label.LabelMap,
+    rect: region_select.QueryRect,
+    want: u32,
+) bool {
+    // invariant: foreground label
+    assert(want >= 1);
+    // invariant: rect well-formed
+    assert(rect.max_x >= rect.min_x);
+    var any: bool = false;
+    var y: u32 = 0;
+    while (y < map.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < map.width) : (x += 1) {
+            if (map.at(x, y) == want) {
+                any = true;
+                if (x < rect.min_x or
+                    x > rect.max_x or
+                    y < rect.min_y or
+                    y > rect.max_y)
+                    return false;
+            }
+        }
+    }
+    // invariant: label has at least one pixel
+    return any;
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // Scene: A=3x3 solid at (1,1), C=3x3 at (9,1),
+    // D=3x3 ring at (1,5), B=4x2 at (5,5). 14x8.
+    var scene = try make_canvas(garden, 14, 8, 0);
+    set_block(&scene, 1, 1, 3, 3); // A: solid block, box (1,1)-(3,3)
+    set_block(&scene, 9, 1, 3, 3); // C: solid block, box (9,1)-(11,3)
+    set_block(&scene, 1, 5, 3, 3); // D: 3x3 ring...
+    clear_dot(&scene, 2, 6); // ...hole carved, box (1,5)-(3,7), one hole
+    set_block(&scene, 5, 5, 4, 2); // B: solid block, box (5,5)-(8,6)
+
+    const map = try label.label_components(garden, &scene);
+    if (map.count != 4) return error.SceneNotFourComponents;
+    const manifest = try scene_manifest.build_manifest(garden, &map);
+    if (scene_manifest.object_count(manifest) != 4)
+        return error.ManifestNotFourObjects;
+
+    const a_entry =
+        try scene_manifest.object_of(manifest, 1);
+    const c_entry =
+        try scene_manifest.object_of(manifest, 2);
+    const d_entry =
+        try scene_manifest.object_of(manifest, 3);
+    const b_entry =
+        try scene_manifest.object_of(manifest, 4);
+    if (a_entry.min_x != 1 or
+        a_entry.max_x != 3 or
+        a_entry.min_y != 1 or
+        a_entry.max_y != 3)
+        return error.ANotAtExpectedBox;
+    if (c_entry.min_x != 9 or
+        c_entry.max_x != 11)
+        return error.CNotAtExpectedBox;
+    if (!d_entry.is_holed())
+        return error.DNotHoled;
+    if (b_entry.min_x != 5 or
+        b_entry.max_x != 8 or
+        b_entry.min_y != 5 or
+        b_entry.max_y != 6)
+        return error.BNotAtExpectedBox;
+
+    // CONTAINS SOME: R=(0,0)-(6,7), A+D inside,
+    // B straddles x=6 (clipped), C outside.
+    const r = region_select.QueryRect{
+        .min_x = 0, .min_y = 0,
+        .max_x = 6, .max_y = 7,
+    };
+    const contained_r =
+        try contained_in_rect(garden, manifest, r);
+    if (contained_r.len != 2 or
+        contained_r[0] != 1 or
+        contained_r[1] != 3)
+        return error.ContainedRNotADAscending;
+    const clipped_r = try clipped_in_rect(
+        garden, manifest, &map, r,
+    );
+    if (clipped_r.len != 1 or
+        clipped_r[0] != 4)
+        return error.ClippedRNotB;
+    if (is_in(contained_r, 4))
+        return error.ContainedRFalselyHoldsB;
+    const crossing_r =
+        try region_select.select_in_rect(
+            garden, manifest, &map, r,
+        );
+    if (crossing_r.len != 3)
+        return error.CrossingRNotThree;
+    const counts_r = try partition_counts(
+        garden, manifest, &map, r,
+    );
+    if (counts_r.contained != 2 or
+        counts_r.clipped != 1 or
+        counts_r.outside != 1)
+        return error.CountsRNotTwoOneOne;
+    if (counts_r.total() != 4)
+        return error.CountsRNotSumFour;
+
+    // CONTAINS ALL: R2 = whole canvas.
+    const r2 = region_select.QueryRect{
+        .min_x = 0, .min_y = 0,
+        .max_x = 13, .max_y = 7,
+    };
+    const contained_r2 =
+        try contained_in_rect(garden, manifest, r2);
+    if (contained_r2.len != 4)
+        return error.ContainedR2NotFour;
+    const counts_r2 = try partition_counts(
+        garden, manifest, &map, r2,
+    );
+    if (counts_r2.contained != 4 or
+        counts_r2.clipped != 0 or
+        counts_r2.outside != 0)
+        return error.CountsR2NotFourZeroZero;
+
+    // CONTAINS NONE: R3=(2,2)-(6,6), clips A,D,B.
+    const r3 = region_select.QueryRect{
+        .min_x = 2, .min_y = 2,
+        .max_x = 6, .max_y = 6,
+    };
+    const contained_r3 =
+        try contained_in_rect(garden, manifest, r3);
+    if (contained_r3.len != 0)
+        return error.ContainedR3NotEmpty;
+    const clipped_r3 = try clipped_in_rect(
+        garden, manifest, &map, r3,
+    );
+    if (clipped_r3.len != 3 or
+        clipped_r3[0] != 1 or
+        clipped_r3[1] != 3 or
+        clipped_r3[2] != 4)
+        return error.ClippedR3NotADB;
+    const counts_r3 = try partition_counts(
+        garden, manifest, &map, r3,
+    );
+    if (counts_r3.contained != 0 or
+        counts_r3.clipped != 3 or
+        counts_r3.outside != 1)
+        return error.CountsR3NotZeroThreeOne;
+
+    // INCLUSIVE-CORNER: R4 exactly on A's box.
+    const r4 = region_select.QueryRect{
+        .min_x = 1, .min_y = 1,
+        .max_x = 3, .max_y = 3,
+    };
+    const contained_r4 =
+        try contained_in_rect(garden, manifest, r4);
+    if (contained_r4.len != 1 or
+        contained_r4[0] != 1)
+        return error.ContainedR4NotAOnly;
+    const counts_r4 = try partition_counts(
+        garden, manifest, &map, r4,
+    );
+    if (counts_r4.contained != 1 or
+        counts_r4.clipped != 0 or
+        counts_r4.outside != 3)
+        return error.CountsR4NotOneZeroThree;
+
+    // BOX IS EXACT: box test = full pixel scan.
+    const rects = [_]region_select.QueryRect{
+        r, r2, r3, r4,
+    };
+    var ri: usize = 0;
+    while (ri < rects.len) : (ri += 1) {
+        var lbl: u32 = 1;
+        while (lbl <= manifest.components) : (lbl += 1) {
+            const entry =
+                try scene_manifest.object_of(
+                    manifest, lbl,
+                );
+            const by_box =
+                rect_contains_bbox(entry, rects[ri]);
+            const by_pixels =
+                all_pixels_inside(
+                    &map, rects[ri], lbl,
+                );
+            if (by_box != by_pixels)
+                return error.BoxNotExactForContainment;
+        }
+    }
+
+    // OFF MAP: valid all-OUTSIDE partition.
+    const off_map = region_select.QueryRect{
+        .min_x = 20, .min_y = 20,
+        .max_x = 30, .max_y = 30,
+    };
+    const counts_off = try partition_counts(
+        garden, manifest, &map, off_map,
+    );
+    if (counts_off.contained != 0 or
+        counts_off.clipped != 0 or
+        counts_off.outside != 4)
+        return error.CountsOffNotAllOutside;
+
+    // MALFORMED RECT refuses BadRect.
+    const bad = region_select.QueryRect{
+        .min_x = 6, .min_y = 1,
+        .max_x = 2, .max_y = 3,
+    };
+    if (bad.is_well_formed())
+        return error.BadRectClaimedWellFormed;
+    if (contained_in_rect(
+        garden, manifest, bad,
+    )) |_|
+        return error.BadContainedNotRefused
+    else |err| {
+        if (err != error.BadRect)
+            return error.WrongBadContainedError;
+    }
+    if (clipped_in_rect(
+        garden, manifest, &map, bad,
+    )) |_|
+        return error.BadClippedNotRefused
+    else |err| {
+        if (err != error.BadRect)
+            return error.WrongBadClippedError;
+    }
+    if (partition_counts(
+        garden, manifest, &map, bad,
+    )) |_|
+        return error.BadCountsNotRefused
+    else |err| {
+        if (err != error.BadRect)
+            return error.WrongBadCountsError;
+    }
+
+    // DETERMINISM
+    const p1 = try partition_counts(
+        garden, manifest, &map, r,
+    );
+    const p2 = try partition_counts(
+        garden, manifest, &map, r,
+    );
+    if (p1.contained != p2.contained or
+        p1.clipped != p2.clipped or
+        p1.outside != p2.outside)
+        return error.PartitionNotDeterministic;
+
+    print(
+        "GREEN image-region-partition:" ++
+            " PARTITION scene objects into" ++
+            " CONTAINED/CLIPPED/OUTSIDE --" ++
+            " the DECISIVE EXACT INVERSION:" ++
+            " containment box is the EXACT" ++
+            " arbiter (box IS extent);" ++
+            " proven by full pixel scan" ++
+            " agreeing with box test for" ++
+            " every object and rectangle;" ++
+            " rect (0,0)-(6,7) contains" ++
+            " A+D, clips B, leaves C" ++
+            " outside; whole canvas" ++
+            " contains all four; tight" ++
+            " interior contains none;" ++
+            " exact-corner containment;" ++
+            " sum always = component" ++
+            " count; off-map = all" ++
+            " outside; BadRect refuses;" ++
+            " deterministic. Compose" ++
+            " not braid over" ++
+            " region_select and" ++
+            " scene_manifest.\n",
+        .{},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: region_partition selftest\n", .{});
+    return 1;
+}

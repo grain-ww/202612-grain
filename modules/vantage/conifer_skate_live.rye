@@ -1,0 +1,242 @@
+//! 20261214.184800-est -- Bion #695: Live `grain-ww con --skate` Client.
+//!
+//! Zero-`-lc`, zero-heap Linux loopback TCP + SSE Conifer Skate terminal client
+//! directly `@import`ing 5 Mirror-Rye twins with zero symlinks:
+//!   - `rye/skate_view_state.rye` (#689)
+//!   - `rye/conifer_skate_keys.rye` (#693)
+//!   - `rye/conifer_skate_ansi.rye` (#694)
+//!   - `../skate/rye/skate_router.rye` (#680)
+//!   - `../skate/rye/sse_framer.rye` (#682)
+
+const std = @import("std");
+const linux = std.os.linux;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const svs = @import("rye/skate_view_state.rye");
+const csk = @import("rye/conifer_skate_keys.rye");
+const csa = @import("rye/conifer_skate_ansi.rye");
+const sr = @import("../skate/rye/skate_router.rye");
+const sf = @import("../skate/rye/sse_framer.rye");
+
+const ConErr = error{
+    SocketFailed,
+    IoFailed,
+    ChildFailed,
+    CheckFailed,
+    ReceiptFailed,
+};
+
+const Bound = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral() ConErr!Bound {
+    const st: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, st, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    const addr = loopback_addr(0);
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+    var act: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&act), &slen)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, act.port) };
+}
+
+fn write_all(fd: i32, data: []const u8) ConErr!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) return error.IoFailed;
+        off += w;
+    }
+}
+
+fn http_call(port: u16, req: []const u8, out: []u8) ConErr![]const u8 {
+    const st: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, st, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const addr = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&addr),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    try write_all(fd, req);
+    var got: usize = 0;
+    while (got < out.len) {
+        const r = linux.read(fd, out[got..].ptr, out.len - got);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        got += r;
+    }
+    return out[0..got];
+}
+
+fn serve_skate(lfd: i32) u8 {
+    var ring = sf.mk_ring() catch return 1;
+    _ = sf.push_event(&ring, 1, 7001) catch return 2;
+    _ = sf.push_event(&ring, 1, 7006) catch return 3;
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        const crc = linux.accept4(lfd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(crc) != .SUCCESS) return 4;
+        const cfd: i32 = @intCast(crc);
+        var rbuf: [512]u8 = undefined;
+        const n = linux.read(cfd, &rbuf, rbuf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) {
+            _ = linux.close(cfd);
+            return 5;
+        }
+        const req = rbuf[0..n];
+        const eol = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
+        const line = req[0..eol];
+        const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse 0;
+        const sp2 = std.mem.indexOfScalarPos(u8, line, sp1 + 1, ' ') orelse eol;
+        const meth = line[0..sp1];
+        const path = line[sp1 + 1 .. sp2];
+        const rt = sr.classify_route(meth, path) catch {
+            _ = linux.close(cfd);
+            return 6;
+        };
+        const code = sr.route_code(rt) catch 0;
+        var resp: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        if (code == 2) {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n" ++
+                "7001,7002,7003,7004,7005";
+        } else if (code == 3) {
+            _ = sf.push_event(&ring, 2, 7007) catch return 7;
+            resp = "HTTP/1.1 201 Created\r\nContent-Length: 8\r\n\r\npid=7007";
+        } else if (code == 5) {
+            const rep = sf.replay_since(&ring, 1, 4) catch return 8;
+            if (rep.num != 2) return 9;
+            resp = "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: text/event-stream\r\n\r\n" ++
+                "id: 2\ndata: 7006\n\nid: 3\ndata: 7007\n\n";
+        }
+        write_all(cfd, resp) catch {
+            _ = linux.close(cfd);
+            return 10;
+        };
+        _ = linux.close(cfd);
+    }
+    return 0;
+}
+
+fn run_live() ConErr!void {
+    const b = try bind_ephemeral();
+    defer _ = linux.close(b.fd);
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.ChildFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        const rc = serve_skate(b.fd);
+        linux.exit_group(rc);
+    }
+
+    var buf: [512]u8 = undefined;
+    const r1 = try http_call(
+        b.port,
+        "GET /feed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        &buf,
+    );
+    if (std.mem.indexOf(u8, r1, "7001,7002,7003,7004,7005") == null) {
+        return error.CheckFailed;
+    }
+
+    var vw = svs.init_view(1) catch return error.CheckFailed;
+    var k: u64 = 0;
+    while (k < 6) : (k += 1) {
+        _ = svs.push_card(&vw, 7001 + k, 1, 0) catch return error.CheckFailed;
+    }
+    var ks = csk.init_keys() catch return error.CheckFailed;
+    _ = csk.dispatch_key(&ks, &vw, 71, 4) catch return error.CheckFailed;
+    _ = csk.dispatch_key(&ks, &vw, 107, 4) catch return error.CheckFailed;
+    _ = csk.dispatch_key(&ks, &vw, 114, 4) catch return error.CheckFailed;
+    _ = csk.dispatch_key(&ks, &vw, 79, 4) catch return error.CheckFailed;
+    _ = csk.dispatch_key(&ks, &vw, 75, 4) catch return error.CheckFailed;
+    _ = csk.dispatch_key(&ks, &vw, 10, 4) catch return error.CheckFailed;
+
+    const r2 = try http_call(
+        b.port,
+        "POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nOK",
+        &buf,
+    );
+    if (std.mem.indexOf(u8, r2, "pid=7007") == null) return error.CheckFailed;
+    _ = svs.push_card(&vw, 7007, 1, 0) catch return error.CheckFailed;
+
+    const r3 = try http_call(
+        b.port,
+        "GET /events HTTP/1.1\r\nLast-Event-ID: 1\r\n\r\n",
+        &buf,
+    );
+    if (std.mem.indexOf(u8, r3, "id: 2") == null or
+        std.mem.indexOf(u8, r3, "id: 3") == null)
+    {
+        return error.CheckFailed;
+    }
+
+    var abuf: [1024]u8 = undefined;
+    const alen = csa.render_screen(&abuf, &vw, &ks, 4) catch {
+        return error.CheckFailed;
+    };
+    const frame = abuf[0..alen];
+    if (std.mem.indexOf(u8, frame, "SKATE [NORMAL]") == null or
+        std.mem.indexOf(u8, frame, "> #7005") == null)
+    {
+        return error.CheckFailed;
+    }
+
+    var status: i32 = 0;
+    const wrc = linux.waitpid(pid, &status, 0);
+    if (linux.errno(wrc) != .SUCCESS or status != 0) {
+        return error.ChildFailed;
+    }
+
+    const body = "CONIFER_SKATE_LIVE_OK tcp=3 sse=2 sel=7005 ansi=1\n";
+    const dom = "grain-vantage-conifer-skate-live-bion-695-v1";
+    const rp = "/tmp/vantage_conifer_skate_live_695.kyri";
+    rsign.write_signed_receipt(rp, body, dom) catch {
+        return error.ReceiptFailed;
+    };
+    mio.write_stderr(body);
+}
+
+pub fn main() u8 {
+    run_live() catch |e| {
+        mio.write_stderr("CONIFER_SKATE_LIVE_ERR ");
+        mio.write_stderr(@errorName(e));
+        mio.write_stderr("\n");
+        return 1;
+    };
+    return 0;
+}

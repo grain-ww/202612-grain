@@ -1,0 +1,1027 @@
+//! modules/comlink/io_uring_tcp_server.rye -- Pure Zero-`-lc` Linux `io_uring`
+//! Async Multi-Client TCP Server (`IORING_OP_ACCEPT`+`RECV`+`SEND`+`CLOSE`)
+//!
+//! Stamp: `20261207.001810` | Taurus 1292 | Orbit 37 | Bion #523
+//! Ring 2 (`modules/comlink/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Uses `std.os.linux.IoUring` on Linux `6.18.52` to drive real concurrent
+//! `AF_INET` TCP client threads strictly through kernel SQEs/CQEs:
+//!   1. `IORING_OP_ACCEPT` accepts each loopback TCP client asynchronously.
+//!   2. `IORING_OP_RECV` reads 64-byte SHA3-256 authenticated frames.
+//!   3. `IORING_OP_SEND` writes authenticated replies back to each client.
+//!   4. `IORING_OP_CLOSE` closes drained client FDs through the kernel ring.
+//! Proves order-independent SHA3-256 traffic root, live kernel `-EBADF` CQE
+//! refusal (`--badfd`), atomic Ed25519 `.kyri` receipt (`--verify`), & 15 refs!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const IoUring = linux.IoUring;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const uring_tcp_version = "20261207.001810";
+pub const max_path_len: usize = 128;
+pub const max_clients: u32 = 16;
+pub const max_frames_per_client: u32 = 32;
+pub const ring_entries: u13 = 128;
+pub const frame_len: usize = 64;
+pub const frame_magic = "URNG";
+pub const kind_req: u32 = 1;
+pub const kind_rsp: u32 = 2;
+
+const op_accept: u64 = 1;
+const op_recv: u64 = 2;
+const op_send: u64 = 3;
+const op_close: u64 = 4;
+
+pub const UringTcpError = error{
+    BadArgs,
+    BadPath,
+    BadClients,
+    BadFrames,
+    BadFrameLen,
+    BadMagic,
+    BadKind,
+    BadMac,
+    BadReceiptFormat,
+    BadHexChar,
+    TamperedReceipt,
+    RingInitFailed,
+    SqeFull,
+    SubmitFailed,
+    CqeWaitFailed,
+    KernelBadFd,
+    KernelCqeError,
+    SocketFailed,
+    ThreadFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const Frame = struct {
+    client_id: u32,
+    seq: u32,
+    kind: u32,
+    payload: [16]u8,
+    mac: [32]u8,
+};
+
+pub const ServerStats = struct {
+    clients: u32,
+    frames_per_client: u32,
+    total_frames: u32,
+    accept_cqes: u32,
+    recv_cqes: u32,
+    send_cqes: u32,
+    close_cqes: u32,
+    submits: u32,
+    root: [32]u8,
+};
+
+pub const TcpReceipt = struct {
+    clients: u32,
+    frames_per_client: u32,
+    total_frames: u32,
+    accept_cqes: u32,
+    close_cqes: u32,
+    root: [32]u8,
+    pk: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) UringTcpError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_clients(n: u32) UringTcpError!void {
+    if (n == 0 or n > max_clients) return error.BadClients;
+}
+
+pub fn validate_frames(n: u32) UringTcpError!void {
+    if (n == 0 or n > max_frames_per_client) return error.BadFrames;
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) UringTcpError![*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = hex[src[i] >> 4];
+        dst[i * 2 + 1] = hex[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(ch: u8) UringTcpError!u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) UringTcpError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn derive_kp() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("COMLINK-IO-URING-TCP-523");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn make_req_payload(client_id: u32, seq: u32) [16]u8 {
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const v: u32 = (client_id *% 131) ^ (seq *% 2654435761) ^
+            (@as(u32, @intCast(i)) *% 53);
+        out[i] = @truncate((v >> 8) ^ v);
+    }
+    return out;
+}
+
+pub fn make_rsp_payload(req_payload: [16]u8) [16]u8 {
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        out[i] = req_payload[i] ^ 0x5a;
+    }
+    return out;
+}
+
+pub fn compute_frame_mac(prefix: *const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("COMLINK-URING-TCP-523|");
+    h.update(prefix);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn encode_frame(
+    client_id: u32,
+    seq: u32,
+    kind: u32,
+    payload: [16]u8,
+) UringTcpError![frame_len]u8 {
+    if (kind != kind_req and kind != kind_rsp) return error.BadKind;
+    var raw: [frame_len]u8 = @splat(0);
+    @memcpy(raw[0..4], frame_magic);
+    std.mem.writeInt(u32, raw[4..8], client_id, .little);
+    std.mem.writeInt(u32, raw[8..12], seq, .little);
+    std.mem.writeInt(u32, raw[12..16], kind, .little);
+    @memcpy(raw[16..32], &payload);
+    const mac = compute_frame_mac(raw[0..32]);
+    @memcpy(raw[32..64], &mac);
+    return raw;
+}
+
+pub fn decode_frame(raw: []const u8) UringTcpError!Frame {
+    if (raw.len != frame_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, raw[0..4], frame_magic)) return error.BadMagic;
+    const cid = std.mem.readInt(u32, raw[4..8], .little);
+    const seq = std.mem.readInt(u32, raw[8..12], .little);
+    const kind = std.mem.readInt(u32, raw[12..16], .little);
+    if (kind != kind_req and kind != kind_rsp) return error.BadKind;
+    const exp_mac = compute_frame_mac(raw[0..32]);
+    if (!std.mem.eql(u8, raw[32..64], &exp_mac)) return error.BadMac;
+    var payload: [16]u8 = undefined;
+    @memcpy(&payload, raw[16..32]);
+    return Frame{
+        .client_id = cid,
+        .seq = seq,
+        .kind = kind,
+        .payload = payload,
+        .mac = exp_mac,
+    };
+}
+
+pub fn compute_expected_root(clients: u32, fpc: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("COMLINK-URING-TCP-ROOT-523|");
+    var c: u32 = 0;
+    while (c < clients) : (c += 1) {
+        var s: u32 = 0;
+        while (s < fpc) : (s += 1) {
+            const rp = make_rsp_payload(make_req_payload(c, s));
+            const raw = encode_frame(c, s, kind_rsp, rp) catch unreachable;
+            h.update(raw[32..64]);
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_tcp_listener() UringTcpError!struct { fd: i32, port: u16 } {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const s_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+    const ba = loopback_addr(0);
+    const brc = linux.bind(fd, @ptrCast(&ba), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    var bound: linux.sockaddr.in = std.mem.zeroes(linux.sockaddr.in);
+    var blen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&bound), &blen)) !=
+        .SUCCESS)
+    {
+        return error.SocketFailed;
+    }
+    const p = std.mem.bigToNative(u16, bound.port);
+    if (p == 0) return error.SocketFailed;
+    return .{ .fd = fd, .port = p };
+}
+
+fn send_exact(fd: i32, buf: []const u8) UringTcpError!void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = linux.sendto(
+            fd,
+            buf[off..].ptr,
+            buf.len - off,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+fn recv_exact(fd: i32, buf: []u8) UringTcpError!void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = linux.recvfrom(
+            fd,
+            buf[off..].ptr,
+            buf.len - off,
+            0,
+            null,
+            null,
+        );
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+const ClientCtx = struct {
+    client_id: u32,
+    frames: u32,
+    port: u16,
+    ok: bool = false,
+};
+
+fn client_worker(ctx: *ClientCtx) void {
+    const src = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(src) != .SUCCESS) return;
+    const fd: i32 = @intCast(src);
+    defer _ = linux.close(fd);
+
+    const sa = loopback_addr(ctx.port);
+    const crc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(crc) != .SUCCESS) return;
+
+    var seq: u32 = 0;
+    while (seq < ctx.frames) : (seq += 1) {
+        const req_pay = make_req_payload(ctx.client_id, seq);
+        const raw_req = encode_frame(
+            ctx.client_id,
+            seq,
+            kind_req,
+            req_pay,
+        ) catch return;
+        send_exact(fd, &raw_req) catch return;
+
+        var raw_rsp: [frame_len]u8 = undefined;
+        recv_exact(fd, &raw_rsp) catch return;
+        const rsp = decode_frame(&raw_rsp) catch return;
+        if (rsp.kind != kind_rsp) return;
+        if (rsp.client_id != ctx.client_id or rsp.seq != seq) return;
+        const exp_pay = make_rsp_payload(req_pay);
+        if (!std.mem.eql(u8, &rsp.payload, &exp_pay)) return;
+    }
+    ctx.ok = true;
+}
+
+const ConnSlot = struct {
+    active: bool = false,
+    fd: i32 = -1,
+    rx_buf: [frame_len]u8 = @splat(0),
+    rx_have: usize = 0,
+    tx_buf: [frame_len]u8 = @splat(0),
+    tx_sent: usize = 0,
+    frames_done: u32 = 0,
+};
+
+fn make_ud(op: u64, slot: usize) u64 {
+    return (op << 32) | @as(u64, @intCast(slot));
+}
+
+pub fn probe_badfd_cqe() UringTcpError!void {
+    var ring = IoUring.init(16, 0) catch return error.RingInitFailed;
+    defer ring.deinit();
+
+    var buf: [64]u8 = @splat(0);
+    _ = ring.recv(0xbadf00d, -1, .{ .buffer = &buf }, 0) catch {
+        return error.SqeFull;
+    };
+    _ = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    const n = ring.copy_cqes(&cqes, 1) catch return error.CqeWaitFailed;
+    if (n != 1) return error.KernelCqeError;
+    if (cqes[0].err() == .BADF) return error.KernelBadFd;
+    return error.KernelCqeError;
+}
+
+pub fn run_uring_tcp_server(
+    clients: u32,
+    fpc: u32,
+) UringTcpError!ServerStats {
+    try validate_clients(clients);
+    try validate_frames(fpc);
+
+    const lst = try open_tcp_listener();
+    defer _ = linux.close(lst.fd);
+
+    var ring = IoUring.init(ring_entries, 0) catch return error.RingInitFailed;
+    defer ring.deinit();
+
+    var slots: [max_clients]ConnSlot = undefined;
+    for (&slots) |*s| s.* = .{};
+
+    // Per-(client, seq) observed response MAC table for order-independent root.
+    var mac_table: [max_clients][max_frames_per_client][32]u8 = undefined;
+    var seen_table: [max_clients][max_frames_per_client]bool = undefined;
+    for (&seen_table) |*row| row.* = @splat(false);
+
+    // Arm initial IORING_OP_ACCEPT before spawning concurrent TCP clients!
+    _ = ring.accept(
+        make_ud(op_accept, 0),
+        lst.fd,
+        null,
+        null,
+        linux.SOCK.CLOEXEC,
+    ) catch return error.SqeFull;
+
+    var ctxs: [max_clients]ClientCtx = undefined;
+    var threads: [max_clients]std.Thread = undefined;
+    var spawned: u32 = 0;
+    errdefer {
+        var j: u32 = 0;
+        while (j < spawned) : (j += 1) {
+            threads[j].join();
+        }
+    }
+    while (spawned < clients) : (spawned += 1) {
+        ctxs[spawned] = .{
+            .client_id = spawned,
+            .frames = fpc,
+            .port = lst.port,
+        };
+        threads[spawned] = std.Thread.spawn(
+            .{},
+            client_worker,
+            .{&ctxs[spawned]},
+        ) catch return error.ThreadFailed;
+    }
+
+    var accepted: u32 = 0;
+    var closed_conns: u32 = 0;
+    var recv_cqes: u32 = 0;
+    var send_cqes: u32 = 0;
+    var close_cqes: u32 = 0;
+    var submits: u32 = 0;
+    var total_frames: u32 = 0;
+    var cqes: [32]linux.io_uring_cqe = undefined;
+
+    while (closed_conns < clients) {
+        _ = ring.submit_and_wait(1) catch return error.SubmitFailed;
+        submits += 1;
+        const n = ring.copy_cqes(&cqes, 1) catch return error.CqeWaitFailed;
+        for (cqes[0..n]) |cqe| {
+            const op = cqe.user_data >> 32;
+            const slot_idx: usize = @intCast(cqe.user_data & 0xffff_ffff);
+            if (op == op_accept) {
+                if (cqe.res < 0) return error.KernelCqeError;
+                const cfd: i32 = cqe.res;
+                const s_idx: usize = @intCast(accepted);
+                accepted += 1;
+                slots[s_idx] = .{ .active = true, .fd = cfd };
+                _ = ring.recv(
+                    make_ud(op_recv, s_idx),
+                    cfd,
+                    .{ .buffer = slots[s_idx].rx_buf[0..] },
+                    0,
+                ) catch return error.SqeFull;
+                if (accepted < clients) {
+                    _ = ring.accept(
+                        make_ud(op_accept, 0),
+                        lst.fd,
+                        null,
+                        null,
+                        linux.SOCK.CLOEXEC,
+                    ) catch return error.SqeFull;
+                }
+            } else if (op == op_recv) {
+                recv_cqes += 1;
+                if (cqe.res < 0) return error.KernelCqeError;
+                var sl = &slots[slot_idx];
+                if (cqe.res == 0) {
+                    _ = ring.close(
+                        make_ud(op_close, slot_idx),
+                        sl.fd,
+                    ) catch return error.SqeFull;
+                    continue;
+                }
+                sl.rx_have += @intCast(cqe.res);
+                if (sl.rx_have < frame_len) {
+                    _ = ring.recv(
+                        make_ud(op_recv, slot_idx),
+                        sl.fd,
+                        .{ .buffer = sl.rx_buf[sl.rx_have..] },
+                        0,
+                    ) catch return error.SqeFull;
+                    continue;
+                }
+                const req = try decode_frame(&sl.rx_buf);
+                if (req.kind != kind_req) return error.BadKind;
+                if (req.client_id >= clients or req.seq >= fpc) {
+                    return error.VerifyFailed;
+                }
+                if (seen_table[req.client_id][req.seq]) {
+                    return error.VerifyFailed;
+                }
+                const rsp_pay = make_rsp_payload(req.payload);
+                sl.tx_buf = try encode_frame(
+                    req.client_id,
+                    req.seq,
+                    kind_rsp,
+                    rsp_pay,
+                );
+                @memcpy(&mac_table[req.client_id][req.seq], sl.tx_buf[32..64]);
+                seen_table[req.client_id][req.seq] = true;
+                sl.tx_sent = 0;
+                _ = ring.send(
+                    make_ud(op_send, slot_idx),
+                    sl.fd,
+                    sl.tx_buf[0..],
+                    linux.MSG.NOSIGNAL,
+                ) catch return error.SqeFull;
+            } else if (op == op_send) {
+                send_cqes += 1;
+                if (cqe.res <= 0) return error.KernelCqeError;
+                var sl = &slots[slot_idx];
+                sl.tx_sent += @intCast(cqe.res);
+                if (sl.tx_sent < frame_len) {
+                    _ = ring.send(
+                        make_ud(op_send, slot_idx),
+                        sl.fd,
+                        sl.tx_buf[sl.tx_sent..],
+                        linux.MSG.NOSIGNAL,
+                    ) catch return error.SqeFull;
+                    continue;
+                }
+                sl.frames_done += 1;
+                total_frames += 1;
+                sl.rx_have = 0;
+                if (sl.frames_done < fpc) {
+                    _ = ring.recv(
+                        make_ud(op_recv, slot_idx),
+                        sl.fd,
+                        .{ .buffer = sl.rx_buf[0..] },
+                        0,
+                    ) catch return error.SqeFull;
+                } else {
+                    _ = ring.close(
+                        make_ud(op_close, slot_idx),
+                        sl.fd,
+                    ) catch return error.SqeFull;
+                }
+            } else if (op == op_close) {
+                close_cqes += 1;
+                if (cqe.res < 0) return error.KernelCqeError;
+                slots[slot_idx].active = false;
+                slots[slot_idx].fd = -1;
+                closed_conns += 1;
+            } else {
+                return error.KernelCqeError;
+            }
+        }
+    }
+
+    var j: u32 = 0;
+    while (j < clients) : (j += 1) {
+        threads[j].join();
+        if (!ctxs[j].ok) return error.VerifyFailed;
+    }
+
+    if (accepted != clients or close_cqes != clients) {
+        return error.VerifyFailed;
+    }
+    if (total_frames != clients * fpc) return error.VerifyFailed;
+    if (recv_cqes < total_frames or send_cqes < total_frames) {
+        return error.VerifyFailed;
+    }
+
+    var h = Sha3_256.init(.{});
+    h.update("COMLINK-URING-TCP-ROOT-523|");
+    var c: u32 = 0;
+    while (c < clients) : (c += 1) {
+        var s: u32 = 0;
+        while (s < fpc) : (s += 1) {
+            if (!seen_table[c][s]) return error.VerifyFailed;
+            h.update(&mac_table[c][s]);
+        }
+    }
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const exp_root = compute_expected_root(clients, fpc);
+    if (!std.mem.eql(u8, &root, &exp_root)) return error.VerifyFailed;
+
+    return ServerStats{
+        .clients = clients,
+        .frames_per_client = fpc,
+        .total_frames = total_frames,
+        .accept_cqes = accepted,
+        .recv_cqes = recv_cqes,
+        .send_cqes = send_cqes,
+        .close_cqes = close_cqes,
+        .submits = submits,
+        .root = root,
+    };
+}
+
+fn write_atomic_file(path: []const u8, body: []const u8) UringTcpError!void {
+    try validate_path(path);
+    var tbuf: [256]u8 = undefined;
+    const tstr = std.fmt.bufPrint(&tbuf, "{s}.tmp.{d}", .{
+        path,
+        linux.getpid(),
+    }) catch return error.BadPath;
+    var tz: [256]u8 = undefined;
+    var pz: [256]u8 = undefined;
+    const tzc = try cstr_path(tstr, &tz);
+    const pzc = try cstr_path(path, &pz);
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const orc = linux.openat(linux.AT.FDCWD, tzc, flags, 0o644);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer {
+        _ = linux.close(fd);
+        _ = linux.unlink(tzc);
+    }
+    var off: usize = 0;
+    while (off < body.len) {
+        const wrc = linux.write(fd, body[off..].ptr, body.len - off);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS or wrc == 0) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    const rrc = linux.renameat(linux.AT.FDCWD, tzc, linux.AT.FDCWD, pzc);
+    if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_small(path: []const u8, buf: []u8) UringTcpError![]const u8 {
+    var pz: [256]u8 = undefined;
+    const pzc = try cstr_path(path, &pz);
+    const flags = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const orc = linux.openat(linux.AT.FDCWD, pzc, flags, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return buf[0..total];
+}
+
+fn receipt_body(
+    clients: u32,
+    fpc: u32,
+    total_frames: u32,
+    accept_cqes: u32,
+    close_cqes: u32,
+    root: [32]u8,
+    buf: []u8,
+) UringTcpError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&root, &rh);
+    return std.fmt.bufPrint(
+        buf,
+        "io_uring_tcp_receipt {s}\n" ++
+            "clients {d}\n" ++
+            "frames_per_client {d}\n" ++
+            "total_frames {d}\n" ++
+            "accept_cqes {d}\n" ++
+            "close_cqes {d}\n" ++
+            "root {s}\n",
+        .{
+            uring_tcp_version,
+            clients,
+            fpc,
+            total_frames,
+            accept_cqes,
+            close_cqes,
+            rs,
+        },
+    ) catch error.IoFailed;
+}
+
+pub fn format_receipt_kyri(
+    s: ServerStats,
+    buf: []u8,
+) UringTcpError![]const u8 {
+    var pbuf: [256]u8 = undefined;
+    const body = try receipt_body(
+        s.clients,
+        s.frames_per_client,
+        s.total_frames,
+        s.accept_cqes,
+        s.close_cqes,
+        s.root,
+        &pbuf,
+    );
+    const kp = derive_kp();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+    return std.fmt.bufPrint(buf, "{s}pk {s}\nsig {s}\n", .{
+        body,
+        pks,
+        sigs,
+    }) catch error.IoFailed;
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) UringTcpError!TcpReceipt {
+    var clients: ?u32 = null;
+    var fpc: ?u32 = null;
+    var total_frames: ?u32 = null;
+    var accept_cqes: ?u32 = null;
+    var close_cqes: ?u32 = null;
+    var root: ?[32]u8 = null;
+    var pk: ?[32]u8 = null;
+    var sig: ?[64]u8 = null;
+    var saw_hdr = false;
+
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "io_uring_tcp_receipt ")) {
+            saw_hdr = true;
+        } else if (std.mem.startsWith(u8, line, "clients ")) {
+            clients = std.fmt.parseInt(u32, line[8..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "frames_per_client ")) {
+            fpc = std.fmt.parseInt(u32, line[18..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "total_frames ")) {
+            total_frames = std.fmt.parseInt(u32, line[13..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "accept_cqes ")) {
+            accept_cqes = std.fmt.parseInt(u32, line[12..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "close_cqes ")) {
+            close_cqes = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(line[5..], &tmp);
+            root = tmp;
+        } else if (std.mem.startsWith(u8, line, "pk ")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(line[3..], &tmp);
+            pk = tmp;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            var tmp: [64]u8 = undefined;
+            try hex_decode(line[4..], &tmp);
+            sig = tmp;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (!saw_hdr or clients == null or fpc == null or total_frames == null or
+        accept_cqes == null or close_cqes == null or root == null or
+        pk == null or sig == null)
+    {
+        return error.BadReceiptFormat;
+    }
+    const cl = clients.?;
+    const fp = fpc.?;
+    const tf = total_frames.?;
+    const ac = accept_cqes.?;
+    const cc = close_cqes.?;
+    try validate_clients(cl);
+    try validate_frames(fp);
+    if (tf != cl * fp or ac != cl or cc != cl) return error.TamperedReceipt;
+
+    var pbuf: [256]u8 = undefined;
+    const body = try receipt_body(cl, fp, tf, ac, cc, root.?, &pbuf);
+    const epk = Ed25519.PublicKey.fromBytes(pk.?) catch {
+        return error.TamperedReceipt;
+    };
+    const esig = Ed25519.Signature.fromBytes(sig.?);
+    esig.verify(body, epk) catch return error.TamperedReceipt;
+
+    const exp_root = compute_expected_root(cl, fp);
+    if (!std.mem.eql(u8, &exp_root, &root.?)) return error.TamperedReceipt;
+
+    return TcpReceipt{
+        .clients = cl,
+        .frames_per_client = fp,
+        .total_frames = tf,
+        .accept_cqes = ac,
+        .close_cqes = cc,
+        .root = root.?,
+        .pk = pk.?,
+        .sig = sig.?,
+    };
+}
+
+fn run_selftest() UringTcpError!void {
+    // 1. Live IoUring NOP + mini 2-client x 4-frame TCP ring proof!
+    const mini = try run_uring_tcp_server(2, 4);
+    assert(mini.total_frames == 8);
+    assert(mini.accept_cqes == 2);
+    assert(mini.close_cqes == 2);
+
+    var refusals: u32 = 0;
+
+    // 1. BadPath (empty)
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 2. BadPath (too long)
+    const lp: [160]u8 = @splat('x');
+    if (validate_path(&lp)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 3. BadClients (0)
+    if (validate_clients(0)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadClients);
+        refusals += 1;
+    }
+    // 4. BadClients (> 16)
+    if (validate_clients(99)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadClients);
+        refusals += 1;
+    }
+    // 5. BadFrames (0)
+    if (validate_frames(0)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadFrames);
+        refusals += 1;
+    }
+    // 6. BadFrames (> 32)
+    if (validate_frames(999)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadFrames);
+        refusals += 1;
+    }
+    // 7. BadKind (encode)
+    const p0 = make_req_payload(0, 0);
+    if (encode_frame(0, 0, 99, p0)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadKind);
+        refusals += 1;
+    }
+    // 8. BadFrameLen (decode short)
+    if (decode_frame("short")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadFrameLen);
+        refusals += 1;
+    }
+    // 9. BadMagic
+    const good = try encode_frame(1, 2, kind_req, p0);
+    var bm = good;
+    bm[0] = 'X';
+    if (decode_frame(&bm)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // 10. BadMac (bit flip in payload)
+    var bf = good;
+    bf[20] ^= 0x01;
+    if (decode_frame(&bf)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadMac);
+        refusals += 1;
+    }
+    // 11. Live Linux kernel -EBADF CQE refusal!
+    if (probe_badfd_cqe()) |_| return error.VerifyFailed else |e| {
+        assert(e == error.KernelBadFd);
+        refusals += 1;
+    }
+    // 12. BadReceiptFormat
+    if (verify_receipt_kyri("bogus 1\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadReceiptFormat);
+        refusals += 1;
+    }
+    // 13. BadHexChar
+    var hb: [4]u8 = undefined;
+    if (hex_decode("gg001122", &hb)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexChar);
+        refusals += 1;
+    }
+    // 14. TamperedReceipt (flipped Ed25519 signature byte)
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(mini, &kbuf);
+    var tbuf: [640]u8 = undefined;
+    @memcpy(tbuf[0..ktxt.len], ktxt);
+    const sidx = std.mem.indexOf(u8, tbuf[0..ktxt.len], "sig ").? + 4;
+    tbuf[sidx] = if (tbuf[sidx] == 'a') 'b' else 'a';
+    if (verify_receipt_kyri(tbuf[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.TamperedReceipt);
+        refusals += 1;
+    }
+    // 15. IoFailed (missing file)
+    var rb: [64]u8 = undefined;
+    if (read_file_small("/nonexistent/io_uring_tcp_523.kyri", &rb)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.IoFailed);
+        refusals += 1;
+    }
+
+    assert(refusals == 15);
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&mini.root, &rh);
+    print(
+        "URING_TCP_SELFTEST_OK frames={d} badfd=1 refusals={d} root={s}\n",
+        .{ mini.total_frames, refusals, rs[0..16] },
+    );
+}
+
+fn print_refusal(e: UringTcpError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--badfd")) {
+        probe_badfd_cqe() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        print_refusal(error.VerifyFailed);
+        std.process.exit(1);
+    }
+    if (std.mem.eql(u8, cmd, "--serve")) {
+        if (args.len != 5) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const clients = std.fmt.parseInt(u32, args[2], 10) catch {
+            print_refusal(error.BadClients);
+            std.process.exit(1);
+        };
+        const fpc = std.fmt.parseInt(u32, args[3], 10) catch {
+            print_refusal(error.BadFrames);
+            std.process.exit(1);
+        };
+        const rpath = args[4];
+        validate_path(rpath) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const st = run_uring_tcp_server(clients, fpc) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [640]u8 = undefined;
+        const ktxt = format_receipt_kyri(st, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(rpath, ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&st.root, &rh);
+        print(
+            "URING_TCP_OK clients={d} frames={d} accept={d} recv={d} " ++
+                "send={d} close={d} atomic=1 root={s}\n",
+            .{
+                st.clients,
+                st.total_frames,
+                st.accept_cqes,
+                st.recv_cqes,
+                st.send_cqes,
+                st.close_cqes,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rh);
+        print(
+            "URING_TCP_VERIFY_OK clients={d} frames={d} ed25519=1 root={s}\n",
+            .{ rec.clients, rec.total_frames, rs[0..16] },
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

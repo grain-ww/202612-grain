@@ -1,0 +1,925 @@
+//! Amphora Zero-`-lc` Encrypted Audit-Log Merkle Chain Daemon -- BION #536!
+//!
+//! Stamp: `20261207.024200` | Pisces 1317 | Orbit 38 | Bion #536
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Append-only encrypted audit log & Merkle-chain verifier on Linux metal:
+//!   1. ChaCha20-Poly1305 AEAD records bound via 68-byte authenticated headers,
+//!      strict sequence monotonicity, and SHA3-256 linear hash chaining.
+//!   2. Domain-separated binary SHA3-256 Merkle tree + O(log N) inclusion
+//!      proof generation and verification across all committed audit records.
+//!   3. Real disk torn-tail crash recovery (`ftruncate` + `fsync` trimming a
+//!      37-byte partial tail while preserving all 16 committed records intact),
+//!      1-byte ciphertext tamper refusal (`AeadAuthFailed`), byte-identical
+//!      atomic Ed25519 `.kyri` receipt, & 15 + 4 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const audit_version = "20261207.024200";
+pub const rec_magic = "AUM1";
+pub const hdr_len: usize = 68;
+pub const tag_len: usize = 16;
+pub const max_payload: usize = 128;
+pub const max_records: usize = 64;
+pub const max_depth: usize = 6;
+pub const max_path_len: usize = 200;
+pub const demo_records: usize = 16;
+pub const demo_epoch: u32 = 38;
+
+pub const AuditError = error{
+    BadArgs,
+    BadPath,
+    EmptyPayload,
+    PayloadTooLarge,
+    TruncatedRecord,
+    BadMagic,
+    BadHeaderDigest,
+    BadSeq,
+    BrokenChain,
+    AeadAuthFailed,
+    EmptyTree,
+    BadProofIndex,
+    BadProofDepth,
+    MerkleMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const MerkleProof = struct {
+    index: usize,
+    count: usize,
+    depth: usize,
+    siblings: [max_depth][32]u8,
+};
+
+pub const ReplayResult = struct {
+    records: u32,
+    valid_bytes: usize,
+    torn_bytes: usize,
+    chain_head: [32]u8,
+    merkle_root: [32]u8,
+    leaves: [max_records][32]u8,
+};
+
+pub const AuditReceipt = struct {
+    records: u32,
+    proofs_ok: u32,
+    torn_bytes: u32,
+    tamper_refused: u32,
+    merkle_root: [32]u8,
+    chain_head: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) AuditError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn derive_aead_key(label: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("audit-merkle-536-aead-key|");
+    h.update(label);
+    h.final(&out);
+    return out;
+}
+
+pub fn deterministic_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("audit-merkle-536-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn genesis_hash() [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("audit-merkle-536-genesis-v1");
+    h.final(&out);
+    return out;
+}
+
+fn header_digest8(hdr60: []const u8) [8]u8 {
+    var full: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("audit-hdr-v1|");
+    h.update(hdr60);
+    h.final(&full);
+    return full[0..8].*;
+}
+
+fn leaf_hash(raw_record: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("audit-leaf-v1|");
+    h.update(raw_record);
+    h.final(&out);
+    return out;
+}
+
+fn merkle_pair(left: [32]u8, right: [32]u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("audit-node-v1|");
+    h.update(&left);
+    h.update(&right);
+    h.final(&out);
+    return out;
+}
+
+pub fn encode_record(
+    seq: u32,
+    epoch: u32,
+    prev_hash: [32]u8,
+    key: [32]u8,
+    plain: []const u8,
+    out: []u8,
+) AuditError!struct { slice: []const u8, leaf: [32]u8 } {
+    if (plain.len == 0) return error.EmptyPayload;
+    if (plain.len > max_payload) return error.PayloadTooLarge;
+    const total = hdr_len + plain.len + tag_len;
+    if (out.len < total) return error.IoFailed;
+
+    @memcpy(out[0..4], rec_magic);
+    std.mem.writeInt(u32, out[4..8], seq, .little);
+    std.mem.writeInt(u32, out[8..12], epoch, .little);
+    std.mem.writeInt(u16, out[12..14], @intCast(plain.len), .little);
+    std.mem.writeInt(u16, out[14..16], 0, .little);
+    @memcpy(out[16..48], &prev_hash);
+
+    var nonce: [12]u8 = undefined;
+    @memcpy(nonce[0..4], rec_magic);
+    std.mem.writeInt(u32, nonce[4..8], seq, .little);
+    std.mem.writeInt(u32, nonce[8..12], epoch, .little);
+    @memcpy(out[48..60], &nonce);
+
+    const hdig = header_digest8(out[0..60]);
+    @memcpy(out[60..68], &hdig);
+
+    const ct = out[hdr_len .. hdr_len + plain.len];
+    var tag: [tag_len]u8 = undefined;
+    Aead.encrypt(ct, &tag, plain, out[0..hdr_len], nonce, key);
+    @memcpy(out[hdr_len + plain.len .. total], &tag);
+
+    const rec_slice = out[0..total];
+    return .{ .slice = rec_slice, .leaf = leaf_hash(rec_slice) };
+}
+
+pub fn decode_record(
+    buf: []const u8,
+    want_seq: u32,
+    want_prev: [32]u8,
+    key: [32]u8,
+    plain_out: []u8,
+) AuditError!struct { consumed: usize, plen: usize, leaf: [32]u8 } {
+    if (buf.len < hdr_len) return error.TruncatedRecord;
+    if (!std.mem.eql(u8, buf[0..4], rec_magic)) return error.BadMagic;
+    const exp_h = header_digest8(buf[0..60]);
+    if (!std.mem.eql(u8, &exp_h, buf[60..68])) return error.BadHeaderDigest;
+
+    const seq = std.mem.readInt(u32, buf[4..8], .little);
+    const plen = std.mem.readInt(u16, buf[12..14], .little);
+    if (plen == 0) return error.EmptyPayload;
+    if (plen > max_payload) return error.PayloadTooLarge;
+    const total = hdr_len + @as(usize, plen) + tag_len;
+    if (buf.len < total) return error.TruncatedRecord;
+
+    if (seq != want_seq) return error.BadSeq;
+    if (!std.mem.eql(u8, buf[16..48], &want_prev)) return error.BrokenChain;
+
+    const nonce: [12]u8 = buf[48..60].*;
+    const ct = buf[hdr_len .. hdr_len + plen];
+    const tag: [tag_len]u8 = buf[hdr_len + plen ..][0..tag_len].*;
+    if (plain_out.len < plen) return error.IoFailed;
+
+    Aead.decrypt(
+        plain_out[0..plen],
+        ct,
+        tag,
+        buf[0..hdr_len],
+        nonce,
+        key,
+    ) catch {
+        return error.AeadAuthFailed;
+    };
+    return .{
+        .consumed = total,
+        .plen = plen,
+        .leaf = leaf_hash(buf[0..total]),
+    };
+}
+
+pub fn build_merkle_root(leaves: []const [32]u8) AuditError![32]u8 {
+    if (leaves.len == 0 or leaves.len > max_records) return error.EmptyTree;
+    var cur: [max_records][32]u8 = undefined;
+    var next: [max_records][32]u8 = undefined;
+    var n = leaves.len;
+    for (0..n) |i| cur[i] = leaves[i];
+    while (n > 1) {
+        var out_n: usize = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 2) {
+            const r_idx = if (i + 1 < n) i + 1 else i;
+            next[out_n] = merkle_pair(cur[i], cur[r_idx]);
+            out_n += 1;
+        }
+        for (0..out_n) |k| cur[k] = next[k];
+        n = out_n;
+    }
+    return cur[0];
+}
+
+pub fn prove_inclusion(
+    leaves: []const [32]u8,
+    index: usize,
+) AuditError!MerkleProof {
+    if (leaves.len == 0 or leaves.len > max_records) return error.EmptyTree;
+    if (index >= leaves.len) return error.BadProofIndex;
+
+    var cur: [max_records][32]u8 = undefined;
+    var next: [max_records][32]u8 = undefined;
+    var n = leaves.len;
+    for (0..n) |i| cur[i] = leaves[i];
+
+    var pf = MerkleProof{
+        .index = index,
+        .count = leaves.len,
+        .depth = 0,
+        .siblings = undefined,
+    };
+    var pos = index;
+    while (n > 1) {
+        if (pf.depth >= max_depth) return error.BadProofDepth;
+        const sib_idx = if ((pos & 1) == 0)
+            (if (pos + 1 < n) pos + 1 else pos)
+        else
+            pos - 1;
+        pf.siblings[pf.depth] = cur[sib_idx];
+        pf.depth += 1;
+
+        var out_n: usize = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 2) {
+            const r_idx = if (i + 1 < n) i + 1 else i;
+            next[out_n] = merkle_pair(cur[i], cur[r_idx]);
+            out_n += 1;
+        }
+        for (0..out_n) |k| cur[k] = next[k];
+        n = out_n;
+        pos >>= 1;
+    }
+    return pf;
+}
+
+pub fn verify_inclusion(
+    leaf: [32]u8,
+    pf: *const MerkleProof,
+    expected_root: [32]u8,
+) AuditError!void {
+    if (pf.count == 0 or pf.count > max_records) return error.EmptyTree;
+    if (pf.index >= pf.count) return error.BadProofIndex;
+    if (pf.depth > max_depth) return error.BadProofDepth;
+
+    var acc = leaf;
+    var pos = pf.index;
+    for (0..pf.depth) |d| {
+        if ((pos & 1) == 0) {
+            acc = merkle_pair(acc, pf.siblings[d]);
+        } else {
+            acc = merkle_pair(pf.siblings[d], acc);
+        }
+        pos >>= 1;
+    }
+    if (!std.mem.eql(u8, &acc, &expected_root)) return error.MerkleMismatch;
+}
+
+pub fn replay_log_bytes(
+    data: []const u8,
+    key: [32]u8,
+    allow_torn_tail: bool,
+) AuditError!ReplayResult {
+    var res = ReplayResult{
+        .records = 0,
+        .valid_bytes = 0,
+        .torn_bytes = 0,
+        .chain_head = genesis_hash(),
+        .merkle_root = @splat(0),
+        .leaves = undefined,
+    };
+    var off: usize = 0;
+    var pbuf: [max_payload]u8 = undefined;
+    while (off < data.len) {
+        if (res.records >= max_records) return error.VerifyFailed;
+        const dec = decode_record(
+            data[off..],
+            res.records,
+            res.chain_head,
+            key,
+            &pbuf,
+        ) catch |err| {
+            if (allow_torn_tail and err == error.TruncatedRecord) {
+                res.torn_bytes = data.len - off;
+                break;
+            }
+            return err;
+        };
+        res.leaves[res.records] = dec.leaf;
+        res.chain_head = dec.leaf;
+        res.records += 1;
+        off += dec.consumed;
+    }
+    res.valid_bytes = off;
+    if (res.records == 0) return error.EmptyTree;
+    res.merkle_root = try build_merkle_root(res.leaves[0..res.records]);
+    return res;
+}
+
+pub fn compute_receipt_root(r: *const AuditReceipt) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("audit-merkle-536-receipt-v1|");
+    const vals = [4]u32{
+        r.records,
+        r.proofs_ok,
+        r.torn_bytes,
+        r.tamper_refused,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    h.update(&r.merkle_root);
+    h.update(&r.chain_head);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_receipt(r: *AuditReceipt, kp: Ed25519.KeyPair) void {
+    r.root = compute_receipt_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_receipt(r: *const AuditReceipt) AuditError!void {
+    const exp = compute_receipt_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) AuditError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) AuditError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(
+    r: *const AuditReceipt,
+    buf: []u8,
+) AuditError![]const u8 {
+    var mhex: [64]u8 = undefined;
+    var chex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.merkle_root, &mhex);
+    encode_hex(&r.chain_head, &chex);
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+    return std.fmt.bufPrint(
+        buf,
+        "format audit-merkle-536-v1\n" ++
+            "stamp {s}\n" ++
+            "records {d}\n" ++
+            "proofs_ok {d}\n" ++
+            "torn_bytes {d}\n" ++
+            "tamper_refused {d}\n" ++
+            "merkle_root {s}\n" ++
+            "chain_head {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            audit_version,
+            r.records,
+            r.proofs_ok,
+            r.torn_bytes,
+            r.tamper_refused,
+            mhex,
+            chex,
+            rhex,
+            phex,
+            shex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(txt: []const u8) AuditError!AuditReceipt {
+    var seen_fmt = false;
+    var mask: u16 = 0;
+    var r = AuditReceipt{
+        .records = 0,
+        .proofs_ok = 0,
+        .torn_bytes = 0,
+        .tamper_refused = 0,
+        .merkle_root = @splat(0),
+        .chain_head = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format audit-merkle-536-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "records ")) {
+            r.records = std.fmt.parseInt(u32, line[8..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "proofs_ok ")) {
+            r.proofs_ok = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "torn_bytes ")) {
+            r.torn_bytes = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "tamper_refused ")) {
+            r.tamper_refused = std.fmt.parseInt(u32, line[15..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "merkle_root ")) {
+            try decode_hex(line[12..], &r.merkle_root);
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "chain_head ")) {
+            try decode_hex(line[11..], &r.chain_head);
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 8;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x01ff) return error.MissingField;
+    return r;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) AuditError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) AuditError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.IoFailed;
+        off += w;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) AuditError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    write_all_fd(fd, data) catch {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    };
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_file(path: []const u8, out: []u8) AuditError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+fn truncate_and_sync(path: []const u8, new_len: usize) AuditError!void {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    if (linux.errno(linux.ftruncate(fd, @intCast(new_len))) != .SUCCESS) {
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+}
+
+pub fn run_live_audit_demo(work_dir: []const u8) AuditError!AuditReceipt {
+    try validate_path(work_dir);
+    var lbuf: [240]u8 = undefined;
+    const log_path = std.fmt.bufPrint(
+        &lbuf,
+        "{s}/audit.log",
+        .{work_dir},
+    ) catch {
+        return error.BadPath;
+    };
+    var zlog_b: [240]u8 = undefined;
+    const zlog = try cstr_path(log_path, &zlog_b);
+
+    const key = derive_aead_key("amphora-audit-536-prod");
+    const orc = linux.open(
+        zlog,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const lfd: i32 = @intCast(orc);
+
+    var prev = genesis_hash();
+    var rbuf: [hdr_len + max_payload + tag_len]u8 = undefined;
+    var pbuf: [64]u8 = undefined;
+    for (0..demo_records) |i| {
+        const msg = std.fmt.bufPrint(
+            &pbuf,
+            "orbit=38 seq={d} action=seal_spindle_536 ok=1",
+            .{i},
+        ) catch return error.IoFailed;
+        const enc = try encode_record(
+            @intCast(i),
+            demo_epoch,
+            prev,
+            key,
+            msg,
+            &rbuf,
+        );
+        try write_all_fd(lfd, enc.slice);
+        prev = enc.leaf;
+    }
+    // Simulate sudden power-loss mid-append: 37-byte torn 17th record!
+    const torn_enc = try encode_record(
+        demo_records,
+        demo_epoch,
+        prev,
+        key,
+        "orbit=38 seq=16 partial_crash_record",
+        &rbuf,
+    );
+    const torn_len: usize = 37;
+    try write_all_fd(lfd, torn_enc.slice[0..torn_len]);
+    const fs1 = linux.fsync(lfd);
+    _ = linux.close(lfd);
+    if (linux.errno(fs1) != .SUCCESS) return error.IoFailed;
+
+    // 1. Cold replay with torn-tail recovery + ftruncate + fsync!
+    var disk_buf: [16384]u8 = undefined;
+    const raw1 = try read_file(log_path, &disk_buf);
+    const rep1 = try replay_log_bytes(raw1, key, true);
+    if (rep1.records != demo_records or rep1.torn_bytes != torn_len) {
+        return error.VerifyFailed;
+    }
+    try truncate_and_sync(log_path, rep1.valid_bytes);
+
+    // 2. Strict post-recovery replay (zero torn bytes permitted!)
+    const raw2 = try read_file(log_path, &disk_buf);
+    const rep2 = try replay_log_bytes(raw2, key, false);
+    if (rep2.records != demo_records or rep2.torn_bytes != 0) {
+        return error.VerifyFailed;
+    }
+    if (!std.mem.eql(u8, &rep1.merkle_root, &rep2.merkle_root)) {
+        return error.VerifyFailed;
+    }
+
+    // 3. Prove O(log N) Merkle inclusion for every single committed record!
+    var proofs_ok: u32 = 0;
+    for (0..demo_records) |i| {
+        const pf = try prove_inclusion(rep2.leaves[0..rep2.records], i);
+        try verify_inclusion(rep2.leaves[i], &pf, rep2.merkle_root);
+        proofs_ok += 1;
+    }
+
+    // 4. Prove 1-bit ciphertext tamper refusal via ChaCha20-Poly1305 AEAD!
+    var tam_buf: [16384]u8 = undefined;
+    @memcpy(tam_buf[0..raw2.len], raw2);
+    tam_buf[hdr_len + 5] ^= 0x01;
+    var tamper_ref: u32 = 0;
+    if (replay_log_bytes(tam_buf[0..raw2.len], key, false)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.AeadAuthFailed) return error.VerifyFailed;
+        tamper_ref = 1;
+    }
+
+    var rec = AuditReceipt{
+        .records = rep2.records,
+        .proofs_ok = proofs_ok,
+        .torn_bytes = @intCast(torn_len),
+        .tamper_refused = tamper_ref,
+        .merkle_root = rep2.merkle_root,
+        .chain_head = rep2.chain_head,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    const kp = deterministic_keypair("amphora-audit-merkle-536");
+    sign_receipt(&rec, kp);
+    try verify_receipt(&rec);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: AuditError) void {
+    if (res) |_| {
+        unreachable;
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+fn run_selftest() AuditError!u8 {
+    var wd_b: [64]u8 = undefined;
+    const pid = linux.getpid();
+    const wd = std.fmt.bufPrint(&wd_b, "/tmp/audit_536_st_{d}", .{pid}) catch {
+        return error.BadPath;
+    };
+    var zwd_b: [240]u8 = undefined;
+    const zwd = try cstr_path(wd, &zwd_b);
+    _ = linux.mkdir(zwd, 0o700);
+    const rec = try run_live_audit_demo(wd);
+    var l_b: [240]u8 = undefined;
+    const lp = std.fmt.bufPrint(&l_b, "{s}/audit.log", .{wd}) catch {
+        return error.BadPath;
+    };
+    var zlp_b: [240]u8 = undefined;
+    const zlp = try cstr_path(lp, &zlp_b);
+    _ = linux.unlink(zlp);
+    _ = linux.rmdir(zwd);
+
+    var rbuf: [1536]u8 = undefined;
+    const ktxt = try format_receipt(&rec, &rbuf);
+    const parsed = try parse_receipt(ktxt);
+    try verify_receipt(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rec.root));
+
+    // Fifteen named refusal proofs!
+    const key = derive_aead_key("amphora-audit-536-prod");
+    const gen = genesis_hash();
+    var enc_b: [hdr_len + max_payload + tag_len]u8 = undefined;
+    var dec_b: [max_payload]u8 = undefined;
+
+    expect_err(encode_record(0, 1, gen, key, "", &enc_b), error.EmptyPayload);
+    const big: [max_payload + 1]u8 = @splat('x');
+    expect_err(
+        encode_record(0, 1, gen, key, &big, &enc_b),
+        error.PayloadTooLarge,
+    );
+
+    const good = try encode_record(0, 1, gen, key, "hello-audit", &enc_b);
+    var m_bad: [hdr_len + max_payload + tag_len]u8 = undefined;
+    @memcpy(m_bad[0..good.slice.len], good.slice);
+    m_bad[0] = 'X';
+    expect_err(
+        decode_record(m_bad[0..good.slice.len], 0, gen, key, &dec_b),
+        error.BadMagic,
+    );
+
+    @memcpy(m_bad[0..good.slice.len], good.slice);
+    m_bad[8] ^= 0x01;
+    expect_err(
+        decode_record(m_bad[0..good.slice.len], 0, gen, key, &dec_b),
+        error.BadHeaderDigest,
+    );
+
+    expect_err(
+        decode_record(good.slice, 1, gen, key, &dec_b),
+        error.BadSeq,
+    );
+    var bad_prev = gen;
+    bad_prev[0] ^= 0x55;
+    expect_err(
+        decode_record(good.slice, 0, bad_prev, key, &dec_b),
+        error.BrokenChain,
+    );
+
+    @memcpy(m_bad[0..good.slice.len], good.slice);
+    m_bad[hdr_len] ^= 0x01;
+    expect_err(
+        decode_record(m_bad[0..good.slice.len], 0, gen, key, &dec_b),
+        error.AeadAuthFailed,
+    );
+
+    expect_err(
+        decode_record(good.slice[0..20], 0, gen, key, &dec_b),
+        error.TruncatedRecord,
+    );
+
+    const leaves = [2][32]u8{ good.leaf, gen };
+    const mroot = try build_merkle_root(&leaves);
+    expect_err(prove_inclusion(&leaves, 2), error.BadProofIndex);
+    var bad_pf = try prove_inclusion(&leaves, 0);
+    bad_pf.siblings[0][0] ^= 0xff;
+    expect_err(
+        verify_inclusion(leaves[0], &bad_pf, mroot),
+        error.MerkleMismatch,
+    );
+
+    expect_err(validate_path(""), error.BadPath);
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+
+    var bad_r = rec;
+    bad_r.records = 15;
+    expect_err(verify_receipt(&bad_r), error.TamperedReceipt);
+
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "AUDIT_MERKLE_SELFTEST_OK recs={d} proofs={d} torn={d} " ++
+            "tamper_ref={d} refusals=15 root={s}\n",
+        .{
+            rec.records,
+            rec.proofs_ok,
+            rec.torn_bytes,
+            rec.tamper_refused,
+            rhex[0..16],
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        validate_path(args[2]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        validate_path(args[3]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const rec = run_live_audit_demo(args[2]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rbuf: [1536]u8 = undefined;
+        const ktxt = format_receipt(&rec, &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        write_atomic(args[3], ktxt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rec.root, &rhex);
+        print(
+            "AUDIT_MERKLE_OK recs={d} proofs={d} torn={d} " ++
+                "tamper_ref={d} atomic=1 root={s}\n",
+            .{
+                rec.records,
+                rec.proofs_ok,
+                rec.torn_bytes,
+                rec.tamper_refused,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_file(args[2], &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const parsed = parse_receipt(txt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        verify_receipt(&parsed) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&parsed.root, &rhex);
+        print(
+            "AUDIT_MERKLE_VERIFY_OK recs={d} proofs={d} torn={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                parsed.records,
+                parsed.proofs_ok,
+                parsed.torn_bytes,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

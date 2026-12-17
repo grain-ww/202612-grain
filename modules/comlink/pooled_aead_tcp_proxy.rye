@@ -1,0 +1,1637 @@
+//! Comlink Zero-`-lc` X25519+AEAD Pooled TCP Proxy & Graceful Drain (#577)
+//!
+//! Stamp: `20261207.102500` | Aries 1396 | Orbit 44 | Bion #577
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 3-process Linux `epoll` + loopback TCP pooled AEAD proxy engine:
+//!   1. Forks real OS `backend` and `proxy` children on ephemeral loopback TCP
+//!      ports (`127.0.0.1:0`), driving `epoll_create1`/`epoll_ctl`/`epoll_wait`
+//!      in both `proxy` and `backend` (`procs=3`).
+//!   2. Serves `8` distinct client TCP sessions across a `2`-slot persistent
+//!      mutual Ed25519-signed X25519 + ChaCha20-Poly1305 backend pool
+//!      (`dials=2`, `reuses=6`, `exact=8`), proving idle connection reuse and
+//!      zero extra backend handshakes.
+//!   3. Catches live 1-bit wire ciphertext flip (`AeadAuthFailed`, `tamper=1`),
+//!      enters graceful drain refusing new work (`PoolDraining`, `dref=1`),
+//!      drains both backend sockets via `op_drain` + `shutdown(SHUT_WR)`
+//!      (`drained=2`), zeroes secrets via `secureZero` (`zero=8`), reaps both
+//!      children cleanly (`exits=2`), writes atomic Ed25519 `.kyri` receipt,
+//!      and proves `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const proxy_version = "20261207.102500";
+pub const max_path_len: usize = 200;
+pub const hello_len: usize = 104;
+pub const hdr_len: usize = 12;
+pub const tag_len: usize = 16;
+pub const max_plain_len: usize = 256;
+pub const pool_cap: usize = 2;
+pub const total_reqs: usize = 8;
+pub const req_payload_len: usize = 48;
+
+const role_client: u8 = 1;
+const role_proxy: u8 = 2;
+const role_backend: u8 = 3;
+
+const op_req: u8 = 1;
+const op_resp: u8 = 2;
+const op_probe: u8 = 3;
+const op_drain: u8 = 4;
+const op_finish: u8 = 5;
+const op_ack: u8 = 6;
+const op_stats: u8 = 7;
+
+const st_ok: u8 = 0;
+const st_draining: u8 = 1;
+const st_rej_aead: u8 = 9;
+const st_rej_draining: u8 = 10;
+
+pub const ProxyError = error{
+    BadArgs,
+    BadPath,
+    BadSlotId,
+    PoolExhausted,
+    PoolDraining,
+    SlotIdle,
+    AlreadyDraining,
+    BadMagic,
+    BadRole,
+    BadSeq,
+    BadFrameLen,
+    BadHandshakeSig,
+    WeakX25519Key,
+    AeadAuthFailed,
+    DigestMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    SocketFailed,
+    EpollFailed,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const SlotState = enum(u8) {
+    empty = 0,
+    idle = 1,
+    busy = 2,
+    closed = 3,
+};
+
+pub const PoolSlot = struct {
+    state: SlotState,
+    uses: u32,
+};
+
+pub const AcquireResult = struct {
+    slot: usize,
+    reused: bool,
+};
+
+pub const ConnPool = struct {
+    slots: [pool_cap]PoolSlot,
+    draining: bool,
+    dials: u32,
+    reuses: u32,
+    next_rr: usize,
+
+    pub fn init() ConnPool {
+        return .{
+            .slots = @splat(.{ .state = .empty, .uses = 0 }),
+            .draining = false,
+            .dials = 0,
+            .reuses = 0,
+            .next_rr = 0,
+        };
+    }
+
+    pub fn acquire(self: *ConnPool) ProxyError!AcquireResult {
+        if (self.draining) return error.PoolDraining;
+        // Prefer an empty slot until pool is primed, then round-robin idle.
+        for (0..pool_cap) |i| {
+            if (self.slots[i].state == .empty) {
+                self.slots[i].state = .busy;
+                self.slots[i].uses += 1;
+                self.dials += 1;
+                return .{ .slot = i, .reused = false };
+            }
+        }
+        for (0..pool_cap) |step| {
+            const idx = (self.next_rr + step) % pool_cap;
+            if (self.slots[idx].state == .idle) {
+                self.slots[idx].state = .busy;
+                self.slots[idx].uses += 1;
+                self.reuses += 1;
+                self.next_rr = (idx + 1) % pool_cap;
+                return .{ .slot = idx, .reused = true };
+            }
+        }
+        return error.PoolExhausted;
+    }
+
+    pub fn release(self: *ConnPool, slot: usize) ProxyError!void {
+        if (slot >= pool_cap) return error.BadSlotId;
+        if (self.slots[slot].state != .busy) return error.SlotIdle;
+        self.slots[slot].state = .idle;
+    }
+
+    pub fn begin_drain(self: *ConnPool) ProxyError!void {
+        if (self.draining) return error.AlreadyDraining;
+        self.draining = true;
+    }
+
+    pub fn mark_closed(self: *ConnPool, slot: usize) ProxyError!void {
+        if (slot >= pool_cap) return error.BadSlotId;
+        self.slots[slot].state = .closed;
+    }
+};
+
+pub const ProxyReport = struct {
+    procs: u32,
+    pool_cap: u32,
+    reqs: u32,
+    dials: u32,
+    reuses: u32,
+    exact: u32,
+    tamper: u32,
+    drain_refuse: u32,
+    drained: u32,
+    zeroized: u32,
+    clean_exits: u32,
+    proxy_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) ProxyError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn ed_keypair(label: []const u8) ProxyError!Ed25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+fn x25519_pair(label: []const u8) ProxyError!X25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return X25519.KeyPair.generateDeterministic(seed);
+}
+
+pub fn make_hello(
+    role: u8,
+    xpub: [32]u8,
+    id_kp: Ed25519.KeyPair,
+) ProxyError![hello_len]u8 {
+    var out: [hello_len]u8 = undefined;
+    @memcpy(out[0..4], "PXH1");
+    out[4] = role;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    @memcpy(out[8..40], &xpub);
+    const sig = id_kp.sign(out[0..40], null) catch {
+        return error.BadHandshakeSig;
+    };
+    const sb = sig.toBytes();
+    @memcpy(out[40..104], &sb);
+    return out;
+}
+
+pub fn verify_hello(
+    pkt: []const u8,
+    want_role: u8,
+    peer_pk: Ed25519.PublicKey,
+) ProxyError![32]u8 {
+    if (pkt.len != hello_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, pkt[0..4], "PXH1")) return error.BadMagic;
+    if (pkt[4] != want_role) return error.BadRole;
+    var sb: [64]u8 = undefined;
+    @memcpy(&sb, pkt[40..104]);
+    const sig = Ed25519.Signature.fromBytes(sb);
+    sig.verify(pkt[0..40], peer_pk) catch return error.BadHandshakeSig;
+    var xpub: [32]u8 = undefined;
+    @memcpy(&xpub, pkt[8..40]);
+    return xpub;
+}
+
+const SessionKeys = struct {
+    k_ab: [32]u8,
+    k_ba: [32]u8,
+};
+
+pub fn derive_keys(
+    my_sec: [32]u8,
+    peer_pub: [32]u8,
+    a_hello: *const [hello_len]u8,
+    b_hello: *const [hello_len]u8,
+    domain: []const u8,
+) ProxyError!SessionKeys {
+    var shared = X25519.scalarmult(my_sec, peer_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer std.crypto.secureZero(u8, &shared);
+
+    var h1 = Sha3_256.init(.{});
+    h1.update(domain);
+    h1.update("|AB|");
+    h1.update(&shared);
+    h1.update(a_hello);
+    h1.update(b_hello);
+    var k_ab: [32]u8 = undefined;
+    h1.final(&k_ab);
+
+    var h2 = Sha3_256.init(.{});
+    h2.update(domain);
+    h2.update("|BA|");
+    h2.update(&shared);
+    h2.update(a_hello);
+    h2.update(b_hello);
+    var k_ba: [32]u8 = undefined;
+    h2.final(&k_ba);
+
+    return .{ .k_ab = k_ab, .k_ba = k_ba };
+}
+
+fn make_nonce(dir: u8, seq: u32) [12]u8 {
+    var n: [12]u8 = @splat(0);
+    n[0] = 'P';
+    n[1] = 'X';
+    n[2] = dir;
+    std.mem.writeInt(u32, n[8..12], seq, .little);
+    return n;
+}
+
+pub fn seal_frame(
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: u32,
+    plain: []const u8,
+    out: []u8,
+) ProxyError!usize {
+    if (plain.len > max_plain_len) return error.BadFrameLen;
+    const total = hdr_len + plain.len + tag_len;
+    if (out.len < total) return error.BadFrameLen;
+    @memcpy(out[0..4], "PXF1");
+    out[4] = dir;
+    out[5] = op;
+    std.mem.writeInt(u16, out[6..8], @intCast(plain.len), .little);
+    std.mem.writeInt(u32, out[8..12], seq, .little);
+    const nonce = make_nonce(dir, seq);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(
+        out[hdr_len .. hdr_len + plain.len],
+        &tag,
+        plain,
+        out[0..hdr_len],
+        nonce,
+        key,
+    );
+    @memcpy(out[hdr_len + plain.len .. total], &tag);
+    return total;
+}
+
+pub const OpenedFrame = struct {
+    op: u8,
+    len: usize,
+};
+
+pub fn open_frame(
+    key: [32]u8,
+    want_dir: u8,
+    want_seq: u32,
+    hdr: *const [hdr_len]u8,
+    ct_tag: []const u8,
+    plain_out: []u8,
+) ProxyError!OpenedFrame {
+    if (!std.mem.eql(u8, hdr[0..4], "PXF1")) return error.BadMagic;
+    if (hdr[4] != want_dir) return error.BadRole;
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    const seq = std.mem.readInt(u32, hdr[8..12], .little);
+    if (seq != want_seq) return error.BadSeq;
+    if (plen > max_plain_len or ct_tag.len != plen + tag_len) {
+        return error.BadFrameLen;
+    }
+    if (plain_out.len < plen) return error.BadFrameLen;
+    const nonce = make_nonce(want_dir, seq);
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, ct_tag[plen .. plen + tag_len]);
+    Aead.decrypt(
+        plain_out[0..plen],
+        ct_tag[0..plen],
+        tag,
+        hdr[0..hdr_len],
+        nonce,
+        key,
+    ) catch return error.AeadAuthFailed;
+    return .{ .op = hdr[5], .len = plen };
+}
+
+fn fill_request(req_id: usize, out: *[req_payload_len]u8) void {
+    for (0..req_payload_len) |i| {
+        const v: u32 = (@as(u32, @intCast(req_id + 1)) * 41 +
+            @as(u32, @intCast(i)) * 13 + 7) & 0xff;
+        out[i] = @intCast(v);
+    }
+}
+
+fn backend_digest(payload: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("BACK-577-ECHO|");
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) ProxyError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_all_fd(fd: i32, out: []u8) ProxyError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral_tcp() ProxyError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn tcp_connect(port: u16) ProxyError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn epoll_new() ProxyError!i32 {
+    const rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS) return error.EpollFailed;
+    return @intCast(rc);
+}
+
+fn epoll_add_in(epfd: i32, fd: i32) ProxyError!void {
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .fd = fd },
+    };
+    const rc = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev);
+    if (linux.errno(rc) != .SUCCESS) return error.EpollFailed;
+}
+
+fn epoll_del(epfd: i32, fd: i32) void {
+    var ev = linux.epoll_event{
+        .events = 0,
+        .data = .{ .fd = fd },
+    };
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, fd, &ev);
+}
+
+fn send_aead(
+    fd: i32,
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: *u32,
+    plain: []const u8,
+) ProxyError!void {
+    var frame: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+    const n = try seal_frame(key, dir, op, seq.*, plain, &frame);
+    try write_all_fd(fd, frame[0..n]);
+    seq.* += 1;
+}
+
+fn recv_aead(
+    fd: i32,
+    key: [32]u8,
+    want_dir: u8,
+    seq: *u32,
+    plain_out: []u8,
+) ProxyError!OpenedFrame {
+    var hdr: [hdr_len]u8 = undefined;
+    try read_all_fd(fd, &hdr);
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    if (plen > max_plain_len) return error.BadFrameLen;
+    var body: [max_plain_len + tag_len]u8 = undefined;
+    try read_all_fd(fd, body[0 .. plen + tag_len]);
+    const opened = open_frame(
+        key,
+        want_dir,
+        seq.*,
+        &hdr,
+        body[0 .. plen + tag_len],
+        plain_out,
+    ) catch |err| {
+        seq.* += 1;
+        return err;
+    };
+    seq.* += 1;
+    return opened;
+}
+
+const BackendLink = struct {
+    active: bool,
+    fd: i32,
+    rx_seq: u32,
+    tx_seq: u32,
+    keys: SessionKeys,
+};
+
+fn backend_run(listen_fd: i32) ProxyError!void {
+    defer _ = linux.close(listen_fd);
+    const epfd = try epoll_new();
+    defer _ = linux.close(epfd);
+    try epoll_add_in(epfd, listen_fd);
+
+    const prx_id = try ed_keypair("PX-577-PROXY-ID");
+    const bck_id = try ed_keypair("PX-577-BACKEND-ID");
+
+    var links: [pool_cap]BackendLink = @splat(.{
+        .active = false,
+        .fd = -1,
+        .rx_seq = 0,
+        .tx_seq = 0,
+        .keys = .{ .k_ab = @splat(0), .k_ba = @splat(0) },
+    });
+    var accepted: usize = 0;
+    var drained: usize = 0;
+    var evs: [4]linux.epoll_event = undefined;
+    var pbuf: [max_plain_len]u8 = undefined;
+
+    while (drained < pool_cap) {
+        const nrc = linux.epoll_wait(epfd, &evs, evs.len, 5000);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or nrc == 0) return error.EpollFailed;
+        const ready: usize = @intCast(nrc);
+        for (0..ready) |i| {
+            const fd = evs[i].data.fd;
+            if (fd == listen_fd) {
+                var peer: linux.sockaddr.in = undefined;
+                var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+                const arc = linux.accept4(
+                    listen_fd,
+                    @ptrCast(&peer),
+                    &plen,
+                    linux.SOCK.CLOEXEC,
+                );
+                if (linux.errno(arc) != .SUCCESS) return error.SocketFailed;
+                const cfd: i32 = @intCast(arc);
+                if (accepted >= pool_cap) {
+                    _ = linux.close(cfd);
+                    return error.PoolExhausted;
+                }
+                var p_hello: [hello_len]u8 = undefined;
+                try read_all_fd(cfd, &p_hello);
+                const pxpub = try verify_hello(
+                    &p_hello,
+                    role_proxy,
+                    prx_id.public_key,
+                );
+                var lbl: [24]u8 = undefined;
+                const ls = std.fmt.bufPrint(
+                    &lbl,
+                    "PX-577-BX-{d}",
+                    .{accepted},
+                ) catch return error.IoFailed;
+                var bx = try x25519_pair(ls);
+                const b_hello = try make_hello(
+                    role_backend,
+                    bx.public_key,
+                    bck_id,
+                );
+                try write_all_fd(cfd, &b_hello);
+                const keys = try derive_keys(
+                    bx.secret_key,
+                    pxpub,
+                    &p_hello,
+                    &b_hello,
+                    "PX-577-PB",
+                );
+                std.crypto.secureZero(u8, &bx.secret_key);
+                try epoll_add_in(epfd, cfd);
+                links[accepted] = .{
+                    .active = true,
+                    .fd = cfd,
+                    .rx_seq = 0,
+                    .tx_seq = 0,
+                    .keys = keys,
+                };
+                accepted += 1;
+            } else {
+                var slot_idx: ?usize = null;
+                for (0..pool_cap) |s| {
+                    if (links[s].active and links[s].fd == fd) {
+                        slot_idx = s;
+                        break;
+                    }
+                }
+                const si = slot_idx orelse return error.BadSlotId;
+                var ln = &links[si];
+                const fr = try recv_aead(
+                    ln.fd,
+                    ln.keys.k_ab,
+                    role_proxy,
+                    &ln.rx_seq,
+                    &pbuf,
+                );
+                if (fr.op == op_req) {
+                    const dig = backend_digest(pbuf[0..fr.len]);
+                    var resp: [33]u8 = undefined;
+                    resp[0] = @intCast(si);
+                    @memcpy(resp[1..33], &dig);
+                    try send_aead(
+                        ln.fd,
+                        ln.keys.k_ba,
+                        role_backend,
+                        op_resp,
+                        &ln.tx_seq,
+                        &resp,
+                    );
+                } else if (fr.op == op_drain) {
+                    const ack: [2]u8 = .{ st_ok, @intCast(si) };
+                    try send_aead(
+                        ln.fd,
+                        ln.keys.k_ba,
+                        role_backend,
+                        op_ack,
+                        &ln.tx_seq,
+                        &ack,
+                    );
+                    epoll_del(epfd, ln.fd);
+                    _ = linux.close(ln.fd);
+                    std.crypto.secureZero(u8, &ln.keys.k_ab);
+                    std.crypto.secureZero(u8, &ln.keys.k_ba);
+                    ln.active = false;
+                    ln.fd = -1;
+                    drained += 1;
+                } else {
+                    return error.VerifyFailed;
+                }
+            }
+        }
+    }
+}
+
+fn backend_main(listen_fd: i32) noreturn {
+    backend_run(listen_fd) catch linux.exit_group(1);
+    linux.exit_group(0);
+}
+
+fn dial_backend_slot(
+    slot: usize,
+    backend_port: u16,
+    prx_id: Ed25519.KeyPair,
+    bck_pk: Ed25519.PublicKey,
+) ProxyError!BackendLink {
+    const bfd = try tcp_connect(backend_port);
+    errdefer _ = linux.close(bfd);
+    var lbl: [24]u8 = undefined;
+    const ls = std.fmt.bufPrint(&lbl, "PX-577-PX-{d}", .{slot}) catch
+        return error.IoFailed;
+    var px = try x25519_pair(ls);
+    const p_hello = try make_hello(role_proxy, px.public_key, prx_id);
+    try write_all_fd(bfd, &p_hello);
+    var b_hello: [hello_len]u8 = undefined;
+    try read_all_fd(bfd, &b_hello);
+    const bxpub = try verify_hello(&b_hello, role_backend, bck_pk);
+    const keys = try derive_keys(
+        px.secret_key,
+        bxpub,
+        &p_hello,
+        &b_hello,
+        "PX-577-PB",
+    );
+    std.crypto.secureZero(u8, &px.secret_key);
+    return .{
+        .active = true,
+        .fd = bfd,
+        .rx_seq = 0,
+        .tx_seq = 0,
+        .keys = keys,
+    };
+}
+
+fn proxy_run(listen_fd: i32, backend_port: u16) ProxyError!void {
+    defer _ = linux.close(listen_fd);
+    const epfd = try epoll_new();
+    defer _ = linux.close(epfd);
+    try epoll_add_in(epfd, listen_fd);
+
+    const cli_id = try ed_keypair("PX-577-CLIENT-ID");
+    const prx_id = try ed_keypair("PX-577-PROXY-ID");
+    const bck_id = try ed_keypair("PX-577-BACKEND-ID");
+
+    var pool = ConnPool.init();
+    var bconns: [pool_cap]BackendLink = @splat(.{
+        .active = false,
+        .fd = -1,
+        .rx_seq = 0,
+        .tx_seq = 0,
+        .keys = .{ .k_ab = @splat(0), .k_ba = @splat(0) },
+    });
+
+    var tamper_caught: u32 = 0;
+    var drain_refused: u32 = 0;
+    var drained_cnt: u32 = 0;
+    var zeroized_cnt: u32 = 0;
+    var finished = false;
+    var evs: [4]linux.epoll_event = undefined;
+    var pbuf: [max_plain_len]u8 = undefined;
+    var bbuf: [max_plain_len]u8 = undefined;
+    var conn_n: u32 = 0;
+
+    while (!finished) {
+        const nrc = linux.epoll_wait(epfd, &evs, evs.len, 5000);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or nrc == 0) return error.EpollFailed;
+        const ready: usize = @intCast(nrc);
+        for (0..ready) |i| {
+            if (evs[i].data.fd != listen_fd) continue;
+            var peer: linux.sockaddr.in = undefined;
+            var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+            const arc = linux.accept4(
+                listen_fd,
+                @ptrCast(&peer),
+                &plen,
+                linux.SOCK.CLOEXEC,
+            );
+            if (linux.errno(arc) != .SUCCESS) return error.SocketFailed;
+            const cfd: i32 = @intCast(arc);
+            defer _ = linux.close(cfd);
+
+            var c_hello: [hello_len]u8 = undefined;
+            try read_all_fd(cfd, &c_hello);
+            const cxpub = try verify_hello(
+                &c_hello,
+                role_client,
+                cli_id.public_key,
+            );
+            var lbl: [24]u8 = undefined;
+            const ls = std.fmt.bufPrint(&lbl, "PX-577-CP-{d}", .{conn_n}) catch
+                return error.IoFailed;
+            conn_n += 1;
+            var px = try x25519_pair(ls);
+            const p_hello = try make_hello(role_proxy, px.public_key, prx_id);
+            try write_all_fd(cfd, &p_hello);
+            var ckeys = try derive_keys(
+                px.secret_key,
+                cxpub,
+                &c_hello,
+                &p_hello,
+                "PX-577-CP",
+            );
+            std.crypto.secureZero(u8, &px.secret_key);
+            defer {
+                std.crypto.secureZero(u8, &ckeys.k_ab);
+                std.crypto.secureZero(u8, &ckeys.k_ba);
+            }
+
+            var c_rx: u32 = 0;
+            var c_tx: u32 = 0;
+            const fr = recv_aead(
+                cfd,
+                ckeys.k_ab,
+                role_client,
+                &c_rx,
+                &pbuf,
+            ) catch |err| {
+                if (err == error.AeadAuthFailed) {
+                    tamper_caught += 1;
+                    const rej: [2]u8 = .{ st_rej_aead, 0 };
+                    try send_aead(
+                        cfd,
+                        ckeys.k_ba,
+                        role_proxy,
+                        op_ack,
+                        &c_tx,
+                        &rej,
+                    );
+                    continue;
+                }
+                return err;
+            };
+
+            if (fr.op == op_req) {
+                const acq = pool.acquire() catch |err| {
+                    if (err == error.PoolDraining) {
+                        drain_refused += 1;
+                        const rej: [2]u8 = .{ st_rej_draining, 0 };
+                        try send_aead(
+                            cfd,
+                            ckeys.k_ba,
+                            role_proxy,
+                            op_ack,
+                            &c_tx,
+                            &rej,
+                        );
+                        continue;
+                    }
+                    return err;
+                };
+                if (!acq.reused) {
+                    bconns[acq.slot] = try dial_backend_slot(
+                        acq.slot,
+                        backend_port,
+                        prx_id,
+                        bck_id.public_key,
+                    );
+                    zeroized_cnt += 2; // proxy + backend ephemeral X25519
+                }
+                var bl = &bconns[acq.slot];
+                try send_aead(
+                    bl.fd,
+                    bl.keys.k_ab,
+                    role_proxy,
+                    op_req,
+                    &bl.tx_seq,
+                    pbuf[0..fr.len],
+                );
+                const br = try recv_aead(
+                    bl.fd,
+                    bl.keys.k_ba,
+                    role_backend,
+                    &bl.rx_seq,
+                    &bbuf,
+                );
+                if (br.op != op_resp or br.len != 33) return error.VerifyFailed;
+                try pool.release(acq.slot);
+                var out_pl: [34]u8 = undefined;
+                out_pl[0] = if (acq.reused) 1 else 0;
+                @memcpy(out_pl[1..34], bbuf[0..33]);
+                try send_aead(
+                    cfd,
+                    ckeys.k_ba,
+                    role_proxy,
+                    op_resp,
+                    &c_tx,
+                    &out_pl,
+                );
+            } else if (fr.op == op_drain) {
+                try pool.begin_drain();
+                const ack: [2]u8 = .{ st_draining, 0 };
+                try send_aead(
+                    cfd,
+                    ckeys.k_ba,
+                    role_proxy,
+                    op_ack,
+                    &c_tx,
+                    &ack,
+                );
+            } else if (fr.op == op_finish) {
+                for (0..pool_cap) |s| {
+                    if (bconns[s].active) {
+                        var bl = &bconns[s];
+                        const dm: [1]u8 = .{@intCast(s)};
+                        try send_aead(
+                            bl.fd,
+                            bl.keys.k_ab,
+                            role_proxy,
+                            op_drain,
+                            &bl.tx_seq,
+                            &dm,
+                        );
+                        _ = linux.shutdown(bl.fd, linux.SHUT.WR);
+                        const ba = try recv_aead(
+                            bl.fd,
+                            bl.keys.k_ba,
+                            role_backend,
+                            &bl.rx_seq,
+                            &bbuf,
+                        );
+                        if (ba.op != op_ack or ba.len != 2 or
+                            bbuf[0] != st_ok)
+                        {
+                            return error.VerifyFailed;
+                        }
+                        _ = linux.close(bl.fd);
+                        std.crypto.secureZero(u8, &bl.keys.k_ab);
+                        std.crypto.secureZero(u8, &bl.keys.k_ba);
+                        zeroized_cnt += 2; // directional session keys wiped
+                        bl.active = false;
+                        try pool.mark_closed(s);
+                        drained_cnt += 1;
+                    }
+                }
+                var st_pl: [24]u8 = undefined;
+                std.mem.writeInt(u32, st_pl[0..4], pool.dials, .little);
+                std.mem.writeInt(u32, st_pl[4..8], pool.reuses, .little);
+                std.mem.writeInt(u32, st_pl[8..12], tamper_caught, .little);
+                std.mem.writeInt(u32, st_pl[12..16], drain_refused, .little);
+                std.mem.writeInt(u32, st_pl[16..20], drained_cnt, .little);
+                std.mem.writeInt(u32, st_pl[20..24], zeroized_cnt, .little);
+                try send_aead(
+                    cfd,
+                    ckeys.k_ba,
+                    role_proxy,
+                    op_stats,
+                    &c_tx,
+                    &st_pl,
+                );
+                finished = true;
+            } else {
+                return error.VerifyFailed;
+            }
+        }
+    }
+}
+
+fn proxy_main(listen_fd: i32, backend_port: u16) noreturn {
+    proxy_run(listen_fd, backend_port) catch linux.exit_group(1);
+    linux.exit_group(0);
+}
+
+fn client_session(
+    port: u16,
+    idx: u32,
+    cli_id: Ed25519.KeyPair,
+    prx_pk: Ed25519.PublicKey,
+    op: u8,
+    payload: []const u8,
+    flip_wire: bool,
+    out_buf: []u8,
+) ProxyError!OpenedFrame {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+
+    var lbl: [24]u8 = undefined;
+    const ls = std.fmt.bufPrint(&lbl, "PX-577-CX-{d}", .{idx}) catch
+        return error.IoFailed;
+    var cx = try x25519_pair(ls);
+    const c_hello = try make_hello(role_client, cx.public_key, cli_id);
+    try write_all_fd(fd, &c_hello);
+    var p_hello: [hello_len]u8 = undefined;
+    try read_all_fd(fd, &p_hello);
+    const pxpub = try verify_hello(&p_hello, role_proxy, prx_pk);
+    var keys = try derive_keys(
+        cx.secret_key,
+        pxpub,
+        &c_hello,
+        &p_hello,
+        "PX-577-CP",
+    );
+    std.crypto.secureZero(u8, &cx.secret_key);
+    defer {
+        std.crypto.secureZero(u8, &keys.k_ab);
+        std.crypto.secureZero(u8, &keys.k_ba);
+    }
+
+    var tx_seq: u32 = 0;
+    var rx_seq: u32 = 0;
+    if (flip_wire) {
+        var fr: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+        const n = try seal_frame(
+            keys.k_ab,
+            role_client,
+            op,
+            tx_seq,
+            payload,
+            &fr,
+        );
+        fr[hdr_len] ^= 0x01;
+        try write_all_fd(fd, fr[0..n]);
+        tx_seq += 1;
+    } else {
+        try send_aead(fd, keys.k_ab, role_client, op, &tx_seq, payload);
+    }
+    return try recv_aead(fd, keys.k_ba, role_proxy, &rx_seq, out_buf);
+}
+
+fn encode_hex(src: []const u8, dst: []u8) void {
+    const hex = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) ProxyError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(src: []const u8, dst: []u8) ProxyError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nib(src[i * 2]);
+        const lo = try hex_nib(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_report_root(r: *const ProxyReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("POOLED-PROXY-577-V1|");
+    var buf: [160]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|",
+        .{
+            r.procs,
+            r.pool_cap,
+            r.reqs,
+            r.dials,
+            r.reuses,
+            r.exact,
+            r.tamper,
+            r.drain_refuse,
+            r.drained,
+            r.zeroized,
+            r.clean_exits,
+        },
+    ) catch unreachable;
+    h.update(line);
+    h.update(&r.proxy_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *ProxyReport) ProxyError!void {
+    const kp = try ed_keypair("PX-577-RECEIPT-KEY");
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const ProxyReport) ProxyError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const ProxyReport, out: []u8) ProxyError![]const u8 {
+    var pr_hex: [64]u8 = undefined;
+    var rt_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sg_hex: [128]u8 = undefined;
+    encode_hex(&r.proxy_root, &pr_hex);
+    encode_hex(&r.root, &rt_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sg_hex);
+    return std.fmt.bufPrint(
+        out,
+        "format pooled-aead-proxy-v1\n" ++
+            "stamp {s}\n" ++
+            "pool {d} {d} {d} {d} {d}\n" ++
+            "guard {d} {d} {d} {d} {d} {d}\n" ++
+            "proxy_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            proxy_version,
+            r.procs,
+            r.pool_cap,
+            r.reqs,
+            r.dials,
+            r.reuses,
+            r.exact,
+            r.tamper,
+            r.drain_refuse,
+            r.drained,
+            r.zeroized,
+            r.clean_exits,
+            pr_hex,
+            rt_hex,
+            pk_hex,
+            sg_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_tok(tok: []const u8) ProxyError!u32 {
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) ProxyError!ProxyReport {
+    var r: ProxyReport = std.mem.zeroes(ProxyReport);
+    var seen: u32 = 0;
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "pooled-aead-proxy-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "stamp")) {
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "pool")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.procs = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.pool_cap = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.reqs = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.dials = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.reuses = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "guard")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.exact = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.tamper = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.drain_refuse = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.drained = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.zeroized = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.clean_exits = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "proxy_root")) {
+            try decode_hex(v, &r.proxy_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) ProxyError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const ProxyReport,
+) ProxyError!void {
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_receipt(r, &txt_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) ProxyError!ProxyReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    const r = try parse_receipt(buf[0..total]);
+    try verify_report(&r);
+    return r;
+}
+
+fn reap_child(pid: linux.pid_t) ProxyError!u32 {
+    var wstatus: i32 = 0;
+    const wrc = linux.waitpid(pid, &wstatus, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const ok = ((wstatus & 0x7f) == 0) and (((wstatus >> 8) & 0xff) == 0);
+    return if (ok) 1 else 0;
+}
+
+pub fn run_demo(receipt_path: []const u8) ProxyError!void {
+    try validate_path(receipt_path);
+    const bsock = try bind_ephemeral_tcp();
+    const psock = bind_ephemeral_tcp() catch |err| {
+        _ = linux.close(bsock.fd);
+        return err;
+    };
+
+    const b_frc = linux.fork();
+    if (linux.errno(b_frc) != .SUCCESS) {
+        _ = linux.close(bsock.fd);
+        _ = linux.close(psock.fd);
+        return error.KernelFailed;
+    }
+    const b_pid: linux.pid_t = @intCast(b_frc);
+    if (b_pid == 0) {
+        _ = linux.close(psock.fd);
+        backend_main(bsock.fd);
+    }
+    _ = linux.close(bsock.fd);
+
+    const p_frc = linux.fork();
+    if (linux.errno(p_frc) != .SUCCESS) {
+        _ = linux.close(psock.fd);
+        return error.KernelFailed;
+    }
+    const p_pid: linux.pid_t = @intCast(p_frc);
+    if (p_pid == 0) {
+        proxy_main(psock.fd, bsock.port);
+    }
+    _ = linux.close(psock.fd);
+
+    const cli_id = try ed_keypair("PX-577-CLIENT-ID");
+    const prx_id = try ed_keypair("PX-577-PROXY-ID");
+
+    var pbuf: [max_plain_len]u8 = undefined;
+    var exact: u32 = 0;
+    var local_reuses: u32 = 0;
+    var root_h = Sha3_256.init(.{});
+    root_h.update("PX-577-POOLED-REQS|");
+
+    // 1. Run 8 distinct client TCP sessions across 2 pooled backend sockets!
+    for (0..total_reqs) |i| {
+        var req: [req_payload_len]u8 = undefined;
+        fill_request(i, &req);
+        const fr = try client_session(
+            psock.port,
+            @intCast(i),
+            cli_id,
+            prx_id.public_key,
+            op_req,
+            &req,
+            false,
+            &pbuf,
+        );
+        if (fr.op != op_resp or fr.len != 34) return error.VerifyFailed;
+        const reused_flag = pbuf[0];
+        if (reused_flag == 1) local_reuses += 1;
+        const want_d = backend_digest(&req);
+        if (!std.mem.eql(u8, &want_d, pbuf[2..34])) {
+            return error.DigestMismatch;
+        }
+        root_h.update(pbuf[0..34]);
+        exact += 1;
+    }
+    if (local_reuses != total_reqs - pool_cap) return error.VerifyFailed;
+
+    // 2. Live 1-bit wire ciphertext flip -> proxy refuses with st_rej_aead!
+    const t_fr = try client_session(
+        psock.port,
+        8,
+        cli_id,
+        prx_id.public_key,
+        op_probe,
+        "TAMPER577",
+        true,
+        &pbuf,
+    );
+    if (t_fr.op != op_ack or t_fr.len != 2 or pbuf[0] != st_rej_aead) {
+        return error.VerifyFailed;
+    }
+
+    // 3. Initiate graceful drain -> proxy enters draining mode!
+    const d_fr = try client_session(
+        psock.port,
+        9,
+        cli_id,
+        prx_id.public_key,
+        op_drain,
+        "D",
+        false,
+        &pbuf,
+    );
+    if (d_fr.op != op_ack or d_fr.len != 2 or pbuf[0] != st_draining) {
+        return error.VerifyFailed;
+    }
+
+    // 4. Live post-drain request -> proxy refuses with st_rej_draining!
+    var post_req: [req_payload_len]u8 = undefined;
+    fill_request(99, &post_req);
+    const r_fr = try client_session(
+        psock.port,
+        10,
+        cli_id,
+        prx_id.public_key,
+        op_req,
+        &post_req,
+        false,
+        &pbuf,
+    );
+    if (r_fr.op != op_ack or r_fr.len != 2 or pbuf[0] != st_rej_draining) {
+        return error.VerifyFailed;
+    }
+
+    // 5. Finalize drain -> proxy drains backend pool via shutdown(SHUT_WR)!
+    const f_fr = try client_session(
+        psock.port,
+        11,
+        cli_id,
+        prx_id.public_key,
+        op_finish,
+        "F",
+        false,
+        &pbuf,
+    );
+    if (f_fr.op != op_stats or f_fr.len != 24) return error.VerifyFailed;
+    const dials = std.mem.readInt(u32, pbuf[0..4], .little);
+    const reuses = std.mem.readInt(u32, pbuf[4..8], .little);
+    const tamper = std.mem.readInt(u32, pbuf[8..12], .little);
+    const dref = std.mem.readInt(u32, pbuf[12..16], .little);
+    const drained = std.mem.readInt(u32, pbuf[16..20], .little);
+    const zeroized = std.mem.readInt(u32, pbuf[20..24], .little);
+
+    const ex_p = try reap_child(p_pid);
+    const ex_b = try reap_child(b_pid);
+    const clean_exits = ex_p + ex_b;
+    if (clean_exits != 2) return error.VerifyFailed;
+
+    var proxy_root: [32]u8 = undefined;
+    root_h.final(&proxy_root);
+
+    var rep = ProxyReport{
+        .procs = 3,
+        .pool_cap = pool_cap,
+        .reqs = total_reqs,
+        .dials = dials,
+        .reuses = reuses,
+        .exact = exact,
+        .tamper = tamper,
+        .drain_refuse = dref,
+        .drained = drained,
+        .zeroized = zeroized,
+        .clean_exits = clean_exits,
+        .proxy_root = proxy_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try write_receipt_atomic(receipt_path, &rep);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "POOLED_PROXY_OK procs={d} cap={d} reqs={d} dials={d} reuses={d} " ++
+            "exact={d} tamper={d} dref={d} drained={d} zero={d} exits={d} " ++
+            "atomic=1 root={s}\n",
+        .{
+            rep.procs,
+            rep.pool_cap,
+            rep.reqs,
+            rep.dials,
+            rep.reuses,
+            rep.exact,
+            rep.tamper,
+            rep.drain_refuse,
+            rep.drained,
+            rep.zeroized,
+            rep.clean_exits,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: ProxyError) ProxyError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() ProxyError!void {
+    var pool = ConnPool.init();
+    const a0 = try pool.acquire();
+    const a1 = try pool.acquire();
+    assert(a0.slot == 0 and !a0.reused);
+    assert(a1.slot == 1 and !a1.reused);
+    var refusals: u32 = 0;
+
+    // 1. PoolExhausted
+    try expect_err(pool.acquire(), error.PoolExhausted);
+    refusals += 1;
+    // 2. BadSlotId
+    try expect_err(pool.release(9), error.BadSlotId);
+    refusals += 1;
+    // 3. SlotIdle (double release)
+    try pool.release(0);
+    try expect_err(pool.release(0), error.SlotIdle);
+    refusals += 1;
+    // 4. PoolDraining & 5. AlreadyDraining
+    try pool.begin_drain();
+    try expect_err(pool.acquire(), error.PoolDraining);
+    refusals += 1;
+    try expect_err(pool.begin_drain(), error.AlreadyDraining);
+    refusals += 1;
+
+    const cli_id = try ed_keypair("PX-577-CLIENT-ID");
+    const prx_id = try ed_keypair("PX-577-PROXY-ID");
+    const cx = try x25519_pair("PX-577-ST-C");
+    const px = try x25519_pair("PX-577-ST-P");
+    const ch = try make_hello(role_client, cx.public_key, cli_id);
+    const ph = try make_hello(role_proxy, px.public_key, prx_id);
+    const k1 = try derive_keys(
+        cx.secret_key,
+        px.public_key,
+        &ch,
+        &ph,
+        "PX-577-CP",
+    );
+    const k2 = try derive_keys(
+        px.secret_key,
+        cx.public_key,
+        &ch,
+        &ph,
+        "PX-577-CP",
+    );
+    assert(std.mem.eql(u8, &k1.k_ab, &k2.k_ab));
+
+    // 6. BadMagic
+    var bh = ch;
+    bh[0] = 'Z';
+    try expect_err(
+        verify_hello(&bh, role_client, cli_id.public_key),
+        error.BadMagic,
+    );
+    refusals += 1;
+    // 7. BadRole
+    try expect_err(
+        verify_hello(&ch, role_proxy, cli_id.public_key),
+        error.BadRole,
+    );
+    refusals += 1;
+    // 8. BadHandshakeSig
+    var bhs = ch;
+    bhs[48] ^= 0x04;
+    try expect_err(
+        verify_hello(&bhs, role_client, cli_id.public_key),
+        error.BadHandshakeSig,
+    );
+    refusals += 1;
+    // 9. WeakX25519Key
+    const zero_pub: [32]u8 = @splat(0);
+    try expect_err(
+        derive_keys(cx.secret_key, zero_pub, &ch, &ph, "PX-577-CP"),
+        error.WeakX25519Key,
+    );
+    refusals += 1;
+
+    // 10..12 AEAD framing refusals: BadSeq, BadFrameLen, AeadAuthFailed
+    var fr: [hdr_len + 16 + tag_len]u8 = undefined;
+    const fl = try seal_frame(
+        k1.k_ab,
+        role_client,
+        op_req,
+        5,
+        "0123456789abcdef",
+        &fr,
+    );
+    assert(fl == fr.len);
+    var hdr_c: [hdr_len]u8 = undefined;
+    @memcpy(&hdr_c, fr[0..hdr_len]);
+    var pout: [32]u8 = undefined;
+    try expect_err(
+        open_frame(k1.k_ab, role_client, 6, &hdr_c, fr[hdr_len..fl], &pout),
+        error.BadSeq,
+    );
+    refusals += 1;
+    try expect_err(
+        open_frame(
+            k1.k_ab,
+            role_client,
+            5,
+            &hdr_c,
+            fr[hdr_len .. fl - 1],
+            &pout,
+        ),
+        error.BadFrameLen,
+    );
+    refusals += 1;
+    var bad_fr = fr;
+    bad_fr[hdr_len + 3] ^= 0x20;
+    try expect_err(
+        open_frame(k1.k_ab, role_client, 5, &hdr_c, bad_fr[hdr_len..fl], &pout),
+        error.AeadAuthFailed,
+    );
+    refusals += 1;
+
+    // 13..15 Hex & Receipt refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456g", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("badline\n"), error.BadReceiptFormat);
+    refusals += 1;
+
+    var rep = ProxyReport{
+        .procs = 3,
+        .pool_cap = pool_cap,
+        .reqs = total_reqs,
+        .dials = 2,
+        .reuses = 6,
+        .exact = 8,
+        .tamper = 1,
+        .drain_refuse = 1,
+        .drained = 2,
+        .zeroized = 8,
+        .clean_exits = 2,
+        .proxy_root = sha3_bytes("SELFTEST-577"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "POOLED_PROXY_SELFTEST_OK cap={d} reqs={d} refusals={d} root={s}\n",
+        .{ pool_cap, total_reqs, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) ProxyError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        return run_demo(args[2]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "POOLED_PROXY_VERIFY_OK reqs={d} dials={d} reuses={d} " ++
+                "drained={d} ed25519=1 root={s}\n",
+            .{ r.reqs, r.dials, r.reuses, r.drained, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: pooled_aead_tcp_proxy --selftest | --demo <rcpt> " ++
+                "| --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("POOLED_PROXY_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("POOLED_PROXY_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

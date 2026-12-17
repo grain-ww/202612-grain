@@ -1,0 +1,1030 @@
+//! Comlink Multi-Process Linux AF_INET SOCK_STREAM TCP Framed Broker + WAL.
+//!
+//! 20261206-185500-est | Aries 1231 | Orbit 33 Dawn | Bion #492
+//! Ring 2 -> Ring 0 (`modules/comlink/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Pure Linux `AF_INET` `SOCK_STREAM` TCP (`socket`/`setsockopt`/`bind`/
+//! `listen`/`accept`/`connect`/`poll`/`sendto(MSG_NOSIGNAL)`/`recvfrom`) with
+//! length-prefixed variable-payload framing (`1..256 B` + SHA3-256 MAC),
+//! split 5-byte partial write reassembly, coalesced multi-frame bursts,
+//! mid-stream truncated disconnect + clean peer reconnect resume, orphan
+//! `.tmp` cleanup, crash-42 torn WAL recovery, single-SB fault survival, &
+//! Ring-0 atomic `vn_fractal_wal.save_disk_atomic` durability!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const broker_version = "20261206.185500";
+pub const frame_magic = "CTCP";
+pub const ack_magic = "TACK";
+pub const disk_magic: [8]u8 = "CTCPWAL1".*;
+pub const header_bytes: usize = 16;
+pub const trailer_bytes: usize = 4;
+pub const max_payload: usize = 256;
+pub const max_frame_bytes: usize = header_bytes + max_payload + trailer_bytes;
+pub const ack_bytes: usize = 12;
+pub const cell_bytes: usize = 48; // exact Ring-0 Tier-0 cell payload
+pub const key_prefix: u64 = 0x4354_4350_0000_0000; // "CTCP" << 32
+pub const max_frames: usize = 512;
+const nl: u8 = 0x0a;
+
+pub const TcpError = error{
+    BadMagic,
+    PayloadZero,
+    PayloadTooBig,
+    BadTag,
+    BadAck,
+    TruncatedEof,
+    PeerDisconnected,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    MissingSequence,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const TcpFrame = struct {
+    seq: u32,
+    peer_id: u16,
+    flags: u16,
+    epoch: u16,
+    payload_len: u16,
+    payload: [max_payload]u8,
+};
+
+fn frame_tag(wire_no_tag: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("comlink-tcp-frame-v1|");
+    h.update(wire_no_tag);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("comlink-tcp-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_frame(seq: u32, peer_id: u16, epoch: u16) TcpFrame {
+    const plen: u16 = @intCast(13 + ((seq * 29 + peer_id * 7) % 192));
+    var f: TcpFrame = .{
+        .seq = seq,
+        .peer_id = peer_id,
+        .flags = @intCast((seq % 4) + 1),
+        .epoch = epoch,
+        .payload_len = plen,
+        .payload = std.mem.zeroes([max_payload]u8),
+    };
+    var i: usize = 0;
+    while (i < plen) : (i += 1) {
+        const v: u32 = (seq * 37 + @as(u32, @intCast(i)) * 17 +
+            @as(u32, peer_id) * 13) % 94;
+        f.payload[i] = @intCast(33 + v);
+    }
+    return f;
+}
+
+pub fn encode_frame(f: *const TcpFrame, out: []u8) TcpError!usize {
+    if (f.payload_len == 0) return error.PayloadZero;
+    if (f.payload_len > max_payload) return error.PayloadTooBig;
+    const total: usize = header_bytes + f.payload_len + trailer_bytes;
+    if (out.len < total) return error.PayloadTooBig;
+    @memcpy(out[0..4], frame_magic);
+    std.mem.writeInt(u16, out[4..6], f.payload_len, .little);
+    std.mem.writeInt(u32, out[6..10], f.seq, .little);
+    std.mem.writeInt(u16, out[10..12], f.peer_id, .little);
+    std.mem.writeInt(u16, out[12..14], f.flags, .little);
+    std.mem.writeInt(u16, out[14..16], f.epoch, .little);
+    @memcpy(out[16 .. 16 + f.payload_len], f.payload[0..f.payload_len]);
+    const body_end: usize = header_bytes + f.payload_len;
+    const tag = frame_tag(out[0..body_end]);
+    std.mem.writeInt(u32, out[body_end..][0..4], tag, .little);
+    return total;
+}
+
+pub fn decode_frame(wire: []const u8) TcpError!TcpFrame {
+    if (wire.len < header_bytes + 1 + trailer_bytes) {
+        return error.TruncatedEof;
+    }
+    if (!std.mem.eql(u8, wire[0..4], frame_magic)) return error.BadMagic;
+    const plen = std.mem.readInt(u16, wire[4..6], .little);
+    if (plen == 0) return error.PayloadZero;
+    if (plen > max_payload) return error.PayloadTooBig;
+    const total: usize = header_bytes + plen + trailer_bytes;
+    if (wire.len != total) return error.TruncatedEof;
+    const body_end: usize = header_bytes + plen;
+    const got = std.mem.readInt(u32, wire[body_end..][0..4], .little);
+    if (got != frame_tag(wire[0..body_end])) return error.BadTag;
+    var f: TcpFrame = .{
+        .seq = std.mem.readInt(u32, wire[6..10], .little),
+        .peer_id = std.mem.readInt(u16, wire[10..12], .little),
+        .flags = std.mem.readInt(u16, wire[12..14], .little),
+        .epoch = std.mem.readInt(u16, wire[14..16], .little),
+        .payload_len = plen,
+        .payload = std.mem.zeroes([max_payload]u8),
+    };
+    @memcpy(f.payload[0..plen], wire[16 .. 16 + plen]);
+    return f;
+}
+
+pub fn encode_ack(seq: u32, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u32, out[4..8], seq, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) TcpError!u32 {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    const got = std.mem.readInt(u32, raw[8..12], .little);
+    if (got != ack_tag(raw[0..8])) return error.BadAck;
+    return std.mem.readInt(u32, raw[4..8], .little);
+}
+
+/// Stateful incremental TCP stream frame decoder handling arbitrary
+/// 1-byte split chunks and coalesced multi-frame bursts.
+pub const StreamFramer = struct {
+    buf: [max_frame_bytes * 4]u8 = std.mem.zeroes([max_frame_bytes * 4]u8),
+    len: usize = 0,
+
+    pub fn push(self: *StreamFramer, chunk: []const u8) TcpError!void {
+        if (self.len + chunk.len > self.buf.len) return error.PayloadTooBig;
+        @memcpy(self.buf[self.len .. self.len + chunk.len], chunk);
+        self.len += chunk.len;
+    }
+
+    pub fn next_frame(self: *StreamFramer) TcpError!?TcpFrame {
+        if (self.len < 4) return null;
+        if (!std.mem.eql(u8, self.buf[0..4], frame_magic)) {
+            return error.BadMagic;
+        }
+        if (self.len < header_bytes) return null;
+        const plen = std.mem.readInt(u16, self.buf[4..6], .little);
+        if (plen == 0) return error.PayloadZero;
+        if (plen > max_payload) return error.PayloadTooBig;
+        const total: usize = header_bytes + plen + trailer_bytes;
+        if (self.len < total) return null;
+        const f = try decode_frame(self.buf[0..total]);
+        const rem = self.len - total;
+        if (rem > 0) {
+            std.mem.copyForwards(
+                u8,
+                self.buf[0..rem],
+                self.buf[total..self.len],
+            );
+        }
+        self.len = rem;
+        return f;
+    }
+
+    pub fn check_clean_eof(self: *const StreamFramer) TcpError!void {
+        if (self.len > 0) return error.TruncatedEof;
+    }
+};
+
+pub fn encode_receipt_cell(f: *const TcpFrame, out: *[cell_bytes]u8) void {
+    var h = Sha3_256.init(.{});
+    h.update("ctcp-payload-v1|");
+    h.update(f.payload[0..f.payload_len]);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    std.mem.writeInt(u32, out[0..4], f.seq, .little);
+    std.mem.writeInt(u16, out[4..6], f.peer_id, .little);
+    std.mem.writeInt(u16, out[6..8], f.flags, .little);
+    std.mem.writeInt(u16, out[8..10], f.payload_len, .little);
+    std.mem.writeInt(u16, out[10..12], f.epoch, .little);
+    @memcpy(out[12..44], &dig);
+    std.mem.writeInt(u32, out[44..48], frame_tag(out[0..44]), .little);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_tcp_listener() TcpError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(
+        fd,
+        @ptrCast(&bind_a),
+        @sizeOf(linux.sockaddr.in),
+    );
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+
+    const l_rc = linux.listen(fd, 16);
+    if (linux.errno(l_rc) != .SUCCESS) return error.SocketFailed;
+
+    var bound: linux.sockaddr.in = std.mem.zeroes(linux.sockaddr.in);
+    var blen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&bound), &blen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+}
+
+fn set_tcp_nodelay(fd: std.posix.fd_t) void {
+    const one: i32 = 1;
+    // IPPROTO_TCP = 6, TCP_NODELAY = 1: avoid 40ms Nagle/delayed-ACK stalls!
+    _ = linux.setsockopt(
+        fd,
+        6,
+        1,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+}
+
+fn connect_tcp_loopback(port: u16) TcpError!std.posix.fd_t {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    set_tcp_nodelay(fd);
+    const dst = loopback_addr(port);
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        const c_rc = linux.connect(
+            fd,
+            @ptrCast(&dst),
+            @sizeOf(linux.sockaddr.in),
+        );
+        const e = linux.errno(c_rc);
+        if (e == .SUCCESS) return fd;
+        if (e == .INTR) continue;
+        if (e == .CONNREFUSED) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+            _ = linux.nanosleep(&ts, null);
+            continue;
+        }
+        return error.SocketFailed;
+    }
+    return error.Timeout;
+}
+
+fn accept_tcp_poll(
+    listen_fd: std.posix.fd_t,
+    timeout_ms: i32,
+) TcpError!std.posix.fd_t {
+    while (true) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = listen_fd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, timeout_ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const arc = linux.accept(listen_fd, null, null);
+        const ae = linux.errno(arc);
+        if (ae == .INTR) continue;
+        if (ae != .SUCCESS) return error.SocketFailed;
+        const cfd: std.posix.fd_t = @intCast(arc);
+        set_tcp_nodelay(cfd);
+        return cfd;
+    }
+}
+
+fn write_all_poll(
+    fd: std.posix.fd_t,
+    data: []const u8,
+    timeout_ms: i32,
+) TcpError!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = linux.POLL.OUT,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, timeout_ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const wrc = linux.sendto(
+            fd,
+            data.ptr + sent,
+            data.len - sent,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const we = linux.errno(wrc);
+        if (we == .INTR or we == .AGAIN) continue;
+        if (we == .PIPE or we == .CONNRESET) return error.PeerDisconnected;
+        if (we != .SUCCESS) return error.SocketFailed;
+        if (wrc == 0) return error.PeerDisconnected;
+        sent += wrc;
+    }
+}
+
+fn read_some_poll(
+    fd: std.posix.fd_t,
+    buf: []u8,
+    timeout_ms: i32,
+) TcpError!usize {
+    while (true) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, timeout_ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const rrc = linux.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
+        const re = linux.errno(rrc);
+        if (re == .INTR or re == .AGAIN) continue;
+        if (re == .CONNRESET) return error.PeerDisconnected;
+        if (re != .SUCCESS) return error.SocketFailed;
+        return rrc;
+    }
+}
+
+fn read_exact_poll(
+    fd: std.posix.fd_t,
+    buf: []u8,
+    timeout_ms: i32,
+) TcpError!void {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = try read_some_poll(fd, buf[got..], timeout_ms);
+        if (n == 0) return error.PeerDisconnected;
+        got += n;
+    }
+}
+
+const BrokerTotals = struct {
+    count: usize,
+    payload_bytes: u64,
+    sha3_head: [8]u8,
+};
+
+fn compute_store_totals(
+    store: *const ram.RamFractalGarden,
+    expected_n: usize,
+) TcpError!BrokerTotals {
+    var seen = std.mem.zeroes([max_frames]bool);
+    var cells: [max_frames][cell_bytes]u8 = undefined;
+    var count: usize = 0;
+    var pbytes: u64 = 0;
+
+    for (store.page_occ, 0..) |occ, page| {
+        var mask = occ;
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const raw = store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            }) catch return error.ParityMismatch;
+            const seq = std.mem.readInt(u32, raw[0..4], .little);
+            const plen = std.mem.readInt(u16, raw[8..10], .little);
+            if (seq >= expected_n) return error.ParityMismatch;
+            if (seen[seq]) return error.ParityMismatch;
+            seen[seq] = true;
+            @memcpy(&cells[seq], raw[0..cell_bytes]);
+            pbytes += plen;
+            count += 1;
+        }
+    }
+    if (count != expected_n) return error.MissingSequence;
+    var h = Sha3_256.init(.{});
+    h.update("comlink-tcp-broker-oracle-v1|");
+    for (0..expected_n) |i| {
+        if (!seen[i]) return error.MissingSequence;
+        h.update(&cells[i]);
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return .{
+        .count = count,
+        .payload_bytes = pbytes,
+        .sha3_head = dig[0..8].*,
+    };
+}
+
+fn oracle_totals(expected_n: usize) BrokerTotals {
+    var h = Sha3_256.init(.{});
+    h.update("comlink-tcp-broker-oracle-v1|");
+    var pbytes: u64 = 0;
+    for (0..expected_n) |i| {
+        const seq: u32 = @intCast(i);
+        const peer_id: u16 = if (seq < 24)
+            0
+        else if (seq < 48)
+            1
+        else if (seq < 64)
+            2
+        else if (seq < 80)
+            3
+        else
+            4;
+        const epoch: u16 = if (seq < 48)
+            1
+        else if (seq < 64)
+            2
+        else if (seq < 80)
+            3
+        else
+            4;
+        const f = make_frame(seq, peer_id, epoch);
+        var cell: [cell_bytes]u8 = undefined;
+        encode_receipt_cell(&f, &cell);
+        h.update(&cell);
+        pbytes += f.payload_len;
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return .{
+        .count = expected_n,
+        .payload_bytes = pbytes,
+        .sha3_head = dig[0..8].*,
+    };
+}
+
+fn commit_frame(
+    vault: *wal.VnFractalVault,
+    f: *const TcpFrame,
+) !void {
+    var cell: [cell_bytes]u8 = undefined;
+    encode_receipt_cell(f, &cell);
+    const key = key_prefix | @as(u64, f.seq);
+    _ = try vault.put(key, &cell);
+}
+
+fn serve_one_connection(
+    conn_fd: std.posix.fd_t,
+    vault: *wal.VnFractalVault,
+    expect_trunc_eof: bool,
+) !struct { frames: usize, trunc_caught: bool } {
+    defer _ = linux.close(conn_fd);
+    var framer = StreamFramer{};
+    var tmp: [512]u8 = undefined;
+    var count: usize = 0;
+    while (true) {
+        const n = try read_some_poll(conn_fd, &tmp, 5000);
+        if (n == 0) {
+            if (framer.len > 0) {
+                if (expect_trunc_eof) {
+                    return .{ .frames = count, .trunc_caught = true };
+                }
+                return error.TruncatedEof;
+            }
+            return .{ .frames = count, .trunc_caught = false };
+        }
+        try framer.push(tmp[0..n]);
+        while (try framer.next_frame()) |frame| {
+            try commit_frame(vault, &frame);
+            var ack: [ack_bytes]u8 = undefined;
+            encode_ack(frame.seq, &ack);
+            try write_all_poll(conn_fd, &ack, 5000);
+            count += 1;
+        }
+    }
+}
+
+fn run_client_mode(
+    port: u16,
+    peer_id: u16,
+    epoch: u16,
+    start_seq: u32,
+    count: u32,
+    mode: []const u8,
+) !void {
+    if (port == 0 or count == 0) return error.BadArgs;
+
+    if (std.mem.eql(u8, mode, "drop-reconnect")) {
+        // Session 1: send first half, send 9-byte truncated header, close!
+        const half = count / 2;
+        const fd1 = try connect_tcp_loopback(port);
+        var wire: [max_frame_bytes]u8 = undefined;
+        var ack: [ack_bytes]u8 = undefined;
+        for (0..half) |i| {
+            const seq = start_seq + @as(u32, @intCast(i));
+            const f = make_frame(seq, peer_id, epoch);
+            const n = try encode_frame(&f, &wire);
+            try write_all_poll(fd1, wire[0..n], 5000);
+            try read_exact_poll(fd1, &ack, 5000);
+            if ((try decode_ack(&ack)) != seq) return error.BadAck;
+        }
+        // Write 9-byte truncated CTCP frame header and abruptly close socket!
+        const bad_f = make_frame(start_seq + half, peer_id, epoch);
+        _ = try encode_frame(&bad_f, &wire);
+        try write_all_poll(fd1, wire[0..9], 5000);
+        _ = linux.close(fd1);
+
+        // Session 2: reconnect cleanly on a fresh TCP socket and send rest!
+        const fd2 = try connect_tcp_loopback(port);
+        defer _ = linux.close(fd2);
+        for (half..count) |i| {
+            const seq = start_seq + @as(u32, @intCast(i));
+            const f = make_frame(seq, peer_id, epoch);
+            const n = try encode_frame(&f, &wire);
+            try write_all_poll(fd2, wire[0..n], 5000);
+            try read_exact_poll(fd2, &ack, 5000);
+            if ((try decode_ack(&ack)) != seq) return error.BadAck;
+        }
+        return;
+    }
+
+    const fd = try connect_tcp_loopback(port);
+    defer _ = linux.close(fd);
+    var wire: [max_frame_bytes]u8 = undefined;
+    var ack: [ack_bytes]u8 = undefined;
+
+    if (std.mem.eql(u8, mode, "split5")) {
+        // Intentionally fragment every TCP frame into 5-byte partial writes!
+        for (0..count) |i| {
+            const seq = start_seq + @as(u32, @intCast(i));
+            const f = make_frame(seq, peer_id, epoch);
+            const n = try encode_frame(&f, &wire);
+            var off: usize = 0;
+            while (off < n) {
+                const step = @min(@as(usize, 5), n - off);
+                try write_all_poll(fd, wire[off .. off + step], 5000);
+                off += step;
+            }
+            try read_exact_poll(fd, &ack, 5000);
+            if ((try decode_ack(&ack)) != seq) return error.BadAck;
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, mode, "burst")) {
+        // Coalesce 4 frames per single TCP write burst!
+        var burst: [max_frame_bytes * 4]u8 = undefined;
+        var i: u32 = 0;
+        while (i < count) {
+            const grp = @min(@as(u32, 4), count - i);
+            var blen: usize = 0;
+            for (0..grp) |k| {
+                const seq = start_seq + i + @as(u32, @intCast(k));
+                const f = make_frame(seq, peer_id, epoch);
+                const n = try encode_frame(&f, burst[blen..]);
+                blen += n;
+            }
+            try write_all_poll(fd, burst[0..blen], 5000);
+            for (0..grp) |k| {
+                const seq = start_seq + i + @as(u32, @intCast(k));
+                try read_exact_poll(fd, &ack, 5000);
+                if ((try decode_ack(&ack)) != seq) return error.BadAck;
+            }
+            i += grp;
+        }
+        return;
+    }
+
+    return error.BadArgs;
+}
+
+fn spawn_client_child(
+    io: std.Io,
+    exe: []const u8,
+    port: u16,
+    peer_id: u16,
+    epoch: u16,
+    start_seq: u32,
+    count: u32,
+    mode: []const u8,
+) !std.process.Child {
+    var p_buf: [16]u8 = undefined;
+    var id_buf: [16]u8 = undefined;
+    var ep_buf: [16]u8 = undefined;
+    var s_buf: [16]u8 = undefined;
+    var c_buf: [16]u8 = undefined;
+    const p_s = std.fmt.bufPrint(&p_buf, "{d}", .{port}) catch unreachable;
+    const id_s = std.fmt.bufPrint(&id_buf, "{d}", .{peer_id}) catch unreachable;
+    const ep_s = std.fmt.bufPrint(&ep_buf, "{d}", .{epoch}) catch unreachable;
+    const s_s = std.fmt.bufPrint(&s_buf, "{d}", .{start_seq}) catch unreachable;
+    const c_s = std.fmt.bufPrint(&c_buf, "{d}", .{count}) catch unreachable;
+    const argv = [_][]const u8{
+        exe, "--client", p_s, id_s, ep_s, s_s, c_s, mode,
+    };
+    return try std.process.spawn(io, .{ .argv = &argv });
+}
+
+fn make_vault(
+    garden: std.mem.Allocator,
+) !struct {
+    raw: []u8,
+    store: *ram.RamFractalGarden,
+    wal_mem: []u8,
+    vault: *wal.VnFractalVault,
+} {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    return .{
+        .raw = raw,
+        .store = store,
+        .wal_mem = wal_mem,
+        .vault = vault,
+    };
+}
+
+fn run_crash_broker_child(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    exe: []const u8,
+    wal_path: []const u8,
+) !void {
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+    const st = try make_vault(garden);
+    _ = try st.vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        st.wal_mem,
+        st.store,
+        garden,
+    );
+    const prev = try st.vault.recover_and_resume(st.store, true);
+    assert(prev == 64);
+
+    const srv = try open_tcp_listener();
+    defer _ = linux.close(srv.fd);
+    var cli = try spawn_client_child(io, exe, srv.port, 3, 3, 64, 16, "split5");
+    const cfd = try accept_tcp_poll(srv.fd, 5000);
+    const res = try serve_one_connection(cfd, st.vault, false);
+    assert(res.frames == 16);
+    const term = try cli.wait(io);
+    if (term != .exited or term.exited != 0) return error.ChildFailed;
+
+    _ = try st.vault.checkpoint();
+    _ = try st.vault.save_disk_atomic(io, wal_path, &disk_magic, 19, garden);
+    std.process.exit(42);
+}
+
+fn run_full_broker(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    exe: []const u8,
+    wal_path: []const u8,
+) !void {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        return error.PathTooLong;
+    }
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteFile(io, wal_path) catch {};
+
+    const st1 = try make_vault(garden);
+
+    // Phase 1: 2 concurrent TCP clients (split5 + burst) = 48 frames!
+    const srv1 = try open_tcp_listener();
+    defer _ = linux.close(srv1.fd);
+    var c0 = try spawn_client_child(io, exe, srv1.port, 0, 1, 0, 24, "split5");
+    var c1 = try spawn_client_child(io, exe, srv1.port, 1, 1, 24, 24, "burst");
+
+    var p1_frames: usize = 0;
+    for (0..2) |_| {
+        const cfd = try accept_tcp_poll(srv1.fd, 5000);
+        const r = try serve_one_connection(cfd, st1.vault, false);
+        p1_frames += r.frames;
+    }
+    const t0 = try c0.wait(io);
+    const t1 = try c1.wait(io);
+    if (t0 != .exited or t0.exited != 0) return error.ChildFailed;
+    if (t1 != .exited or t1.exited != 0) return error.ChildFailed;
+    assert(p1_frames == 48);
+
+    // Phase 2: Mid-stream truncated disconnect + clean peer reconnect = 16!
+    var c2 = try spawn_client_child(
+        io,
+        exe,
+        srv1.port,
+        2,
+        2,
+        48,
+        16,
+        "drop-reconnect",
+    );
+    const cfd_drop = try accept_tcp_poll(srv1.fd, 5000);
+    const r_drop = try serve_one_connection(cfd_drop, st1.vault, true);
+    assert(r_drop.frames == 8 and r_drop.trunc_caught);
+    const cfd_reconn = try accept_tcp_poll(srv1.fd, 5000);
+    const r_reconn = try serve_one_connection(cfd_reconn, st1.vault, false);
+    assert(r_reconn.frames == 8 and !r_reconn.trunc_caught);
+    const t2 = try c2.wait(io);
+    if (t2 != .exited or t2.exited != 0) return error.ChildFailed;
+
+    _ = try st1.vault.checkpoint();
+    _ = try st1.vault.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+
+    // Phase 3: Plant orphan .tmp + crash-42 broker child (+16 -> 80 frames).
+    var tmp_buf: [wal.max_disk_path_bytes + 8]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(
+        &tmp_buf,
+        "{s}.tmp",
+        .{wal_path},
+    ) catch return error.PathTooLong;
+    {
+        const tf = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN_CTCP_TMP");
+    }
+    var crash_b = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "--crash-broker", wal_path },
+    });
+    const tb = try crash_b.wait(io);
+    if (tb != .exited or tb.exited != 42) return error.ChildFailed;
+
+    // Phase 4: Strict TornFrame refusal + calm cold recovery + compaction +
+    // final reconnected client (+16 -> 96 frames) + atomic save!
+    const rec = try make_vault(garden);
+    _ = try rec.vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        rec.wal_mem,
+        rec.store,
+        garden,
+    );
+    if (rec.vault.recover_into(rec.store, true)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.TornFrame);
+    }
+
+    try rec.store.init(rec.raw);
+    const rec_n = try rec.vault.recover_and_resume(rec.store, false);
+    assert(rec_n == 80);
+    _ = try rec.vault.demote_to_ram();
+    _ = try rec.vault.promote_to_vn();
+
+    var c4 = try spawn_client_child(io, exe, srv1.port, 4, 4, 80, 16, "burst");
+    const cfd4 = try accept_tcp_poll(srv1.fd, 5000);
+    const r4 = try serve_one_connection(cfd4, rec.vault, false);
+    assert(r4.frames == 16);
+    const t4 = try c4.wait(io);
+    if (t4 != .exited or t4.exited != 0) return error.ChildFailed;
+
+    _ = try rec.vault.checkpoint();
+    const disk_bytes = try rec.vault.save_disk_atomic(
+        io,
+        wal_path,
+        &disk_magic,
+        0,
+        garden,
+    );
+
+    // Cold strict audit + single-SB fault survival + bit-exact oracle!
+    const aud = try make_vault(garden);
+    _ = try aud.vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        aud.wal_mem,
+        aud.store,
+        garden,
+    );
+    const replayed = try aud.vault.recover_and_resume(aud.store, true);
+    assert(replayed == 96);
+
+    const saved_sb0 = aud.vault.sb[0];
+    aud.vault.sb[0].magic ^= 0xffff;
+    const surv = try aud.vault.active_superblock();
+    assert(surv.seq > 0);
+    aud.vault.sb[0] = saved_sb0;
+
+    const got = try compute_store_totals(aud.store, 96);
+    const want = oracle_totals(96);
+    if (got.count != want.count or got.payload_bytes != want.payload_bytes or
+        !std.mem.eql(u8, &got.sha3_head, &want.sha3_head))
+    {
+        return error.ParityMismatch;
+    }
+
+    print(
+        "TCP_BROKER_OK procs=7 frames={d} bytes={d} split_ok=1 burst_ok=1 " ++
+            "drop_reconn=1 crash=42 torn=19 sb_survived=1 disk_bytes={d} " ++
+            "sha3={x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{c}",
+        .{
+            got.count,
+            got.payload_bytes,
+            disk_bytes,
+            got.sha3_head[0],
+            got.sha3_head[1],
+            got.sha3_head[2],
+            got.sha3_head[3],
+            got.sha3_head[4],
+            got.sha3_head[5],
+            got.sha3_head[6],
+            got.sha3_head[7],
+            nl,
+        },
+    );
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    var refusals: usize = 0;
+
+    // 1..5: Frame encode/decode & StreamFramer 1-byte split + coalesced!
+    const f1 = make_frame(7, 2, 1);
+    const f2 = make_frame(8, 3, 1);
+    var w1: [max_frame_bytes]u8 = undefined;
+    var w2: [max_frame_bytes]u8 = undefined;
+    const n1 = try encode_frame(&f1, &w1);
+    const n2 = try encode_frame(&f2, &w2);
+
+    var framer = StreamFramer{};
+    for (w1[0..n1]) |b| {
+        try framer.push(&[_]u8{b});
+    }
+    const d1 = (try framer.next_frame()) orelse return error.TruncatedEof;
+    assert(d1.seq == 7 and d1.payload_len == f1.payload_len);
+    try framer.check_clean_eof();
+
+    // Coalesced two frames in one push!
+    try framer.push(w1[0..n1]);
+    try framer.push(w2[0..n2]);
+    const c1 = (try framer.next_frame()) orelse return error.TruncatedEof;
+    const c2 = (try framer.next_frame()) orelse return error.TruncatedEof;
+    assert(c1.seq == 7 and c2.seq == 8);
+    try framer.check_clean_eof();
+
+    // Refusal 1: PayloadZero on encode
+    var zf = f1;
+    zf.payload_len = 0;
+    if (encode_frame(&zf, &w1)) |_| unreachable else |e| {
+        assert(e == error.PayloadZero);
+        refusals += 1;
+    }
+    // Refusal 2: PayloadTooBig on encode
+    var bf = f1;
+    bf.payload_len = max_payload + 1;
+    if (encode_frame(&bf, &w1)) |_| unreachable else |e| {
+        assert(e == error.PayloadTooBig);
+        refusals += 1;
+    }
+    // Refusal 3: BadMagic on wire
+    var bad_m = w1;
+    bad_m[0] = 'X';
+    if (decode_frame(bad_m[0..n1])) |_| unreachable else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // Refusal 4: BadTag on bitflip
+    var bad_t = w1;
+    bad_t[16] ^= 0x01;
+    if (decode_frame(bad_t[0..n1])) |_| unreachable else |e| {
+        assert(e == error.BadTag);
+        refusals += 1;
+    }
+    // Refusal 5: TruncatedEof on short wire
+    if (decode_frame(w1[0 .. n1 - 3])) |_| unreachable else |e| {
+        assert(e == error.TruncatedEof);
+        refusals += 1;
+    }
+    // Refusal 6: StreamFramer TruncatedEof on leftover header bytes
+    var tf = StreamFramer{};
+    try tf.push(w1[0..9]);
+    assert((try tf.next_frame()) == null);
+    if (tf.check_clean_eof()) |_| unreachable else |e| {
+        assert(e == error.TruncatedEof);
+        refusals += 1;
+    }
+    // Refusal 7: BadAck on tampered ACK tag
+    var ack: [ack_bytes]u8 = undefined;
+    encode_ack(7, &ack);
+    assert((try decode_ack(&ack)) == 7);
+    ack[10] ^= 0xFF;
+    if (decode_ack(&ack)) |_| unreachable else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+    // Refusal 8: BadAck on bad ACK magic
+    encode_ack(7, &ack);
+    ack[0] = 'Z';
+    if (decode_ack(&ack)) |_| unreachable else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+    // Refusal 9: Ring-0 WAL dual-SB fault refusal
+    const st = try make_vault(garden);
+    try commit_frame(st.vault, &f1);
+    _ = try st.vault.checkpoint();
+    st.vault.sb[0].magic ^= 0xffff;
+    st.vault.sb[1].magic ^= 0xffff;
+    if (st.vault.active_superblock()) |_| unreachable else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+}
+
+fn parse_u32(s: []const u8) TcpError!u32 {
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadArgs;
+}
+
+fn parse_u16(s: []const u8) TcpError!u16 {
+    return std.fmt.parseInt(u16, s, 10) catch return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest(garden) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--broker")) {
+        if (args.len != 3 or args[2].len == 0) {
+            print("REFUSED PathTooLong{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_full_broker(init.io, garden, args[0], args[2]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--crash-broker")) {
+        if (args.len != 3 or args[2].len == 0) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_crash_broker_child(init.io, garden, args[0], args[2]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--client")) {
+        if (args.len != 8) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const port = parse_u16(args[2]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const pid = parse_u16(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const ep = parse_u16(args[4]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const st = parse_u32(args[5]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const cnt = parse_u32(args[6]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_client_mode(port, pid, ep, st, cnt, args[7]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

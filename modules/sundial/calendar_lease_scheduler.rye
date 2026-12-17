@@ -1,0 +1,1192 @@
+//! Sundial Zero-`-lc` Distributed Calendar-Slot Lease Scheduler (BION #584)
+//!
+//! Stamp: `20261207.114000` | Pisces 1407 | Orbit 44 | #584 (760 PROOFS!)
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 6-process (`1` coordinator + `5` forked `AF_UNIX` workers) Linux
+//! `CLOCK_MONOTONIC` `timerfd` + `epoll_wait` distributed 15-slot calendar
+//! lease scheduler:
+//!   1. `15` orbit calendar slots (`slot 1..15`) with strictly monotonic `u64`
+//!      fencing epochs (`epoch 1 -> 10`), conflict-free claims (`claims=10`),
+//!      renews (`renews=1`), voluntary releases (`releases=1`), commits
+//!      (`commits=9`), and zero active-lease overlaps (`conflicts=0`).
+//!   2. Real Linux `timerfd_create(.MONOTONIC)` + `epoll_wait` across `5`
+//!      monotonic ticks (`ticks=5`, `mono=1`) driving `5` isolated forked
+//!      worker processes (`procs=6`, `exits=5`).
+//!   3. Live lease expiration & handover (`expiries=3`, `handovers=4`), active
+//!      double-claim refusal (`double_ref=1`), and zombie stale-epoch commit &
+//!      renew refusals (`stale_ref=2`).
+//!   4. Deterministic atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const sched_version = "20261207.114000";
+pub const req_magic = "CLS1";
+pub const rsp_magic = "CLP1";
+pub const req_len: usize = 28;
+pub const rsp_len: usize = 20;
+pub const slot_count: usize = 15;
+pub const worker_count: usize = 5;
+pub const max_ttl: u64 = 32;
+pub const max_path_len: usize = 200;
+
+pub const op_claim: u8 = 1;
+pub const op_renew: u8 = 2;
+pub const op_commit: u8 = 3;
+pub const op_release: u8 = 4;
+pub const op_stop: u8 = 5;
+
+pub const st_ok: u8 = 0;
+pub const st_held: u8 = 1;
+pub const st_stale: u8 = 2;
+pub const st_expired: u8 = 3;
+pub const st_err: u8 = 4;
+
+pub const SchedError = error{
+    BadArgs,
+    BadPath,
+    BadSlot,
+    BadWorker,
+    BadTtl,
+    SlotHeld,
+    NotOwner,
+    LeaseExpired,
+    StaleEpoch,
+    SlotIdle,
+    BadMagic,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const CalendarSlot = struct {
+    slot_id: u32,
+    active: bool,
+    had_lease: bool,
+    owner_id: u32,
+    epoch: u64,
+    expires_tick: u64,
+    last_payload: u32,
+    commit_count: u32,
+};
+
+pub const CalendarScheduler = struct {
+    slots: [slot_count]CalendarSlot,
+    next_epoch: u64,
+
+    pub fn init() CalendarScheduler {
+        var s = CalendarScheduler{
+            .slots = undefined,
+            .next_epoch = 0,
+        };
+        for (0..slot_count) |i| {
+            s.slots[i] = .{
+                .slot_id = @intCast(i + 1),
+                .active = false,
+                .had_lease = false,
+                .owner_id = 0,
+                .epoch = 0,
+                .expires_tick = 0,
+                .last_payload = 0,
+                .commit_count = 0,
+            };
+        }
+        return s;
+    }
+
+    fn slot_ptr(
+        self: *CalendarScheduler,
+        slot_id: u32,
+    ) SchedError!*CalendarSlot {
+        if (slot_id == 0 or slot_id > slot_count) return error.BadSlot;
+        return &self.slots[@as(usize, slot_id - 1)];
+    }
+
+    pub fn expire_at(self: *CalendarScheduler, now_tick: u64) u32 {
+        var cnt: u32 = 0;
+        for (0..slot_count) |i| {
+            if (self.slots[i].active and
+                now_tick >= self.slots[i].expires_tick)
+            {
+                self.slots[i].active = false;
+                cnt += 1;
+            }
+        }
+        return cnt;
+    }
+
+    pub fn claim(
+        self: *CalendarScheduler,
+        slot_id: u32,
+        worker_id: u32,
+        ttl: u64,
+        now_tick: u64,
+        was_handover: *bool,
+    ) SchedError!u64 {
+        if (worker_id == 0 or worker_id > worker_count) return error.BadWorker;
+        if (ttl == 0 or ttl > max_ttl) return error.BadTtl;
+        const sl = try self.slot_ptr(slot_id);
+        if (sl.active and now_tick < sl.expires_tick) {
+            return error.SlotHeld;
+        }
+        was_handover.* = sl.had_lease and sl.owner_id != worker_id;
+        self.next_epoch += 1;
+        sl.active = true;
+        sl.had_lease = true;
+        sl.owner_id = worker_id;
+        sl.epoch = self.next_epoch;
+        sl.expires_tick = now_tick + ttl;
+        return sl.epoch;
+    }
+
+    pub fn renew(
+        self: *CalendarScheduler,
+        slot_id: u32,
+        worker_id: u32,
+        epoch: u64,
+        ttl: u64,
+        now_tick: u64,
+    ) SchedError!u64 {
+        if (worker_id == 0 or worker_id > worker_count) return error.BadWorker;
+        if (ttl == 0 or ttl > max_ttl) return error.BadTtl;
+        const sl = try self.slot_ptr(slot_id);
+        if (!sl.had_lease) return error.SlotIdle;
+        if (epoch < sl.epoch) return error.StaleEpoch;
+        if (epoch != sl.epoch) return error.StaleEpoch;
+        if (sl.owner_id != worker_id) return error.NotOwner;
+        if (!sl.active or now_tick >= sl.expires_tick) {
+            sl.active = false;
+            return error.LeaseExpired;
+        }
+        sl.expires_tick = now_tick + ttl;
+        return sl.expires_tick;
+    }
+
+    pub fn commit(
+        self: *CalendarScheduler,
+        slot_id: u32,
+        worker_id: u32,
+        epoch: u64,
+        payload: u32,
+        now_tick: u64,
+    ) SchedError!void {
+        if (worker_id == 0 or worker_id > worker_count) return error.BadWorker;
+        const sl = try self.slot_ptr(slot_id);
+        if (!sl.had_lease) return error.SlotIdle;
+        if (epoch != sl.epoch) return error.StaleEpoch;
+        if (sl.owner_id != worker_id) return error.NotOwner;
+        if (!sl.active or now_tick >= sl.expires_tick) {
+            sl.active = false;
+            return error.LeaseExpired;
+        }
+        sl.last_payload = payload;
+        sl.commit_count += 1;
+    }
+
+    pub fn release(
+        self: *CalendarScheduler,
+        slot_id: u32,
+        worker_id: u32,
+        epoch: u64,
+    ) SchedError!void {
+        if (worker_id == 0 or worker_id > worker_count) return error.BadWorker;
+        const sl = try self.slot_ptr(slot_id);
+        if (!sl.active) return error.SlotIdle;
+        if (epoch != sl.epoch) return error.StaleEpoch;
+        if (sl.owner_id != worker_id) return error.NotOwner;
+        sl.active = false;
+    }
+
+    pub fn verify_no_conflicts(self: *const CalendarScheduler) bool {
+        for (0..slot_count) |i| {
+            if (self.slots[i].active) {
+                if (self.slots[i].owner_id == 0 or self.slots[i].epoch == 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+pub const RpcReq = struct {
+    op: u8,
+    slot_id: u32,
+    worker_id: u32,
+    epoch: u64,
+    arg: u32,
+};
+
+pub const RpcRsp = struct {
+    status: u8,
+    epoch: u64,
+    val: u32,
+};
+
+pub const SchedReceipt = struct {
+    procs: u32,
+    ticks: u32,
+    claims: u32,
+    renews: u32,
+    releases: u32,
+    expiries: u32,
+    handovers: u32,
+    commits: u32,
+    double_ref: u32,
+    stale_ref: u32,
+    max_epoch: u64,
+    mono: u32,
+    exits: u32,
+    conflicts: u32,
+    log_sha3: [32]u8,
+    root: [32]u8,
+};
+
+fn encode_req(r: RpcReq) [req_len]u8 {
+    var b: [req_len]u8 = @splat(0);
+    @memcpy(b[0..4], req_magic);
+    b[4] = r.op;
+    std.mem.writeInt(u32, b[8..12], r.slot_id, .little);
+    std.mem.writeInt(u32, b[12..16], r.worker_id, .little);
+    std.mem.writeInt(u64, b[16..24], r.epoch, .little);
+    std.mem.writeInt(u32, b[24..28], r.arg, .little);
+    return b;
+}
+
+fn decode_req(b: *const [req_len]u8) SchedError!RpcReq {
+    if (!std.mem.eql(u8, b[0..4], req_magic)) return error.BadMagic;
+    return .{
+        .op = b[4],
+        .slot_id = std.mem.readInt(u32, b[8..12], .little),
+        .worker_id = std.mem.readInt(u32, b[12..16], .little),
+        .epoch = std.mem.readInt(u64, b[16..24], .little),
+        .arg = std.mem.readInt(u32, b[24..28], .little),
+    };
+}
+
+fn encode_rsp(r: RpcRsp) [rsp_len]u8 {
+    var b: [rsp_len]u8 = @splat(0);
+    @memcpy(b[0..4], rsp_magic);
+    b[4] = r.status;
+    std.mem.writeInt(u64, b[8..16], r.epoch, .little);
+    std.mem.writeInt(u32, b[16..20], r.val, .little);
+    return b;
+}
+
+fn decode_rsp(b: *const [rsp_len]u8) SchedError!RpcRsp {
+    if (!std.mem.eql(u8, b[0..4], rsp_magic)) return error.BadMagic;
+    return .{
+        .status = b[4],
+        .epoch = std.mem.readInt(u64, b[8..16], .little),
+        .val = std.mem.readInt(u32, b[16..20], .little),
+    };
+}
+
+fn write_all_fd(fd: i32, data: []const u8) SchedError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn read_exact_fd(fd: i32, dst: []u8) SchedError!void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const n = linux.read(fd, dst[off..].ptr, dst.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn worker_loop(fd: i32, worker_id: u32) noreturn {
+    while (true) {
+        var raw_req: [req_len]u8 = undefined;
+        read_exact_fd(fd, &raw_req) catch linux.exit_group(2);
+        const req = decode_req(&raw_req) catch linux.exit_group(3);
+        if (req.op == op_stop) {
+            const ack = encode_rsp(.{ .status = st_ok, .epoch = 0, .val = 0 });
+            write_all_fd(fd, &ack) catch linux.exit_group(4);
+            _ = linux.close(fd);
+            linux.exit_group(0);
+        }
+        // Echo stamped worker request back to coordinator for lease evaluation.
+        var stamped = req;
+        stamped.worker_id = worker_id;
+        const out = encode_req(stamped);
+        write_all_fd(fd, &out) catch linux.exit_group(5);
+    }
+}
+
+fn dispatch_worker_rpc(
+    fd: i32,
+    sched: *CalendarScheduler,
+    log_h: *Sha3_256,
+    now_tick: u64,
+    req: RpcReq,
+    was_handover: *bool,
+) SchedError!RpcRsp {
+    was_handover.* = false;
+    const wire = encode_req(req);
+    try write_all_fd(fd, &wire);
+    var echoed: [req_len]u8 = undefined;
+    try read_exact_fd(fd, &echoed);
+    const wreq = try decode_req(&echoed);
+    log_h.update(&echoed);
+
+    var rsp = RpcRsp{ .status = st_ok, .epoch = wreq.epoch, .val = 0 };
+    if (wreq.op == op_claim) {
+        if (sched.claim(
+            wreq.slot_id,
+            wreq.worker_id,
+            wreq.arg,
+            now_tick,
+            was_handover,
+        )) |ep| {
+            rsp.epoch = ep;
+        } else |e| {
+            rsp.status = if (e == error.SlotHeld) st_held else st_err;
+        }
+    } else if (wreq.op == op_renew) {
+        if (sched.renew(
+            wreq.slot_id,
+            wreq.worker_id,
+            wreq.epoch,
+            wreq.arg,
+            now_tick,
+        )) |exp_t| {
+            rsp.val = @intCast(exp_t);
+        } else |e| {
+            rsp.status = switch (e) {
+                error.StaleEpoch => st_stale,
+                error.LeaseExpired => st_expired,
+                else => st_err,
+            };
+        }
+    } else if (wreq.op == op_commit) {
+        if (sched.commit(
+            wreq.slot_id,
+            wreq.worker_id,
+            wreq.epoch,
+            wreq.arg,
+            now_tick,
+        )) |_| {
+            rsp.val = wreq.arg;
+        } else |e| {
+            rsp.status = switch (e) {
+                error.StaleEpoch => st_stale,
+                error.LeaseExpired => st_expired,
+                else => st_err,
+            };
+        }
+    } else if (wreq.op == op_release) {
+        if (sched.release(wreq.slot_id, wreq.worker_id, wreq.epoch)) |_| {
+            rsp.status = st_ok;
+        } else |e| {
+            rsp.status = if (e == error.StaleEpoch) st_stale else st_err;
+        }
+    } else {
+        rsp.status = st_err;
+    }
+    const rwire = encode_rsp(rsp);
+    log_h.update(&rwire);
+    return rsp;
+}
+
+fn mono_now_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(@max(ts.sec, 0));
+    const ns: u64 = @intCast(@max(ts.nsec, 0));
+    return s * 1_000_000 + ns / 1_000;
+}
+
+fn wait_timer_tick(epfd: i32, tfd: i32) SchedError!u64 {
+    var evs: [4]linux.epoll_event = undefined;
+    while (true) {
+        const rc = linux.epoll_wait(epfd, &evs, evs.len, 2000);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        var expirations: u64 = 0;
+        const rrc = linux.read(
+            tfd,
+            std.mem.asBytes(&expirations).ptr,
+            @sizeOf(u64),
+        );
+        if (linux.errno(rrc) != .SUCCESS or rrc != @sizeOf(u64)) {
+            return error.KernelFailed;
+        }
+        return expirations;
+    }
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-sundial-calendar-lease-584-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) SchedError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) SchedError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const SchedReceipt) [32]u8 {
+    var lhex: [64]u8 = undefined;
+    const ls = hex_encode(&rec.log_sha3, &lhex);
+    var buf: [384]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "cls584|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|" ++
+            "{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            sched_version,
+            rec.procs,
+            rec.ticks,
+            rec.claims,
+            rec.renews,
+            rec.releases,
+            rec.expiries,
+            rec.handovers,
+            rec.commits,
+            rec.double_ref,
+            rec.stale_ref,
+            rec.max_epoch,
+            rec.mono,
+            rec.exits,
+            rec.conflicts,
+            ls,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const SchedReceipt, out: []u8) SchedError![]const u8 {
+    var lhex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    const ls = hex_encode(&rec.log_sha3, &lhex);
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format calendar-lease-584-v1\n" ++
+            "version {s}\n" ++
+            "cluster {d} {d} {d} {d} {d}\n" ++
+            "ops {d} {d} {d} {d} {d} {d}\n" ++
+            "guards {d} {d} {d}\n" ++
+            "log_sha3 {s}\n" ++
+            "root {s}\n",
+        .{
+            sched_version,
+            rec.procs,
+            rec.ticks,
+            rec.mono,
+            rec.exits,
+            rec.conflicts,
+            rec.claims,
+            rec.renews,
+            rec.releases,
+            rec.expiries,
+            rec.handovers,
+            rec.commits,
+            rec.double_ref,
+            rec.stale_ref,
+            rec.max_epoch,
+            ls,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(rec: *const SchedReceipt, out: []u8) SchedError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) SchedError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o600,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) SchedError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) SchedError!u32 {
+    const t = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, t, 10) catch return error.BadReceiptFormat;
+}
+
+fn parse_u64_tok(it: *std.mem.TokenIterator(u8, .any)) SchedError!u64 {
+    const t = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u64, t, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) SchedError!SchedReceipt {
+    var rec = SchedReceipt{
+        .procs = 0,
+        .ticks = 0,
+        .claims = 0,
+        .renews = 0,
+        .releases = 0,
+        .expiries = 0,
+        .handovers = 0,
+        .commits = 0,
+        .double_ref = 0,
+        .stale_ref = 0,
+        .max_epoch = 0,
+        .mono = 0,
+        .exits = 0,
+        .conflicts = 0,
+        .log_sha3 = @splat(0),
+        .root = @splat(0),
+    };
+    var seen: u8 = 0;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "calendar-lease-584-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, sched_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "cluster")) {
+            rec.procs = try parse_u32_tok(&it);
+            rec.ticks = try parse_u32_tok(&it);
+            rec.mono = try parse_u32_tok(&it);
+            rec.exits = try parse_u32_tok(&it);
+            rec.conflicts = try parse_u32_tok(&it);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "ops")) {
+            rec.claims = try parse_u32_tok(&it);
+            rec.renews = try parse_u32_tok(&it);
+            rec.releases = try parse_u32_tok(&it);
+            rec.expiries = try parse_u32_tok(&it);
+            rec.handovers = try parse_u32_tok(&it);
+            rec.commits = try parse_u32_tok(&it);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "guards")) {
+            rec.double_ref = try parse_u32_tok(&it);
+            rec.stale_ref = try parse_u32_tok(&it);
+            rec.max_epoch = try parse_u64_tok(&it);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "log_sha3")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.log_sha3);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != 0xff) return error.MissingField;
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn run_demo(receipt_path: []const u8) SchedError!SchedReceipt {
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const t_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(t_rc);
+    defer _ = linux.close(tfd);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &ev,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 8_000_000 },
+        .it_value = .{ .sec = 0, .nsec = 8_000_000 },
+    };
+    if (linux.errno(linux.timerfd_settime(
+        tfd,
+        .{},
+        &spec,
+        null,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    var pids: [worker_count]linux.pid_t = @splat(0);
+    var pfds: [worker_count]i32 = @splat(-1);
+    for (0..worker_count) |i| {
+        var sp: [2]i32 = undefined;
+        const src = linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &sp,
+        );
+        if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        const pid: linux.pid_t = @intCast(frc);
+        if (pid == 0) {
+            _ = linux.close(sp[0]);
+            _ = linux.close(epfd);
+            _ = linux.close(tfd);
+            for (0..i) |prev| _ = linux.close(pfds[prev]);
+            worker_loop(sp[1], @intCast(i + 1));
+        }
+        _ = linux.close(sp[1]);
+        pids[i] = pid;
+        pfds[i] = sp[0];
+    }
+
+    var sched = CalendarScheduler.init();
+    var log_h = Sha3_256.init(.{});
+    log_h.update("CAL-LEASE-584-LOG|");
+
+    var claims: u32 = 0;
+    var renews: u32 = 0;
+    var releases: u32 = 0;
+    var expiries: u32 = 0;
+    var handovers: u32 = 0;
+    var commits: u32 = 0;
+    var double_ref: u32 = 0;
+    var stale_ref: u32 = 0;
+    var mono_ok: u32 = 1;
+    var conflicts: u32 = 0;
+    var ho = false;
+    var prev_us = mono_now_us();
+
+    // Tick 1: Workers 1..5 claim calendar slots 1..5 (ttl=2) & commit.
+    _ = try wait_timer_tick(epfd, tfd);
+    var now_us = mono_now_us();
+    if (now_us < prev_us) mono_ok = 0;
+    prev_us = now_us;
+    for (0..worker_count) |w| {
+        const wid: u32 = @intCast(w + 1);
+        const cr = try dispatch_worker_rpc(pfds[w], &sched, &log_h, 1, .{
+            .op = op_claim,
+            .slot_id = wid,
+            .worker_id = wid,
+            .epoch = 0,
+            .arg = 2,
+        }, &ho);
+        if (cr.status != st_ok or cr.epoch != wid) return error.VerifyFailed;
+        claims += 1;
+        const cm = try dispatch_worker_rpc(pfds[w], &sched, &log_h, 1, .{
+            .op = op_commit,
+            .slot_id = wid,
+            .worker_id = wid,
+            .epoch = cr.epoch,
+            .arg = 100 + wid,
+        }, &ho);
+        if (cm.status != st_ok) return error.VerifyFailed;
+        commits += 1;
+    }
+    if (!sched.verify_no_conflicts()) conflicts += 1;
+
+    // Tick 2: W2 double-claims slot 1 (refused!), W1 renews slot 1 (+2),
+    // W3 releases slot 3, W4 claims slot 3 (handover=1, epoch=6) & commits.
+    _ = try wait_timer_tick(epfd, tfd);
+    now_us = mono_now_us();
+    if (now_us < prev_us) mono_ok = 0;
+    prev_us = now_us;
+
+    const dup_r = try dispatch_worker_rpc(pfds[1], &sched, &log_h, 2, .{
+        .op = op_claim,
+        .slot_id = 1,
+        .worker_id = 2,
+        .epoch = 0,
+        .arg = 2,
+    }, &ho);
+    if (dup_r.status != st_held) return error.VerifyFailed;
+    double_ref += 1;
+
+    const ren_r = try dispatch_worker_rpc(pfds[0], &sched, &log_h, 2, .{
+        .op = op_renew,
+        .slot_id = 1,
+        .worker_id = 1,
+        .epoch = 1,
+        .arg = 2,
+    }, &ho);
+    if (ren_r.status != st_ok or ren_r.val != 4) return error.VerifyFailed;
+    renews += 1;
+
+    const rel_r = try dispatch_worker_rpc(pfds[2], &sched, &log_h, 2, .{
+        .op = op_release,
+        .slot_id = 3,
+        .worker_id = 3,
+        .epoch = 3,
+        .arg = 0,
+    }, &ho);
+    if (rel_r.status != st_ok) return error.VerifyFailed;
+    releases += 1;
+
+    const ho1 = try dispatch_worker_rpc(pfds[3], &sched, &log_h, 2, .{
+        .op = op_claim,
+        .slot_id = 3,
+        .worker_id = 4,
+        .epoch = 0,
+        .arg = 3,
+    }, &ho);
+    if (ho1.status != st_ok or ho1.epoch != 6 or !ho) return error.VerifyFailed;
+    claims += 1;
+    handovers += 1;
+    const cm6 = try dispatch_worker_rpc(pfds[3], &sched, &log_h, 2, .{
+        .op = op_commit,
+        .slot_id = 3,
+        .worker_id = 4,
+        .epoch = 6,
+        .arg = 203,
+    }, &ho);
+    if (cm6.status != st_ok) return error.VerifyFailed;
+    commits += 1;
+
+    // Tick 3: Slots 2, 4, 5 expire (expiries=3); W4 takes slot 2 (epoch=7),
+    // W1 takes slot 5 (epoch=8), W3 takes slot 15 (epoch=9).
+    _ = try wait_timer_tick(epfd, tfd);
+    now_us = mono_now_us();
+    if (now_us < prev_us) mono_ok = 0;
+    prev_us = now_us;
+    expiries += sched.expire_at(3);
+    if (expiries != 3) return error.VerifyFailed;
+
+    const ho2 = try dispatch_worker_rpc(pfds[3], &sched, &log_h, 3, .{
+        .op = op_claim,
+        .slot_id = 2,
+        .worker_id = 4,
+        .epoch = 0,
+        .arg = 3,
+    }, &ho);
+    if (ho2.status != st_ok or ho2.epoch != 7 or !ho) return error.VerifyFailed;
+    claims += 1;
+    handovers += 1;
+    const cm7 = try dispatch_worker_rpc(pfds[3], &sched, &log_h, 3, .{
+        .op = op_commit,
+        .slot_id = 2,
+        .worker_id = 4,
+        .epoch = 7,
+        .arg = 302,
+    }, &ho);
+    if (cm7.status != st_ok) return error.VerifyFailed;
+    commits += 1;
+
+    const ho3 = try dispatch_worker_rpc(pfds[0], &sched, &log_h, 3, .{
+        .op = op_claim,
+        .slot_id = 5,
+        .worker_id = 1,
+        .epoch = 0,
+        .arg = 3,
+    }, &ho);
+    if (ho3.status != st_ok or ho3.epoch != 8 or !ho) return error.VerifyFailed;
+    claims += 1;
+    handovers += 1;
+
+    const c15 = try dispatch_worker_rpc(pfds[2], &sched, &log_h, 3, .{
+        .op = op_claim,
+        .slot_id = 15,
+        .worker_id = 3,
+        .epoch = 0,
+        .arg = 3,
+    }, &ho);
+    if (c15.status != st_ok or c15.epoch != 9) return error.VerifyFailed;
+    claims += 1;
+    const cm9 = try dispatch_worker_rpc(pfds[2], &sched, &log_h, 3, .{
+        .op = op_commit,
+        .slot_id = 15,
+        .worker_id = 3,
+        .epoch = 9,
+        .arg = 315,
+    }, &ho);
+    if (cm9.status != st_ok) return error.VerifyFailed;
+    commits += 1;
+
+    // Tick 4: Stale zombie W2 commit (epoch=2) & zombie W5 renew (epoch=5)
+    // refused with StaleEpoch! W5 recovers cleanly on slot 4 (epoch=10).
+    _ = try wait_timer_tick(epfd, tfd);
+    now_us = mono_now_us();
+    if (now_us < prev_us) mono_ok = 0;
+    prev_us = now_us;
+
+    const st1 = try dispatch_worker_rpc(pfds[1], &sched, &log_h, 4, .{
+        .op = op_commit,
+        .slot_id = 2,
+        .worker_id = 2,
+        .epoch = 2,
+        .arg = 999,
+    }, &ho);
+    if (st1.status != st_stale) return error.VerifyFailed;
+    stale_ref += 1;
+
+    const st2 = try dispatch_worker_rpc(pfds[4], &sched, &log_h, 4, .{
+        .op = op_renew,
+        .slot_id = 5,
+        .worker_id = 5,
+        .epoch = 5,
+        .arg = 2,
+    }, &ho);
+    if (st2.status != st_stale) return error.VerifyFailed;
+    stale_ref += 1;
+
+    const ho4 = try dispatch_worker_rpc(pfds[4], &sched, &log_h, 4, .{
+        .op = op_claim,
+        .slot_id = 4,
+        .worker_id = 5,
+        .epoch = 0,
+        .arg = 3,
+    }, &ho);
+    if (ho4.status != st_ok or ho4.epoch != 10 or !ho) {
+        return error.VerifyFailed;
+    }
+    claims += 1;
+    handovers += 1;
+    const cm10 = try dispatch_worker_rpc(pfds[4], &sched, &log_h, 4, .{
+        .op = op_commit,
+        .slot_id = 4,
+        .worker_id = 5,
+        .epoch = 10,
+        .arg = 404,
+    }, &ho);
+    if (cm10.status != st_ok) return error.VerifyFailed;
+    commits += 1;
+
+    // Tick 5: Final monotonic tick & clean shutdown of all 5 workers.
+    _ = try wait_timer_tick(epfd, tfd);
+    now_us = mono_now_us();
+    if (now_us < prev_us) mono_ok = 0;
+    if (!sched.verify_no_conflicts()) conflicts += 1;
+
+    var exits: u32 = 0;
+    for (0..worker_count) |w| {
+        const stop = encode_req(.{
+            .op = op_stop,
+            .slot_id = 0,
+            .worker_id = @intCast(w + 1),
+            .epoch = 0,
+            .arg = 0,
+        });
+        try write_all_fd(pfds[w], &stop);
+        var ack: [rsp_len]u8 = undefined;
+        try read_exact_fd(pfds[w], &ack);
+        _ = linux.close(pfds[w]);
+        var wstat: i32 = 0;
+        const wrc = linux.waitpid(pids[w], &wstat, 0);
+        if (linux.errno(wrc) == .SUCCESS and wstat == 0) {
+            exits += 1;
+        }
+    }
+
+    var log_sha3: [32]u8 = undefined;
+    log_h.final(&log_sha3);
+    var rec = SchedReceipt{
+        .procs = worker_count + 1,
+        .ticks = 5,
+        .claims = claims,
+        .renews = renews,
+        .releases = releases,
+        .expiries = expiries,
+        .handovers = handovers,
+        .commits = commits,
+        .double_ref = double_ref,
+        .stale_ref = stale_ref,
+        .max_epoch = sched.next_epoch,
+        .mono = mono_ok,
+        .exits = exits,
+        .conflicts = conflicts,
+        .log_sha3 = log_sha3,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var rbuf: [1024]u8 = undefined;
+    const rendered = try sign_and_render(&rec, &rbuf);
+    try write_file_atomic(receipt_path, rendered);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: SchedError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() SchedError!void {
+    var s = CalendarScheduler.init();
+    var ho = false;
+    const e1 = try s.claim(1, 1, 2, 1, &ho);
+    assert(e1 == 1 and !ho);
+    try s.commit(1, 1, e1, 42, 1);
+    assert(try s.renew(1, 1, e1, 3, 2) == 5);
+    assert(s.verify_no_conflicts());
+
+    // 15 explicit named internal refusals!
+    expect_err(s.claim(0, 1, 2, 1, &ho), error.BadSlot);
+    expect_err(s.claim(16, 1, 2, 1, &ho), error.BadSlot);
+    expect_err(s.claim(2, 0, 2, 1, &ho), error.BadWorker);
+    expect_err(s.claim(2, 6, 2, 1, &ho), error.BadWorker);
+    expect_err(s.claim(2, 1, 0, 1, &ho), error.BadTtl);
+    expect_err(s.claim(2, 1, max_ttl + 1, 1, &ho), error.BadTtl);
+    expect_err(s.claim(1, 2, 2, 2, &ho), error.SlotHeld);
+    expect_err(s.commit(1, 2, e1, 7, 2), error.NotOwner);
+    expect_err(s.commit(1, 1, 99, 7, 2), error.StaleEpoch);
+    expect_err(s.commit(2, 1, 1, 7, 2), error.SlotIdle);
+    expect_err(s.commit(1, 1, e1, 7, 5), error.LeaseExpired);
+    expect_err(s.release(1, 1, e1), error.SlotIdle);
+    var bad_req: [req_len]u8 = @splat('X');
+    expect_err(decode_req(&bad_req), error.BadMagic);
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+
+    var rec = SchedReceipt{
+        .procs = 6,
+        .ticks = 5,
+        .claims = 10,
+        .renews = 1,
+        .releases = 1,
+        .expiries = 3,
+        .handovers = 4,
+        .commits = 9,
+        .double_ref = 1,
+        .stale_ref = 2,
+        .max_epoch = 10,
+        .mono = 1,
+        .exits = 5,
+        .conflicts = 0,
+        .log_sha3 = @splat(0x7d),
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "CALLEASE_SELFTEST_OK slots={d} workers={d} refusals=15 root={s}\n",
+        .{ slot_count, worker_count, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("CALLEASE_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("CALLEASE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2]) catch |e| {
+            print("CALLEASE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "CALLEASE_OK procs={d} ticks={d} claims={d} renews={d} " ++
+                "rel={d} exp={d} ho={d} commits={d} dup={d} stale={d} " ++
+                "epoch={d} mono={d} exits={d} conf={d} root={s}\n",
+            .{
+                rec.procs,
+                rec.ticks,
+                rec.claims,
+                rec.renews,
+                rec.releases,
+                rec.expiries,
+                rec.handovers,
+                rec.commits,
+                rec.double_ref,
+                rec.stale_ref,
+                rec.max_epoch,
+                rec.mono,
+                rec.exits,
+                rec.conflicts,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("CALLEASE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("CALLEASE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "CALLEASE_VERIFY_OK procs={d} ticks={d} claims={d} ho={d} " ++
+                "commits={d} epoch={d} ed25519=1 root={s}\n",
+            .{
+                rec.procs,
+                rec.ticks,
+                rec.claims,
+                rec.handovers,
+                rec.commits,
+                rec.max_epoch,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("CALLEASE_REFUSED BadArgs\n", .{});
+    return 1;
+}

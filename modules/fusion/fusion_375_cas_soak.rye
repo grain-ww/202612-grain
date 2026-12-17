@@ -1,0 +1,620 @@
+//! modules/fusion/fusion_375_cas_soak.rye -- 8-Core 375-Peer Fusion SHA3-256
+//! Content-Addressed DAG Closure & Zero-Withheld Projection Soak (#344!).
+//!
+//! Stamp: `20261206.032220`
+//! Ring 1 (`modules/fusion`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Stores x `25` Peers
+//! (`375` peers total) inside a `131,072 B` Ring-0 Tally `Region` across `8`
+//! Oregon OS threads, proving Fusion content-addressed closure laws:
+//!   - Deterministic SHA3-256 content addressing & tamper refusal,
+//!   - Acyclic transitive DAG closure (missing-dep & cycle refusal),
+//!   - Zero-withheld public-seed projection fence (`WithheldLeakRefused`),
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.032220";
+const nl: u8 = 10;
+
+pub const num_stores: usize = 15;
+pub const peers_per_store: usize = 25;
+pub const total_peers: usize = num_stores * peers_per_store; // 375
+pub const max_nodes: usize = 32;
+pub const max_deps: usize = 2;
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const FusionSoakError = error{
+    MissingDepRefused,
+    CycleDetected,
+    WithheldLeakRefused,
+    HashCollisionRefused,
+    StoreFull,
+    EmptyPayloadRefused,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const CasNode = struct {
+    id: u16,
+    dep_count: u8,
+    withheld: bool,
+    deps: [max_deps]u16,
+    content_hash: [32]u8,
+};
+
+pub const CasStore = struct {
+    nodes: [max_nodes]CasNode,
+    count: usize,
+
+    pub fn init() CasStore {
+        return .{
+            .nodes = undefined,
+            .count = 0,
+        };
+    }
+
+    fn find(self: *const CasStore, id: u16) ?usize {
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (self.nodes[i].id == id) return i;
+        }
+        return null;
+    }
+
+    pub fn put(
+        self: *CasStore,
+        id: u16,
+        deps: []const u16,
+        withheld: bool,
+        payload: []const u8,
+    ) FusionSoakError![32]u8 {
+        if (payload.len == 0) return error.EmptyPayloadRefused;
+        if (deps.len > max_deps) return error.StoreFull;
+
+        var h = Sha3_256.init(.{});
+        h.update("fusion-cas-node-v1");
+        mix_u32_le(&h, id);
+        var d_arr = [max_deps]u16{ 0, 0 };
+        var i: usize = 0;
+        while (i < deps.len) : (i += 1) {
+            d_arr[i] = deps[i];
+            mix_u32_le(&h, deps[i]);
+        }
+        h.update(payload);
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+
+        if (self.find(id)) |idx| {
+            if (!std.mem.eql(u8, &self.nodes[idx].content_hash, &digest)) {
+                return error.HashCollisionRefused;
+            }
+            return digest;
+        }
+        if (self.count >= max_nodes) return error.StoreFull;
+        self.nodes[self.count] = .{
+            .id = id,
+            .dep_count = @intCast(deps.len),
+            .withheld = withheld,
+            .deps = d_arr,
+            .content_hash = digest,
+        };
+        self.count += 1;
+        return digest;
+    }
+
+    fn walk_closure(
+        self: *const CasStore,
+        id: u16,
+        visiting: *[max_nodes]bool,
+        public_only: bool,
+        h: *Sha3_256,
+    ) FusionSoakError!void {
+        const idx = self.find(id) orelse return error.MissingDepRefused;
+        if (visiting[idx]) return error.CycleDetected;
+        const node = &self.nodes[idx];
+        if (public_only and node.withheld) return error.WithheldLeakRefused;
+
+        visiting[idx] = true;
+        h.update(&node.content_hash);
+        var i: usize = 0;
+        while (i < node.dep_count) : (i += 1) {
+            try self.walk_closure(node.deps[i], visiting, public_only, h);
+        }
+        visiting[idx] = false;
+    }
+
+    pub fn project_closure(
+        self: *const CasStore,
+        root_id: u16,
+        public_only: bool,
+    ) FusionSoakError![32]u8 {
+        var visiting: [max_nodes]bool = @splat(false);
+        var h = Sha3_256.init(.{});
+        h.update("fusion-closure-v1");
+        try self.walk_closure(root_id, &visiting, public_only, &h);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+pub const StoreBook = struct {
+    store_id: u16,
+    pad: [2]u8,
+    closures_sealed: u32,
+    withheld_refusals: u32,
+    nodes_hashed: u32,
+    closure_fold: [32]u8,
+    store_root: [32]u8,
+};
+
+pub const CasPeer = struct {
+    last_closure: [32]u8,
+    closures: u32,
+    withheld_hits: u32,
+    store_id: u16,
+    peer_id: u16,
+    pad: u32,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) FusionSoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].s_start != next or
+            slices[i].s_end <= slices[i].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].s_end;
+    }
+    if (next != num_stores) return error.InvalidLanePartition;
+}
+
+fn mix_u32_le(h: *Sha3_256, v: u32) void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor32(dst: *[32]u8, src: *const [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        dst[i] ^= src[i];
+    }
+}
+
+fn make_node_payload(
+    store_id: usize,
+    peer_id: usize,
+    round: u32,
+) [16]u8 {
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], @intCast(store_id), .little);
+    std.mem.writeInt(u32, out[4..8], @intCast(peer_id), .little);
+    std.mem.writeInt(u32, out[8..12], round, .little);
+    std.mem.writeInt(u32, out[12..16], 0x375f0051, .little);
+    return out;
+}
+
+fn seal_store_root(book: *StoreBook) void {
+    var h = Sha3_256.init(.{});
+    h.update("fusion375-store-v1");
+    mix_u32_le(&h, book.store_id);
+    mix_u32_le(&h, book.closures_sealed);
+    mix_u32_le(&h, book.withheld_refusals);
+    mix_u32_le(&h, book.nodes_hashed);
+    h.update(&book.closure_fold);
+    h.final(&book.store_root);
+}
+
+fn run_store(
+    book: *StoreBook,
+    peers: []CasPeer,
+    store_id: usize,
+    rounds: u32,
+    reverse_order: bool,
+) FusionSoakError!void {
+    book.* = .{
+        .store_id = @intCast(store_id),
+        .pad = .{ 0, 0 },
+        .closures_sealed = 0,
+        .withheld_refusals = 0,
+        .nodes_hashed = 0,
+        .closure_fold = @splat(0),
+        .store_root = @splat(0),
+    };
+
+    var p_init: usize = 0;
+    while (p_init < peers_per_store) : (p_init += 1) {
+        peers[p_init] = .{
+            .last_closure = @splat(0),
+            .closures = 0,
+            .withheld_hits = 0,
+            .store_id = @intCast(store_id),
+            .peer_id = @intCast(p_init),
+            .pad = 0,
+        };
+    }
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var cas = CasStore.init();
+        // Base public root node (id 100) + withheld private node (id 999).
+        const root_pay = make_node_payload(store_id, 100, r);
+        _ = try cas.put(100, &.{}, false, &root_pay);
+        const priv_pay = make_node_payload(store_id, 999, r);
+        _ = try cas.put(999, &.{100}, true, &priv_pay);
+        book.nodes_hashed += 2;
+
+        // Pre-populate all 25 peer nodes deterministically so fwd == rev.
+        var pi: usize = 0;
+        while (pi < peers_per_store) : (pi += 1) {
+            const nid: u16 = @intCast(pi + 1);
+            const pay = make_node_payload(store_id, pi, r);
+            const dep_id: u16 = if (pi == 0) 100 else @intCast(pi);
+            _ = try cas.put(nid, &.{dep_id}, false, &pay);
+            book.nodes_hashed += 1;
+        }
+
+        // Project every peer's DAG closure in forward or reverse order.
+        var step: usize = 0;
+        while (step < peers_per_store) : (step += 1) {
+            const p = if (reverse_order)
+                peers_per_store - 1 - step
+            else
+                step;
+            const nid: u16 = @intCast(p + 1);
+            const cl = try cas.project_closure(nid, true);
+            xor32(&book.closure_fold, &cl);
+            book.closures_sealed += 1;
+            peers[p].last_closure = cl;
+            peers[p].closures += 1;
+
+            if ((store_id + p + r) % 5 == 0) {
+                const leak = cas.project_closure(999, true);
+                if (leak) |_| {
+                    return error.WithheldLeakRefused;
+                } else |err| {
+                    if (err != error.WithheldLeakRefused) return err;
+                    peers[p].withheld_hits += 1;
+                    book.withheld_refusals += 1;
+                }
+            }
+        }
+    }
+
+    seal_store_root(book);
+}
+
+const WorkerCtx = struct {
+    books: []StoreBook,
+    peers: []CasPeer,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse_order: bool,
+    err: ?FusionSoakError,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * peers_per_store;
+        run_store(
+            &ctx.books[s],
+            ctx.peers[base .. base + peers_per_store],
+            s,
+            ctx.rounds,
+            ctx.reverse_order,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const RunResult = struct {
+    closures_sealed: u32,
+    withheld_refusals: u32,
+    nodes_hashed: u32,
+    quorum: u32,
+    region_used: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+    pk: Ed25519.PublicKey,
+};
+
+fn derive_soak_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("fusion375-cas-signer-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn run_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse_order: bool,
+) FusionSoakError!RunResult {
+    try validate_slices(&canonical_slices);
+
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    // Allocate StoreBook FIRST, then CasPeer SECOND (clean alignment).
+    const book_bytes = reg.alloc(
+        @intCast(num_stores * @sizeOf(StoreBook)),
+    ) catch return error.AccountingDrift;
+    const peer_bytes = reg.alloc(
+        @intCast(total_peers * @sizeOf(CasPeer)),
+    ) catch return error.AccountingDrift;
+
+    const books: []StoreBook = @alignCast(
+        std.mem.bytesAsSlice(StoreBook, book_bytes),
+    );
+    const peers: []CasPeer = @alignCast(
+        std.mem.bytesAsSlice(CasPeer, peer_bytes),
+    );
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var spawned: usize = 0;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = books,
+                .peers = peers,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse_order = reverse_order,
+                .err = null,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch {
+                var j: usize = 0;
+                while (j < spawned) : (j += 1) threads[j].join();
+                return error.InvalidLanePartition;
+            };
+            spawned += 1;
+        }
+        var j: usize = 0;
+        while (j < spawned) : (j += 1) threads[j].join();
+        var k: usize = 0;
+        while (k < num_workers) : (k += 1) {
+            if (ctxs[k].err) |e| return e;
+        }
+    } else {
+        var s: usize = 0;
+        while (s < num_stores) : (s += 1) {
+            const base = s * peers_per_store;
+            try run_store(
+                &books[s],
+                peers[base .. base + peers_per_store],
+                s,
+                rounds,
+                reverse_order,
+            );
+        }
+    }
+
+    var total_closures: u32 = 0;
+    var total_withheld: u32 = 0;
+    var total_nodes: u32 = 0;
+    var quorum: u32 = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("fusion375-global-v1");
+    mix_u32_le(&gh, rounds);
+    var s: usize = 0;
+    while (s < num_stores) : (s += 1) {
+        total_closures += books[s].closures_sealed;
+        total_withheld += books[s].withheld_refusals;
+        total_nodes += books[s].nodes_hashed;
+        gh.update(&books[s].store_root);
+    }
+
+    var p_idx: usize = 0;
+    while (p_idx < total_peers) : (p_idx += 1) {
+        if (peers[p_idx].closures == rounds) quorum += 1;
+    }
+    if (quorum != total_peers) return error.QuorumShortfall;
+
+    const exp_closures: u32 = @intCast(total_peers * rounds);
+    if (total_closures != exp_closures) return error.AccountingDrift;
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+
+    const kp = derive_soak_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidReceiptSig;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .closures_sealed = total_closures,
+        .withheld_refusals = total_withheld,
+        .nodes_hashed = total_nodes,
+        .quorum = quorum,
+        .region_used = reg.used(),
+        .root = root,
+        .sig = sig,
+        .pk = kp.public_key,
+    };
+}
+
+fn expect_err(res: anytype, expected: FusionSoakError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |err| {
+        if (err != expected) return error.WrongError;
+    }
+}
+
+fn run_refusals() !u32 {
+    var count: u32 = 0;
+
+    // 1. MissingDepRefused
+    var cas = CasStore.init();
+    _ = try cas.put(1, &.{404}, false, "leaf");
+    try expect_err(cas.project_closure(1, true), error.MissingDepRefused);
+    count += 1;
+
+    // 2. CycleDetected
+    var cyc = CasStore.init();
+    _ = try cyc.put(1, &.{2}, false, "node-a");
+    _ = try cyc.put(2, &.{1}, false, "node-b");
+    try expect_err(cyc.project_closure(1, true), error.CycleDetected);
+    count += 1;
+
+    // 3. WithheldLeakRefused (transitive withheld dependency refused!)
+    var wh = CasStore.init();
+    _ = try wh.put(10, &.{}, true, "nixos-local-secret");
+    _ = try wh.put(11, &.{10}, false, "public-wrapper");
+    try expect_err(wh.project_closure(11, true), error.WithheldLeakRefused);
+    count += 1;
+
+    // 4. HashCollisionRefused (tampered payload for existing node id)
+    try expect_err(
+        wh.put(11, &.{10}, false, "tampered-wrapper"),
+        error.HashCollisionRefused,
+    );
+    count += 1;
+
+    // 5. StoreFull
+    var full = CasStore.init();
+    var idx: u16 = 0;
+    while (idx < max_nodes) : (idx += 1) {
+        _ = try full.put(idx + 1, &.{}, false, "ok");
+    }
+    try expect_err(full.put(999, &.{}, false, "overflow"), error.StoreFull);
+    count += 1;
+
+    // 6. EmptyPayloadRefused
+    try expect_err(wh.put(20, &.{}, false, ""), error.EmptyPayloadRefused);
+    count += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[1].s_start = 1;
+    try expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    count += 1;
+
+    // 8. InvalidReceiptSig
+    const kp = derive_soak_keypair();
+    const msg: [32]u8 = @splat(0x77);
+    var bad_sig = kp.sign(&msg, null) catch unreachable;
+    var raw_sig = bad_sig.toBytes();
+    raw_sig[0] ^= 0xff;
+    bad_sig = Ed25519.Signature.fromBytes(raw_sig);
+    const ver_res: FusionSoakError!void = if (bad_sig.verify(
+        &msg,
+        kp.public_key,
+    )) |_| {} else |_| error.InvalidReceiptSig;
+    try expect_err(ver_res, error.InvalidReceiptSig);
+    count += 1;
+
+    assert(count == 8);
+    return count;
+}
+
+fn hex_prefix8(digest: [32]u8) [16]u8 {
+    const lut = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = lut[digest[i] >> 4];
+        out[i * 2 + 1] = lut[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser_fwd = try run_soak(rounds, false, false);
+    const par_fwd = try run_soak(rounds, true, false);
+    const par_rev = try run_soak(rounds, true, true);
+
+    if (!std.mem.eql(u8, &ser_fwd.root, &par_fwd.root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root)) {
+        print("REFUSED OrderConvergenceDrift{c}", .{nl});
+        return 1;
+    }
+
+    const refs = try run_refusals();
+    const hex = hex_prefix8(par_fwd.root);
+    print(
+        "GREEN: fusion_375_cas_soak -- 375 peers (15x25), {d} workers, " ++
+            "{d} rounds, {d} closures ({d} nodes, {d} withheld-ref), " ++
+            "fwd==rev, quorum={d}/{d}, Tally Region {d}/{d} B, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_workers,
+            rounds,
+            par_fwd.closures_sealed,
+            par_fwd.nodes_hashed,
+            par_fwd.withheld_refusals,
+            par_fwd.quorum,
+            total_peers,
+            par_fwd.region_used,
+            region_cap,
+            hex,
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

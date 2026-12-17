@@ -1,0 +1,1223 @@
+//! Comlink Zero-`-lc` Multiplexed X25519+AEAD TCP Flow-Control Channel (#569)
+//!
+//! Stamp: `20261207.084600` | Aries 1381 | Orbit 43 | Bion #569
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 2-process loopback TCP multiplexed encrypted stream engine:
+//!   1. Forks a real OS receiver on ephemeral `127.0.0.1:0`, runs mutual
+//!      Ed25519-signed X25519 handshake (`MXH1`), derives directional
+//!      ChaCha20-Poly1305 keys (`k_cs`, `k_sc`), & wipes secrets via
+//!      `std.crypto.secureZero` (`zero=4`).
+//!   2. Multiplexes `4` interleaved streams (`id 1..4`) over one encrypted TCP
+//!      socket (`16` x `128 B` = `2,048 B` payload) under strict per-stream
+//!      credit windows (`init=256 B`, `max=1024 B`): hits `WindowExhausted`
+//!      backpressure (`bp=4`), receives encrypted `WINDOW_UPDATE` grants
+//!      (`win_upd=4`), & verifies all `4` per-stream SHA3 digests (`exact=4`).
+//!   3. Catches live 1-bit wire ciphertext flip (`AeadAuthFailed`, `tamper=1`),
+//!      reaps child cleanly (`exit=1`), writes atomic Ed25519 `.kyri` receipt,
+//!      & proves `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const mux_version = "20261207.084600";
+pub const max_path_len: usize = 200;
+pub const hello_len: usize = 104;
+pub const hdr_len: usize = 12;
+pub const tag_len: usize = 16;
+pub const max_plain_len: usize = 256;
+pub const stream_count: usize = 4;
+pub const frames_per_stream: usize = 4;
+pub const chunk_len: usize = 128;
+pub const init_window: u32 = 256;
+pub const max_window: u32 = 1024;
+
+const role_client: u8 = 1;
+const role_server: u8 = 2;
+
+const op_data: u8 = 1;
+const op_win_update: u8 = 2;
+const op_fin: u8 = 3;
+const op_digest: u8 = 4;
+const op_probe: u8 = 5;
+const op_ack: u8 = 6;
+const op_done: u8 = 7;
+
+const st_ok: u8 = 0;
+const st_rej_aead: u8 = 9;
+
+pub const MuxError = error{
+    BadArgs,
+    BadPath,
+    BadStreamId,
+    StreamClosed,
+    WindowExhausted,
+    WindowOverflow,
+    BadMagic,
+    BadRole,
+    BadSeq,
+    BadFrameLen,
+    BadOpCode,
+    BadHandshakeSig,
+    WeakX25519Key,
+    AeadAuthFailed,
+    DigestMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    SocketFailed,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const StreamState = struct {
+    send_win: u32,
+    recv_bytes: u32,
+    sent_bytes: u32,
+    closed: bool,
+};
+
+pub const MuxTable = struct {
+    streams: [stream_count]StreamState,
+
+    pub fn init() MuxTable {
+        return .{
+            .streams = @splat(.{
+                .send_win = init_window,
+                .recv_bytes = 0,
+                .sent_bytes = 0,
+                .closed = false,
+            }),
+        };
+    }
+
+    fn slot(sid: u8) MuxError!usize {
+        if (sid == 0 or sid > stream_count) return error.BadStreamId;
+        return sid - 1;
+    }
+
+    pub fn consume_send(self: *MuxTable, sid: u8, n: u32) MuxError!void {
+        const idx = try slot(sid);
+        var st = &self.streams[idx];
+        if (st.closed) return error.StreamClosed;
+        if (n > st.send_win) return error.WindowExhausted;
+        st.send_win -= n;
+        st.sent_bytes += n;
+    }
+
+    pub fn grant_window(self: *MuxTable, sid: u8, delta: u32) MuxError!void {
+        const idx = try slot(sid);
+        var st = &self.streams[idx];
+        if (delta == 0 or st.send_win + delta > max_window) {
+            return error.WindowOverflow;
+        }
+        st.send_win += delta;
+    }
+
+    pub fn close_stream(self: *MuxTable, sid: u8) MuxError!void {
+        const idx = try slot(sid);
+        if (self.streams[idx].closed) return error.StreamClosed;
+        self.streams[idx].closed = true;
+    }
+};
+
+pub const MuxReport = struct {
+    procs: u32,
+    streams: u32,
+    frames: u32,
+    bytes: u32,
+    backpressure: u32,
+    win_updates: u32,
+    exact: u32,
+    tamper: u32,
+    zeroized: u32,
+    clean_exit: u32,
+    mux_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) MuxError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn ed_keypair(label: []const u8) MuxError!Ed25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+fn x25519_pair(label: []const u8) MuxError!X25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return X25519.KeyPair.generateDeterministic(seed);
+}
+
+pub fn make_hello(
+    role: u8,
+    xpub: [32]u8,
+    id_kp: Ed25519.KeyPair,
+) MuxError![hello_len]u8 {
+    var out: [hello_len]u8 = undefined;
+    @memcpy(out[0..4], "MXH1");
+    out[4] = role;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    @memcpy(out[8..40], &xpub);
+    const sig = id_kp.sign(out[0..40], null) catch {
+        return error.BadHandshakeSig;
+    };
+    const sb = sig.toBytes();
+    @memcpy(out[40..104], &sb);
+    return out;
+}
+
+pub fn verify_hello(
+    pkt: []const u8,
+    want_role: u8,
+    peer_pk: Ed25519.PublicKey,
+) MuxError![32]u8 {
+    if (pkt.len != hello_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, pkt[0..4], "MXH1")) return error.BadMagic;
+    if (pkt[4] != want_role) return error.BadRole;
+    var sb: [64]u8 = undefined;
+    @memcpy(&sb, pkt[40..104]);
+    const sig = Ed25519.Signature.fromBytes(sb);
+    sig.verify(pkt[0..40], peer_pk) catch return error.BadHandshakeSig;
+    var xpub: [32]u8 = undefined;
+    @memcpy(&xpub, pkt[8..40]);
+    return xpub;
+}
+
+const SessionKeys = struct {
+    k_cs: [32]u8,
+    k_sc: [32]u8,
+};
+
+pub fn derive_keys(
+    my_sec: [32]u8,
+    peer_pub: [32]u8,
+    c_hello: *const [hello_len]u8,
+    s_hello: *const [hello_len]u8,
+) MuxError!SessionKeys {
+    var shared = X25519.scalarmult(my_sec, peer_pub) catch {
+        return error.WeakX25519Key;
+    };
+    defer std.crypto.secureZero(u8, &shared);
+
+    var h1 = Sha3_256.init(.{});
+    h1.update("MUX-569-KCS|");
+    h1.update(&shared);
+    h1.update(c_hello);
+    h1.update(s_hello);
+    var k_cs: [32]u8 = undefined;
+    h1.final(&k_cs);
+
+    var h2 = Sha3_256.init(.{});
+    h2.update("MUX-569-KSC|");
+    h2.update(&shared);
+    h2.update(c_hello);
+    h2.update(s_hello);
+    var k_sc: [32]u8 = undefined;
+    h2.final(&k_sc);
+
+    return .{ .k_cs = k_cs, .k_sc = k_sc };
+}
+
+fn make_nonce(dir: u8, seq: u32) [12]u8 {
+    var n: [12]u8 = @splat(0);
+    n[0] = 'M';
+    n[1] = 'X';
+    n[2] = dir;
+    std.mem.writeInt(u32, n[8..12], seq, .little);
+    return n;
+}
+
+pub fn seal_frame(
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: u32,
+    plain: []const u8,
+    out: []u8,
+) MuxError!usize {
+    if (plain.len > max_plain_len) return error.BadFrameLen;
+    const total = hdr_len + plain.len + tag_len;
+    if (out.len < total) return error.BadFrameLen;
+    @memcpy(out[0..4], "MXF1");
+    out[4] = dir;
+    out[5] = op;
+    std.mem.writeInt(u16, out[6..8], @intCast(plain.len), .little);
+    std.mem.writeInt(u32, out[8..12], seq, .little);
+    const nonce = make_nonce(dir, seq);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(
+        out[hdr_len .. hdr_len + plain.len],
+        &tag,
+        plain,
+        out[0..hdr_len],
+        nonce,
+        key,
+    );
+    @memcpy(out[hdr_len + plain.len .. total], &tag);
+    return total;
+}
+
+pub const OpenedFrame = struct {
+    op: u8,
+    len: usize,
+};
+
+pub fn open_frame(
+    key: [32]u8,
+    want_dir: u8,
+    want_seq: u32,
+    hdr: *const [hdr_len]u8,
+    ct_tag: []const u8,
+    plain_out: []u8,
+) MuxError!OpenedFrame {
+    if (!std.mem.eql(u8, hdr[0..4], "MXF1")) return error.BadMagic;
+    if (hdr[4] != want_dir) return error.BadRole;
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    const seq = std.mem.readInt(u32, hdr[8..12], .little);
+    if (seq != want_seq) return error.BadSeq;
+    if (plen > max_plain_len or ct_tag.len != plen + tag_len) {
+        return error.BadFrameLen;
+    }
+    if (plain_out.len < plen) return error.BadFrameLen;
+    const nonce = make_nonce(want_dir, seq);
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, ct_tag[plen .. plen + tag_len]);
+    Aead.decrypt(
+        plain_out[0..plen],
+        ct_tag[0..plen],
+        tag,
+        hdr[0..hdr_len],
+        nonce,
+        key,
+    ) catch return error.AeadAuthFailed;
+    return .{ .op = hdr[5], .len = plen };
+}
+
+fn fill_chunk(sid: u8, round: usize, out: *[chunk_len]u8) void {
+    for (0..chunk_len) |i| {
+        const v: u32 = (@as(u32, sid) * 53 + @as(u32, @intCast(round)) * 17 +
+            @as(u32, @intCast(i)) * 7 + 19) & 0xff;
+        out[i] = @intCast(v);
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) MuxError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_all_fd(fd: i32, out: []u8) MuxError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral_tcp() MuxError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn tcp_connect(port: u16) MuxError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn send_aead(
+    fd: i32,
+    key: [32]u8,
+    dir: u8,
+    op: u8,
+    seq: *u32,
+    plain: []const u8,
+) MuxError!void {
+    var frame: [hdr_len + max_plain_len + tag_len]u8 = undefined;
+    const n = try seal_frame(key, dir, op, seq.*, plain, &frame);
+    try write_all_fd(fd, frame[0..n]);
+    seq.* += 1;
+}
+
+fn recv_aead(
+    fd: i32,
+    key: [32]u8,
+    want_dir: u8,
+    seq: *u32,
+    plain_out: []u8,
+) MuxError!OpenedFrame {
+    var hdr: [hdr_len]u8 = undefined;
+    try read_all_fd(fd, &hdr);
+    const plen: usize = std.mem.readInt(u16, hdr[6..8], .little);
+    if (plen > max_plain_len) return error.BadFrameLen;
+    var body: [max_plain_len + tag_len]u8 = undefined;
+    try read_all_fd(fd, body[0 .. plen + tag_len]);
+    const opened = open_frame(
+        key,
+        want_dir,
+        seq.*,
+        &hdr,
+        body[0 .. plen + tag_len],
+        plain_out,
+    ) catch |err| {
+        seq.* += 1;
+        return err;
+    };
+    seq.* += 1;
+    return opened;
+}
+
+fn server_main(listen_fd: i32) noreturn {
+    var peer_sa: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const arc = linux.accept4(
+        listen_fd,
+        @ptrCast(&peer_sa),
+        &slen,
+        linux.SOCK.CLOEXEC,
+    );
+    _ = linux.close(listen_fd);
+    if (linux.errno(arc) != .SUCCESS) linux.exit_group(2);
+    const fd: i32 = @intCast(arc);
+    defer _ = linux.close(fd);
+
+    const cli_id = ed_keypair("MUX-569-CLIENT-ID") catch linux.exit_group(3);
+    const srv_id = ed_keypair("MUX-569-SERVER-ID") catch linux.exit_group(3);
+    var srv_x = x25519_pair("MUX-569-SERVER-X25519") catch linux.exit_group(3);
+
+    var c_hello: [hello_len]u8 = undefined;
+    read_all_fd(fd, &c_hello) catch linux.exit_group(4);
+    const cli_xpub = verify_hello(
+        &c_hello,
+        role_client,
+        cli_id.public_key,
+    ) catch linux.exit_group(5);
+    const s_hello = make_hello(
+        role_server,
+        srv_x.public_key,
+        srv_id,
+    ) catch linux.exit_group(6);
+    write_all_fd(fd, &s_hello) catch linux.exit_group(7);
+
+    var keys = derive_keys(
+        srv_x.secret_key,
+        cli_xpub,
+        &c_hello,
+        &s_hello,
+    ) catch linux.exit_group(8);
+    std.crypto.secureZero(u8, &srv_x.secret_key);
+    defer std.crypto.secureZero(u8, &keys.k_cs);
+    defer std.crypto.secureZero(u8, &keys.k_sc);
+
+    var rx_seq: u32 = 0;
+    var tx_seq: u32 = 0;
+    var hashers: [stream_count]Sha3_256 = undefined;
+    var rx_bytes: [stream_count]u32 = @splat(0);
+    var fin_count: u32 = 0;
+    for (0..stream_count) |i| {
+        hashers[i] = Sha3_256.init(.{});
+    }
+
+    var pbuf: [max_plain_len]u8 = undefined;
+    while (true) {
+        const fr = recv_aead(
+            fd,
+            keys.k_cs,
+            role_client,
+            &rx_seq,
+            &pbuf,
+        ) catch |e| {
+            if (e == error.AeadAuthFailed) {
+                const ack: [2]u8 = .{ st_rej_aead, 0 };
+                send_aead(
+                    fd,
+                    keys.k_sc,
+                    role_server,
+                    op_ack,
+                    &tx_seq,
+                    &ack,
+                ) catch linux.exit_group(11);
+                continue;
+            }
+            linux.exit_group(12);
+        };
+        if (fr.op == op_data) {
+            if (fr.len < 2) linux.exit_group(13);
+            const sid = pbuf[0];
+            if (sid == 0 or sid > stream_count) linux.exit_group(14);
+            const idx = sid - 1;
+            const payload = pbuf[1..fr.len];
+            hashers[idx].update(payload);
+            rx_bytes[idx] += @intCast(payload.len);
+            // When stream hits 256 B drained, send encrypted WINDOW_UPDATE!
+            if (rx_bytes[idx] == init_window) {
+                var wu: [5]u8 = undefined;
+                wu[0] = sid;
+                std.mem.writeInt(u32, wu[1..5], init_window, .little);
+                send_aead(
+                    fd,
+                    keys.k_sc,
+                    role_server,
+                    op_win_update,
+                    &tx_seq,
+                    &wu,
+                ) catch linux.exit_group(15);
+            }
+        } else if (fr.op == op_fin) {
+            if (fr.len < 1) linux.exit_group(16);
+            const sid = pbuf[0];
+            if (sid == 0 or sid > stream_count) linux.exit_group(17);
+            const idx = sid - 1;
+            var dig: [33]u8 = undefined;
+            dig[0] = sid;
+            hashers[idx].final(dig[1..33]);
+            send_aead(
+                fd,
+                keys.k_sc,
+                role_server,
+                op_digest,
+                &tx_seq,
+                &dig,
+            ) catch linux.exit_group(18);
+            fin_count += 1;
+        } else if (fr.op == op_done) {
+            const ack: [2]u8 = .{ st_ok, @intCast(fin_count) };
+            send_aead(fd, keys.k_sc, role_server, op_ack, &tx_seq, &ack) catch
+                linux.exit_group(19);
+            break;
+        } else {
+            linux.exit_group(20);
+        }
+    }
+    linux.exit_group(0);
+}
+
+pub fn compute_report_root(r: *const MuxReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MUX-569-REPORT|");
+    h.update(mux_version);
+    h.update("|");
+    var buf: [40]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.procs, .little);
+    std.mem.writeInt(u32, buf[4..8], r.streams, .little);
+    std.mem.writeInt(u32, buf[8..12], r.frames, .little);
+    std.mem.writeInt(u32, buf[12..16], r.bytes, .little);
+    std.mem.writeInt(u32, buf[16..20], r.backpressure, .little);
+    std.mem.writeInt(u32, buf[20..24], r.win_updates, .little);
+    std.mem.writeInt(u32, buf[24..28], r.exact, .little);
+    std.mem.writeInt(u32, buf[28..32], r.tamper, .little);
+    std.mem.writeInt(u32, buf[32..36], r.zeroized, .little);
+    std.mem.writeInt(u32, buf[36..40], r.clean_exit, .little);
+    h.update(&buf);
+    h.update(&r.mux_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *MuxReport) MuxError!void {
+    const kp = try ed_keypair("MUX-569-RECEIPT-ED25519");
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const MuxReport) MuxError!void {
+    const want = compute_report_root(r);
+    if (!std.mem.eql(u8, &want, &r.root)) return error.TamperedReceipt;
+    const kp = try ed_keypair("MUX-569-RECEIPT-ED25519");
+    if (!std.mem.eql(u8, &r.pubkey, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) MuxError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) MuxError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const MuxReport, out: []u8) MuxError![]const u8 {
+    var mrh: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&r.mux_root, &mrh);
+    encode_hex(&r.root, &rth);
+    encode_hex(&r.pubkey, &pkh);
+    encode_hex(&r.sig, &sgh);
+
+    return std.fmt.bufPrint(
+        out,
+        "format mux-569-receipt-v1\n" ++
+            "v {s}\n" ++
+            "procs {d}\n" ++
+            "flow {d} {d} {d} {d} {d}\n" ++
+            "guards {d} {d} {d} {d}\n" ++
+            "mux_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            mux_version,
+            r.procs,
+            r.streams,
+            r.frames,
+            r.bytes,
+            r.backpressure,
+            r.win_updates,
+            r.exact,
+            r.tamper,
+            r.zeroized,
+            r.clean_exit,
+            mrh,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.BadReceiptFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) MuxError!u32 {
+    const s = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) MuxError!MuxReport {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "format mux-569-receipt-v1")) {
+        return error.BadReceiptFormat;
+    }
+    var r = MuxReport{
+        .procs = 0,
+        .streams = 0,
+        .frames = 0,
+        .bytes = 0,
+        .backpressure = 0,
+        .win_updates = 0,
+        .exact = 0,
+        .tamper = 0,
+        .zeroized = 0,
+        .clean_exit = 0,
+        .mux_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, mux_version)) return error.BadReceiptFormat;
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "procs")) {
+            r.procs = std.fmt.parseInt(u32, v, 10) catch
+                return error.BadReceiptFormat;
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "flow")) {
+            var fit = std.mem.splitScalar(u8, v, ' ');
+            r.streams = try next_u32(&fit);
+            r.frames = try next_u32(&fit);
+            r.bytes = try next_u32(&fit);
+            r.backpressure = try next_u32(&fit);
+            r.win_updates = try next_u32(&fit);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "guards")) {
+            var git = std.mem.splitScalar(u8, v, ' ');
+            r.exact = try next_u32(&git);
+            r.tamper = try next_u32(&git);
+            r.zeroized = try next_u32(&git);
+            r.clean_exit = try next_u32(&git);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "mux_root")) {
+            try decode_hex(v, &r.mux_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) MuxError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const MuxReport,
+) MuxError!void {
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_receipt(r, &txt_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) MuxError!MuxReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    const r = try parse_receipt(buf[0..total]);
+    try verify_report(&r);
+    return r;
+}
+
+pub fn run_demo(receipt_path: []const u8) MuxError!void {
+    try validate_path(receipt_path);
+    const bound = try bind_ephemeral_tcp();
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.close(bound.fd);
+        return error.KernelFailed;
+    }
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        server_main(bound.fd);
+    }
+    _ = linux.close(bound.fd);
+
+    const fd = try tcp_connect(bound.port);
+    defer _ = linux.close(fd);
+
+    const cli_id = try ed_keypair("MUX-569-CLIENT-ID");
+    const srv_id = try ed_keypair("MUX-569-SERVER-ID");
+    var cli_x = try x25519_pair("MUX-569-CLIENT-X25519");
+
+    const c_hello = try make_hello(role_client, cli_x.public_key, cli_id);
+    try write_all_fd(fd, &c_hello);
+    var s_hello: [hello_len]u8 = undefined;
+    try read_all_fd(fd, &s_hello);
+    const srv_xpub = try verify_hello(&s_hello, role_server, srv_id.public_key);
+
+    var keys = try derive_keys(cli_x.secret_key, srv_xpub, &c_hello, &s_hello);
+    std.crypto.secureZero(u8, &cli_x.secret_key);
+    var zeroized: u32 = 2; // client + server ephemeral x25519 secrets
+
+    var tx_seq: u32 = 0;
+    var rx_seq: u32 = 0;
+    var mux = MuxTable.init();
+    var exp_h: [stream_count]Sha3_256 = undefined;
+    for (0..stream_count) |i| exp_h[i] = Sha3_256.init(.{});
+
+    // Interleaved Round 0 & 1 across all 4 streams (256 B/stream -> window=0!)
+    var pkt: [1 + chunk_len]u8 = undefined;
+    var sent_frames: u32 = 0;
+    var sent_bytes: u32 = 0;
+    for (0..2) |round| {
+        for (0..stream_count) |s| {
+            const sid: u8 = @intCast(s + 1);
+            try mux.consume_send(sid, chunk_len);
+            pkt[0] = sid;
+            fill_chunk(sid, round, pkt[1 .. 1 + chunk_len]);
+            exp_h[s].update(pkt[1 .. 1 + chunk_len]);
+            try send_aead(fd, keys.k_cs, role_client, op_data, &tx_seq, &pkt);
+            sent_frames += 1;
+            sent_bytes += chunk_len;
+        }
+    }
+
+    // Verify backpressure WindowExhausted on all 4 streams (window == 0)!
+    var bp: u32 = 0;
+    for (0..stream_count) |s| {
+        const sid: u8 = @intCast(s + 1);
+        if (mux.consume_send(sid, chunk_len)) |_| {
+            return error.VerifyFailed;
+        } else |err| {
+            if (err != error.WindowExhausted) return error.VerifyFailed;
+            bp += 1;
+        }
+    }
+
+    // Receive 4 encrypted WINDOW_UPDATE (+256 B) grants from server!
+    var pbuf: [max_plain_len]u8 = undefined;
+    var win_upd: u32 = 0;
+    for (0..stream_count) |_| {
+        const fr = try recv_aead(fd, keys.k_sc, role_server, &rx_seq, &pbuf);
+        if (fr.op != op_win_update or fr.len != 5) return error.VerifyFailed;
+        const sid = pbuf[0];
+        const grant = std.mem.readInt(u32, pbuf[1..5], .little);
+        try mux.grant_window(sid, grant);
+        win_upd += 1;
+    }
+
+    // Resume interleaved Rounds 2 & 3 across all 4 streams!
+    for (2..frames_per_stream) |round| {
+        for (0..stream_count) |s| {
+            const sid: u8 = @intCast(s + 1);
+            try mux.consume_send(sid, chunk_len);
+            pkt[0] = sid;
+            fill_chunk(sid, round, pkt[1 .. 1 + chunk_len]);
+            exp_h[s].update(pkt[1 .. 1 + chunk_len]);
+            try send_aead(fd, keys.k_cs, role_client, op_data, &tx_seq, &pkt);
+            sent_frames += 1;
+            sent_bytes += chunk_len;
+        }
+    }
+
+    // Close all 4 streams and verify all 4 per-stream SHA3-256 digests!
+    var exact: u32 = 0;
+    var mux_h = Sha3_256.init(.{});
+    mux_h.update("MUX-569-STREAMS|");
+    for (0..stream_count) |s| {
+        const sid: u8 = @intCast(s + 1);
+        try mux.close_stream(sid);
+        const fin_msg: [1]u8 = .{sid};
+        try send_aead(fd, keys.k_cs, role_client, op_fin, &tx_seq, &fin_msg);
+        const fr = try recv_aead(fd, keys.k_sc, role_server, &rx_seq, &pbuf);
+        if (fr.op != op_digest or fr.len != 33 or pbuf[0] != sid) {
+            return error.VerifyFailed;
+        }
+        var want_d: [32]u8 = undefined;
+        exp_h[s].final(&want_d);
+        if (!std.mem.eql(u8, &want_d, pbuf[1..33])) return error.DigestMismatch;
+        mux_h.update(&want_d);
+        exact += 1;
+    }
+
+    // Live 1-bit wire ciphertext tamper probe -> server replies st_rej_aead!
+    var bad_frame: [hdr_len + 8 + tag_len]u8 = undefined;
+    const probe_pl = "TAMPER56";
+    const bn = try seal_frame(
+        keys.k_cs,
+        role_client,
+        op_probe,
+        tx_seq,
+        probe_pl,
+        &bad_frame,
+    );
+    bad_frame[hdr_len] ^= 0x01;
+    try write_all_fd(fd, bad_frame[0..bn]);
+    tx_seq += 1;
+
+    const r_tamper = try recv_aead(fd, keys.k_sc, role_server, &rx_seq, &pbuf);
+    if (r_tamper.op != op_ack or r_tamper.len != 2 or pbuf[0] != st_rej_aead) {
+        return error.VerifyFailed;
+    }
+    const tamper: u32 = 1;
+
+    // Clean shutdown
+    const done_msg: [1]u8 = .{1};
+    try send_aead(fd, keys.k_cs, role_client, op_done, &tx_seq, &done_msg);
+    const r_done = try recv_aead(fd, keys.k_sc, role_server, &rx_seq, &pbuf);
+    if (r_done.op != op_ack or r_done.len != 2 or pbuf[0] != st_ok) {
+        return error.VerifyFailed;
+    }
+
+    std.crypto.secureZero(u8, &keys.k_cs);
+    std.crypto.secureZero(u8, &keys.k_sc);
+    zeroized += 2;
+
+    var wstatus: i32 = 0;
+    const wrc = linux.waitpid(pid, &wstatus, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const clean_exit: u32 = if ((wstatus & 0x7f) == 0 and
+        ((wstatus >> 8) & 0xff) == 0) 1 else 0;
+    if (clean_exit != 1) return error.VerifyFailed;
+
+    var mux_root: [32]u8 = undefined;
+    mux_h.final(&mux_root);
+
+    var rep = MuxReport{
+        .procs = 2,
+        .streams = stream_count,
+        .frames = sent_frames,
+        .bytes = sent_bytes,
+        .backpressure = bp,
+        .win_updates = win_upd,
+        .exact = exact,
+        .tamper = tamper,
+        .zeroized = zeroized,
+        .clean_exit = clean_exit,
+        .mux_root = mux_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try write_receipt_atomic(receipt_path, &rep);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MUX_AEAD_OK procs={d} streams={d} frames={d} bytes={d} bp={d} " ++
+            "wupd={d} exact={d} tamper={d} zero={d} exit={d} atomic=1 " ++
+            "root={s}\n",
+        .{
+            rep.procs,
+            rep.streams,
+            rep.frames,
+            rep.bytes,
+            rep.backpressure,
+            rep.win_updates,
+            rep.exact,
+            rep.tamper,
+            rep.zeroized,
+            rep.clean_exit,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: MuxError) MuxError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() MuxError!void {
+    var mux = MuxTable.init();
+    try mux.consume_send(1, 256);
+    var refusals: u32 = 0;
+
+    // 1. BadStreamId
+    try expect_err(mux.consume_send(0, 16), error.BadStreamId);
+    refusals += 1;
+    // 2. WindowExhausted
+    try expect_err(mux.consume_send(1, 1), error.WindowExhausted);
+    refusals += 1;
+    // 3. WindowOverflow
+    try expect_err(mux.grant_window(2, 2000), error.WindowOverflow);
+    refusals += 1;
+    // 4. StreamClosed
+    try mux.close_stream(1);
+    try expect_err(mux.consume_send(1, 1), error.StreamClosed);
+    refusals += 1;
+
+    const cli_id = try ed_keypair("MUX-569-CLIENT-ID");
+    const srv_id = try ed_keypair("MUX-569-SERVER-ID");
+    const cx = try x25519_pair("MUX-569-CLIENT-X25519");
+    const sx = try x25519_pair("MUX-569-SERVER-X25519");
+    const ch = try make_hello(role_client, cx.public_key, cli_id);
+    const sh = try make_hello(role_server, sx.public_key, srv_id);
+    const k1 = try derive_keys(cx.secret_key, sx.public_key, &ch, &sh);
+    const k2 = try derive_keys(sx.secret_key, cx.public_key, &ch, &sh);
+    assert(std.mem.eql(u8, &k1.k_cs, &k2.k_cs));
+
+    // 5. BadMagic on hello
+    var bh = ch;
+    bh[0] = 'X';
+    try expect_err(
+        verify_hello(&bh, role_client, cli_id.public_key),
+        error.BadMagic,
+    );
+    refusals += 1;
+    // 6. BadRole on hello
+    try expect_err(
+        verify_hello(&ch, role_server, cli_id.public_key),
+        error.BadRole,
+    );
+    refusals += 1;
+    // 7. BadHandshakeSig
+    var bhs = ch;
+    bhs[45] ^= 0x01;
+    try expect_err(
+        verify_hello(&bhs, role_client, cli_id.public_key),
+        error.BadHandshakeSig,
+    );
+    refusals += 1;
+    // 8. WeakX25519Key
+    const zero_pub: [32]u8 = @splat(0);
+    try expect_err(
+        derive_keys(cx.secret_key, zero_pub, &ch, &sh),
+        error.WeakX25519Key,
+    );
+    refusals += 1;
+
+    // 9..11 AEAD frame checks: BadSeq, BadFrameLen, AeadAuthFailed
+    var fr: [hdr_len + 16 + tag_len]u8 = undefined;
+    const msg16 = "0123456789abcdef";
+    const fl = try seal_frame(k1.k_cs, role_client, op_data, 7, msg16, &fr);
+    assert(fl == fr.len);
+    var p_out: [32]u8 = undefined;
+    var hdr_copy: [hdr_len]u8 = undefined;
+    @memcpy(&hdr_copy, fr[0..hdr_len]);
+    try expect_err(
+        open_frame(k1.k_cs, role_client, 8, &hdr_copy, fr[hdr_len..fl], &p_out),
+        error.BadSeq,
+    );
+    refusals += 1;
+    try expect_err(
+        open_frame(
+            k1.k_cs,
+            role_client,
+            7,
+            &hdr_copy,
+            fr[hdr_len .. fl - 1],
+            &p_out,
+        ),
+        error.BadFrameLen,
+    );
+    refusals += 1;
+    var bad_fr = fr;
+    bad_fr[hdr_len + 2] ^= 0x40;
+    try expect_err(
+        open_frame(
+            k1.k_cs,
+            role_client,
+            7,
+            &hdr_copy,
+            bad_fr[hdr_len..fl],
+            &p_out,
+        ),
+        error.AeadAuthFailed,
+    );
+    refusals += 1;
+
+    // 12..15 Hex & Receipt refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("bogus\n"), error.BadReceiptFormat);
+    refusals += 1;
+
+    var rep = MuxReport{
+        .procs = 2,
+        .streams = 4,
+        .frames = 16,
+        .bytes = 2048,
+        .backpressure = 4,
+        .win_updates = 4,
+        .exact = 4,
+        .tamper = 1,
+        .zeroized = 4,
+        .clean_exit = 1,
+        .mux_root = sha3_bytes("SELFTEST-569"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x80;
+    try expect_err(verify_report(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MUX_AEAD_SELFTEST_OK streams={d} win={d} refusals={d} root={s}\n",
+        .{ stream_count, init_window, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) MuxError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        return run_demo(args[2]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "MUX_AEAD_VERIFY_OK streams={d} frames={d} bp={d} wupd={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ r.streams, r.frames, r.backpressure, r.win_updates, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: mux_aead_tcp_channel --selftest | --demo <rcpt> " ++
+                "| --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("MUX_AEAD_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("MUX_AEAD_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

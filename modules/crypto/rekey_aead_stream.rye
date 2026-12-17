@@ -1,0 +1,928 @@
+//! Crypto Zero-`-lc` Multi-Epoch Forward-Secret X25519+AEAD Rekey Stream (#539)
+//!
+//! Stamp: `20261207.030030` | Gemini 1323 | Orbit 39 | Bion #539
+//! Ring 1 (`modules/crypto/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 2-process `AF_UNIX` `socketpair` encrypted stream proving:
+//!   1. Ed25519-authenticated ephemeral X25519 key rotation across `3` epochs
+//!      (`epoch 1 -> 2 -> 3`, chained transcript hash, `8` frames/epoch = `24`
+//!      ChaCha20-Poly1305 encrypted frames).
+//!   2. Immediate `std.crypto.secureZero` wiping of every prior epoch key &
+//!      ephemeral secret on rotation (`zeroized=3`).
+//!   3. Live over-the-wire adversarial injection: replayed `epoch 1` frame
+//!      rejected with `StaleEpoch` (`stale_rej=1`) and 1-bit ciphertext flip
+//!      rejected by Poly1305 (`tamper_rej=1`).
+//!   4. Byte-identical atomic Ed25519 `.kyri` receipt + 15 + 4 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const stream_version = "20261207.030030";
+pub const hello_magic = "RKH1";
+pub const frame_magic = "RKF1";
+pub const hello_len: usize = 104;
+pub const frame_hdr_len: usize = 12;
+pub const payload_len: usize = 32;
+pub const tag_len: usize = 16;
+pub const frame_len: usize = frame_hdr_len + payload_len + tag_len;
+pub const max_path_len: usize = 200;
+
+pub const role_a: u8 = 1;
+pub const role_b: u8 = 2;
+pub const kind_data: u8 = 1;
+pub const kind_done: u8 = 2;
+pub const num_epochs: u16 = 3;
+pub const frames_per_epoch: u32 = 8;
+
+pub const RekeyError = error{
+    BadArgs,
+    BadPath,
+    BadMagic,
+    BadRole,
+    BadEpoch,
+    StaleEpoch,
+    BadSeq,
+    BadFrameLen,
+    BadHandshakeSig,
+    WeakX25519Key,
+    AeadAuthFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const EpochKeys = struct {
+    epoch: u16,
+    k_ab: [32]u8,
+    k_ba: [32]u8,
+    transcript: [32]u8,
+};
+
+pub const ReceiverSummary = struct {
+    epochs: u32,
+    frames: u32,
+    rekeys: u32,
+    stale_rej: u32,
+    tamper_rej: u32,
+    zeroized: u32,
+    stream_sha3: [32]u8,
+};
+
+pub const StreamReceipt = struct {
+    procs: u32,
+    epochs: u32,
+    frames: u32,
+    rekeys: u32,
+    stale_rej: u32,
+    tamper_rej: u32,
+    zeroized: u32,
+    stream_sha3: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) RekeyError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn derive_ed_kp(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("rekey-stream-539-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn derive_x_sk(label: []const u8, epoch: u16) [32]u8 {
+    var sk: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("rekey-stream-539-x25519|");
+    h.update(label);
+    var eb: [2]u8 = undefined;
+    std.mem.writeInt(u16, &eb, epoch, .little);
+    h.update(&eb);
+    h.final(&sk);
+    return sk;
+}
+
+pub fn wipe_bytes(buf: []u8) bool {
+    std.crypto.secureZero(u8, buf);
+    var acc: u8 = 0;
+    for (buf) |b| acc |= b;
+    return acc == 0;
+}
+
+pub fn make_hello(
+    kp: Ed25519.KeyPair,
+    role: u8,
+    epoch: u16,
+    epk: [32]u8,
+) RekeyError![hello_len]u8 {
+    if (role != role_a and role != role_b) return error.BadRole;
+    if (epoch == 0) return error.BadEpoch;
+    var out: [hello_len]u8 = @splat(0);
+    @memcpy(out[0..4], hello_magic);
+    out[4] = role;
+    out[5] = 0;
+    std.mem.writeInt(u16, out[6..8], epoch, .little);
+    @memcpy(out[8..40], &epk);
+    const sig = kp.sign(out[0..40], null) catch unreachable;
+    @memcpy(out[40..104], &sig.toBytes());
+    return out;
+}
+
+pub fn verify_hello(
+    raw: []const u8,
+    want_role: u8,
+    want_epoch: u16,
+    pinned_pk: Ed25519.PublicKey,
+) RekeyError![32]u8 {
+    if (raw.len != hello_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, raw[0..4], hello_magic)) return error.BadMagic;
+    if (raw[4] != want_role) return error.BadRole;
+    const ep = std.mem.readInt(u16, raw[6..8], .little);
+    if (ep != want_epoch) return error.BadEpoch;
+    const sig = Ed25519.Signature.fromBytes(raw[40..104].*);
+    sig.verify(raw[0..40], pinned_pk) catch return error.BadHandshakeSig;
+    return raw[8..40].*;
+}
+
+pub fn derive_epoch_keys(
+    my_sk: *[32]u8,
+    peer_epk: [32]u8,
+    epk_a: [32]u8,
+    epk_b: [32]u8,
+    epoch: u16,
+    prev_transcript: [32]u8,
+) RekeyError!EpochKeys {
+    if (epoch == 0) return error.BadEpoch;
+    var shared = X25519.scalarmult(my_sk.*, peer_epk) catch {
+        return error.WeakX25519Key;
+    };
+    var eb: [2]u8 = undefined;
+    std.mem.writeInt(u16, &eb, epoch, .little);
+
+    var h1 = Sha3_256.init(.{});
+    h1.update("rekey-539-k-ab|");
+    h1.update(&eb);
+    h1.update(&prev_transcript);
+    h1.update(&shared);
+    h1.update(&epk_a);
+    h1.update(&epk_b);
+    var k_ab: [32]u8 = undefined;
+    h1.final(&k_ab);
+
+    var h2 = Sha3_256.init(.{});
+    h2.update("rekey-539-k-ba|");
+    h2.update(&eb);
+    h2.update(&prev_transcript);
+    h2.update(&shared);
+    h2.update(&epk_a);
+    h2.update(&epk_b);
+    var k_ba: [32]u8 = undefined;
+    h2.final(&k_ba);
+
+    var ht = Sha3_256.init(.{});
+    ht.update("rekey-539-transcript|");
+    ht.update(&eb);
+    ht.update(&prev_transcript);
+    ht.update(&epk_a);
+    ht.update(&epk_b);
+    var tr: [32]u8 = undefined;
+    ht.final(&tr);
+
+    assert(wipe_bytes(&shared));
+    assert(wipe_bytes(my_sk));
+    return .{
+        .epoch = epoch,
+        .k_ab = k_ab,
+        .k_ba = k_ba,
+        .transcript = tr,
+    };
+}
+
+fn build_nonce(kind: u8, epoch: u16, seq: u32) [12]u8 {
+    var n: [12]u8 = @splat(0);
+    @memcpy(n[0..4], frame_magic);
+    n[4] = kind;
+    n[5] = 0;
+    std.mem.writeInt(u16, n[6..8], epoch, .little);
+    std.mem.writeInt(u32, n[8..12], seq, .little);
+    return n;
+}
+
+pub fn seal_frame(
+    kind: u8,
+    epoch: u16,
+    seq: u32,
+    key: [32]u8,
+    plain: [payload_len]u8,
+) [frame_len]u8 {
+    var out: [frame_len]u8 = undefined;
+    @memcpy(out[0..4], frame_magic);
+    out[4] = kind;
+    out[5] = 0;
+    std.mem.writeInt(u16, out[6..8], epoch, .little);
+    std.mem.writeInt(u32, out[8..12], seq, .little);
+    const nonce = build_nonce(kind, epoch, seq);
+    var tag: [tag_len]u8 = undefined;
+    Aead.encrypt(
+        out[frame_hdr_len .. frame_hdr_len + payload_len],
+        &tag,
+        &plain,
+        out[0..frame_hdr_len],
+        nonce,
+        key,
+    );
+    @memcpy(out[frame_hdr_len + payload_len .. frame_len], &tag);
+    return out;
+}
+
+pub fn open_frame(
+    raw: []const u8,
+    cur_epoch: u16,
+    want_seq: u32,
+    key: [32]u8,
+) RekeyError!struct { kind: u8, plain: [payload_len]u8 } {
+    if (raw.len != frame_len) return error.BadFrameLen;
+    if (!std.mem.eql(u8, raw[0..4], frame_magic)) return error.BadMagic;
+    const kind = raw[4];
+    const ep = std.mem.readInt(u16, raw[6..8], .little);
+    const seq = std.mem.readInt(u32, raw[8..12], .little);
+    if (ep < cur_epoch) return error.StaleEpoch;
+    if (ep > cur_epoch) return error.BadEpoch;
+    if (seq != want_seq) return error.BadSeq;
+
+    const nonce = build_nonce(kind, ep, seq);
+    const ct = raw[frame_hdr_len .. frame_hdr_len + payload_len];
+    const tag: [tag_len]u8 = raw[frame_hdr_len + payload_len ..][0..tag_len].*;
+    var plain: [payload_len]u8 = undefined;
+    Aead.decrypt(&plain, ct, tag, raw[0..frame_hdr_len], nonce, key) catch {
+        return error.AeadAuthFailed;
+    };
+    return .{ .kind = kind, .plain = plain };
+}
+
+pub fn compute_root(r: *const StreamReceipt) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("rekey-stream-539-root-v1|");
+    const vals = [7]u32{
+        r.procs,
+        r.epochs,
+        r.frames,
+        r.rekeys,
+        r.stale_rej,
+        r.tamper_rej,
+        r.zeroized,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    h.update(&r.stream_sha3);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_receipt(r: *StreamReceipt, kp: Ed25519.KeyPair) void {
+    r.root = compute_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_receipt(r: *const StreamReceipt) RekeyError!void {
+    const exp = compute_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) RekeyError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) RekeyError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(
+    r: *const StreamReceipt,
+    buf: []u8,
+) RekeyError![]const u8 {
+    var shex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var ghex: [128]u8 = undefined;
+    encode_hex(&r.stream_sha3, &shex);
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &ghex);
+    return std.fmt.bufPrint(
+        buf,
+        "format rekey-stream-539-v1\n" ++
+            "stamp {s}\n" ++
+            "procs {d}\n" ++
+            "epochs {d}\n" ++
+            "frames {d}\n" ++
+            "rekeys {d}\n" ++
+            "stale_rej {d}\n" ++
+            "tamper_rej {d}\n" ++
+            "zeroized {d}\n" ++
+            "stream_sha3 {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            stream_version,
+            r.procs,
+            r.epochs,
+            r.frames,
+            r.rekeys,
+            r.stale_rej,
+            r.tamper_rej,
+            r.zeroized,
+            shex,
+            rhex,
+            phex,
+            ghex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(txt: []const u8) RekeyError!StreamReceipt {
+    var seen_fmt = false;
+    var mask: u16 = 0;
+    var r = StreamReceipt{
+        .procs = 0,
+        .epochs = 0,
+        .frames = 0,
+        .rekeys = 0,
+        .stale_rej = 0,
+        .tamper_rej = 0,
+        .zeroized = 0,
+        .stream_sha3 = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format rekey-stream-539-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "procs ")) {
+            r.procs = std.fmt.parseInt(u32, line[6..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "epochs ")) {
+            r.epochs = std.fmt.parseInt(u32, line[7..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "frames ")) {
+            r.frames = std.fmt.parseInt(u32, line[7..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "rekeys ")) {
+            r.rekeys = std.fmt.parseInt(u32, line[7..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "stale_rej ")) {
+            r.stale_rej = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "tamper_rej ")) {
+            r.tamper_rej = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "zeroized ")) {
+            r.zeroized = std.fmt.parseInt(u32, line[9..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "stream_sha3 ")) {
+            try decode_hex(line[12..], &r.stream_sha3);
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 8;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 9;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 10;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x07ff) return error.MissingField;
+    return r;
+}
+
+fn write_exact(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return false;
+        off += w;
+    }
+    return true;
+}
+
+fn read_exact(fd: i32, buf: []u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const r = linux.read(fd, buf[off..].ptr, buf.len - off);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS or r == 0) return false;
+        off += r;
+    }
+    return true;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) RekeyError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic(path: []const u8, data: []const u8) RekeyError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    if (!write_exact(fd, data)) {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_small(path: []const u8, out: []u8) RekeyError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+fn make_payload(epoch: u16, seq: u32) [payload_len]u8 {
+    var p: [payload_len]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &p,
+        "grain-rekey-539-ep{d:0>2}-seq{d:0>8}",
+        .{ epoch, seq },
+    ) catch unreachable;
+    assert(s.len == payload_len);
+    return p;
+}
+
+fn run_receiver_child(sock: i32) noreturn {
+    const id_a = derive_ed_kp("peer-alpha-539");
+    const id_b = derive_ed_kp("peer-beta-539");
+    var tr: [32]u8 = @splat(0);
+    var sh = Sha3_256.init(.{});
+    var sum = ReceiverSummary{
+        .epochs = 0,
+        .frames = 0,
+        .rekeys = 0,
+        .stale_rej = 0,
+        .tamper_rej = 0,
+        .zeroized = 0,
+        .stream_sha3 = @splat(0),
+    };
+
+    var active = false;
+    var cur: EpochKeys = undefined;
+
+    var ep: u16 = 1;
+    while (ep <= num_epochs) : (ep += 1) {
+        var h_in: [hello_len]u8 = undefined;
+        if (!read_exact(sock, &h_in)) linux.exit_group(10);
+        const epk_a = verify_hello(&h_in, role_a, ep, id_a.public_key) catch {
+            linux.exit_group(11);
+        };
+        var sk_b = derive_x_sk("ephem-beta", ep);
+        const epk_b = X25519.recoverPublicKey(sk_b);
+        const h_out = make_hello(id_b, role_b, ep, epk_b) catch {
+            linux.exit_group(13);
+        };
+        if (!write_exact(sock, &h_out)) linux.exit_group(14);
+
+        if (active) {
+            if (!wipe_bytes(&cur.k_ab) or !wipe_bytes(&cur.k_ba)) {
+                linux.exit_group(15);
+            }
+            sum.zeroized += 1;
+            sum.rekeys += 1;
+        }
+        cur = derive_epoch_keys(&sk_b, epk_a, epk_a, epk_b, ep, tr) catch {
+            linux.exit_group(16);
+        };
+        tr = cur.transcript;
+        active = true;
+        sum.epochs += 1;
+
+        var got: u32 = 0;
+        while (got < frames_per_epoch) {
+            var fbuf: [frame_len]u8 = undefined;
+            if (!read_exact(sock, &fbuf)) linux.exit_group(17);
+            const dec = open_frame(&fbuf, ep, got, cur.k_ab) catch |err| {
+                if (err == error.StaleEpoch) {
+                    sum.stale_rej += 1;
+                    continue;
+                }
+                if (err == error.AeadAuthFailed) {
+                    sum.tamper_rej += 1;
+                    continue;
+                }
+                linux.exit_group(18);
+            };
+            if (dec.kind != kind_data) linux.exit_group(19);
+            sh.update(&dec.plain);
+            got += 1;
+            sum.frames += 1;
+        }
+    }
+
+    if (active) {
+        if (!wipe_bytes(&cur.k_ab) or !wipe_bytes(&cur.k_ba)) {
+            linux.exit_group(20);
+        }
+        sum.zeroized += 1;
+    }
+    sh.final(&sum.stream_sha3);
+    _ = write_exact(sock, std.mem.asBytes(&sum));
+    _ = linux.close(sock);
+    linux.exit_group(0);
+}
+
+fn reap_child(pid: i32) bool {
+    var status: i32 = 0;
+    while (true) {
+        const rc = linux.waitpid(pid, &status, 0);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const st: u32 = @bitCast(status);
+        return linux.W.IFEXITED(st) and linux.W.EXITSTATUS(st) == 0;
+    }
+}
+
+pub fn run_live_rekey_stream() RekeyError!StreamReceipt {
+    var sv: [2]i32 = .{ -1, -1 };
+    const sp_rc = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+        &sv,
+    );
+    if (linux.errno(sp_rc) != .SUCCESS) return error.KernelFailed;
+
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) {
+        _ = linux.close(sv[0]);
+        _ = linux.close(sv[1]);
+        return error.KernelFailed;
+    }
+    if (fk == 0) {
+        _ = linux.close(sv[0]);
+        run_receiver_child(sv[1]);
+    }
+    const cpid: i32 = @intCast(fk);
+    _ = linux.close(sv[1]);
+
+    const id_a = derive_ed_kp("peer-alpha-539");
+    const id_b = derive_ed_kp("peer-beta-539");
+    var tr: [32]u8 = @splat(0);
+    var exp_h = Sha3_256.init(.{});
+    var active = false;
+    var cur: EpochKeys = undefined;
+    var saved_ep1_frame: [frame_len]u8 = undefined;
+
+    var ep: u16 = 1;
+    while (ep <= num_epochs) : (ep += 1) {
+        var sk_a = derive_x_sk("ephem-alpha", ep);
+        const epk_a = X25519.recoverPublicKey(sk_a);
+        const h_out = try make_hello(id_a, role_a, ep, epk_a);
+        if (!write_exact(sv[0], &h_out)) return error.IoFailed;
+
+        var h_in: [hello_len]u8 = undefined;
+        if (!read_exact(sv[0], &h_in)) return error.IoFailed;
+        const epk_b = try verify_hello(&h_in, role_b, ep, id_b.public_key);
+
+        if (active) {
+            assert(wipe_bytes(&cur.k_ab));
+            assert(wipe_bytes(&cur.k_ba));
+        }
+        cur = try derive_epoch_keys(&sk_a, epk_b, epk_a, epk_b, ep, tr);
+        tr = cur.transcript;
+        active = true;
+
+        // Live attack 1: replay saved epoch-1 frame immediately in epoch 2!
+        if (ep == 2) {
+            if (!write_exact(sv[0], &saved_ep1_frame)) return error.IoFailed;
+        }
+        // Live attack 2: inject 1-bit flipped ciphertext frame in epoch 3!
+        if (ep == 3) {
+            var bad_f = seal_frame(
+                kind_data,
+                ep,
+                0,
+                cur.k_ab,
+                make_payload(ep, 0),
+            );
+            bad_f[frame_hdr_len + 4] ^= 0x01;
+            if (!write_exact(sv[0], &bad_f)) return error.IoFailed;
+        }
+
+        var seq: u32 = 0;
+        while (seq < frames_per_epoch) : (seq += 1) {
+            const p = make_payload(ep, seq);
+            exp_h.update(&p);
+            const f = seal_frame(kind_data, ep, seq, cur.k_ab, p);
+            if (ep == 1 and seq == 0) saved_ep1_frame = f;
+            if (!write_exact(sv[0], &f)) return error.IoFailed;
+        }
+    }
+    if (active) {
+        assert(wipe_bytes(&cur.k_ab));
+        assert(wipe_bytes(&cur.k_ba));
+    }
+
+    var sum: ReceiverSummary = std.mem.zeroes(ReceiverSummary);
+    const got_sum = read_exact(sv[0], std.mem.asBytes(&sum));
+    _ = linux.close(sv[0]);
+    const ok_reap = reap_child(cpid);
+
+    var exp_sha3: [32]u8 = undefined;
+    exp_h.final(&exp_sha3);
+
+    if (!got_sum or !ok_reap or
+        sum.epochs != num_epochs or
+        sum.frames != @as(u32, num_epochs) * frames_per_epoch or
+        sum.rekeys != num_epochs - 1 or
+        sum.stale_rej != 1 or
+        sum.tamper_rej != 1 or
+        sum.zeroized != num_epochs or
+        !std.mem.eql(u8, &exp_sha3, &sum.stream_sha3))
+    {
+        return error.VerifyFailed;
+    }
+
+    var rec = StreamReceipt{
+        .procs = 2,
+        .epochs = sum.epochs,
+        .frames = sum.frames,
+        .rekeys = sum.rekeys,
+        .stale_rej = sum.stale_rej,
+        .tamper_rej = sum.tamper_rej,
+        .zeroized = sum.zeroized,
+        .stream_sha3 = sum.stream_sha3,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    const kp = derive_ed_kp("receipt-signer-539");
+    sign_receipt(&rec, kp);
+    try verify_receipt(&rec);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: RekeyError) void {
+    if (res) |_| {
+        unreachable;
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+fn run_selftest() RekeyError!u8 {
+    const rec = try run_live_rekey_stream();
+
+    var rbuf: [1536]u8 = undefined;
+    const ktxt = try format_receipt(&rec, &rbuf);
+    const parsed = try parse_receipt(ktxt);
+    try verify_receipt(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rec.root));
+
+    // Fifteen named refusal checks!
+    const id_a = derive_ed_kp("peer-alpha-539");
+    const id_b = derive_ed_kp("peer-beta-539");
+    var sk = derive_x_sk("selftest", 1);
+    const epk = X25519.recoverPublicKey(sk);
+    const pk_a = id_a.public_key;
+    const pk_b = id_b.public_key;
+
+    expect_err(make_hello(id_a, 9, 1, epk), error.BadRole);
+    expect_err(make_hello(id_a, role_a, 0, epk), error.BadEpoch);
+    var good_h = try make_hello(id_a, role_a, 1, epk);
+    expect_err(verify_hello(good_h[0..10], role_a, 1, pk_a), error.BadFrameLen);
+    var bad_m = good_h;
+    bad_m[0] = 'X';
+    expect_err(verify_hello(&bad_m, role_a, 1, pk_a), error.BadMagic);
+    expect_err(verify_hello(&good_h, role_b, 1, pk_a), error.BadRole);
+    expect_err(verify_hello(&good_h, role_a, 2, pk_a), error.BadEpoch);
+    expect_err(verify_hello(&good_h, role_a, 1, pk_b), error.BadHandshakeSig);
+
+    const zero_pk: [32]u8 = @splat(0);
+    expect_err(
+        derive_epoch_keys(&sk, zero_pk, epk, zero_pk, 1, zero_pk),
+        error.WeakX25519Key,
+    );
+
+    const k_test: [32]u8 = @splat(0x42);
+    var fr = seal_frame(kind_data, 2, 0, k_test, make_payload(2, 0));
+    expect_err(open_frame(&fr, 3, 0, k_test), error.StaleEpoch);
+    expect_err(open_frame(&fr, 2, 1, k_test), error.BadSeq);
+    fr[frame_hdr_len + 2] ^= 0x01;
+    expect_err(open_frame(&fr, 2, 0, k_test), error.AeadAuthFailed);
+
+    expect_err(validate_path(""), error.BadPath);
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+
+    var bad_t = rec;
+    bad_t.frames = 23;
+    expect_err(verify_receipt(&bad_t), error.TamperedReceipt);
+
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "REKEY_STREAM_SELFTEST_OK epochs={d} frames={d} rekeys={d} " ++
+            "stale={d} tamper={d} zero={d} refusals=15 root={s}\n",
+        .{
+            rec.epochs,
+            rec.frames,
+            rec.rekeys,
+            rec.stale_rej,
+            rec.tamper_rej,
+            rec.zeroized,
+            rhex[0..16],
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        validate_path(args[2]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const rec = run_live_rekey_stream() catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rbuf: [1536]u8 = undefined;
+        const ktxt = format_receipt(&rec, &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        write_atomic(args[2], ktxt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rec.root, &rhex);
+        print(
+            "REKEY_STREAM_OK procs={d} epochs={d} frames={d} rekeys={d} " ++
+                "stale={d} tamper={d} zero={d} atomic=1 root={s}\n",
+            .{
+                rec.procs,
+                rec.epochs,
+                rec.frames,
+                rec.rekeys,
+                rec.stale_rej,
+                rec.tamper_rej,
+                rec.zeroized,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_small(args[2], &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const parsed = parse_receipt(txt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        verify_receipt(&parsed) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&parsed.root, &rhex);
+        print(
+            "REKEY_STREAM_VERIFY_OK epochs={d} frames={d} rekeys={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ parsed.epochs, parsed.frames, parsed.rekeys, rhex[0..16] },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

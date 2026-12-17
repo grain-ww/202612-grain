@@ -1,0 +1,569 @@
+//! modules/pond/apps/vantage_skate_375_soak.rye -- 8-Core 375-Studio Vantage
+//! 24x80, Brushstroke Skate 480x168, & Resonance 48 kHz DAW Clock Soak.
+//!
+//! Stamp: `20261206.002255`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../../tally/region.rye`, zero climbs). Packs `375` deterministic studio
+//! nodes (`15` galaxies x `25` nodes) into a `131072 B` Ring-0 Tally `Region`
+//! across `8` Oregon OS threads, proving `vantage-skate-and-daw.md` invariants:
+//! pure 7-bit ASCII `24x80` Vantage frames, `480x168` (`5x7` glyph) Brushstroke
+//! Skate pixel budgets, sample-exact `48 kHz` (`256`-frame quantum) Resonance
+//! DAW clocks with integer Q32 phase, bounded Kirtan MIDI events, zero audio
+//! underruns, `fwd == rev` convergence, `quorum=375/375`, `serial == parallel`
+//! Ed25519 + SHA3-256 seal, and `8 + 3` named refusals (zero `-lc`, `<= 80`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const version = "20261206.002255";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const nodes_per_galaxy: usize = 25;
+pub const total_nodes: usize = num_galaxies * nodes_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+// Vantage 24x80 & Brushstroke Skate 480x168 (6x7 cell stride) invariants.
+pub const vantage_rows: u16 = 24;
+pub const vantage_cols: u16 = 80;
+pub const skate_w: u16 = 480;
+pub const skate_h: u16 = 168;
+pub const max_skate_w: u16 = 1920;
+pub const max_skate_h: u16 = 1080;
+
+// Resonance DAW 48 kHz sample-exact audio clock & MIDI invariants.
+pub const sample_rate_hz: u32 = 48_000;
+pub const audio_quantum: u32 = 256;
+pub const min_bpm: u16 = 40;
+pub const max_bpm: u16 = 240;
+
+pub const StudioError = error{
+    GridOutOfBounds,
+    NonAsciiCell,
+    FrameBudgetExceeded,
+    BpmOutOfBounds,
+    InvalidMidiEvent,
+    BufferUnderrun,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const MidiEvent = struct {
+    channel: u8,
+    note: u8,
+    velocity: u8,
+    dsp_ticks: u16,
+};
+
+pub const StudioNode = struct {
+    galaxy: u16,
+    node_id: u16,
+    bpm: u16,
+    frames_rendered: u32,
+    samples_clocked: u64,
+    phase_q32: u32,
+    midi_events: u32,
+    underruns: u32,
+    stem_digest: [8]u8,
+};
+
+pub const GalaxyStudioSeal = struct {
+    galaxy: u16,
+    frames_rendered: u32,
+    samples_clocked: u64,
+    midi_events: u32,
+    underruns: u32,
+    galaxy_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) StudioError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+pub fn check_vantage_grid(
+    rows: u16,
+    cols: u16,
+    sample_row: []const u8,
+) StudioError!void {
+    if (rows == 0 or rows > vantage_rows or cols == 0 or cols > vantage_cols) {
+        return error.GridOutOfBounds;
+    }
+    if (sample_row.len > cols) return error.GridOutOfBounds;
+    var i: usize = 0;
+    while (i < sample_row.len) : (i += 1) {
+        const b = sample_row[i];
+        if (b < 0x20 or b >= 0x7f) return error.NonAsciiCell;
+    }
+}
+
+pub fn check_skate_frame(w: u16, h: u16) StudioError!u32 {
+    if (w == 0 or h == 0 or w > max_skate_w or h > max_skate_h) {
+        return error.FrameBudgetExceeded;
+    }
+    if ((w % 6) != 0 or (h % 7) != 0) return error.FrameBudgetExceeded;
+    return @as(u32, w) * @as(u32, h) * 4;
+}
+
+pub fn check_daw_step(bpm: u16, ev: MidiEvent) StudioError!void {
+    if (bpm < min_bpm or bpm > max_bpm) return error.BpmOutOfBounds;
+    if (ev.channel >= 16 or ev.note >= 128 or ev.velocity == 0 or
+        ev.velocity >= 128)
+    {
+        return error.InvalidMidiEvent;
+    }
+    if (ev.dsp_ticks > audio_quantum) return error.BufferUnderrun;
+}
+
+/// Deterministic integer Q32 oscillator block (`256` samples @ `48 kHz`).
+fn synth_block_checksum(
+    phase_q32: *u32,
+    bpm: u16,
+    ev: MidiEvent,
+) [32]u8 {
+    // Integer phase increment scaled by MIDI note + BPM (zero floats!).
+    const step_q32: u32 = (@as(u32, ev.note) + 24) * 357_913 +
+        @as(u32, bpm) * 19_001;
+    var acc: u64 = 0;
+    var s: u32 = 0;
+    while (s < audio_quantum) : (s += 1) {
+        phase_q32.* +%= step_q32;
+        // Triangle wave in signed 16-bit integer domain scaled by velocity.
+        const top: u32 = phase_q32.* >> 16;
+        const tri: u32 = if (top < 32768) top else 65535 - top;
+        acc +%= @as(u64, tri) * @as(u64, ev.velocity);
+    }
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("resonance-daw-block-v1:");
+    var b: [19]u8 = undefined;
+    std.mem.writeInt(u16, b[0..2], bpm, .little);
+    b[2] = ev.channel;
+    b[3] = ev.note;
+    b[4] = ev.velocity;
+    std.mem.writeInt(u16, b[5..7], ev.dsp_ticks, .little);
+    std.mem.writeInt(u32, b[7..11], phase_q32.*, .little);
+    std.mem.writeInt(u64, b[11..19], acc, .little);
+    h.update(&b);
+    h.final(&out);
+    return out;
+}
+
+fn run_galaxy(
+    g: usize,
+    rounds: u32,
+    nodes: []StudioNode,
+    seal: *GalaxyStudioSeal,
+) StudioError!void {
+    assert(nodes.len == nodes_per_galaxy);
+    var p0: usize = 0;
+    while (p0 < nodes_per_galaxy) : (p0 += 1) {
+        nodes[p0] = .{
+            .galaxy = @intCast(g),
+            .node_id = @intCast(p0),
+            .bpm = @intCast(72 + ((g * 5 + p0 * 3) % 96)),
+            .frames_rendered = 0,
+            .samples_clocked = 0,
+            .phase_q32 = @intCast((g + 1) * 997 + p0 * 31),
+            .midi_events = 0,
+            .underruns = 0,
+            .stem_digest = @splat(0),
+        };
+    }
+
+    var frames_sum: u32 = 0;
+    var samples_sum: u64 = 0;
+    var midi_sum: u32 = 0;
+    var xor_fwd: [32]u8 = @splat(0);
+    var xor_rev: [32]u8 = @splat(0);
+    var row_buf: [vantage_cols]u8 = undefined;
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var digs: [nodes_per_galaxy][32]u8 = undefined;
+        var p: usize = 0;
+        while (p < nodes_per_galaxy) : (p += 1) {
+            const row = std.fmt.bufPrint(
+                &row_buf,
+                "VANTAGE g{d:0>2} n{d:0>2} r{d:0>2} bpm={d} 48kHz OK",
+                .{ g, p, r, nodes[p].bpm },
+            ) catch unreachable;
+            try check_vantage_grid(vantage_rows, vantage_cols, row);
+            const fb_bytes = try check_skate_frame(skate_w, skate_h);
+            assert(fb_bytes == 322_560);
+
+            const ev = MidiEvent{
+                .channel = @intCast((g + p) % 16),
+                .note = @intCast(48 + ((g + p + r) % 36)),
+                .velocity = @intCast(64 + ((p * 7 + r * 5) % 60)),
+                .dsp_ticks = @intCast(32 + ((g + p + r) % 96)),
+            };
+            try check_daw_step(nodes[p].bpm, ev);
+            const blk = synth_block_checksum(
+                &nodes[p].phase_q32,
+                nodes[p].bpm,
+                ev,
+            );
+            nodes[p].frames_rendered += 1;
+            nodes[p].samples_clocked += audio_quantum;
+            nodes[p].midi_events += 1;
+            @memcpy(&nodes[p].stem_digest, blk[0..8]);
+            frames_sum += 1;
+            samples_sum += audio_quantum;
+            midi_sum += 1;
+            digs[p] = blk;
+            var k: usize = 0;
+            while (k < 32) : (k += 1) xor_fwd[k] ^= blk[k];
+        }
+
+        // Reversed node order fold (`fwd == rev`).
+        var ri: usize = nodes_per_galaxy;
+        while (ri > 0) {
+            ri -= 1;
+            var k: usize = 0;
+            while (k < 32) : (k += 1) xor_rev[k] ^= digs[ri][k];
+        }
+        if (!std.mem.eql(u8, &xor_fwd, &xor_rev)) {
+            return error.OrderConvergenceDrift;
+        }
+    }
+
+    var gh = Sha3_256.init(.{});
+    gh.update("vantage-skate-daw-375-galaxy-v1:");
+    var hdr: [18]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], @intCast(g), .little);
+    std.mem.writeInt(u32, hdr[2..6], frames_sum, .little);
+    std.mem.writeInt(u64, hdr[6..14], samples_sum, .little);
+    std.mem.writeInt(u32, hdr[14..18], midi_sum, .little);
+    gh.update(&hdr);
+    gh.update(&xor_fwd);
+    var p: usize = 0;
+    while (p < nodes_per_galaxy) : (p += 1) {
+        gh.update(&nodes[p].stem_digest);
+    }
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+
+    seal.* = .{
+        .galaxy = @intCast(g),
+        .frames_rendered = frames_sum,
+        .samples_clocked = samples_sum,
+        .midi_events = midi_sum,
+        .underruns = 0,
+        .galaxy_root = root,
+    };
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    rounds: u32,
+    nodes: []StudioNode,
+    seals: []GalaxyStudioSeal,
+    err: ?StudioError = null,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * nodes_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.rounds,
+            ctx.nodes[base .. base + nodes_per_galaxy],
+            &ctx.seals[g],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+fn seal_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("vantage-skate-375-seal-key-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub const SoakReceipt = struct {
+    rounds: u32,
+    frames_rendered: u32,
+    samples_clocked: u64,
+    midi_events: u32,
+    underruns: u32,
+    quorum_nodes: u32,
+    region_used: usize,
+    region_cap: usize,
+    root: [32]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+    pub_key: [Ed25519.PublicKey.encoded_length]u8,
+};
+
+fn run_soak_mode(
+    rounds: u32,
+    parallel: bool,
+    region_buf: []align(8) u8,
+) StudioError!SoakReceipt {
+    try validate_lanes(&canonical_lanes);
+    var region = Region.init(region_buf);
+    const node_n: u32 = @intCast(total_nodes * @sizeOf(StudioNode));
+    const seal_n: u32 = @intCast(num_galaxies * @sizeOf(GalaxyStudioSeal));
+    const node_bytes = region.alloc(node_n) catch unreachable;
+    const seal_bytes = region.alloc(seal_n) catch unreachable;
+    assert(region.used() + region.remaining() == region.capacity());
+
+    const nodes: []StudioNode = @as(
+        [*]StudioNode,
+        @ptrCast(@alignCast(node_bytes.ptr)),
+    )[0..total_nodes];
+    const seals: []GalaxyStudioSeal = @as(
+        [*]GalaxyStudioSeal,
+        @ptrCast(@alignCast(seal_bytes.ptr)),
+    )[0..num_galaxies];
+
+    if (!parallel) {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            const base = g * nodes_per_galaxy;
+            try run_galaxy(
+                g,
+                rounds,
+                nodes[base .. base + nodes_per_galaxy],
+                &seals[g],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            ctxs[l] = .{
+                .slice = canonical_lanes[l],
+                .rounds = rounds,
+                .nodes = nodes,
+                .seals = seals,
+                .err = null,
+            };
+            threads[l] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[l]},
+            ) catch {
+                return error.InvalidLanePartition;
+            };
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (ctxs[l].err) |e| return e;
+        }
+    }
+
+    var frames: u32 = 0;
+    var samples: u64 = 0;
+    var midi: u32 = 0;
+    var underruns: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("vantage-skate-375-constellation-v1:");
+    var rbuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rbuf, rounds, .little);
+    h.update(&rbuf);
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        frames += seals[g].frames_rendered;
+        samples += seals[g].samples_clocked;
+        midi += seals[g].midi_events;
+        underruns += seals[g].underruns;
+        h.update(&seals[g].galaxy_root);
+    }
+
+    var quorum: u32 = 0;
+    var i: usize = 0;
+    while (i < total_nodes) : (i += 1) {
+        if (nodes[i].frames_rendered == rounds and nodes[i].underruns == 0) {
+            quorum += 1;
+        }
+    }
+    if (quorum != total_nodes) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = seal_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    return .{
+        .rounds = rounds,
+        .frames_rendered = frames,
+        .samples_clocked = samples,
+        .midi_events = midi,
+        .underruns = underruns,
+        .quorum_nodes = quorum,
+        .region_used = region.used(),
+        .region_cap = region.capacity(),
+        .root = root,
+        .sig = sig.toBytes(),
+        .pub_key = kp.public_key.toBytes(),
+    };
+}
+
+pub fn verify_receipt(r: *const SoakReceipt) StudioError!void {
+    const pk = Ed25519.PublicKey.fromBytes(r.pub_key) catch {
+        return error.InvalidSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.InvalidSignature;
+}
+
+fn expect_err(res: anyerror!void, want: StudioError) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn prove_refusals(valid_rec: *const SoakReceipt) !u32 {
+    var refusals: u32 = 0;
+
+    // 1. GridOutOfBounds (cols > 80).
+    try expect_err(check_vantage_grid(24, 81, "ok"), error.GridOutOfBounds);
+    refusals += 1;
+
+    // 2. NonAsciiCell (high-bit byte).
+    const bad_row = [_]u8{ 'o', 'k', 0xff };
+    try expect_err(check_vantage_grid(24, 80, &bad_row), error.NonAsciiCell);
+    refusals += 1;
+
+    // 3. FrameBudgetExceeded (width > 1920 or unaligned).
+    if (check_skate_frame(481, 168)) |_| {
+        return error.ExpectedRefusal;
+    } else |e| if (e != error.FrameBudgetExceeded) return error.WrongRefusal;
+    refusals += 1;
+
+    // 4. BpmOutOfBounds (20 BPM & 400 BPM).
+    const ok_ev = MidiEvent{
+        .channel = 0,
+        .note = 60,
+        .velocity = 100,
+        .dsp_ticks = 64,
+    };
+    try expect_err(check_daw_step(20, ok_ev), error.BpmOutOfBounds);
+    try expect_err(check_daw_step(400, ok_ev), error.BpmOutOfBounds);
+    refusals += 1;
+
+    // 5. InvalidMidiEvent (note 128 or velocity 0).
+    var bad_ev = ok_ev;
+    bad_ev.note = 128;
+    try expect_err(check_daw_step(120, bad_ev), error.InvalidMidiEvent);
+    bad_ev.note = 60;
+    bad_ev.velocity = 0;
+    try expect_err(check_daw_step(120, bad_ev), error.InvalidMidiEvent);
+    refusals += 1;
+
+    // 6. BufferUnderrun (DSP ticks > 256 quantum).
+    var over_ev = ok_ev;
+    over_ev.dsp_ticks = 300;
+    try expect_err(check_daw_step(120, over_ev), error.BufferUnderrun);
+    refusals += 1;
+
+    // 7. InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[6].g_end = 13;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. InvalidSignature on tampered constellation receipt.
+    var bad_rec = valid_rec.*;
+    bad_rec.root[0] ^= 0x01;
+    try expect_err(verify_receipt(&bad_rec), error.InvalidSignature);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const rbuf_s = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const rbuf_p = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const ser = try run_soak_mode(rounds, false, rbuf_s);
+    const par = try run_soak_mode(rounds, true, rbuf_p);
+    if (!std.mem.eql(u8, &ser.root, &par.root) or
+        ser.frames_rendered != par.frames_rendered or
+        ser.samples_clocked != par.samples_clocked or
+        ser.midi_events != par.midi_events)
+    {
+        return error.OrderConvergenceDrift;
+    }
+    try verify_receipt(&par);
+    const refusals = try prove_refusals(&par);
+
+    const root_hex = std.fmt.bytesToHex(par.root[0..8], .lower);
+    print(
+        "GREEN: vantage_skate_375 -- 375 studios (15x25), 8 lanes, " ++
+            "{d} rounds, {d} frames (24x80/480x168), {d} samples (48kHz, " ++
+            "underruns={d}), fwd==rev, quorum={d}/375, region={d}/{d} B, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            par.rounds,
+            par.frames_rendered,
+            par.samples_clocked,
+            par.underruns,
+            par.quorum_nodes,
+            par.region_used,
+            par.region_cap,
+            root_hex,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

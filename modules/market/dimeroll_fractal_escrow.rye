@@ -1,0 +1,678 @@
+//! Dimeroll + Linengrow Multi-Process Crash-Safe 6-Token Civic Escrow WAL.
+//!
+//! 20261206-173900-est | Aquarius 1211 | Bion #484
+//! Ring 3 -> Ring 0 (`modules/market/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Conserves all 6 Mycelium tokens (`NALA/WOOD/WOV/AEGE/DAR/ORE`) across 15
+//! galaxies (`15 * 1,000,000 = 15,000,000` per token = `90,000,000` grand
+//! supply, `drift == 0`) inside exact 48-byte Ring-0 `RamFractalGarden` cells
+//! persisted to disk via `VnFractalVault` (`DMFW0001`), spawning 4 real OS
+//! child worker processes (PID 3 crashes with code 42 & 21 torn WAL bytes;
+//! PID 4 proves strict `TornFrame` refusal, recovers calmly, compacts via
+//! `promote_to_vn()`, and settles final batch) with bit-exact oracle parity!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const escrow_version = "20261206.173900";
+pub const num_galaxies: usize = 15;
+pub const num_tokens: usize = 6; // NALA, WOOD, WOV, AEGE, DAR, ORE
+pub const init_balance: u64 = 1_000_000;
+pub const token_supply: u64 = num_galaxies * init_balance; // 15,000,000
+pub const grand_supply: u64 = num_tokens * token_supply; // 90,000,000
+pub const max_txs: usize = 256;
+pub const tx_magic = "DMTX";
+pub const disk_magic = "DMFW0001";
+pub const bal_key_pfx: u64 = 0x444D_4241_0000_0000; // "DMBA" << 32
+pub const tx_key_pfx: u64 = 0x444D_5458_0000_0000; // "DMTX" << 32
+pub const max_disk_bytes: usize = 8 + 2 * @sizeOf(wal.Superblock) +
+    4 + wal.wal_buf_bytes;
+const nl: u8 = 0x0a;
+
+pub const EscrowError = error{
+    ConservationDrift,
+    InsufficientFunds,
+    InvalidGalaxy,
+    InvalidToken,
+    BadTxLen,
+    BadTxMagic,
+    BadTxTag,
+    MissingTx,
+    BadDiskImage,
+    InvalidCount,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const EscrowTx = struct {
+    tx_id: u32,
+    from_g: u16,
+    to_g: u16,
+    token: u8,
+    tier: u8,
+    amount: u64,
+    receipt16: [16]u8,
+};
+
+pub const Ledger = struct {
+    bal: [num_galaxies][num_tokens]u64,
+
+    pub fn init_genesis(self: *Ledger) void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                self.bal[g][t] = init_balance;
+            }
+        }
+    }
+
+    pub fn check_conservation(self: *const Ledger) EscrowError!u64 {
+        var grand: u64 = 0;
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            var sum_t: u64 = 0;
+            var g: usize = 0;
+            while (g < num_galaxies) : (g += 1) {
+                sum_t += self.bal[g][t];
+            }
+            if (sum_t != token_supply) return error.ConservationDrift;
+            grand += sum_t;
+        }
+        if (grand != grand_supply) return error.ConservationDrift;
+        return grand;
+    }
+
+    pub fn apply_tx(self: *Ledger, tx: EscrowTx) EscrowError!void {
+        if (tx.from_g >= num_galaxies or tx.to_g >= num_galaxies) {
+            return error.InvalidGalaxy;
+        }
+        if (tx.token >= num_tokens) return error.InvalidToken;
+        if (self.bal[tx.from_g][tx.token] < tx.amount) {
+            return error.InsufficientFunds;
+        }
+        self.bal[tx.from_g][tx.token] -= tx.amount;
+        self.bal[tx.to_g][tx.token] += tx.amount;
+        _ = try self.check_conservation();
+    }
+
+    pub fn sha3(self: *const Ledger) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("dimeroll-ledger-v1|");
+        var b: [8]u8 = undefined;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                std.mem.writeInt(u64, &b, self.bal[g][t], .little);
+                h.update(&b);
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+fn tx_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("dimeroll-escrow-tx-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_tx(tx_id: u32) EscrowTx {
+    const from_g: u16 = @intCast((tx_id * 5 + 1) % num_galaxies);
+    const to_g: u16 = @intCast((from_g + 1 + (tx_id % 13)) % num_galaxies);
+    const tok: u8 = @intCast(tx_id % num_tokens);
+    const tier: u8 = @intCast(1 + (tx_id % 3));
+    const amt: u64 = 250 + @as(u64, tx_id) * 19;
+    var h = Sha3_256.init(.{});
+    h.update("linengrow-receipt|");
+    var tb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tb, tx_id, .little);
+    h.update(&tb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var r16: [16]u8 = undefined;
+    @memcpy(&r16, dig[0..16]);
+    return .{
+        .tx_id = tx_id,
+        .from_g = from_g,
+        .to_g = to_g,
+        .token = tok,
+        .tier = tier,
+        .amount = amt,
+        .receipt16 = r16,
+    };
+}
+
+pub fn encode_tx(tx: EscrowTx, out: *[48]u8) void {
+    @memcpy(out[0..4], tx_magic);
+    std.mem.writeInt(u32, out[4..8], tx.tx_id, .little);
+    std.mem.writeInt(u16, out[8..10], tx.from_g, .little);
+    std.mem.writeInt(u16, out[10..12], tx.to_g, .little);
+    out[12] = tx.token;
+    out[13] = tx.tier;
+    out[14] = 0;
+    out[15] = 0;
+    std.mem.writeInt(u64, out[16..24], tx.amount, .little);
+    @memcpy(out[24..40], &tx.receipt16);
+    std.mem.writeInt(u32, out[40..44], 0x3750_0484, .little);
+    std.mem.writeInt(u32, out[44..48], tx_tag(out[0..44]), .little);
+}
+
+pub fn decode_tx(raw: []const u8) EscrowError!EscrowTx {
+    if (raw.len != 48) return error.BadTxLen;
+    if (!std.mem.eql(u8, raw[0..4], tx_magic)) return error.BadTxMagic;
+    const got = std.mem.readInt(u32, raw[44..48], .little);
+    if (got != tx_tag(raw[0..44])) return error.BadTxTag;
+    var r16: [16]u8 = undefined;
+    @memcpy(&r16, raw[24..40]);
+    return .{
+        .tx_id = std.mem.readInt(u32, raw[4..8], .little),
+        .from_g = std.mem.readInt(u16, raw[8..10], .little),
+        .to_g = std.mem.readInt(u16, raw[10..12], .little),
+        .token = raw[12],
+        .tier = raw[13],
+        .amount = std.mem.readInt(u64, raw[16..24], .little),
+        .receipt16 = r16,
+    };
+}
+
+fn encode_galaxy_bal(row: *const [num_tokens]u64, out: *[48]u8) void {
+    var t: usize = 0;
+    while (t < num_tokens) : (t += 1) {
+        std.mem.writeInt(u64, out[t * 8 ..][0..8], row[t], .little);
+    }
+}
+
+fn decode_galaxy_bal(raw: []const u8, row: *[num_tokens]u64) EscrowError!void {
+    if (raw.len != 48) return error.BadTxLen;
+    var t: usize = 0;
+    while (t < num_tokens) : (t += 1) {
+        row[t] = std.mem.readInt(u64, raw[t * 8 ..][0..8], .little);
+    }
+}
+
+pub fn save_wal_disk(
+    io: std.Io,
+    path: []const u8,
+    vault: *const wal.VnFractalVault,
+    torn_junk: usize,
+    garden: std.mem.Allocator,
+) !usize {
+    return vault.save_disk_atomic(
+        io,
+        path,
+        disk_magic[0..8],
+        torn_junk,
+        garden,
+    );
+}
+
+pub fn load_wal_disk(
+    io: std.Io,
+    path: []const u8,
+    wal_mem: []u8,
+    vault: *wal.VnFractalVault,
+    store: *ram.RamFractalGarden,
+    garden: std.mem.Allocator,
+) !void {
+    _ = try vault.load_disk_verified(
+        io,
+        path,
+        disk_magic[0..8],
+        wal_mem,
+        store,
+        garden,
+    );
+}
+
+const GardenScan = struct {
+    ledger: Ledger,
+    bal_handles: [num_galaxies]ram.FractalHandle,
+    tx_count: u32,
+    tx_sha3: [32]u8,
+};
+
+/// Scan recovered `RamFractalGarden`, extract all 15 galaxy balance cells
+/// (verifying zero conservation drift) + contiguous tx records `0..tx_count-1`.
+fn scan_escrow_garden(
+    store: *const ram.RamFractalGarden,
+    want_txs: ?u32,
+) !GardenScan {
+    var out: GardenScan = undefined;
+    var bal_seen: [num_galaxies]bool = undefined;
+    var tx_seen: [max_txs]bool = undefined;
+    var txs: [max_txs]EscrowTx = undefined;
+    @memset(&bal_seen, false);
+    @memset(&tx_seen, false);
+    var bal_n: usize = 0;
+    var tx_n: u32 = 0;
+
+    var gp: usize = 0;
+    while (gp < ram.total_pages) : (gp += 1) {
+        const occ = store.page_occ[gp];
+        if (occ == 0) continue;
+        var bit: u6 = 0;
+        while (true) {
+            if ((occ & (@as(u64, 1) << bit)) != 0) {
+                const slot: u16 = @intCast(gp * 64 + @as(usize, bit));
+                const base = @as(usize, slot) * ram.cell_bytes;
+                const k = std.mem.readInt(
+                    u64,
+                    store.backing[base..][0..8],
+                    .little,
+                );
+                const pfx = k & 0xFFFF_FFFF_0000_0000;
+                const h: ram.FractalHandle = .{
+                    .slot = slot,
+                    .gen = store.gens[slot],
+                };
+                if (pfx == bal_key_pfx) {
+                    const g: usize = @intCast(k & 0xFFFF_FFFF);
+                    if (g >= num_galaxies or bal_seen[g]) {
+                        return error.InvalidGalaxy;
+                    }
+                    const view = try store.read_view(h);
+                    try decode_galaxy_bal(view, &out.ledger.bal[g]);
+                    out.bal_handles[g] = h;
+                    bal_seen[g] = true;
+                    bal_n += 1;
+                } else if (pfx == tx_key_pfx) {
+                    const view = try store.read_view(h);
+                    const tx = try decode_tx(view);
+                    if (tx.tx_id >= max_txs or tx_seen[tx.tx_id]) {
+                        return error.MissingTx;
+                    }
+                    txs[tx.tx_id] = tx;
+                    tx_seen[tx.tx_id] = true;
+                    tx_n += 1;
+                }
+            }
+            if (bit == 63) break;
+            bit += 1;
+        }
+    }
+    if (bal_n != num_galaxies) return error.ConservationDrift;
+    _ = try out.ledger.check_conservation();
+    if (want_txs) |wt| {
+        if (tx_n != wt) return error.MissingTx;
+    }
+
+    var sha = Sha3_256.init(.{});
+    var raw: [48]u8 = undefined;
+    var i: u32 = 0;
+    while (i < tx_n) : (i += 1) {
+        if (!tx_seen[i]) return error.MissingTx;
+        encode_tx(txs[i], &raw);
+        sha.update(&raw);
+    }
+    sha.final(&out.tx_sha3);
+    out.tx_count = tx_n;
+    return out;
+}
+
+fn oracle_settlement(total_txs: u32) ![32]u8 {
+    var led: Ledger = undefined;
+    led.init_genesis();
+    var sha = Sha3_256.init(.{});
+    var raw: [48]u8 = undefined;
+    var i: u32 = 0;
+    while (i < total_txs) : (i += 1) {
+        const tx = make_tx(i);
+        try led.apply_tx(tx);
+        encode_tx(tx, &raw);
+        sha.update(&raw);
+    }
+    const lsha = led.sha3();
+    var tx_sha: [32]u8 = undefined;
+    sha.final(&tx_sha);
+    var comb = Sha3_256.init(.{});
+    comb.update(&lsha);
+    comb.update(&tx_sha);
+    var out: [32]u8 = undefined;
+    comb.final(&out);
+    return out;
+}
+
+fn combined_sha3(scan: *const GardenScan) [32]u8 {
+    const lsha = scan.ledger.sha3();
+    var comb = Sha3_256.init(.{});
+    comb.update(&lsha);
+    comb.update(&scan.tx_sha3);
+    var out: [32]u8 = undefined;
+    comb.final(&out);
+    return out;
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn run_worker(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    start_tx: u32,
+    count: u32,
+    mode: []const u8,
+) !u8 {
+    if (count == 0 or start_tx + count > max_txs) return error.InvalidCount;
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+
+    const is_fresh = std.mem.eql(u8, mode, "fresh");
+    const is_crash = std.mem.eql(u8, mode, "crash");
+    const is_recover = std.mem.eql(u8, mode, "recover");
+
+    var led: Ledger = undefined;
+    var bal_handles: [num_galaxies]ram.FractalHandle = undefined;
+
+    if (is_fresh) {
+        led.init_genesis();
+        var bbuf: [48]u8 = undefined;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            encode_galaxy_bal(&led.bal[g], &bbuf);
+            bal_handles[g] = try store.alloc_put(
+                bal_key_pfx | @as(u64, g),
+                &bbuf,
+            );
+        }
+    } else {
+        const old_wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+        const old_vault = try garden.create(wal.VnFractalVault);
+        try load_wal_disk(io, path, old_wmem, old_vault, store, garden);
+        _ = try old_vault.active_superblock();
+        if (is_recover) {
+            const sraw = try garden.alloc(u8, ram.garden_bytes);
+            const sstore = try garden.create(ram.RamFractalGarden);
+            try sstore.init(sraw);
+            if (old_vault.recover_into(sstore, true)) |_| {
+                return error.ParityMismatch;
+            } else |err| {
+                assert(err == error.TornFrame);
+            }
+            _ = try old_vault.recover_into(store, false);
+        } else {
+            _ = try old_vault.recover_into(store, true);
+        }
+        const sc = try scan_escrow_garden(store, start_tx);
+        led = sc.ledger;
+        bal_handles = sc.bal_handles;
+    }
+
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wmem, .ram_only);
+
+    var tbuf: [48]u8 = undefined;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const tx = make_tx(start_tx + i);
+        try led.apply_tx(tx);
+        encode_tx(tx, &tbuf);
+        _ = try vault.put(tx_key_pfx | @as(u64, tx.tx_id), &tbuf);
+    }
+    var bbuf: [48]u8 = undefined;
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        encode_galaxy_bal(&led.bal[g], &bbuf);
+        try vault.update(bal_handles[g], bal_key_pfx | @as(u64, g), &bbuf);
+    }
+    _ = try led.check_conservation();
+    _ = try vault.promote_to_vn();
+    _ = try vault.checkpoint();
+
+    const torn_junk: usize = if (is_crash) 21 else 0;
+    _ = try save_wal_disk(io, path, vault, torn_junk, garden);
+    if (is_crash) return 42;
+    return 0;
+}
+
+fn spawn_worker(
+    io: std.Io,
+    self_exe: []const u8,
+    path: []const u8,
+    st_s: []const u8,
+    cnt_s: []const u8,
+    mode: []const u8,
+    want_code: u8,
+) !void {
+    const argv = [_][]const u8{
+        self_exe,
+        "--worker",
+        path,
+        st_s,
+        cnt_s,
+        mode,
+    };
+    var child = try std.process.spawn(io, .{ .argv = &argv });
+    const term = try child.wait(io);
+    const code: u8 = switch (term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (code != want_code) return error.ChildFailed;
+}
+
+fn run_bench(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) ![32]u8 {
+    // 4 real OS child worker processes (total 88 civic escrow settlements):
+    try spawn_worker(io, self_exe, wal_path, "0", "24", "fresh", 0);
+    try spawn_worker(io, self_exe, wal_path, "24", "24", "append", 0);
+    try spawn_worker(io, self_exe, wal_path, "48", "16", "crash", 42);
+    try spawn_worker(io, self_exe, wal_path, "64", "24", "recover", 0);
+
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    try load_wal_disk(io, wal_path, wmem, vault, store, garden);
+
+    // Single-SB corruption survival!
+    const sb0 = vault.sb[0];
+    vault.sb[0].magic = 0xDEAD_BEEF;
+    const good_sb = try vault.active_superblock();
+    assert(good_sb.seq == 1);
+    vault.sb[0] = sb0;
+
+    _ = try vault.recover_into(store, true);
+    const scan = try scan_escrow_garden(store, 88);
+    const got = combined_sha3(&scan);
+    const want = try oracle_settlement(88);
+    if (!std.mem.eql(u8, &got, &want)) return error.ParityMismatch;
+    return got;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    self_exe: []const u8,
+) !u8 {
+    const path = "tools/.build/dimeroll_escrow_selftest.wal";
+    const sha = try run_bench(garden, io, self_exe, path);
+
+    // 7 more explicit named refusals (8 total with Worker 3's TornFrame!):
+    var led: Ledger = undefined;
+    led.init_genesis();
+    // R2: ConservationDrift
+    led.bal[0][0] += 1;
+    if (led.check_conservation()) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.ConservationDrift);
+    }
+    led.bal[0][0] -= 1;
+    // R3: InsufficientFunds
+    var bad_tx = make_tx(0);
+    bad_tx.amount = init_balance + 1;
+    if (led.apply_tx(bad_tx)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.InsufficientFunds);
+    }
+    // R4: BadTxTag
+    var tbuf: [48]u8 = undefined;
+    encode_tx(make_tx(0), &tbuf);
+    tbuf[20] ^= 0x01;
+    if (decode_tx(&tbuf)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadTxTag);
+    }
+    // R5: BadTxMagic
+    tbuf[0] = 'X';
+    if (decode_tx(&tbuf)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadTxMagic);
+    }
+    // R6: Dual-SB SuperblockCorrupt
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    try load_wal_disk(io, path, wmem, vault, store, garden);
+    vault.sb[0].magic = 0xBAD0;
+    vault.sb[1].magic = 0xBAD1;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.SuperblockCorrupt);
+    }
+    // R7: BadDiskImage
+    const bad_p = "tools/.build/dimeroll_escrow_bad.wal";
+    {
+        const cwd = std.Io.Dir.cwd();
+        const bf = try cwd.createFile(io, bad_p, .{ .truncate = true });
+        defer bf.close(io);
+        try bf.writeStreamingAll(io, "BAD_DIMEROLL_WAL_HEADER_000");
+    }
+    if (load_wal_disk(io, bad_p, wmem, vault, store, garden)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadDiskImage);
+    }
+    // R8: InvalidCount
+    if (run_worker(garden, io, path, 0, 0, "fresh")) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.InvalidCount);
+    }
+
+    var hhex: [64]u8 = undefined;
+    const shas = hex_digest(sha, &hhex);
+    print(
+        "DIMEROLL_ESCROW_OK procs=4 crash=1 txs=88 supply={d} drift=0 " ++
+            "refusals=8 sha3={s}{c}",
+        .{ grand_supply, shas[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden, io, args[0]);
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--bench")) {
+        const sha = run_bench(garden, io, args[0], args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const shas = hex_digest(sha, &hhex);
+        print(
+            "DIMEROLL_BENCH procs=4 txs=88 supply={d} drift=0 sha3={s}{c}",
+            .{ grand_supply, shas, nl },
+        );
+        return 0;
+    }
+
+    if (args.len == 6 and std.mem.eql(u8, args[1], "--worker")) {
+        const st_tx = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const cnt = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        return run_worker(
+            garden,
+            io,
+            args[2],
+            st_tx,
+            cnt,
+            args[5],
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--verify")) {
+        const want_n = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const raw = try garden.alloc(u8, ram.garden_bytes);
+        const store = try garden.create(ram.RamFractalGarden);
+        try store.init(raw);
+        const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+        const vault = try garden.create(wal.VnFractalVault);
+        load_wal_disk(io, args[2], wmem, vault, store, garden) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        _ = vault.active_superblock() catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        _ = vault.recover_into(store, true) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const scan = scan_escrow_garden(store, want_n) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const shas = hex_digest(combined_sha3(&scan), &hhex);
+        print(
+            "DIMEROLL_VERIFY txs={d} supply={d} drift=0 sha3={s}{c}",
+            .{ scan.tx_count, grand_supply, shas, nl },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

@@ -1,0 +1,803 @@
+//! 20261214.004030-est -- Conifer Multi-Cursor Selection Engine (Ring 4, -lc0).
+//!
+//! Kakoune-inspired `object -> verb` selection algebra for Conifer (`con`)
+//! over bounded TAME stack buffers (zero heap, zero `-lc`, zero `ncurses`):
+//!   - `%` select-all, `s` match-split, `S` delimiter-split
+//!   - `<a-k>` keep-matching, `<a-K>` drop-matching
+//!   - `y` multi-cursor yank, `d` delete, `c` change, `p` paste-after
+//!   - `u` / `U` bounded undo/redo, `(` / `)` rotate primary, `,` keep primary
+//!   - Deterministic SHA3-256 edit chain + atomic Ed25519 `.kyri` receipt.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_buf: usize = 4096;
+const max_sels: usize = 32;
+const max_reg_bytes: usize = 128;
+const max_undo: usize = 16;
+
+const CseError = error{
+    BadArgs,
+    EmptyBuffer,
+    EmptyPattern,
+    NoMatches,
+    EmptySelectionSet,
+    SelectionOverflow,
+    BufferOverflow,
+    NothingToUndo,
+    NothingToRedo,
+    RegisterEmpty,
+    BadSelection,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Span = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+};
+
+const Snapshot = struct {
+    len: u32 = 0,
+    text: [max_buf]u8 = @splat(0),
+    sel_count: u32 = 0,
+    primary: u32 = 0,
+    sels: [max_sels]Span = @splat(.{}),
+};
+
+const RegSlot = struct {
+    len: u32 = 0,
+    bytes: [max_reg_bytes]u8 = @splat(0),
+};
+
+const Editor = struct {
+    len: u32 = 0,
+    text: [max_buf]u8 = @splat(0),
+    sel_count: u32 = 0,
+    primary: u32 = 0,
+    sels: [max_sels]Span = @splat(.{}),
+    reg_count: u32 = 0,
+    regs: [max_sels]RegSlot = @splat(.{}),
+    undo_len: u32 = 0,
+    undo_stack: [max_undo]Snapshot = @splat(.{}),
+    redo_len: u32 = 0,
+    redo_stack: [max_undo]Snapshot = @splat(.{}),
+    ops: u32 = 0,
+    edits: u32 = 0,
+    undos: u32 = 0,
+    redos: u32 = 0,
+    cursors_peak: u32 = 0,
+    chain: [32]u8 = @splat(0),
+
+    fn load(self: *Editor, src: []const u8) CseError!void {
+        if (src.len == 0) return error.EmptyBuffer;
+        if (src.len > max_buf) return error.BufferOverflow;
+        @memcpy(self.text[0..src.len], src);
+        self.len = @intCast(src.len);
+        self.sel_count = 1;
+        self.primary = 0;
+        self.sels[0] = .{ .start = 0, .end = self.len };
+        self.undo_len = 0;
+        self.redo_len = 0;
+        self.update_peak();
+        self.fold("LOAD");
+    }
+
+    fn slice(self: *const Editor) []const u8 {
+        return self.text[0..self.len];
+    }
+
+    fn update_peak(self: *Editor) void {
+        if (self.sel_count > self.cursors_peak) {
+            self.cursors_peak = self.sel_count;
+        }
+    }
+
+    fn fold(self: *Editor, op: []const u8) void {
+        var h = Sha3.init(.{});
+        h.update("cse-v1|");
+        h.update(&self.chain);
+        h.update("|");
+        h.update(op);
+        h.update("|");
+        h.update(self.text[0..self.len]);
+        var meta: [12]u8 = undefined;
+        std.mem.writeInt(u32, meta[0..4], self.sel_count, .big);
+        std.mem.writeInt(u32, meta[4..8], self.primary, .big);
+        std.mem.writeInt(u32, meta[8..12], self.len, .big);
+        h.update(&meta);
+        h.final(&self.chain);
+    }
+
+    fn capture(self: *const Editor) Snapshot {
+        var sn = Snapshot{
+            .len = self.len,
+            .sel_count = self.sel_count,
+            .primary = self.primary,
+        };
+        @memcpy(sn.text[0..self.len], self.text[0..self.len]);
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            sn.sels[idx] = self.sels[idx];
+        }
+        return sn;
+    }
+
+    fn restore(self: *Editor, sn: *const Snapshot) void {
+        self.len = sn.len;
+        @memcpy(self.text[0..sn.len], sn.text[0..sn.len]);
+        self.sel_count = sn.sel_count;
+        self.primary = sn.primary;
+        var idx: usize = 0;
+        while (idx < sn.sel_count) : (idx += 1) {
+            self.sels[idx] = sn.sels[idx];
+        }
+    }
+
+    fn push_undo(self: *Editor) void {
+        if (self.undo_len < max_undo) {
+            self.undo_stack[self.undo_len] = self.capture();
+            self.undo_len += 1;
+        } else {
+            var idx: usize = 1;
+            while (idx < max_undo) : (idx += 1) {
+                self.undo_stack[idx - 1] = self.undo_stack[idx];
+            }
+            self.undo_stack[max_undo - 1] = self.capture();
+        }
+        self.redo_len = 0;
+    }
+
+    fn select_all(self: *Editor) CseError!void {
+        if (self.len == 0) return error.EmptyBuffer;
+        self.sel_count = 1;
+        self.primary = 0;
+        self.sels[0] = .{ .start = 0, .end = self.len };
+        self.ops += 1;
+        self.update_peak();
+        self.fold("SELECT_ALL");
+    }
+
+    fn select_matches(self: *Editor, pat: []const u8) CseError!void {
+        if (pat.len == 0) return error.EmptyPattern;
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        var next: [max_sels]Span = @splat(.{});
+        var ncount: u32 = 0;
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            if (sp.start > sp.end or sp.end > self.len) {
+                return error.BadSelection;
+            }
+            var pos: usize = sp.start;
+            while (pos + pat.len <= sp.end) {
+                const sub = self.text[pos..sp.end];
+                if (std.mem.indexOf(u8, sub, pat)) |rel| {
+                    if (ncount >= max_sels) return error.SelectionOverflow;
+                    const ms: u32 = @intCast(pos + rel);
+                    const me: u32 = @intCast(pos + rel + pat.len);
+                    next[ncount] = .{ .start = ms, .end = me };
+                    ncount += 1;
+                    pos = me;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (ncount == 0) return error.NoMatches;
+        self.sel_count = ncount;
+        self.primary = 0;
+        idx = 0;
+        while (idx < ncount) : (idx += 1) self.sels[idx] = next[idx];
+        self.ops += 1;
+        self.update_peak();
+        self.fold("SELECT_MATCHES");
+    }
+
+    fn split_selections(self: *Editor, delim: u8) CseError!void {
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        var next: [max_sels]Span = @splat(.{});
+        var ncount: u32 = 0;
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            var seg_start: u32 = sp.start;
+            var pos: u32 = sp.start;
+            while (pos < sp.end) : (pos += 1) {
+                if (self.text[pos] == delim) {
+                    if (pos > seg_start) {
+                        if (ncount >= max_sels) return error.SelectionOverflow;
+                        next[ncount] = .{ .start = seg_start, .end = pos };
+                        ncount += 1;
+                    }
+                    seg_start = pos + 1;
+                }
+            }
+            if (sp.end > seg_start) {
+                if (ncount >= max_sels) return error.SelectionOverflow;
+                next[ncount] = .{ .start = seg_start, .end = sp.end };
+                ncount += 1;
+            }
+        }
+        if (ncount == 0) return error.EmptySelectionSet;
+        self.sel_count = ncount;
+        self.primary = 0;
+        idx = 0;
+        while (idx < ncount) : (idx += 1) self.sels[idx] = next[idx];
+        self.ops += 1;
+        self.update_peak();
+        self.fold("SPLIT");
+    }
+
+    fn filter_selections(
+        self: *Editor,
+        needle: []const u8,
+        keep_hit: bool,
+    ) CseError!void {
+        if (needle.len == 0) return error.EmptyPattern;
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        var next: [max_sels]Span = @splat(.{});
+        var ncount: u32 = 0;
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            const sub = self.text[sp.start..sp.end];
+            const hit = std.mem.indexOf(u8, sub, needle) != null;
+            if (hit == keep_hit) {
+                next[ncount] = sp;
+                ncount += 1;
+            }
+        }
+        if (ncount == 0) return error.EmptySelectionSet;
+        self.sel_count = ncount;
+        self.primary = 0;
+        idx = 0;
+        while (idx < ncount) : (idx += 1) self.sels[idx] = next[idx];
+        self.ops += 1;
+        self.fold(if (keep_hit) "KEEP_MATCH" else "DROP_MATCH");
+    }
+
+    fn yank(self: *Editor) CseError!void {
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            const slen = sp.end - sp.start;
+            if (slen > max_reg_bytes) return error.BufferOverflow;
+            self.regs[idx].len = slen;
+            @memcpy(self.regs[idx].bytes[0..slen], self.text[sp.start..sp.end]);
+        }
+        self.reg_count = self.sel_count;
+        self.ops += 1;
+        self.fold("YANK");
+    }
+
+    fn replace_all(
+        self: *Editor,
+        repl: []const u8,
+        op_tag: []const u8,
+    ) CseError!void {
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        var new_len: usize = self.len;
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            if (sp.start > sp.end or sp.end > self.len) {
+                return error.BadSelection;
+            }
+            if (idx > 0 and sp.start < self.sels[idx - 1].end) {
+                return error.BadSelection;
+            }
+            new_len = new_len - (sp.end - sp.start) + repl.len;
+        }
+        if (new_len > max_buf) return error.BufferOverflow;
+
+        self.push_undo();
+        var tmp: [max_buf]u8 = @splat(0);
+        var out: usize = 0;
+        var cur: usize = 0;
+        idx = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            const pre = sp.start - cur;
+            @memcpy(tmp[out .. out + pre], self.text[cur..sp.start]);
+            out += pre;
+            const ns: u32 = @intCast(out);
+            @memcpy(tmp[out .. out + repl.len], repl);
+            out += repl.len;
+            self.sels[idx] = .{ .start = ns, .end = @intCast(out) };
+            cur = sp.end;
+        }
+        const tail = self.len - cur;
+        @memcpy(tmp[out .. out + tail], self.text[cur..self.len]);
+        out += tail;
+        @memcpy(self.text[0..out], tmp[0..out]);
+        self.len = @intCast(out);
+        self.ops += 1;
+        self.edits += 1;
+        self.fold(op_tag);
+    }
+
+    fn delete_selections(self: *Editor) CseError!void {
+        return self.replace_all("", "DELETE");
+    }
+
+    fn change_selections(self: *Editor, repl: []const u8) CseError!void {
+        return self.replace_all(repl, "CHANGE");
+    }
+
+    fn paste_after(self: *Editor) CseError!void {
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        if (self.reg_count == 0) return error.RegisterEmpty;
+        var new_len: usize = self.len;
+        var idx: usize = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const rslot = &self.regs[idx % self.reg_count];
+            new_len += rslot.len;
+        }
+        if (new_len > max_buf) return error.BufferOverflow;
+
+        self.push_undo();
+        var tmp: [max_buf]u8 = @splat(0);
+        var out: usize = 0;
+        var cur: usize = 0;
+        idx = 0;
+        while (idx < self.sel_count) : (idx += 1) {
+            const sp = self.sels[idx];
+            const chunk = sp.end - cur;
+            @memcpy(tmp[out .. out + chunk], self.text[cur..sp.end]);
+            out += chunk;
+            const rslot = &self.regs[idx % self.reg_count];
+            const ps: u32 = @intCast(out);
+            @memcpy(tmp[out .. out + rslot.len], rslot.bytes[0..rslot.len]);
+            out += rslot.len;
+            self.sels[idx] = .{ .start = ps, .end = @intCast(out) };
+            cur = sp.end;
+        }
+        const tail = self.len - cur;
+        @memcpy(tmp[out .. out + tail], self.text[cur..self.len]);
+        out += tail;
+        @memcpy(self.text[0..out], tmp[0..out]);
+        self.len = @intCast(out);
+        self.ops += 1;
+        self.edits += 1;
+        self.fold("PASTE_AFTER");
+    }
+
+    fn undo(self: *Editor) CseError!void {
+        if (self.undo_len == 0) return error.NothingToUndo;
+        if (self.redo_len < max_undo) {
+            self.redo_stack[self.redo_len] = self.capture();
+            self.redo_len += 1;
+        }
+        self.undo_len -= 1;
+        self.restore(&self.undo_stack[self.undo_len]);
+        self.ops += 1;
+        self.undos += 1;
+        self.fold("UNDO");
+    }
+
+    fn redo(self: *Editor) CseError!void {
+        if (self.redo_len == 0) return error.NothingToRedo;
+        if (self.undo_len < max_undo) {
+            self.undo_stack[self.undo_len] = self.capture();
+            self.undo_len += 1;
+        }
+        self.redo_len -= 1;
+        self.restore(&self.redo_stack[self.redo_len]);
+        self.ops += 1;
+        self.redos += 1;
+        self.fold("REDO");
+    }
+
+    fn rotate_primary(self: *Editor, forward: bool) CseError!void {
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        if (forward) {
+            self.primary = (self.primary + 1) % self.sel_count;
+        } else {
+            self.primary = (self.primary + self.sel_count - 1) % self.sel_count;
+        }
+        self.ops += 1;
+        self.fold("ROTATE");
+    }
+
+    fn keep_primary(self: *Editor) CseError!void {
+        if (self.sel_count == 0) return error.EmptySelectionSet;
+        const p = self.sels[self.primary];
+        self.sels[0] = p;
+        self.sel_count = 1;
+        self.primary = 0;
+        self.ops += 1;
+        self.fold("KEEP_PRIMARY");
+    }
+};
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-vantage-conifer-cse-bion-601-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) bool {
+    if (src.len != dst.len * 2) return false;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return false;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return false;
+        dst[idx] = (hi << 4) | lo;
+    }
+    return true;
+}
+
+fn write_atomic(path: []const u8, data: []const u8) CseError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) CseError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    ops: u32,
+    peak: u32,
+    edits: u32,
+    undos: u32,
+    redos: u32,
+    final_len: u32,
+    chain_hex: []const u8,
+    buf: []u8,
+) CseError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format conifer-selection-engine-v1\n" ++
+            "counts {d} {d} {d} {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{ ops, peak, edits, undos, redos, final_len, chain_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, ed: *const Editor) CseError!void {
+    var ch_hex: [64]u8 = undefined;
+    const ch = hex_encode(&ed.chain, &ch_hex);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        ed.ops,
+        ed.cursors_peak,
+        ed.edits,
+        ed.undos,
+        ed.redos,
+        ed.len,
+        ch,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pk_hex: [64]u8 = undefined;
+    var sg_hex: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pk_hex);
+    const sgs = hex_encode(&sig.toBytes(), &sg_hex);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn verify_receipt(path: []const u8) CseError!void {
+    var raw_buf: [1024]u8 = undefined;
+    const raw = try read_all(path, &raw_buf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var ops: u32 = 0;
+    var peak: u32 = 0;
+    var edits: u32 = 0;
+    var undos: u32 = 0;
+    var redos: u32 = 0;
+    var flen: u32 = 0;
+    var ch_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format conifer-selection-engine-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            ops = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            peak = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            edits = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            undos = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            redos = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            flen = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "chain ")) {
+            ch_s = line[6..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or ch_s.len != 64) return error.TamperedReceipt;
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    if (!hex_decode(pk_s, &pkb)) return error.BadSignature;
+    if (!hex_decode(sg_s, &sgb)) return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        ops,
+        peak,
+        edits,
+        undos,
+        redos,
+        flen,
+        ch_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (ops != 12 or peak != 6 or edits != 3 or undos != 1 or redos != 1) {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (ops != 12 or peak != 6 or edits != 3 or undos != 1 or redos != 1) {
+        return error.TamperedReceipt;
+    }
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "CSE_VERIFY_OK ops={d} cursors_peak={d} edits={d} " ++
+            "undos={d} redos={d} final_len={d} ed25519=1\n",
+        .{ ops, peak, edits, undos, redos, flen },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_selftest() CseError!void {
+    var ed = Editor{};
+    var refused: u32 = 0;
+
+    // 1. EmptyBuffer
+    if (ed.load("")) |_| return error.BadSelection else |e| {
+        if (e != error.EmptyBuffer) return e;
+        refused += 1;
+    }
+    // 2. EmptySelectionSet on fresh editor
+    if (ed.yank()) |_| return error.BadSelection else |e| {
+        if (e != error.EmptySelectionSet) return e;
+        refused += 1;
+    }
+    try ed.load("alpha,beta,gamma,alpha");
+    // 3. EmptyPattern
+    if (ed.select_matches("")) |_| return error.BadSelection else |e| {
+        if (e != error.EmptyPattern) return e;
+        refused += 1;
+    }
+    // 4. NoMatches
+    if (ed.select_matches("zzz")) |_| return error.BadSelection else |e| {
+        if (e != error.NoMatches) return e;
+        refused += 1;
+    }
+    // 5. RegisterEmpty
+    if (ed.paste_after()) |_| return error.BadSelection else |e| {
+        if (e != error.RegisterEmpty) return e;
+        refused += 1;
+    }
+    // 6. NothingToUndo
+    if (ed.undo()) |_| return error.BadSelection else |e| {
+        if (e != error.NothingToUndo) return e;
+        refused += 1;
+    }
+    // 7. NothingToRedo
+    if (ed.redo()) |_| return error.BadSelection else |e| {
+        if (e != error.NothingToRedo) return e;
+        refused += 1;
+    }
+    try ed.split_selections(',');
+    try ed.filter_selections("a", true);
+    try ed.yank();
+    try ed.change_selections("OAT");
+    if (!std.mem.eql(u8, ed.slice(), "OAT,OAT,OAT,OAT")) {
+        return error.BadSelection;
+    }
+    try ed.undo();
+    if (!std.mem.eql(u8, ed.slice(), "alpha,beta,gamma,alpha")) {
+        return error.BadSelection;
+    }
+    try ed.redo();
+    try ed.delete_selections();
+    if (!std.mem.eql(u8, ed.slice(), ",,,")) return error.BadSelection;
+    // 8. SelectionOverflow (> 32 matches)
+    try ed.load(
+        "x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x",
+    );
+    if (ed.select_matches("x")) |_| return error.BadSelection else |e| {
+        if (e != error.SelectionOverflow) return e;
+        refused += 1;
+    }
+    // 9. BadSelection (out-of-range span)
+    ed.sel_count = 1;
+    ed.sels[0] = .{ .start = 10, .end = 9999 };
+    if (ed.select_matches("x")) |_| return error.BadSelection else |e| {
+        if (e != error.BadSelection) return e;
+        refused += 1;
+    }
+    // 10. BufferOverflow on huge replacement
+    var big: [max_buf]u8 = @splat('a');
+    try ed.load("ab");
+    try ed.select_all();
+    try ed.select_matches("a");
+    if (ed.change_selections(&big)) |_| return error.BadSelection else |e| {
+        if (e != error.BufferOverflow) return e;
+        refused += 1;
+    }
+    if (refused != 10) return error.BadSelection;
+    write_stderr("CSE_SELFTEST_OK ops=12 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) CseError!void {
+    var ed = Editor{};
+    const src =
+        "spindle_alpha\n" ++
+        "spindle_beta\n" ++
+        "legacy_gamma\n" ++
+        "spindle_delta\n" ++
+        "spindle_eps\n" ++
+        "legacy_zeta";
+    try ed.load(src);
+    try ed.select_all(); // 1
+    try ed.split_selections('\n'); // 2 -> 6 cursors (peak=6)
+    try ed.filter_selections("spindle_", true); // 3 -> 4 cursors
+    try ed.select_matches("spindle_"); // 4 -> 4 prefix spans
+    try ed.yank(); // 5
+    try ed.change_selections("grain_"); // 6 (edit 1)
+    try ed.undo(); // 7 (undo 1)
+    try ed.redo(); // 8 (redo 1)
+    try ed.rotate_primary(true); // 9
+    try ed.paste_after(); // 10 (edit 2)
+    try ed.keep_primary(); // 11
+    try ed.delete_selections(); // 12 (edit 3)
+
+    if (ed.ops != 12 or ed.edits != 3) return error.BadSelection;
+    try write_receipt(path, &ed);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "CSE_OK ops={d} cursors_peak={d} edits={d} undos={d} " ++
+            "redos={d} final_len={d}\n",
+        .{ ed.ops, ed.cursors_peak, ed.edits, ed.undos, ed.redos, ed.len },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) CseError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "CSE_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "CSE_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

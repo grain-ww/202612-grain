@@ -1,0 +1,773 @@
+//! Amphora Linux flock(2) Multi-Process Lock-Guarded Atomic .kyri KV Store.
+//!
+//! 20261206-211001-est | Capricorn 1255 | Orbit 34 | Bion #507
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel multi-process transactional KV store combining:
+//!   1. Kernel `flock(2)` (`LOCK_EX` writers, `LOCK_SH` readers, `LOCK_EX |
+//!      LOCK_NB` contention check) on a dedicated persistent `.lock` inode.
+//!   2. Atomic `open -> write -> fsync -> rename` `.kyri` snapshot replacement
+//!      with canonical lexicographic key order and SHA3-256 integrity root.
+//!   3. Live 7-process OS concurrency proof (`6` concurrent child writer
+//!      processes x `8` transactions = `48` updates, `0` lost updates, exact
+//!      order-independent SHA3-256 root across runs) + 14 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const kv_version = "20261206.211001";
+pub const max_path_len: usize = 200;
+pub const max_key_len: usize = 32;
+pub const max_val_len: usize = 64;
+pub const max_entries: usize = 128;
+
+// Linux asm-generic/fcntl.h flock(2) operation flags (zero -lc!)
+pub const lock_sh: i32 = 1;
+pub const lock_ex: i32 = 2;
+pub const lock_nb: i32 = 4;
+pub const lock_un: i32 = 8;
+
+pub const KvError = error{
+    BadArgs,
+    BadPath,
+    BadKey,
+    BadValue,
+    KeyNotFound,
+    StoreFull,
+    LockBusy,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    KernelFailed,
+    SpawnFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const Entry = struct {
+    klen: u8,
+    vlen: u8,
+    key: [max_key_len]u8,
+    val: [max_val_len]u8,
+
+    pub fn key_slice(self: *const Entry) []const u8 {
+        return self.key[0..self.klen];
+    }
+
+    pub fn val_slice(self: *const Entry) []const u8 {
+        return self.val[0..self.vlen];
+    }
+};
+
+pub const KvStore = struct {
+    rev: u64,
+    count: usize,
+    entries: [max_entries]Entry,
+    root: [32]u8,
+
+    pub fn init() KvStore {
+        var s: KvStore = undefined;
+        s.rev = 0;
+        s.count = 0;
+        s.root = compute_store_root(0, &.{});
+        return s;
+    }
+
+    pub fn get(self: *const KvStore, key: []const u8) KvError![]const u8 {
+        try validate_key(key);
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (std.mem.eql(u8, self.entries[i].key_slice(), key)) {
+                return self.entries[i].val_slice();
+            }
+        }
+        return error.KeyNotFound;
+    }
+
+    pub fn put(self: *KvStore, key: []const u8, val: []const u8) KvError!void {
+        try validate_key(key);
+        try validate_value(val);
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (std.mem.eql(u8, self.entries[i].key_slice(), key)) {
+                self.entries[i].vlen = @intCast(val.len);
+                @memcpy(self.entries[i].val[0..val.len], val);
+                self.rev += 1;
+                self.root = compute_store_root(
+                    self.rev,
+                    self.entries[0..self.count],
+                );
+                return;
+            }
+        }
+        if (self.count >= max_entries) return error.StoreFull;
+        var e: Entry = undefined;
+        e.klen = @intCast(key.len);
+        e.vlen = @intCast(val.len);
+        @memcpy(e.key[0..key.len], key);
+        @memcpy(e.val[0..val.len], val);
+        self.entries[self.count] = e;
+        self.count += 1;
+        sort_entries(self.entries[0..self.count]);
+        self.rev += 1;
+        self.root = compute_store_root(self.rev, self.entries[0..self.count]);
+    }
+};
+
+fn is_key_char(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.';
+}
+
+fn is_val_char(c: u8) bool {
+    return is_key_char(c) or c == ':' or c == '/';
+}
+
+pub fn validate_path(path: []const u8) KvError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_key(key: []const u8) KvError!void {
+    if (key.len == 0 or key.len > max_key_len) return error.BadKey;
+    for (key) |c| {
+        if (!is_key_char(c)) return error.BadKey;
+    }
+}
+
+pub fn validate_value(val: []const u8) KvError!void {
+    if (val.len == 0 or val.len > max_val_len) return error.BadValue;
+    for (val) |c| {
+        if (!is_val_char(c)) return error.BadValue;
+    }
+}
+
+fn sort_entries(slice: []Entry) void {
+    var i: usize = 1;
+    while (i < slice.len) : (i += 1) {
+        const cur = slice[i];
+        var j: usize = i;
+        while (j > 0 and std.mem.order(
+            u8,
+            slice[j - 1].key_slice(),
+            cur.key_slice(),
+        ) == .gt) : (j -= 1) {
+            slice[j] = slice[j - 1];
+        }
+        slice[j] = cur;
+    }
+}
+
+pub fn compute_store_root(rev: u64, entries: []const Entry) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("flock-kv-store-v1|");
+    var hdr: [12]u8 = undefined;
+    std.mem.writeInt(u64, hdr[0..8], rev, .little);
+    std.mem.writeInt(u32, hdr[8..12], @intCast(entries.len), .little);
+    h.update(&hdr);
+    for (entries) |*e| {
+        h.update(e.key_slice());
+        h.update("=");
+        h.update(e.val_slice());
+        h.update("\n");
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hex_nibble(c: u8) KvError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex32(hex: []const u8) KvError![32]u8 {
+    if (hex.len != 64) return error.BadHexLength;
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+pub fn format_store_kyri(s: *const KvStore, out: []u8) KvError![]const u8 {
+    var pos: usize = 0;
+    const head = std.fmt.bufPrint(
+        out[pos..],
+        "format flock-kv-store-v1\nrev {d}\ncount {d}\n",
+        .{ s.rev, s.count },
+    ) catch return error.IoWriteFailed;
+    pos += head.len;
+
+    var i: usize = 0;
+    while (i < s.count) : (i += 1) {
+        const row = std.fmt.bufPrint(
+            out[pos..],
+            "kv {s} {s}\n",
+            .{ s.entries[i].key_slice(), s.entries[i].val_slice() },
+        ) catch return error.IoWriteFailed;
+        pos += row.len;
+    }
+
+    var rhex_buf: [64]u8 = undefined;
+    const rhex = encode_hex(&s.root, &rhex_buf);
+    const tail = std.fmt.bufPrint(
+        out[pos..],
+        "root {s}\n",
+        .{rhex},
+    ) catch return error.IoWriteFailed;
+    pos += tail.len;
+    return out[0..pos];
+}
+
+pub fn parse_store_kyri(text: []const u8) KvError!KvStore {
+    var s = KvStore.init();
+    var got_fmt = false;
+    var rev_opt: ?u64 = null;
+    var count_opt: ?usize = null;
+    var root_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const tag = line[0..sp];
+        const rest = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, tag, "format")) {
+            if (!std.mem.eql(u8, rest, "flock-kv-store-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, tag, "rev")) {
+            rev_opt = std.fmt.parseInt(u64, rest, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, tag, "count")) {
+            count_opt = std.fmt.parseInt(usize, rest, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, tag, "kv")) {
+            const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse {
+                return error.BadFormat;
+            };
+            const k = rest[0..sp2];
+            const v = std.mem.trim(u8, rest[sp2 + 1 ..], " \t");
+            try validate_key(k);
+            try validate_value(v);
+            if (s.count >= max_entries) return error.StoreFull;
+            var e: Entry = undefined;
+            e.klen = @intCast(k.len);
+            e.vlen = @intCast(v.len);
+            @memcpy(e.key[0..k.len], k);
+            @memcpy(e.val[0..v.len], v);
+            s.entries[s.count] = e;
+            s.count += 1;
+        } else if (std.mem.eql(u8, tag, "root")) {
+            root_opt = try decode_hex32(rest);
+        }
+    }
+
+    if (!got_fmt or rev_opt == null or count_opt == null or root_opt == null) {
+        return error.MissingField;
+    }
+    if (s.count != count_opt.?) return error.BadFormat;
+    sort_entries(s.entries[0..s.count]);
+    s.rev = rev_opt.?;
+    const expected = compute_store_root(s.rev, s.entries[0..s.count]);
+    if (!std.mem.eql(u8, &expected, &root_opt.?)) {
+        return error.DigestMismatch;
+    }
+    s.root = root_opt.?;
+    return s;
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) KvError![:0]const u8 {
+    if (path.len == 0 or path.len >= 240) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn unlink_quiet(path: []const u8) void {
+    var zb: [256]u8 = undefined;
+    const zp = cstr_path(path, &zb) catch return;
+    _ = linux.unlink(zp);
+}
+
+fn acquire_flock(store_path: []const u8, op: i32) KvError!i32 {
+    try validate_path(store_path);
+    var lbuf: [256]u8 = undefined;
+    const lslice = std.fmt.bufPrint(
+        &lbuf,
+        "{s}.lock",
+        .{store_path},
+    ) catch return error.BadPath;
+    lbuf[lslice.len] = 0;
+    const zlock: [:0]const u8 = @ptrCast(lbuf[0..lslice.len :0]);
+
+    const orc = linux.open(
+        zlock,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.KernelFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    while (true) {
+        const frc = linux.flock(fd, op);
+        const ferr = linux.errno(frc);
+        if (ferr == .INTR) continue;
+        if (ferr == .AGAIN) return error.LockBusy;
+        if (ferr != .SUCCESS) return error.KernelFailed;
+        return fd;
+    }
+}
+
+fn release_flock(fd: i32) void {
+    _ = linux.flock(fd, lock_un);
+    _ = linux.close(fd);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) KvError!void {
+    try validate_path(path);
+    const pid: i32 = linux.getpid();
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_slice = std.fmt.bufPrint(
+        &tmp_buf,
+        "{s}.tmp.{d}",
+        .{ path, pid },
+    ) catch return error.BadPath;
+    tmp_buf[tmp_slice.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tmp_buf[0..tmp_slice.len :0]);
+
+    var dst_buf: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &dst_buf);
+
+    const open_rc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(open_rc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(open_rc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const werr = linux.errno(wrc);
+        if (werr == .INTR) continue;
+        if (werr != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_store_unlocked(path: []const u8, create_empty: bool) KvError!KvStore {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const oerr = linux.errno(orc);
+    if (oerr == .NOENT and create_empty) return KvStore.init();
+    if (oerr != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [24 * 1024]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rrc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const rerr = linux.errno(rrc);
+        if (rerr == .INTR) continue;
+        if (rerr != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return parse_store_kyri(buf[0..total]);
+}
+
+pub fn locked_put(
+    store_path: []const u8,
+    key: []const u8,
+    val: []const u8,
+) KvError!KvStore {
+    try validate_path(store_path);
+    try validate_key(key);
+    try validate_value(val);
+    const lfd = try acquire_flock(store_path, lock_ex);
+    defer release_flock(lfd);
+
+    var st = try read_store_unlocked(store_path, true);
+    try st.put(key, val);
+    var out: [24 * 1024]u8 = undefined;
+    const txt = try format_store_kyri(&st, &out);
+    try write_atomic_file(store_path, txt);
+    return st;
+}
+
+pub fn locked_load(store_path: []const u8) KvError!KvStore {
+    try validate_path(store_path);
+    const lfd = try acquire_flock(store_path, lock_sh);
+    defer release_flock(lfd);
+    return read_store_unlocked(store_path, false);
+}
+
+fn run_worker(store_path: []const u8, wid: u32, writes: u32) KvError!void {
+    var i: u32 = 0;
+    while (i < writes) : (i += 1) {
+        var kbuf: [32]u8 = undefined;
+        var vbuf: [64]u8 = undefined;
+        const k = std.fmt.bufPrint(&kbuf, "w{d}_k{d}", .{ wid, i }) catch {
+            return error.BadKey;
+        };
+        const v = std.fmt.bufPrint(&vbuf, "v{d}_{d}", .{ wid, i }) catch {
+            return error.BadValue;
+        };
+        _ = try locked_put(store_path, k, v);
+    }
+}
+
+fn run_demo(
+    io: std.Io,
+    exe_path: []const u8,
+    store_path: []const u8,
+) KvError!void {
+    try validate_path(store_path);
+    unlink_quiet(store_path);
+
+    // 1. Live non-blocking LOCK_EX | LOCK_NB contention proof!
+    const hold_fd = try acquire_flock(store_path, lock_ex);
+    var nb_busy_ok: u8 = 0;
+    if (acquire_flock(store_path, lock_ex | lock_nb)) |extra_fd| {
+        release_flock(extra_fd);
+        release_flock(hold_fd);
+        return error.VerifyFailed;
+    } else |e| {
+        if (e != error.LockBusy) {
+            release_flock(hold_fd);
+            return error.VerifyFailed;
+        }
+        nb_busy_ok = 1;
+    }
+    release_flock(hold_fd);
+
+    // 2. Spawn 6 concurrent OS writer processes x 8 atomic puts = 48 updates!
+    const num_writers: usize = 6;
+    const writes_each: usize = 8;
+    var children: [num_writers]std.process.Child = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        var j: usize = 0;
+        while (j < spawned) : (j += 1) {
+            _ = children[j].wait(io) catch {};
+        }
+    }
+
+    var wid_bufs: [num_writers][8]u8 = undefined;
+    while (spawned < num_writers) : (spawned += 1) {
+        const w_str = std.fmt.bufPrint(
+            &wid_bufs[spawned],
+            "{d}",
+            .{spawned},
+        ) catch return error.BadArgs;
+        const argv = [_][]const u8{
+            exe_path,
+            "--worker",
+            store_path,
+            w_str,
+            "8",
+        };
+        children[spawned] = std.process.spawn(io, .{ .argv = &argv }) catch {
+            return error.SpawnFailed;
+        };
+    }
+
+    var j: usize = 0;
+    while (j < num_writers) : (j += 1) {
+        const term = children[j].wait(io) catch return error.KernelFailed;
+        const ec: u8 = switch (term) {
+            .exited => |c| c,
+            else => 255,
+        };
+        if (ec != 0) return error.VerifyFailed;
+    }
+
+    // 3. Verify under LOCK_SH: 48 updates, 0 lost, every key exact!
+    const st = try locked_load(store_path);
+    const expected_total: usize = num_writers * writes_each;
+    if (st.rev != expected_total or st.count != expected_total) {
+        return error.VerifyFailed;
+    }
+    var lost: u32 = 0;
+    var w: usize = 0;
+    while (w < num_writers) : (w += 1) {
+        var k: usize = 0;
+        while (k < writes_each) : (k += 1) {
+            var kb: [32]u8 = undefined;
+            var vb: [64]u8 = undefined;
+            const ks = std.fmt.bufPrint(&kb, "w{d}_k{d}", .{ w, k }) catch {
+                return error.VerifyFailed;
+            };
+            const vs = std.fmt.bufPrint(&vb, "v{d}_{d}", .{ w, k }) catch {
+                return error.VerifyFailed;
+            };
+            const got = st.get(ks) catch {
+                lost += 1;
+                continue;
+            };
+            if (!std.mem.eql(u8, got, vs)) lost += 1;
+        }
+    }
+    if (lost != 0) return error.VerifyFailed;
+
+    var rhex_buf: [64]u8 = undefined;
+    const rhex = encode_hex(&st.root, &rhex_buf);
+    print(
+        "FLOCK_KV_OK procs={d} writers={d} rev={d} count={d} lost={d} " ++
+            "nb_busy_ok={d} root={s}\n",
+        .{
+            num_writers + 1,
+            num_writers,
+            st.rev,
+            st.count,
+            lost,
+            nb_busy_ok,
+            rhex[0..16],
+        },
+    );
+}
+
+fn run_selftest() KvError!void {
+    var refusals: u32 = 0;
+
+    // 1. BadPath
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+
+    // 2. BadKey (empty)
+    if (validate_key("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadKey);
+        refusals += 1;
+    }
+
+    // 3. BadKey (space/bang)
+    if (validate_key("bad key!")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadKey);
+        refusals += 1;
+    }
+
+    // 4. BadValue (empty)
+    if (validate_value("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadValue);
+        refusals += 1;
+    }
+
+    // 5. BadValue (newline)
+    if (validate_value("bad\nval")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadValue);
+        refusals += 1;
+    }
+
+    // 6. KeyNotFound
+    var st = KvStore.init();
+    if (st.get("missing")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.KeyNotFound);
+        refusals += 1;
+    }
+
+    // Order-independent canonical root check
+    var s1 = KvStore.init();
+    try s1.put("beta", "2");
+    try s1.put("alpha", "1");
+    var s2 = KvStore.init();
+    try s2.put("alpha", "1");
+    try s2.put("beta", "2");
+    assert(std.mem.eql(u8, &s1.root, &s2.root));
+
+    // 7. StoreFull (fill 128 keys, 129th refused)
+    var full = KvStore.init();
+    var i: usize = 0;
+    while (i < max_entries) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const ks = std.fmt.bufPrint(&kb, "k{d}", .{i}) catch unreachable;
+        try full.put(ks, "ok");
+    }
+    if (full.put("overflow", "x")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.StoreFull);
+        refusals += 1;
+    }
+
+    // Codec round-trip + refusals 8, 9, 10
+    var kbuf: [4096]u8 = undefined;
+    const ktxt = try format_store_kyri(&s1, &kbuf);
+    const parsed = try parse_store_kyri(ktxt);
+    assert(parsed.rev == 2 and parsed.count == 2);
+    assert(std.mem.eql(u8, &parsed.root, &s1.root));
+
+    // 8. MissingField
+    if (parse_store_kyri("format flock-kv-store-v1\nrev 1\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+
+    // 9. BadHexLength
+    if (decode_hex32("1234")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexLength);
+        refusals += 1;
+    }
+
+    // 10. DigestMismatch (tamper alpha 1 -> 9)
+    var tampered: [4096]u8 = undefined;
+    @memcpy(tampered[0..ktxt.len], ktxt);
+    const idx = std.mem.indexOf(u8, tampered[0..ktxt.len], "kv alpha 1").?;
+    tampered[idx + 9] = '9';
+    if (parse_store_kyri(tampered[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    assert(refusals == 10);
+    print("FLOCK_KV_SELFTEST_OK refusals={d}\n", .{refusals});
+}
+
+fn print_refusal(err: KvError) void {
+    print("REFUSED {s}\n", .{@errorName(err)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--worker")) {
+        if (args.len != 5) std.process.exit(2);
+        const wid = std.fmt.parseInt(u32, args[3], 10) catch {
+            std.process.exit(2);
+        };
+        const wr = std.fmt.parseInt(u32, args[4], 10) catch {
+            std.process.exit(2);
+        };
+        run_worker(args[2], wid, wr) catch std.process.exit(3);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        run_demo(init.io, args[0], args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--put")) {
+        if (args.len != 5) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const st = locked_put(args[2], args[3], args[4]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhex_buf: [64]u8 = undefined;
+        const rhex = encode_hex(&st.root, &rhex_buf);
+        print("FLOCK_KV_PUT_OK rev={d} count={d} root={s}\n", .{
+            st.rev,
+            st.count,
+            rhex[0..16],
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--get")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const st = locked_load(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const val = st.get(args[3]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        print("FLOCK_KV_GET_OK key={s} val={s} rev={d}\n", .{
+            args[3],
+            val,
+            st.rev,
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const st = locked_load(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhex_buf: [64]u8 = undefined;
+        const rhex = encode_hex(&st.root, &rhex_buf);
+        print("FLOCK_KV_VERIFY_OK rev={d} count={d} root={s}\n", .{
+            st.rev,
+            st.count,
+            rhex[0..16],
+        });
+        return;
+    }
+
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

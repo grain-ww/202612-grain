@@ -1,0 +1,681 @@
+//! 20261214.010000-est -- Amphora Atomic A/B Double-Buffered Superblock (R2).
+//!
+//! Zero-`-lc`, zero-heap real Linux `open`/`pwrite`/`pread`/`fsync` atomic A/B
+//! 4 KiB double-buffered superblock engine on NVMe:
+//!   1. Two 4,096-byte slots (Slot A @ 0, Slot B @ 4096) with SHA3-256 tail
+//!      checksums, magic, format version, monotonic generation, & WAL LSN.
+//!   2. Ping-pong commits (`pwrite` + `fsync`) alternate slots so the prior
+//!      committed generation stays intact across mid-write power loss.
+//!   3. Live torn-write corruption on Slot B (gen 6) triggers automatic cold
+//!      failover to intact Slot A (gen 5), then heals Slot B on gen 7 -> gen 8.
+//!   4. Double-slot corruption refuses loudly (`BothSlotsCorrupt`); atomic
+//!      Ed25519 `.kyri` receipt (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const slot_bytes: usize = 4096;
+const store_bytes: usize = slot_bytes * 2;
+const magic_str = "AMPHSB01";
+const fmt_version: u32 = 1;
+
+const SbError = error{
+    BadArgs,
+    BadMagic,
+    BadVersion,
+    BadSlotId,
+    ZeroGeneration,
+    NonZeroPadding,
+    ChecksumMismatch,
+    StaleGeneration,
+    BothSlotsCorrupt,
+    HexLength,
+    HexChar,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Superblock = struct {
+    slot_id: u32,
+    generation: u64,
+    wal_lsn: u64,
+    entry_count: u64,
+    data_root: [32]u8,
+    prev_hash: [32]u8,
+    slot_hash: [32]u8,
+};
+
+fn encode_slot(sb: *const Superblock, out: *[slot_bytes]u8) SbError!void {
+    if (sb.slot_id > 1) return error.BadSlotId;
+    if (sb.generation == 0) return error.ZeroGeneration;
+    @memset(out, 0);
+    @memcpy(out[0..8], magic_str);
+    std.mem.writeInt(u32, out[8..12], fmt_version, .big);
+    std.mem.writeInt(u32, out[12..16], sb.slot_id, .big);
+    std.mem.writeInt(u64, out[16..24], sb.generation, .big);
+    std.mem.writeInt(u64, out[24..32], sb.wal_lsn, .big);
+    std.mem.writeInt(u64, out[32..40], sb.entry_count, .big);
+    @memcpy(out[40..72], &sb.data_root);
+    @memcpy(out[72..104], &sb.prev_hash);
+
+    var h = Sha3.init(.{});
+    h.update("amphora-superblock-slot-v1|");
+    h.update(out[0 .. slot_bytes - 32]);
+    h.final(out[slot_bytes - 32 .. slot_bytes]);
+}
+
+fn decode_slot(
+    raw: *const [slot_bytes]u8,
+    expected_slot: u32,
+) SbError!Superblock {
+    if (!std.mem.eql(u8, raw[0..8], magic_str)) return error.BadMagic;
+    const ver = std.mem.readInt(u32, raw[8..12], .big);
+    if (ver != fmt_version) return error.BadVersion;
+    const sid = std.mem.readInt(u32, raw[12..16], .big);
+    if (sid > 1 or sid != expected_slot) return error.BadSlotId;
+    const gen = std.mem.readInt(u64, raw[16..24], .big);
+    if (gen == 0) return error.ZeroGeneration;
+
+    var pidx: usize = 104;
+    while (pidx < slot_bytes - 32) : (pidx += 1) {
+        if (raw[pidx] != 0) return error.NonZeroPadding;
+    }
+
+    var calc: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("amphora-superblock-slot-v1|");
+    h.update(raw[0 .. slot_bytes - 32]);
+    h.final(&calc);
+    if (!std.mem.eql(u8, &calc, raw[slot_bytes - 32 .. slot_bytes])) {
+        return error.ChecksumMismatch;
+    }
+
+    var sb = Superblock{
+        .slot_id = sid,
+        .generation = gen,
+        .wal_lsn = std.mem.readInt(u64, raw[24..32], .big),
+        .entry_count = std.mem.readInt(u64, raw[32..40], .big),
+        .data_root = undefined,
+        .prev_hash = undefined,
+        .slot_hash = calc,
+    };
+    @memcpy(&sb.data_root, raw[40..72]);
+    @memcpy(&sb.prev_hash, raw[72..104]);
+    return sb;
+}
+
+fn open_rw(path: []const u8, create: bool) SbError!i32 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const flags = linux.O{
+        .ACCMODE = .RDWR,
+        .CREAT = create,
+        .TRUNC = create,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(zp, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    return @intCast(rc);
+}
+
+fn pwrite_exact(fd: i32, data: []const u8, off: i64) SbError!void {
+    var done: usize = 0;
+    while (done < data.len) {
+        const rc = linux.pwrite(
+            fd,
+            data[done..].ptr,
+            data.len - done,
+            off + @as(i64, @intCast(done)),
+        );
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        done += rc;
+    }
+}
+
+fn pread_exact(fd: i32, out: []u8, off: i64) SbError!void {
+    var done: usize = 0;
+    while (done < out.len) {
+        const rc = linux.pread(
+            fd,
+            out[done..].ptr,
+            out.len - done,
+            off + @as(i64, @intCast(done)),
+        );
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        done += rc;
+    }
+}
+
+fn make_data_root(gen: u64, out: *[32]u8) void {
+    var h = Sha3.init(.{});
+    h.update("amphora-data-root-v1|");
+    var gb: [8]u8 = undefined;
+    std.mem.writeInt(u64, &gb, gen, .big);
+    h.update(&gb);
+    h.final(out);
+}
+
+const Recovery = struct {
+    active: Superblock,
+    valid_slots: u32,
+};
+
+fn recover_store(path: []const u8) SbError!Recovery {
+    const fd = try open_rw(path, false);
+    defer _ = linux.close(fd);
+
+    var raw_a: [slot_bytes]u8 = undefined;
+    var raw_b: [slot_bytes]u8 = undefined;
+    try pread_exact(fd, &raw_a, 0);
+    try pread_exact(fd, &raw_b, @intCast(slot_bytes));
+
+    const opt_a: ?Superblock = decode_slot(&raw_a, 0) catch null;
+    const opt_b: ?Superblock = decode_slot(&raw_b, 1) catch null;
+
+    if (opt_a) |sa| {
+        if (opt_b) |sb| {
+            const win = if (sb.generation > sa.generation) sb else sa;
+            return .{ .active = win, .valid_slots = 2 };
+        }
+        return .{ .active = sa, .valid_slots = 1 };
+    }
+    if (opt_b) |sb| {
+        return .{ .active = sb, .valid_slots = 1 };
+    }
+    return error.BothSlotsCorrupt;
+}
+
+fn commit_next(
+    fd: i32,
+    prev: ?*const Superblock,
+    next_gen: u64,
+    wal_lsn: u64,
+    entries: u64,
+) SbError!Superblock {
+    if (prev) |p| {
+        if (next_gen <= p.generation) return error.StaleGeneration;
+    }
+    const target_slot: u32 = if (prev) |p| 1 - p.slot_id else 0;
+    var sb = Superblock{
+        .slot_id = target_slot,
+        .generation = next_gen,
+        .wal_lsn = wal_lsn,
+        .entry_count = entries,
+        .data_root = undefined,
+        .prev_hash = if (prev) |p| p.slot_hash else @splat(0),
+        .slot_hash = @splat(0),
+    };
+    make_data_root(next_gen, &sb.data_root);
+
+    var raw: [slot_bytes]u8 = undefined;
+    try encode_slot(&sb, &raw);
+    @memcpy(&sb.slot_hash, raw[slot_bytes - 32 .. slot_bytes]);
+
+    const off: i64 = @intCast(@as(usize, target_slot) * slot_bytes);
+    try pwrite_exact(fd, &raw, off);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    return sb;
+}
+
+const DemoSummary = struct {
+    gens: u32,
+    failovers: u32,
+    healed: u32,
+    double_refused: u32,
+    final_gen: u64,
+    chain: [32]u8,
+};
+
+fn run_store_demo(store_path: []const u8) SbError!DemoSummary {
+    const fd = try open_rw(store_path, true);
+    var zero_buf: [store_bytes]u8 = @splat(0);
+    try pwrite_exact(fd, &zero_buf, 0);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+
+    var cur: Superblock = try commit_next(fd, null, 1, 100, 10);
+    var g: u64 = 2;
+    while (g <= 6) : (g += 1) {
+        cur = try commit_next(fd, &cur, g, g * 100, g * 10);
+    }
+
+    // Simulate torn-write power loss on latest Slot B (gen 6): flip byte 50
+    var byte_b: [1]u8 = undefined;
+    try pread_exact(fd, &byte_b, @intCast(slot_bytes + 50));
+    byte_b[0] ^= 0xff;
+    try pwrite_exact(fd, &byte_b, @intCast(slot_bytes + 50));
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+
+    // Cold recovery must detect corrupt Slot B and fail over to Slot A (gen 5)
+    const rec1 = try recover_store(store_path);
+    if (rec1.valid_slots != 1 or rec1.active.slot_id != 0 or
+        rec1.active.generation != 5)
+    {
+        return error.BothSlotsCorrupt;
+    }
+
+    // Re-open, commit gen 7 into Slot B (healing it!) & gen 8 into Slot A
+    const fd2 = try open_rw(store_path, false);
+    defer _ = linux.close(fd2);
+    const sb7 = try commit_next(fd2, &rec1.active, 7, 700, 70);
+    const sb8 = try commit_next(fd2, &sb7, 8, 800, 80);
+
+    // Verify cold recovery now sees BOTH slots intact and gen 8 active
+    const rec2 = try recover_store(store_path);
+    if (rec2.valid_slots != 2 or rec2.active.generation != 8 or
+        !std.mem.eql(u8, &rec2.active.slot_hash, &sb8.slot_hash))
+    {
+        return error.ChecksumMismatch;
+    }
+
+    // Also verify double-slot corruption refuses BothSlotsCorrupt in temp copy
+    var bad_path_buf: [256]u8 = undefined;
+    if (store_path.len + 5 >= 256) return error.IoFailed;
+    @memcpy(bad_path_buf[0..store_path.len], store_path);
+    @memcpy(bad_path_buf[store_path.len .. store_path.len + 4], ".bad");
+    const bad_path = bad_path_buf[0 .. store_path.len + 4];
+    const bfd = try open_rw(bad_path, true);
+    try pwrite_exact(bfd, &zero_buf, 0);
+    _ = linux.close(bfd);
+    var dbl_ref: u32 = 0;
+    if (recover_store(bad_path)) |_| {
+        return error.ChecksumMismatch;
+    } else |e| {
+        if (e != error.BothSlotsCorrupt) return e;
+        dbl_ref = 1;
+    }
+    bad_path_buf[store_path.len + 4] = 0;
+    _ = linux.unlink(@ptrCast(&bad_path_buf));
+
+    var ch: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("amphora-dbs-chain-v1|");
+    h.update(&sb7.slot_hash);
+    h.update(&sb8.slot_hash);
+    h.final(&ch);
+
+    return .{
+        .gens = 8,
+        .failovers = 1,
+        .healed = 1,
+        .double_refused = dbl_ref,
+        .final_gen = 8,
+        .chain = ch,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-amphora-double-buffered-superblock-bion-606-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) SbError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) SbError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) SbError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    gens: u32,
+    failovers: u32,
+    healed: u32,
+    final_gen: u64,
+    chain_hex: []const u8,
+    buf: []u8,
+) SbError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format amphora-double-superblock-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{ gens, failovers, healed, final_gen, chain_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: *const DemoSummary) SbError!void {
+    var ch: [64]u8 = undefined;
+    const cs = hex_encode(&s.chain, &ch);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        s.gens,
+        s.failovers,
+        s.healed,
+        s.final_gen,
+        cs,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn verify_receipt(path: []const u8) SbError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var gens: u32 = 0;
+    var failovers: u32 = 0;
+    var healed: u32 = 0;
+    var final_gen: u64 = 0;
+    var ch_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format amphora-double-superblock-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            gens = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            failovers = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            healed = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            final_gen = std.fmt.parseInt(u64, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "chain ")) {
+            ch_s = line[6..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or ch_s.len != 64) return error.TamperedReceipt;
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        gens,
+        failovers,
+        healed,
+        final_gen,
+        ch_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (gens != 8 or failovers != 1 or healed != 1 or final_gen != 8) {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (gens != 8 or failovers != 1 or healed != 1 or final_gen != 8) {
+        return error.TamperedReceipt;
+    }
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "DBS_VERIFY_OK gens={d} failovers={d} healed={d} " ++
+            "final_gen={d} ed25519=1\n",
+        .{ gens, failovers, healed, final_gen },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn check_gen_advance(prev: u64, next: u64) SbError!void {
+    if (next <= prev) return error.StaleGeneration;
+}
+
+fn run_selftest() SbError!void {
+    var refused: u32 = 0;
+    var raw: [slot_bytes]u8 = undefined;
+    var sb = Superblock{
+        .slot_id = 0,
+        .generation = 1,
+        .wal_lsn = 100,
+        .entry_count = 10,
+        .data_root = @splat(0xaa),
+        .prev_hash = @splat(0),
+        .slot_hash = @splat(0),
+    };
+    try encode_slot(&sb, &raw);
+    _ = try decode_slot(&raw, 0);
+
+    // 1. BadSlotId on encode
+    sb.slot_id = 2;
+    if (encode_slot(&sb, &raw)) |_| return error.IoFailed else |e| {
+        if (e != error.BadSlotId) return e;
+        refused += 1;
+    }
+    sb.slot_id = 0;
+    // 2. ZeroGeneration
+    sb.generation = 0;
+    if (encode_slot(&sb, &raw)) |_| return error.IoFailed else |e| {
+        if (e != error.ZeroGeneration) return e;
+        refused += 1;
+    }
+    sb.generation = 1;
+    try encode_slot(&sb, &raw);
+    // 3. BadMagic
+    var bad = raw;
+    bad[0] = 'X';
+    if (decode_slot(&bad, 0)) |_| return error.IoFailed else |e| {
+        if (e != error.BadMagic) return e;
+        refused += 1;
+    }
+    // 4. BadVersion
+    bad = raw;
+    std.mem.writeInt(u32, bad[8..12], 99, .big);
+    if (decode_slot(&bad, 0)) |_| return error.IoFailed else |e| {
+        if (e != error.BadVersion) return e;
+        refused += 1;
+    }
+    // 5. BadSlotId mismatch
+    if (decode_slot(&raw, 1)) |_| return error.IoFailed else |e| {
+        if (e != error.BadSlotId) return e;
+        refused += 1;
+    }
+    // 6. NonZeroPadding
+    bad = raw;
+    bad[200] = 1;
+    if (decode_slot(&bad, 0)) |_| return error.IoFailed else |e| {
+        if (e != error.NonZeroPadding) return e;
+        refused += 1;
+    }
+    // 7. ChecksumMismatch
+    bad = raw;
+    bad[50] ^= 0x01;
+    if (decode_slot(&bad, 0)) |_| return error.IoFailed else |e| {
+        if (e != error.ChecksumMismatch) return e;
+        refused += 1;
+    }
+    // 8. StaleGeneration
+    if (check_gen_advance(5, 5)) |_| return error.IoFailed else |e| {
+        if (e != error.StaleGeneration) return e;
+        refused += 1;
+    }
+    // 9. HexLength
+    var hb: [2]u8 = undefined;
+    if (hex_decode("aa", &hb)) |_| return error.IoFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    if (hex_decode("00ZZ", &hb)) |_| return error.IoFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.IoFailed;
+    write_stderr("DBS_SELFTEST_OK slot_bytes=4096 slots=2 refusals=10\n");
+}
+
+fn run_demo(store_path: []const u8, receipt_path: []const u8) SbError!void {
+    const s = try run_store_demo(store_path);
+    try write_receipt(receipt_path, &s);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "DBS_OK gens={d} failovers={d} healed={d} " ++
+            "double_refused={d} final_gen={d}\n",
+        .{ s.gens, s.failovers, s.healed, s.double_refused, s.final_gen },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) SbError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const sp = iter.next() orelse return error.BadArgs;
+        const rp = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(sp, rp);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rp = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rp);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "DBS_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "DBS_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

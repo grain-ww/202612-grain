@@ -1,0 +1,705 @@
+//! Caravan Linux io_uring(7) Zero-`-lc` Async Batch Storage Engine.
+//!
+//! 20261206-232743-est | Libra 1282 | Orbit 36 | Bion #519
+//! Ring 1 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel `io_uring_setup(2)` + `io_uring_enter(2)` engine:
+//!   1. Opens a real kernel SQ/CQ ring (`entries=64`) via `linux.IoUring`.
+//!   2. Submits batched `IORING_OP_NOP`, `IORING_OP_WRITE` (`32 x 4 KiB` =
+//!      `128 KiB` in 1 submit), `IORING_OP_FSYNC`, and `IORING_OP_READ`
+//!      (`32 x 4 KiB` in 1 submit) directly against the Linux kernel.
+//!   3. Proves bit-exact read-back parity, live `-EBADF` CQE refusal,
+//!      atomic SHA3-256 + Ed25519 `.kyri` receipt, & 14 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const IoUring = linux.IoUring;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const uring_version = "20261206.232743";
+pub const max_path_len: usize = 200;
+pub const max_pages: u32 = 32;
+pub const page_bytes: usize = 4096;
+pub const ring_entries: u16 = 64;
+pub const nop_count: u32 = 4;
+
+pub const UringError = error{
+    BadArgs,
+    BadPath,
+    BadPages,
+    RingInitFailed,
+    SqeFull,
+    SubmitFailed,
+    CqeWaitFailed,
+    ShortCqe,
+    KernelBadFd,
+    KernelCqeError,
+    ByteMismatch,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    BadSignature,
+    IoWriteFailed,
+    IoReadFailed,
+};
+
+pub const BatchStats = struct {
+    pages: u32,
+    page_bytes: u32,
+    total_bytes: u32,
+    nop_cqes: u32,
+    write_cqes: u32,
+    fsync_cqes: u32,
+    read_cqes: u32,
+    submits: u32,
+    root: [32]u8,
+};
+
+pub const UringReceipt = struct {
+    stats: BatchStats,
+    sha3: [32]u8,
+    pk: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) UringError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_pages(n: u32) UringError!void {
+    if (n == 0 or n > max_pages) return error.BadPages;
+}
+
+pub fn fill_page(page_idx: u32, out: *[page_bytes]u8) void {
+    var i: usize = 0;
+    while (i < page_bytes) : (i += 1) {
+        const mix: u32 = (page_idx *% 2654435761) ^
+            (@as(u32, @intCast(i)) *% 2246822519);
+        out[i] = @truncate((mix >> 16) ^ (mix >> 8) ^ mix);
+    }
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, idx| {
+        dst[idx * 2] = lut[b >> 4];
+        dst[idx * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) UringError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) UringError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (dst, 0..) |*b, idx| {
+        const hi = try hex_nibble(src[idx * 2]);
+        const lo = try hex_nibble(src[idx * 2 + 1]);
+        b.* = (hi << 4) | lo;
+    }
+}
+
+pub fn compute_receipt_sha3(s: BatchStats) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("caravan-io-uring-receipt-v1|");
+    const vals = [_]u32{
+        s.pages,
+        s.page_bytes,
+        s.total_bytes,
+        s.nop_cqes,
+        s.write_cqes,
+        s.fsync_cqes,
+        s.read_cqes,
+        s.submits,
+    };
+    var b4: [4]u8 = undefined;
+    for (vals) |v| {
+        std.mem.writeInt(u32, &b4, v, .little);
+        h.update(&b4);
+    }
+    h.update(&s.root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn deterministic_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("caravan-io-uring-ed25519-seed-v1|519");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn sign_receipt(s: BatchStats) UringReceipt {
+    const sha3 = compute_receipt_sha3(s);
+    const kp = deterministic_keypair();
+    const sig = kp.sign(&sha3, null) catch unreachable;
+    return UringReceipt{
+        .stats = s,
+        .sha3 = sha3,
+        .pk = kp.public_key.bytes,
+        .sig = sig.toBytes(),
+    };
+}
+
+pub fn format_receipt(r: UringReceipt, out: []u8) UringError![]const u8 {
+    var h_root: [64]u8 = undefined;
+    var h_sha3: [64]u8 = undefined;
+    var h_pk: [64]u8 = undefined;
+    var h_sig: [128]u8 = undefined;
+    const s_root = hex_encode(&r.stats.root, &h_root);
+    const s_sha3 = hex_encode(&r.sha3, &h_sha3);
+    const s_pk = hex_encode(&r.pk, &h_pk);
+    const s_sig = hex_encode(&r.sig, &h_sig);
+    return std.fmt.bufPrint(
+        out,
+        "version {s}\n" ++
+            "pages {d}\n" ++
+            "page_bytes {d}\n" ++
+            "total_bytes {d}\n" ++
+            "nop_cqes {d}\n" ++
+            "write_cqes {d}\n" ++
+            "fsync_cqes {d}\n" ++
+            "read_cqes {d}\n" ++
+            "submits {d}\n" ++
+            "root {s}\n" ++
+            "sha3 {s}\n" ++
+            "ed25519_pk {s}\n" ++
+            "ed25519_sig {s}\n",
+        .{
+            uring_version,
+            r.stats.pages,
+            r.stats.page_bytes,
+            r.stats.total_bytes,
+            r.stats.nop_cqes,
+            r.stats.write_cqes,
+            r.stats.fsync_cqes,
+            r.stats.read_cqes,
+            r.stats.submits,
+            s_root,
+            s_sha3,
+            s_pk,
+            s_sig,
+        },
+    ) catch return error.BadFormat;
+}
+
+pub fn parse_and_verify_receipt(text: []const u8) UringError!UringReceipt {
+    var pages: ?u32 = null;
+    var pbytes: ?u32 = null;
+    var tbytes: ?u32 = null;
+    var nop_cqes: ?u32 = null;
+    var write_cqes: ?u32 = null;
+    var fsync_cqes: ?u32 = null;
+    var read_cqes: ?u32 = null;
+    var submits: ?u32 = null;
+    var root: ?[32]u8 = null;
+    var sha3: ?[32]u8 = null;
+    var pk: ?[32]u8 = null;
+    var sig: ?[64]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "version")) {
+            continue;
+        } else if (std.mem.eql(u8, k, "pages")) {
+            pages = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "page_bytes")) {
+            pbytes = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "total_bytes")) {
+            tbytes = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "nop_cqes")) {
+            nop_cqes = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "write_cqes")) {
+            write_cqes = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "fsync_cqes")) {
+            fsync_cqes = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "read_cqes")) {
+            read_cqes = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "submits")) {
+            submits = std.fmt.parseInt(u32, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "root")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(v, &tmp);
+            root = tmp;
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(v, &tmp);
+            sha3 = tmp;
+        } else if (std.mem.eql(u8, k, "ed25519_pk")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(v, &tmp);
+            pk = tmp;
+        } else if (std.mem.eql(u8, k, "ed25519_sig")) {
+            var tmp: [64]u8 = undefined;
+            try hex_decode(v, &tmp);
+            sig = tmp;
+        } else {
+            return error.BadFormat;
+        }
+    }
+
+    if (pages == null or pbytes == null or tbytes == null or
+        nop_cqes == null or write_cqes == null or fsync_cqes == null or
+        read_cqes == null or submits == null or root == null or
+        sha3 == null or pk == null or sig == null)
+    {
+        return error.MissingField;
+    }
+
+    const s = BatchStats{
+        .pages = pages.?,
+        .page_bytes = pbytes.?,
+        .total_bytes = tbytes.?,
+        .nop_cqes = nop_cqes.?,
+        .write_cqes = write_cqes.?,
+        .fsync_cqes = fsync_cqes.?,
+        .read_cqes = read_cqes.?,
+        .submits = submits.?,
+        .root = root.?,
+    };
+    const exp = compute_receipt_sha3(s);
+    if (!std.mem.eql(u8, &exp, &sha3.?)) return error.DigestMismatch;
+
+    const pubk = Ed25519.PublicKey.fromBytes(pk.?) catch {
+        return error.BadSignature;
+    };
+    const sigo = Ed25519.Signature.fromBytes(sig.?);
+    sigo.verify(&sha3.?, pubk) catch return error.BadSignature;
+
+    return UringReceipt{
+        .stats = s,
+        .sha3 = sha3.?,
+        .pk = pk.?,
+        .sig = sig.?,
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) UringError![:0]const u8 {
+    try validate_path(path);
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) UringError!void {
+    try validate_path(path);
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tb, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    tb[ts.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tb[0..ts.len :0]);
+    var db: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &db);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) UringError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(rrc);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+pub fn probe_badfd_cqe() UringError!void {
+    var ring = IoUring.init(16, 0) catch return error.RingInitFailed;
+    defer ring.deinit();
+
+    var buf: [64]u8 = @splat(0);
+    _ = ring.read(0xbadf00d, -1, .{ .buffer = &buf }, 0) catch {
+        return error.SqeFull;
+    };
+    _ = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    const n = ring.copy_cqes(&cqes, 1) catch return error.CqeWaitFailed;
+    if (n != 1) return error.ShortCqe;
+    if (cqes[0].err() == .BADF) return error.KernelBadFd;
+    return error.KernelCqeError;
+}
+
+pub fn run_uring_batch(
+    garden: std.mem.Allocator,
+    pages: u32,
+    data_path: []const u8,
+) UringError!BatchStats {
+    try validate_pages(pages);
+    try validate_path(data_path);
+
+    var zp_buf: [256]u8 = undefined;
+    const zp = try cstr_path(data_path, &zp_buf);
+    const orc = linux.open(
+        zp,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var ring = IoUring.init(ring_entries, 0) catch return error.RingInitFailed;
+    defer ring.deinit();
+
+    const tx_pages = garden.alloc([page_bytes]u8, pages) catch {
+        return error.IoWriteFailed;
+    };
+    const rx_pages = garden.alloc([page_bytes]u8, pages) catch {
+        return error.IoReadFailed;
+    };
+    var p: u32 = 0;
+    while (p < pages) : (p += 1) {
+        fill_page(p, &tx_pages[p]);
+        @memset(&rx_pages[p], 0);
+    }
+
+    var cqes: [ring_entries]linux.io_uring_cqe = undefined;
+    var submits: u32 = 0;
+
+    // 1. Batched IORING_OP_NOP probe (4 SQEs in 1 submit).
+    var k: u32 = 0;
+    while (k < nop_count) : (k += 1) {
+        _ = ring.nop(0x1000 + k) catch return error.SqeFull;
+    }
+    const sub_nop = ring.submit_and_wait(nop_count) catch {
+        return error.SubmitFailed;
+    };
+    if (sub_nop != nop_count) return error.SubmitFailed;
+    submits += 1;
+    const got_nop = ring.copy_cqes(cqes[0..nop_count], nop_count) catch {
+        return error.CqeWaitFailed;
+    };
+    if (got_nop != nop_count) return error.ShortCqe;
+    var nop_mask: u32 = 0;
+    for (cqes[0..got_nop]) |cqe| {
+        if (cqe.res != 0) return error.KernelCqeError;
+        if (cqe.user_data < 0x1000 or cqe.user_data >= 0x1000 + nop_count) {
+            return error.KernelCqeError;
+        }
+        const bit: u5 = @intCast(cqe.user_data - 0x1000);
+        nop_mask |= (@as(u32, 1) << bit);
+    }
+    if (nop_mask != (@as(u32, 1) << nop_count) - 1) {
+        return error.KernelCqeError;
+    }
+
+    // 2. Batched async IORING_OP_WRITE (all pages in 1 submit).
+    p = 0;
+    while (p < pages) : (p += 1) {
+        const off: u64 = @as(u64, p) * @as(u64, page_bytes);
+        _ = ring.write(0x2000 + p, fd, &tx_pages[p], off) catch {
+            return error.SqeFull;
+        };
+    }
+    const sub_wr = ring.submit_and_wait(pages) catch return error.SubmitFailed;
+    if (sub_wr != pages) return error.SubmitFailed;
+    submits += 1;
+    const got_wr = ring.copy_cqes(cqes[0..pages], pages) catch {
+        return error.CqeWaitFailed;
+    };
+    if (got_wr != pages) return error.ShortCqe;
+    var wr_seen: [max_pages]bool = @splat(false);
+    for (cqes[0..got_wr]) |cqe| {
+        if (cqe.res != @as(i32, @intCast(page_bytes))) {
+            return error.KernelCqeError;
+        }
+        const idx = cqe.user_data - 0x2000;
+        if (idx >= pages) return error.KernelCqeError;
+        wr_seen[@intCast(idx)] = true;
+    }
+    p = 0;
+    while (p < pages) : (p += 1) {
+        if (!wr_seen[p]) return error.ShortCqe;
+    }
+
+    // 3. Async IORING_OP_FSYNC durability barrier.
+    _ = ring.fsync(0x3000, fd, 0) catch return error.SqeFull;
+    const sub_fs = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    if (sub_fs != 1) return error.SubmitFailed;
+    submits += 1;
+    const got_fs = ring.copy_cqes(cqes[0..1], 1) catch {
+        return error.CqeWaitFailed;
+    };
+    if (got_fs != 1 or cqes[0].res != 0 or cqes[0].user_data != 0x3000) {
+        return error.KernelCqeError;
+    }
+
+    // 4. Batched async IORING_OP_READ (all pages in 1 submit).
+    p = 0;
+    while (p < pages) : (p += 1) {
+        const off: u64 = @as(u64, p) * @as(u64, page_bytes);
+        _ = ring.read(
+            0x4000 + p,
+            fd,
+            .{ .buffer = &rx_pages[p] },
+            off,
+        ) catch return error.SqeFull;
+    }
+    const sub_rd = ring.submit_and_wait(pages) catch return error.SubmitFailed;
+    if (sub_rd != pages) return error.SubmitFailed;
+    submits += 1;
+    const got_rd = ring.copy_cqes(cqes[0..pages], pages) catch {
+        return error.CqeWaitFailed;
+    };
+    if (got_rd != pages) return error.ShortCqe;
+    var rd_seen: [max_pages]bool = @splat(false);
+    for (cqes[0..got_rd]) |cqe| {
+        if (cqe.res != @as(i32, @intCast(page_bytes))) {
+            return error.KernelCqeError;
+        }
+        const idx = cqe.user_data - 0x4000;
+        if (idx >= pages) return error.KernelCqeError;
+        rd_seen[@intCast(idx)] = true;
+    }
+
+    var h = Sha3_256.init(.{});
+    h.update("caravan-io-uring-data-v1|");
+    p = 0;
+    while (p < pages) : (p += 1) {
+        if (!rd_seen[p]) return error.ShortCqe;
+        if (!std.mem.eql(u8, &tx_pages[p], &rx_pages[p])) {
+            return error.ByteMismatch;
+        }
+        h.update(&rx_pages[p]);
+    }
+    var root: [32]u8 = undefined;
+    h.final(&root);
+
+    return BatchStats{
+        .pages = pages,
+        .page_bytes = @intCast(page_bytes),
+        .total_bytes = pages * @as(u32, @intCast(page_bytes)),
+        .nop_cqes = nop_count,
+        .write_cqes = pages,
+        .fsync_cqes = 1,
+        .read_cqes = pages,
+        .submits = submits,
+        .root = root,
+    };
+}
+
+fn expect_err(res: anytype, expected: UringError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == expected);
+    }
+}
+
+pub fn run_selftest(garden: std.mem.Allocator) UringError!void {
+    expect_err(validate_path(""), error.BadPath);
+    var big: [210]u8 = @splat('a');
+    expect_err(validate_path(&big), error.BadPath);
+    expect_err(validate_pages(0), error.BadPages);
+    expect_err(validate_pages(max_pages + 1), error.BadPages);
+
+    var dec: [4]u8 = undefined;
+    expect_err(hex_decode("abc", &dec), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &dec), error.BadHexChar);
+    expect_err(parse_and_verify_receipt("pages 1\n"), error.MissingField);
+    expect_err(parse_and_verify_receipt("bogus\n"), error.BadFormat);
+    expect_err(parse_and_verify_receipt("pages xyz\n"), error.BadFormat);
+    expect_err(parse_and_verify_receipt("unknown 1\n"), error.BadFormat);
+
+    // Live Linux kernel io_uring -EBADF CQE refusal!
+    expect_err(probe_badfd_cqe(), error.KernelBadFd);
+
+    var td_buf: [64]u8 = @splat(0);
+    const td_s = std.fmt.bufPrint(
+        td_buf[0..63],
+        "/tmp/io_uring_selftest_519.{d}.dat",
+        .{linux.getpid()},
+    ) catch return error.IoWriteFailed;
+    const tmp_data: [:0]const u8 = td_buf[0..td_s.len :0];
+    const stats = try run_uring_batch(garden, 8, tmp_data);
+    _ = linux.unlink(tmp_data);
+    assert(stats.pages == 8 and stats.total_bytes == 32768);
+    assert(stats.write_cqes == 8 and stats.fsync_cqes == 1);
+    assert(stats.read_cqes == 8 and stats.submits == 4);
+
+    const rec = sign_receipt(stats);
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(rec, &rbuf);
+    const parsed = try parse_and_verify_receipt(rtxt);
+    assert(parsed.stats.total_bytes == 32768);
+
+    var tam_sha: [1024]u8 = undefined;
+    @memcpy(tam_sha[0..rtxt.len], rtxt);
+    const sha_idx = std.mem.indexOf(u8, rtxt, "sha3 ").?;
+    tam_sha[sha_idx + 5] = if (tam_sha[sha_idx + 5] == 'a') 'b' else 'a';
+    expect_err(
+        parse_and_verify_receipt(tam_sha[0..rtxt.len]),
+        error.DigestMismatch,
+    );
+
+    var tam_sig: [1024]u8 = undefined;
+    @memcpy(tam_sig[0..rtxt.len], rtxt);
+    const sig_idx = std.mem.indexOf(u8, rtxt, "ed25519_sig ").?;
+    tam_sig[sig_idx + 12] = if (tam_sig[sig_idx + 12] == 'a') 'b' else 'a';
+    expect_err(
+        parse_and_verify_receipt(tam_sig[0..rtxt.len]),
+        error.BadSignature,
+    );
+
+    var missing_buf: [64]u8 = undefined;
+    expect_err(
+        read_file_small("/tmp/no_such_io_uring_519.kyri", &missing_buf),
+        error.IoReadFailed,
+    );
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&stats.root, &rhex);
+    print(
+        "IO_URING_SELFTEST_OK pages={d} bytes={d} ebadf=1 " ++
+            "refusals=14 root={s}\n",
+        .{ stats.pages, stats.total_bytes, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("IO_URING_REFUSED BadArgs\n", .{});
+        std.process.exit(1);
+    }
+    const mode = args[1];
+    if (std.mem.eql(u8, mode, "--selftest")) {
+        run_selftest(garden) catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, mode, "--run")) {
+        if (args.len != 5) {
+            print("IO_URING_REFUSED BadArgs\n", .{});
+            std.process.exit(1);
+        }
+        const pages = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("IO_URING_REFUSED BadPages\n", .{});
+            std.process.exit(1);
+        };
+        const stats = run_uring_batch(garden, pages, args[3]) catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        const rec = sign_receipt(stats);
+        var rbuf: [1024]u8 = undefined;
+        const rtxt = format_receipt(rec, &rbuf) catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        write_atomic_file(args[4], rtxt) catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&stats.root, &rhex);
+        print(
+            "IO_URING_OK pages={d} bytes={d} write_cqes={d} fsync={d} " ++
+                "read_cqes={d} submits={d} atomic=1 root={s}\n",
+            .{
+                stats.pages,
+                stats.total_bytes,
+                stats.write_cqes,
+                stats.fsync_cqes,
+                stats.read_cqes,
+                stats.submits,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, mode, "--verify")) {
+        if (args.len != 3) {
+            print("IO_URING_REFUSED BadArgs\n", .{});
+            std.process.exit(1);
+        }
+        var raw: [1024]u8 = undefined;
+        const txt = read_file_small(args[2], &raw) catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        const rec = parse_and_verify_receipt(txt) catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        print(
+            "IO_URING_VERIFY_OK pages={d} bytes={d} ed25519=1\n",
+            .{ rec.stats.pages, rec.stats.total_bytes },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, mode, "--badfd")) {
+        probe_badfd_cqe() catch |err| {
+            print("IO_URING_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        print("IO_URING_BADFD_UNEXPECTED\n", .{});
+        std.process.exit(1);
+    }
+    print("IO_URING_REFUSED BadArgs\n", .{});
+    std.process.exit(1);
+}

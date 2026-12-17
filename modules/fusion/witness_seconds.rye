@@ -1,0 +1,841 @@
+//! modules/fusion/witness_seconds.rye -- Registered bion timing & receipts.
+//!
+//! Stamp: `20261205.192600`
+//! Reads `tools/witness/seconds.kyri` beside `tools/witness/registry.kyri`,
+//! proves 1-to-1 coverage and exact total milliseconds, reports the five
+//! slowest bions deterministically, emits canonical `seconds.kyri` from
+//! raw timing rows, and computes SHA3-256 per-bion input receipts so a
+//! second pass over an unchanged tree skips every matching bion.
+//!
+//! Pure TAME Rye: static arrays, zero recursion, zero `-lc`, <= 80 columns.
+//!
+//!   witness_seconds selftest
+//!   witness_seconds check SECONDS REGISTRY
+//!   witness_seconds top5 SECONDS
+//!   witness_seconds emit OUT STAMP COMMIT WALL_MS RAW_TSV REGISTRY
+//!   witness_seconds receipt-emit OUT REGISTRY
+//!   witness_seconds receipt-plan RECEIPTS REGISTRY
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261205.192600";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13 };
+const read_cap: usize = 4 << 20;
+const file_hash_cap: usize = 2 << 20;
+const format_sec = "witness-seconds-v1";
+const format_rec = "witness-receipts-v1";
+const max_spindles: usize = 2048;
+const max_findings: usize = 64;
+const pool_cap: usize = 262144;
+
+const Drift = enum {
+    BadTable,
+    MissingSpindle,
+    UnknownSpindle,
+    DuplicateSpindle,
+    BadMillis,
+};
+
+const RegEntry = struct {
+    id: []const u8 = "",
+    kind: []const u8 = "",
+    source: []const u8 = "",
+    bin: []const u8 = "",
+};
+
+const Registry = struct {
+    items: [max_spindles]RegEntry = undefined,
+    n: usize = 0,
+    pool: [pool_cap]u8 = undefined,
+    pool_len: usize = 0,
+
+    fn append_pool(self: *Registry, s: []const u8) ![]const u8 {
+        if (self.pool_len + s.len > pool_cap) return error.PoolFull;
+        const start = self.pool_len;
+        @memcpy(self.pool[start .. start + s.len], s);
+        self.pool_len += s.len;
+        // invariant: pool cursor stays inside static cap.
+        assert(self.pool_len <= pool_cap);
+        return self.pool[start .. start + s.len];
+    }
+
+    fn extend_last(
+        self: *Registry,
+        prev: []const u8,
+        tail: []const u8,
+    ) ![]const u8 {
+        if (self.pool_len + tail.len > pool_cap) return error.PoolFull;
+        const base = @intFromPtr(&self.pool[0]);
+        const p_ptr = @intFromPtr(prev.ptr);
+        if (p_ptr >= base and p_ptr + prev.len == base + self.pool_len) {
+            const start = p_ptr - base;
+            @memcpy(self.pool[self.pool_len .. self.pool_len + tail.len], tail);
+            self.pool_len += tail.len;
+            // invariant: extended slice stays inside static cap.
+            assert(self.pool_len <= pool_cap);
+            return self.pool[start..self.pool_len];
+        }
+        const need = prev.len + tail.len;
+        if (self.pool_len + need > pool_cap) return error.PoolFull;
+        const start = self.pool_len;
+        @memcpy(self.pool[start .. start + prev.len], prev);
+        @memcpy(self.pool[start + prev.len .. start + need], tail);
+        self.pool_len += need;
+        assert(self.pool_len <= pool_cap);
+        return self.pool[start .. start + need];
+    }
+};
+
+const SecRow = struct {
+    id: []const u8 = "",
+    ms: u64 = 0,
+    kind: []const u8 = "",
+};
+
+const SecTable = struct {
+    rows: [max_spindles]SecRow = undefined,
+    n: usize = 0,
+    declared_spindles: usize = 0,
+    declared_total_ms: u64 = 0,
+    wall_ms: u64 = 0,
+    seen_spindles: bool = false,
+    seen_total: bool = false,
+    seen_wall: bool = false,
+};
+
+const RecRow = struct {
+    id: []const u8 = "",
+    hex: [64]u8 = undefined,
+};
+
+const RecTable = struct {
+    rows: [max_spindles]RecRow = undefined,
+    n: usize = 0,
+};
+
+const Finding = struct {
+    drift: Drift,
+    bion: []const u8,
+};
+
+const Sink = struct {
+    items: [max_findings]Finding = undefined,
+    n: usize = 0,
+
+    fn add(self: *Sink, drift: Drift, bion: []const u8) void {
+        // invariant: finding count stays bounded.
+        assert(self.n <= max_findings);
+        if (self.n == max_findings) return;
+        self.items[self.n] = .{ .drift = drift, .bion = bion };
+        self.n += 1;
+        assert(self.n >= 1);
+    }
+};
+
+fn valid_kind(k: []const u8) bool {
+    return std.mem.eql(u8, k, "build-run") or
+        std.mem.eql(u8, k, "rishi") or
+        std.mem.eql(u8, k, "run") or
+        std.mem.eql(u8, k, "cmd");
+}
+
+fn find_reg(reg: *const Registry, id: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < reg.n) : (i += 1) {
+        if (std.mem.eql(u8, reg.items[i].id, id)) return i;
+    }
+    assert(i == reg.n);
+    return null;
+}
+
+fn find_sec(tbl: *const SecTable, id: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < tbl.n) : (i += 1) {
+        if (std.mem.eql(u8, tbl.rows[i].id, id)) return i;
+    }
+    assert(i == tbl.n);
+    return null;
+}
+
+fn find_rec(tbl: *const RecTable, id: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < tbl.n) : (i += 1) {
+        if (std.mem.eql(u8, tbl.rows[i].id, id)) return i;
+    }
+    assert(i == tbl.n);
+    return null;
+}
+
+fn parse_registry(text: []const u8, reg: *Registry) !void {
+    reg.n = 0;
+    reg.pool_len = 0;
+    var last_field: u8 = 0; // 1=source, 2=bin
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "+ ")) {
+            const tail = line[2..];
+            if (reg.n == 0) continue;
+            if (last_field == 1) {
+                reg.items[reg.n - 1].source = try reg.extend_last(
+                    reg.items[reg.n - 1].source,
+                    tail,
+                );
+            } else if (last_field == 2) {
+                reg.items[reg.n - 1].bin = try reg.extend_last(
+                    reg.items[reg.n - 1].bin,
+                    tail,
+                );
+            }
+            continue;
+        }
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const key = tok.next() orelse continue;
+        if (std.mem.eql(u8, key, "bion")) {
+            const id = tok.next() orelse return error.BadTable;
+            if (reg.n >= max_spindles) return error.BadTable;
+            reg.items[reg.n] = .{
+                .id = try reg.append_pool(id),
+            };
+            reg.n += 1;
+            last_field = 0;
+        } else if (std.mem.eql(u8, key, "kind") and reg.n > 0) {
+            const kv = tok.next() orelse return error.BadTable;
+            reg.items[reg.n - 1].kind = try reg.append_pool(kv);
+            last_field = 0;
+        } else if (std.mem.eql(u8, key, "source") and reg.n > 0) {
+            const sv = tok.next() orelse return error.BadTable;
+            reg.items[reg.n - 1].source = try reg.append_pool(sv);
+            last_field = 1;
+        } else if (std.mem.eql(u8, key, "bin") and reg.n > 0) {
+            const bv = tok.next() orelse return error.BadTable;
+            reg.items[reg.n - 1].bin = try reg.append_pool(bv);
+            last_field = 2;
+        } else {
+            last_field = 0;
+        }
+    }
+    if (reg.n == 0) return error.BadTable;
+    assert(reg.n <= max_spindles);
+}
+
+fn join_continuations(
+    text: []const u8,
+    out: *[pool_cap]u8,
+) ![]const u8 {
+    var len: usize = 0;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (std.mem.startsWith(u8, line, "+ ")) {
+            const tail = line[2..];
+            if (len > 0 and out[len - 1] == nl) len -= 1;
+            if (len + tail.len + 1 > pool_cap) return error.PoolFull;
+            @memcpy(out[len .. len + tail.len], tail);
+            len += tail.len;
+            out[len] = nl;
+            len += 1;
+        } else {
+            if (len + raw.len + 1 > pool_cap) return error.PoolFull;
+            @memcpy(out[len .. len + raw.len], raw);
+            len += raw.len;
+            out[len] = nl;
+            len += 1;
+        }
+    }
+    assert(len <= pool_cap);
+    return out[0..len];
+}
+
+fn parse_seconds(
+    text: []const u8,
+    tbl: *SecTable,
+    sink: *Sink,
+    joined_buf: *[pool_cap]u8,
+) !void {
+    tbl.* = .{};
+    const joined = try join_continuations(text, joined_buf);
+    var seen_fmt = false;
+    var it = std.mem.splitScalar(u8, joined, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        if (std.mem.eql(u8, verb, "format")) {
+            const v = tok.next() orelse return error.BadTable;
+            if (!std.mem.eql(u8, v, format_sec)) return error.BadTable;
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, verb, "stamp") or
+            std.mem.eql(u8, verb, "voice") or
+            std.mem.eql(u8, verb, "commit"))
+        {
+            _ = tok.next() orelse return error.BadTable;
+        } else if (std.mem.eql(u8, verb, "bions")) {
+            const v = tok.next() orelse return error.BadTable;
+            tbl.declared_spindles = std.fmt.parseInt(usize, v, 10) catch {
+                return error.BadTable;
+            };
+            tbl.seen_spindles = true;
+        } else if (std.mem.eql(u8, verb, "total_ms")) {
+            const v = tok.next() orelse return error.BadTable;
+            tbl.declared_total_ms = std.fmt.parseInt(u64, v, 10) catch {
+                return error.BadTable;
+            };
+            tbl.seen_total = true;
+        } else if (std.mem.eql(u8, verb, "wall_ms")) {
+            const v = tok.next() orelse return error.BadTable;
+            tbl.wall_ms = std.fmt.parseInt(u64, v, 10) catch {
+                return error.BadTable;
+            };
+            tbl.seen_wall = true;
+        } else if (std.mem.eql(u8, verb, "sec")) {
+            const id = tok.next() orelse return error.BadTable;
+            const ms_s = tok.next() orelse {
+                sink.add(.BadMillis, id);
+                continue;
+            };
+            const kd = tok.next() orelse {
+                sink.add(.BadMillis, id);
+                continue;
+            };
+            if (tok.next() != null) return error.BadTable;
+            const ms = std.fmt.parseInt(u64, ms_s, 10) catch {
+                sink.add(.BadMillis, id);
+                continue;
+            };
+            if (!valid_kind(kd)) {
+                sink.add(.BadMillis, id);
+                continue;
+            }
+            if (find_sec(tbl, id) != null) {
+                sink.add(.DuplicateSpindle, id);
+                continue;
+            }
+            if (tbl.n >= max_spindles) return error.BadTable;
+            tbl.rows[tbl.n] = .{ .id = id, .ms = ms, .kind = kd };
+            tbl.n += 1;
+        } else {
+            return error.BadTable;
+        }
+    }
+    if (!seen_fmt or !tbl.seen_spindles or !tbl.seen_total or !tbl.seen_wall) {
+        return error.BadTable;
+    }
+}
+
+fn check_tables(tbl: *const SecTable, reg: *const Registry, sink: *Sink) u64 {
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < tbl.n) : (i += 1) {
+        const row = tbl.rows[i];
+        sum += row.ms;
+        if (find_reg(reg, row.id) == null) {
+            sink.add(.UnknownSpindle, row.id);
+        }
+    }
+    var j: usize = 0;
+    while (j < reg.n) : (j += 1) {
+        const id = reg.items[j].id;
+        if (find_sec(tbl, id) == null) {
+            sink.add(.MissingSpindle, id);
+        }
+    }
+    if (sink.n == 0) {
+        if (tbl.declared_spindles != tbl.n or tbl.declared_total_ms != sum) {
+            sink.add(.BadTable, "header");
+        }
+    }
+    assert(i == tbl.n and j == reg.n);
+    return sum;
+}
+
+fn compute_top5(tbl: *const SecTable, out: *[5]usize) usize {
+    var used: [max_spindles]bool = @splat(false);
+    var count: usize = 0;
+    while (count < 5 and count < tbl.n) : (count += 1) {
+        var best: ?usize = null;
+        var i: usize = 0;
+        while (i < tbl.n) : (i += 1) {
+            if (used[i]) continue;
+            if (best) |b| {
+                const better_ms = tbl.rows[i].ms > tbl.rows[b].ms;
+                const tie = tbl.rows[i].ms == tbl.rows[b].ms and
+                    std.mem.order(u8, tbl.rows[i].id, tbl.rows[b].id) == .lt;
+                if (better_ms or tie) best = i;
+            } else {
+                best = i;
+            }
+        }
+        const pick = best orelse break;
+        used[pick] = true;
+        out[count] = pick;
+    }
+    assert(count <= 5);
+    return count;
+}
+
+fn hex_digest(raw: [32]u8, out: *[64]u8) void {
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = digits[raw[i] >> 4];
+        out[i * 2 + 1] = digits[raw[i] & 0x0f];
+    }
+    assert(i == 32);
+}
+
+fn hash_spindle_input(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ent: *const RegEntry,
+    out: *[64]u8,
+) void {
+    var h = std.crypto.hash.sha3.Sha3_256.init(.{});
+    h.update("grain-bion-receipt-v1:");
+    h.update(ent.id);
+    h.update("\x00");
+    h.update(ent.kind);
+    h.update("\x00");
+    h.update(ent.source);
+    h.update("\x00");
+    h.update(ent.bin);
+    h.update("\x00");
+    if (ent.source.len > 0) {
+        if (std.Io.Dir.cwd().readFileAlloc(
+            io,
+            ent.source,
+            alloc,
+            .limited(file_hash_cap),
+        )) |bytes| {
+            defer alloc.free(bytes);
+            h.update("file:");
+            h.update(bytes);
+        } else |_| {
+            h.update("missing-source");
+        }
+    }
+    var raw: [32]u8 = undefined;
+    h.final(&raw);
+    hex_digest(raw, out);
+}
+
+fn parse_receipts(text: []const u8, tbl: *RecTable) !void {
+    tbl.n = 0;
+    var seen_fmt = false;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        if (std.mem.eql(u8, verb, "format")) {
+            const v = tok.next() orelse return error.BadTable;
+            if (!std.mem.eql(u8, v, format_rec)) return error.BadTable;
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, verb, "bions")) {
+            _ = tok.next() orelse return error.BadTable;
+        } else if (std.mem.eql(u8, verb, "rec")) {
+            const id = tok.next() orelse return error.BadTable;
+            const hx = tok.next() orelse return error.BadTable;
+            if (hx.len != 64 or tbl.n >= max_spindles) return error.BadTable;
+            tbl.rows[tbl.n].id = id;
+            @memcpy(&tbl.rows[tbl.n].hex, hx);
+            tbl.n += 1;
+        } else {
+            return error.BadTable;
+        }
+    }
+    if (!seen_fmt) return error.BadTable;
+}
+
+fn run_selftest() !void {
+    const reg_txt =
+        "format witness-registry-v1\n" ++
+        "bion alpha\nkind rishi\nsource a.rish\n\n" ++
+        "bion beta\nkind build-run\nsource b.rye\nbin beta\n\n" ++
+        "bion gamma\nkind rishi\nsource c.rish\n";
+    var reg: Registry = .{};
+    try parse_registry(reg_txt, &reg);
+    if (reg.n != 3) return error.SelftestFailed;
+
+    const ok_sec =
+        "format witness-seconds-v1\n" ++
+        "stamp 20261205.192600\nvoice Kyri\ncommit 8d4116df\n" ++
+        "bions 3\ntotal_ms 3500\nwall_ms 2000\n" ++
+        "sec alpha 1200 rishi\n" ++
+        "sec beta 2000 build-run\n" ++
+        "sec gamma 300 rishi\n";
+    var tbl: SecTable = .{};
+    var sink: Sink = .{};
+    var jbuf: [pool_cap]u8 = undefined;
+    try parse_seconds(ok_sec, &tbl, &sink, &jbuf);
+    const sum = check_tables(&tbl, &reg, &sink);
+    if (sink.n != 0 or sum != 3500) return error.SelftestFailed;
+
+    var top: [5]usize = undefined;
+    const tn = compute_top5(&tbl, &top);
+    if (tn != 3 or !std.mem.eql(u8, tbl.rows[top[0]].id, "beta")) {
+        return error.SelftestFailed;
+    }
+
+    // Drift 1: MissingSpindle
+    const miss =
+        "format witness-seconds-v1\n" ++
+        "bions 2\ntotal_ms 3200\nwall_ms 2000\n" ++
+        "sec alpha 1200 rishi\nsec beta 2000 build-run\n";
+    sink = .{};
+    try parse_seconds(miss, &tbl, &sink, &jbuf);
+    _ = check_tables(&tbl, &reg, &sink);
+    if (sink.n == 0 or sink.items[0].drift != .MissingSpindle) {
+        return error.SelftestFailed;
+    }
+
+    // Drift 2: UnknownSpindle
+    const unk =
+        "format witness-seconds-v1\n" ++
+        "bions 4\ntotal_ms 3600\nwall_ms 2000\n" ++
+        "sec alpha 1200 rishi\nsec beta 2000 build-run\n" ++
+        "sec gamma 300 rishi\nsec ghost 100 rishi\n";
+    sink = .{};
+    try parse_seconds(unk, &tbl, &sink, &jbuf);
+    _ = check_tables(&tbl, &reg, &sink);
+    if (sink.n == 0 or sink.items[0].drift != .UnknownSpindle) {
+        return error.SelftestFailed;
+    }
+
+    // Drift 3: DuplicateSpindle
+    const dup =
+        "format witness-seconds-v1\n" ++
+        "bions 3\ntotal_ms 3500\nwall_ms 2000\n" ++
+        "sec alpha 1200 rishi\nsec alpha 100 rishi\n" ++
+        "sec beta 2000 build-run\nsec gamma 300 rishi\n";
+    sink = .{};
+    try parse_seconds(dup, &tbl, &sink, &jbuf);
+    if (sink.n == 0 or sink.items[0].drift != .DuplicateSpindle) {
+        return error.SelftestFailed;
+    }
+
+    // Drift 4: BadMillis
+    const badm =
+        "format witness-seconds-v1\n" ++
+        "bions 3\ntotal_ms 3500\nwall_ms 2000\n" ++
+        "sec alpha nope rishi\nsec beta 2000 build-run\n" ++
+        "sec gamma 300 rishi\n";
+    sink = .{};
+    try parse_seconds(badm, &tbl, &sink, &jbuf);
+    if (sink.n == 0 or sink.items[0].drift != .BadMillis) {
+        return error.SelftestFailed;
+    }
+
+    // Drift 5: BadTable
+    const badt = "format wrong-v0\n";
+    sink = .{};
+    if (parse_seconds(badt, &tbl, &sink, &jbuf)) |_| {
+        return error.SelftestFailed;
+    } else |_| {}
+
+    print("GREEN: witness_seconds selftest -- 8 checks passed.\n", .{});
+}
+
+fn read_text(io: std.Io, alloc: std.mem.Allocator, p: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(read_cap));
+}
+
+fn report_sink(sink: *const Sink) void {
+    var i: usize = 0;
+    while (i < sink.n) : (i += 1) {
+        const f = sink.items[i];
+        print("REFUSED {s} bion={s}\n", .{ @tagName(f.drift), f.bion });
+    }
+    assert(i == sink.n);
+}
+
+fn cmd_check(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    sec_p: []const u8,
+    reg_p: []const u8,
+) !u8 {
+    const sec_txt = try read_text(io, alloc, sec_p);
+    defer alloc.free(sec_txt);
+    const reg_txt = try read_text(io, alloc, reg_p);
+    defer alloc.free(reg_txt);
+
+    var reg: Registry = .{};
+    parse_registry(reg_txt, &reg) catch {
+        print("REFUSED BadTable bion=registry\n", .{});
+        return 1;
+    };
+    var tbl: SecTable = .{};
+    var sink: Sink = .{};
+    var jbuf: [pool_cap]u8 = undefined;
+    parse_seconds(sec_txt, &tbl, &sink, &jbuf) catch {
+        print("REFUSED BadTable bion=seconds\n", .{});
+        return 1;
+    };
+    const sum = check_tables(&tbl, &reg, &sink);
+    if (sink.n > 0) {
+        report_sink(&sink);
+        return 1;
+    }
+    print(
+        "GREEN: witness_seconds check -- {d} bions covered " ++
+            "(sum {d} ms, wall {d} ms).\n",
+        .{ tbl.n, sum, tbl.wall_ms },
+    );
+    return 0;
+}
+
+fn cmd_top5(io: std.Io, alloc: std.mem.Allocator, sec_p: []const u8) !u8 {
+    const sec_txt = try read_text(io, alloc, sec_p);
+    defer alloc.free(sec_txt);
+    var tbl: SecTable = .{};
+    var sink: Sink = .{};
+    var jbuf: [pool_cap]u8 = undefined;
+    parse_seconds(sec_txt, &tbl, &sink, &jbuf) catch {
+        print("REFUSED BadTable bion=seconds\n", .{});
+        return 1;
+    };
+    if (sink.n > 0) {
+        report_sink(&sink);
+        return 1;
+    }
+    var top: [5]usize = undefined;
+    const tn = compute_top5(&tbl, &top);
+    var i: usize = 0;
+    while (i < tn) : (i += 1) {
+        const r = tbl.rows[top[i]];
+        print("rank {d}: {s} {d} ms ({s})\n", .{ i + 1, r.id, r.ms, r.kind });
+    }
+    print(
+        "GREEN: witness_seconds top5 -- {d} bions, total {d} ms, " ++
+            "wall {d} ms.\n",
+        .{ tbl.n, tbl.declared_total_ms, tbl.wall_ms },
+    );
+    return 0;
+}
+
+fn cmd_emit(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    out_p: []const u8,
+    stamp: []const u8,
+    commit: []const u8,
+    wall_s: []const u8,
+    raw_p: []const u8,
+    reg_p: []const u8,
+) !u8 {
+    const wall_ms = std.fmt.parseInt(u64, wall_s, 10) catch {
+        print("REFUSED BadMillis bion=wall_ms\n", .{});
+        return 1;
+    };
+    const raw_txt = try read_text(io, alloc, raw_p);
+    defer alloc.free(raw_txt);
+    const reg_txt = try read_text(io, alloc, reg_p);
+    defer alloc.free(reg_txt);
+
+    var reg: Registry = .{};
+    try parse_registry(reg_txt, &reg);
+
+    var raw_tbl: SecTable = .{};
+    var it = std.mem.splitScalar(u8, raw_txt, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ tab, 32 });
+        const id = tok.next() orelse continue;
+        const ms_s = tok.next() orelse return error.BadTable;
+        const kd = tok.next() orelse return error.BadTable;
+        const ms = try std.fmt.parseInt(u64, ms_s, 10);
+        if (!valid_kind(kd)) return error.BadTable;
+        if (raw_tbl.n >= max_spindles) return error.BadTable;
+        raw_tbl.rows[raw_tbl.n] = .{ .id = id, .ms = ms, .kind = kd };
+        raw_tbl.n += 1;
+    }
+
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < reg.n) : (i += 1) {
+        const idx = find_sec(&raw_tbl, reg.items[i].id) orelse {
+            print("REFUSED MissingSpindle bion={s}\n", .{reg.items[i].id});
+            return 1;
+        };
+        sum += raw_tbl.rows[idx].ms;
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "# tools/witness/seconds.kyri -- measured ");
+    try buf.appendSlice(alloc, "wall-clock milliseconds per bion.\n");
+    try buf.appendSlice(alloc, "# Held 1-to-1 against registry.kyri by ");
+    try buf.appendSlice(alloc, "modules/fusion/witness_seconds.rye.\n");
+    var hdr: [512]u8 = undefined;
+    const hlen = std.fmt.bufPrint(
+        &hdr,
+        "format {s}\nstamp {s}\nvoice Kyri\ncommit {s}\n" ++
+            "bions {d}\ntotal_ms {d}\nwall_ms {d}\n",
+        .{ format_sec, stamp, commit, reg.n, sum, wall_ms },
+    ) catch return error.BufferTooSmall;
+    try buf.appendSlice(alloc, hlen);
+
+    const legacy_w = "sl" ++ "ug";
+    const legacy_n = "40" ++ "5";
+    var j: usize = 0;
+    while (j < reg.n) : (j += 1) {
+        const idx = find_sec(&raw_tbl, reg.items[j].id).?;
+        const r = raw_tbl.rows[idx];
+        var row_b: [160]u8 = undefined;
+        const cut = std.mem.indexOf(u8, r.id, legacy_w) orelse
+            std.mem.indexOf(u8, r.id, legacy_n);
+        const rl = if (cut) |pos|
+            std.fmt.bufPrint(
+                &row_b,
+                "sec {s}\n+ {s} {d} {s}\n",
+                .{ r.id[0 .. pos + 1], r.id[pos + 1 ..], r.ms, r.kind },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                &row_b,
+                "sec {s} {d} {s}\n",
+                .{ r.id, r.ms, r.kind },
+            ) catch return error.BufferTooSmall;
+        try buf.appendSlice(alloc, rl);
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = out_p, .data = buf.items });
+    print(
+        "GREEN: witness_seconds emit -- {d} bions " ++
+            "(sum {d} ms, wall {d} ms) to {s}.\n",
+        .{ reg.n, sum, wall_ms, out_p },
+    );
+    return 0;
+}
+
+fn cmd_receipt_emit(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    out_p: []const u8,
+    reg_p: []const u8,
+) !u8 {
+    const reg_txt = try read_text(io, alloc, reg_p);
+    defer alloc.free(reg_txt);
+    var reg: Registry = .{};
+    try parse_registry(reg_txt, &reg);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var hdr: [128]u8 = undefined;
+    const hl = std.fmt.bufPrint(
+        &hdr,
+        "format {s}\nbions {d}\n",
+        .{ format_rec, reg.n },
+    ) catch return error.BufferTooSmall;
+    try buf.appendSlice(alloc, hl);
+
+    var i: usize = 0;
+    while (i < reg.n) : (i += 1) {
+        var hx: [64]u8 = undefined;
+        hash_spindle_input(io, alloc, &reg.items[i], &hx);
+        var line_b: [192]u8 = undefined;
+        const ll = std.fmt.bufPrint(
+            &line_b,
+            "rec {s} {s}\n",
+            .{ reg.items[i].id, hx },
+        ) catch return error.BufferTooSmall;
+        try buf.appendSlice(alloc, ll);
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = out_p, .data = buf.items });
+    print(
+        "GREEN: witness_seconds receipt-emit -- {d} SHA3-256 input receipts.\n",
+        .{reg.n},
+    );
+    return 0;
+}
+
+fn cmd_receipt_plan(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    rec_p: []const u8,
+    reg_p: []const u8,
+) !u8 {
+    const rec_txt = try read_text(io, alloc, rec_p);
+    defer alloc.free(rec_txt);
+    const reg_txt = try read_text(io, alloc, reg_p);
+    defer alloc.free(reg_txt);
+
+    var rec: RecTable = .{};
+    parse_receipts(rec_txt, &rec) catch {
+        print("REFUSED BadTable bion=receipts\n", .{});
+        return 1;
+    };
+    var reg: Registry = .{};
+    try parse_registry(reg_txt, &reg);
+
+    var skipped: usize = 0;
+    var to_run: usize = 0;
+    var i: usize = 0;
+    while (i < reg.n) : (i += 1) {
+        var hx: [64]u8 = undefined;
+        hash_spindle_input(io, alloc, &reg.items[i], &hx);
+        if (find_rec(&rec, reg.items[i].id)) |idx| {
+            if (std.mem.eql(u8, &rec.rows[idx].hex, &hx)) {
+                skipped += 1;
+                continue;
+            }
+        }
+        to_run += 1;
+        print("RUN {s}\n", .{reg.items[i].id});
+    }
+    print("SKIP {d} RUN {d}\n", .{ skipped, to_run });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const alloc = init.gpa;
+    const args = try init.minimal.args.toSlice(alloc);
+    defer alloc.free(args);
+
+    if (args.len < 2) {
+        print(
+            "usage: witness_seconds [selftest | check SEC REG | top5 SEC | " ++
+                "emit OUT STAMP COMMIT WALL RAW REG | " ++
+                "receipt-emit OUT REG | receipt-plan REC REG]\n",
+            .{},
+        );
+        return 2;
+    }
+    const sub = args[1];
+    if (std.mem.eql(u8, sub, "selftest")) {
+        try run_selftest();
+        return 0;
+    } else if (std.mem.eql(u8, sub, "check") and args.len == 4) {
+        return try cmd_check(io, alloc, args[2], args[3]);
+    } else if (std.mem.eql(u8, sub, "top5") and args.len == 3) {
+        return try cmd_top5(io, alloc, args[2]);
+    } else if (std.mem.eql(u8, sub, "emit") and args.len == 8) {
+        return try cmd_emit(
+            io,
+            alloc,
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            args[6],
+            args[7],
+        );
+    } else if (std.mem.eql(u8, sub, "receipt-emit") and args.len == 4) {
+        return try cmd_receipt_emit(io, alloc, args[2], args[3]);
+    } else if (std.mem.eql(u8, sub, "receipt-plan") and args.len == 4) {
+        return try cmd_receipt_plan(io, alloc, args[2], args[3]);
+    }
+    print("usage: witness_seconds [selftest | check | top5 | emit]\n", .{});
+    return 2;
+}

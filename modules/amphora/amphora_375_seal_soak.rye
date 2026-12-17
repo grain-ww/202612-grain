@@ -1,0 +1,585 @@
+//! modules/amphora/amphora_375_seal_soak.rye -- BION #353:
+//! 8-Core 375-Vessel Amphora Sealed-Envelope & Manifest Audit Soak!
+//!
+//! Stamp: `20261206.042739`
+//! Ring 2 (`modules/amphora`) reaching downward to Ring 0
+//! (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15`
+//! Vaults x `25` Vessels (`375` vessels total) inside a `131,072 B` Ring-0
+//! Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Live SHA3-256 resin envelope sealing & manifest audit across `64 B`
+//!     bounded payloads (`AMPH375\x01` magic, vault key-tag binding, monotonic
+//!     epoch, payload digest, & keyed manifest seal),
+//!   - `fwd == rev` commutative vault-manifest fold convergence,
+//!     `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts,
+//!     and `8 + 3` named refusals (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.042739";
+const nl: u8 = 10;
+
+pub const num_vaults: usize = 15;
+pub const vessels_per_vault: usize = 25;
+pub const total_vessels: usize = num_vaults * vessels_per_vault; // 375
+pub const max_payload_bytes: usize = 64;
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+pub const magic_bytes = [8]u8{ 'A', 'M', 'P', 'H', '3', '7', '5', 1 };
+
+pub const AmphoraSoakError = error{
+    EnvelopeMagicMismatch,
+    PayloadSizeOutOfBounds,
+    KeyTagMismatch,
+    EpochRegression,
+    PayloadTamperDetected,
+    ManifestSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const VesselEnvelope = struct {
+    magic: [8]u8,
+    vault_id: u16,
+    vessel_id: u16,
+    payload_len: u16,
+    pad: u16,
+    epoch: u32,
+    key_tag: u32,
+    payload_hash: [32]u8,
+    manifest_seal: [32]u8,
+    payload: [max_payload_bytes]u8,
+};
+
+pub const VaultBook = struct {
+    vault_id: u16,
+    pad: [2]u8,
+    envelopes_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    verified_bytes: u64,
+    vault_fold: [32]u8,
+    vault_root: [32]u8,
+};
+
+pub const VesselState = struct {
+    last_epoch: u32,
+    sealed_ok: u32,
+    guard_hits: u32,
+    verified_bytes: u32,
+    vault_id: u16,
+    vessel_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    v_start: usize,
+    v_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .v_start = 0, .v_end = 2 },
+    .{ .v_start = 2, .v_end = 4 },
+    .{ .v_start = 4, .v_end = 6 },
+    .{ .v_start = 6, .v_end = 8 },
+    .{ .v_start = 8, .v_end = 10 },
+    .{ .v_start = 10, .v_end = 12 },
+    .{ .v_start = 12, .v_end = 14 },
+    .{ .v_start = 14, .v_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) AmphoraSoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].v_start != next or
+            slices[i].v_end <= slices[i].v_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].v_end;
+    }
+    if (next != num_vaults) return error.InvalidLanePartition;
+}
+
+pub fn expected_key_tag(vault: usize) u32 {
+    var h = Sha3_256.init(.{});
+    var vb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &vb, @intCast(vault), .little);
+    h.update("AMPH375.VAULT.KEY.V1:");
+    h.update(&vb);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.mem.readInt(u32, out[0..4], .little);
+}
+
+fn compute_manifest_seal(env: *const VesselEnvelope) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var hdr: [16]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], env.vault_id, .little);
+    std.mem.writeInt(u16, hdr[2..4], env.vessel_id, .little);
+    std.mem.writeInt(u16, hdr[4..6], env.payload_len, .little);
+    std.mem.writeInt(u16, hdr[6..8], 0, .little);
+    std.mem.writeInt(u32, hdr[8..12], env.epoch, .little);
+    std.mem.writeInt(u32, hdr[12..16], env.key_tag, .little);
+    h.update("AMPH375.SEAL.V1:");
+    h.update(&env.magic);
+    h.update(&hdr);
+    h.update(&env.payload_hash);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn seal_vessel_envelope(
+    vault: usize,
+    vessel: usize,
+    round: u32,
+) VesselEnvelope {
+    var env: VesselEnvelope = .{
+        .magic = magic_bytes,
+        .vault_id = @intCast(vault),
+        .vessel_id = @intCast(vessel),
+        .payload_len = @intCast(max_payload_bytes),
+        .pad = 0,
+        .epoch = round + 1,
+        .key_tag = expected_key_tag(vault),
+        .payload_hash = @splat(0),
+        .manifest_seal = @splat(0),
+        .payload = @splat(0),
+    };
+    var i: usize = 0;
+    while (i < max_payload_bytes) : (i += 1) {
+        const v: u32 = @intCast((vault * 31 + vessel * 17 + round * 13 +
+            i * 7 + 41) & 0x7f);
+        env.payload[i] = @intCast(0x20 + (v % 95));
+    }
+    Sha3_256.hash(env.payload[0..env.payload_len], &env.payload_hash, .{});
+    env.manifest_seal = compute_manifest_seal(&env);
+    return env;
+}
+
+pub fn audit_and_fold_envelope(
+    book: *VaultBook,
+    state: *VesselState,
+    env: *const VesselEnvelope,
+) AmphoraSoakError!void {
+    if (!std.mem.eql(u8, &env.magic, &magic_bytes)) {
+        return error.EnvelopeMagicMismatch;
+    }
+    if (env.payload_len == 0 or env.payload_len > max_payload_bytes) {
+        return error.PayloadSizeOutOfBounds;
+    }
+    if (env.key_tag != expected_key_tag(env.vault_id)) {
+        return error.KeyTagMismatch;
+    }
+    if (env.epoch <= state.last_epoch) {
+        return error.EpochRegression;
+    }
+
+    var actual_hash: [32]u8 = undefined;
+    Sha3_256.hash(env.payload[0..env.payload_len], &actual_hash, .{});
+    if (!std.mem.eql(u8, &actual_hash, &env.payload_hash)) {
+        return error.PayloadTamperDetected;
+    }
+
+    const actual_seal = compute_manifest_seal(env);
+    if (!std.mem.eql(u8, &actual_seal, &env.manifest_seal)) {
+        return error.ManifestSealMismatch;
+    }
+
+    // Commutative XOR-of-SHA3-256 fold into VaultBook.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], env.vault_id, .little);
+    std.mem.writeInt(u16, meta[2..4], env.vessel_id, .little);
+    std.mem.writeInt(u32, meta[4..8], env.epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], env.payload_len, .little);
+    h.update("AMPH375.FOLD.V1:");
+    h.update(&meta);
+    h.update(&actual_seal);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&book.vault_fold, leaf) |*slot, b| slot.* ^= b;
+
+    state.last_epoch = env.epoch;
+    state.sealed_ok += 1;
+    state.verified_bytes += env.payload_len;
+    state.last_seal_hi = std.mem.readInt(u64, actual_seal[0..8], .little);
+    book.envelopes_ok += 1;
+    book.verified_bytes += env.payload_len;
+}
+
+pub fn run_vault(
+    book: *VaultBook,
+    vessels: []VesselState,
+    vault: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < vessels_per_vault) : (step += 1) {
+            const v = if (reverse) vessels_per_vault - 1 - step else step;
+            const env = seal_vessel_envelope(vault, v, r);
+            if ((v + r) % 5 == 0) {
+                // Planted guard refusal probe (1 of 5 vessels per round).
+                var bad = env;
+                const mode = (vault + v + r) % 4;
+                if (mode == 0) {
+                    bad.magic[0] = 'X';
+                } else if (mode == 1) {
+                    bad.key_tag ^= 0x55aa;
+                } else if (mode == 2) {
+                    bad.payload[0] ^= 0x01;
+                } else {
+                    bad.manifest_seal[0] ^= 0x80;
+                }
+                const res = audit_and_fold_envelope(book, &vessels[v], &bad);
+                assert(res == error.EnvelopeMagicMismatch or
+                    res == error.KeyTagMismatch or
+                    res == error.PayloadTamperDetected or
+                    res == error.ManifestSealMismatch);
+                book.guard_refusals += 1;
+                vessels[v].guard_hits += 1;
+            }
+            audit_and_fold_envelope(book, &vessels[v], &env) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [20]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], book.vault_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], book.envelopes_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], book.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], book.verified_bytes, .little);
+    h.update("AMPH375.VAULT.V1:");
+    h.update(&buf);
+    h.update(&book.vault_fold);
+    h.final(&book.vault_root);
+}
+
+const WorkerCtx = struct {
+    books: []VaultBook,
+    vessels: []VesselState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var v = ctx.slice.v_start;
+    while (v < ctx.slice.v_end) : (v += 1) {
+        const base = v * vessels_per_vault;
+        run_vault(
+            &ctx.books[v],
+            ctx.vessels[base .. base + vessels_per_vault],
+            v,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    envelopes_ok: u64,
+    guard_refusals: u64,
+    verified_bytes: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { books: []VaultBook, vessels: []VesselState } {
+    const book_bytes = region.alloc(
+        @intCast(num_vaults * @sizeOf(VaultBook)),
+    ) catch unreachable;
+    const ves_bytes = region.alloc(
+        @intCast(total_vessels * @sizeOf(VesselState)),
+    ) catch unreachable;
+    const books: []VaultBook = @alignCast(
+        std.mem.bytesAsSlice(VaultBook, book_bytes),
+    );
+    const vessels: []VesselState = @alignCast(
+        std.mem.bytesAsSlice(VesselState, ves_bytes),
+    );
+
+    var v: usize = 0;
+    while (v < num_vaults) : (v += 1) {
+        books[v] = .{
+            .vault_id = @intCast(v),
+            .pad = .{ 0, 0 },
+            .envelopes_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .verified_bytes = 0,
+            .vault_fold = @splat(0),
+            .vault_root = @splat(0),
+        };
+        var k: usize = 0;
+        while (k < vessels_per_vault) : (k += 1) {
+            vessels[v * vessels_per_vault + k] = .{
+                .last_epoch = 0,
+                .sealed_ok = 0,
+                .guard_hits = 0,
+                .verified_bytes = 0,
+                .vault_id = @intCast(v),
+                .vessel_id = @intCast(k),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .books = books, .vessels = vessels };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) AmphoraSoakError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = world.books,
+                .vessels = world.vessels,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var v: usize = 0;
+        while (v < num_vaults) : (v += 1) {
+            const base = v * vessels_per_vault;
+            run_vault(
+                &world.books[v],
+                world.vessels[base .. base + vessels_per_vault],
+                v,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var env_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var ver_bytes: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("AMPH375.ROOT.V1:");
+    for (world.books) |b| {
+        env_ok += b.envelopes_ok;
+        guard_ref += b.guard_refusals;
+        ver_bytes += b.verified_bytes;
+        gh.update(&b.vault_root);
+    }
+    for (world.vessels) |vs| {
+        if (vs.sealed_ok == rounds) quorum += 1;
+    }
+    if (quorum != total_vessels) return error.QuorumShortfall;
+    if (ver_bytes != env_ok * max_payload_bytes) {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .envelopes_ok = env_ok,
+        .guard_refusals = guard_ref,
+        .verified_bytes = ver_bytes,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: AmphoraSoakError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. EnvelopeMagicMismatch
+    var e1 = seal_vessel_envelope(0, 0, 0);
+    e1.magic[0] = 'Z';
+    expect_err(
+        audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e1),
+        error.EnvelopeMagicMismatch,
+    );
+    ref += 1;
+
+    // 2. PayloadSizeOutOfBounds
+    var e2 = seal_vessel_envelope(0, 0, 0);
+    e2.payload_len = 0;
+    expect_err(
+        audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e2),
+        error.PayloadSizeOutOfBounds,
+    );
+    ref += 1;
+
+    // 3. KeyTagMismatch
+    var e3 = seal_vessel_envelope(0, 0, 0);
+    e3.key_tag ^= 0x1111;
+    expect_err(
+        audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e3),
+        error.KeyTagMismatch,
+    );
+    ref += 1;
+
+    // 4. PayloadTamperDetected
+    var e4 = seal_vessel_envelope(0, 0, 0);
+    e4.payload[5] ^= 0x0f;
+    expect_err(
+        audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e4),
+        error.PayloadTamperDetected,
+    );
+    ref += 1;
+
+    // 5. ManifestSealMismatch
+    var e5 = seal_vessel_envelope(0, 0, 0);
+    e5.manifest_seal[3] ^= 0x40;
+    expect_err(
+        audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e5),
+        error.ManifestSealMismatch,
+    );
+    ref += 1;
+
+    // 6. EpochRegression
+    const e6 = seal_vessel_envelope(0, 0, 0);
+    audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e6) catch
+        unreachable;
+    expect_err(
+        audit_and_fold_envelope(&world.books[0], &world.vessels[0], &e6),
+        error.EpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[4].v_end = 9;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "AMPH375.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: AmphoraSoakError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("AMPH375.SEAL.AUDIT.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: amphora_375_seal_soak -- 375 vessels (15x25), " ++
+            "8 workers, {d} rounds, {d} sealed ({d} B resin, " ++
+            "{d} guard-ref), fwd==rev, quorum={d}/375, Tally Region " ++
+            "{d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.envelopes_ok,
+            par_fwd.verified_bytes,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

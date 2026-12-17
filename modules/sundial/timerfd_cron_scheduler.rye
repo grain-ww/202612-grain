@@ -1,0 +1,770 @@
+//! Sundial Linux timerfd + epoll Multi-Job Cron Scheduler & Drift Auditor.
+//!
+//! 20261206-215544-est | Cancer 1264 | Orbit 35 | Bion #511
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel multi-job scheduler combining:
+//!   1. Declarative `.kyri` schedule parser (`job <name> <period_ms> <runs>`).
+//!   2. One independent `timerfd_create(.MONOTONIC)` descriptor per job plus
+//!      `signalfd(SIGINT | SIGTERM)` multiplexed inside ONE `epoll_wait` loop.
+//!   3. Monotonic `clock_gettime(.MONOTONIC)` cadence drift auditing, overrun
+//!      counting, deterministic SHA3-256 execution root, atomic `.kyri` receipt
+//!      verification (`--verify`), and 14 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const cron_version = "20261206.215544";
+pub const max_path_len: usize = 200;
+pub const max_jobs: usize = 8;
+pub const max_name_len: usize = 24;
+pub const min_period_ms: u64 = 5;
+pub const max_period_ms: u64 = 60_000;
+pub const max_runs_limit: u32 = 64;
+
+const tag_signal: u64 = 1000;
+
+pub const CronError = error{
+    BadArgs,
+    BadPath,
+    BadFormat,
+    EmptySchedule,
+    TooManyJobs,
+    DuplicateJob,
+    BadJobName,
+    BadPeriod,
+    BadRuns,
+    MissingField,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    KernelFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const JobSpec = struct {
+    nlen: u8,
+    name: [max_name_len]u8,
+    period_ms: u64,
+    target_runs: u32,
+
+    pub fn name_slice(self: *const JobSpec) []const u8 {
+        return self.name[0..self.nlen];
+    }
+};
+
+pub const Schedule = struct {
+    count: usize,
+    jobs: [max_jobs]JobSpec,
+};
+
+pub const CronReceipt = struct {
+    jobs: u32,
+    fires: u32,
+    overruns: u64,
+    max_drift_us: u64,
+    root: [32]u8,
+    sha3: [32]u8,
+};
+
+pub fn validate_path(path: []const u8) CronError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_job_name(name: []const u8) CronError!void {
+    if (name.len == 0 or name.len > max_name_len) return error.BadJobName;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '_' or c == '-';
+        if (!ok) return error.BadJobName;
+    }
+}
+
+pub fn validate_job_bounds(period_ms: u64, runs: u32) CronError!void {
+    if (period_ms < min_period_ms or period_ms > max_period_ms) {
+        return error.BadPeriod;
+    }
+    if (runs == 0 or runs > max_runs_limit) return error.BadRuns;
+}
+
+pub fn parse_schedule_kyri(text: []const u8) CronError!Schedule {
+    var sched: Schedule = undefined;
+    sched.count = 0;
+    var got_fmt = false;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, " \t");
+        const head = tok.next() orelse continue;
+        if (std.mem.eql(u8, head, "format")) {
+            const fv = tok.next() orelse return error.BadFormat;
+            if (!std.mem.eql(u8, fv, "timerfd-cron-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, head, "job")) {
+            const nm = tok.next() orelse return error.BadFormat;
+            const ps = tok.next() orelse return error.BadFormat;
+            const rs = tok.next() orelse return error.BadFormat;
+            try validate_job_name(nm);
+            const pms = std.fmt.parseInt(u64, ps, 10) catch {
+                return error.BadPeriod;
+            };
+            const tr = std.fmt.parseInt(u32, rs, 10) catch {
+                return error.BadRuns;
+            };
+            try validate_job_bounds(pms, tr);
+            var j: usize = 0;
+            while (j < sched.count) : (j += 1) {
+                if (std.mem.eql(u8, sched.jobs[j].name_slice(), nm)) {
+                    return error.DuplicateJob;
+                }
+            }
+            if (sched.count >= max_jobs) return error.TooManyJobs;
+            var spec: JobSpec = undefined;
+            spec.nlen = @intCast(nm.len);
+            spec.name = @splat(0);
+            @memcpy(spec.name[0..nm.len], nm);
+            spec.period_ms = pms;
+            spec.target_runs = tr;
+            sched.jobs[sched.count] = spec;
+            sched.count += 1;
+        } else {
+            return error.BadFormat;
+        }
+    }
+    if (!got_fmt) return error.BadFormat;
+    if (sched.count == 0) return error.EmptySchedule;
+    return sched;
+}
+
+pub fn compute_job_fire_digest(name: []const u8, run_idx: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("timerfd-cron-fire-v1|");
+    h.update(name);
+    h.update("|");
+    var rb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rb, run_idx, .little);
+    h.update(&rb);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_schedule_root(
+    sched: *const Schedule,
+    job_hashes: []const [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("timerfd-cron-root-v1|");
+    var i: usize = 0;
+    while (i < sched.count) : (i += 1) {
+        h.update(sched.jobs[i].name_slice());
+        h.update("|");
+        h.update(&job_hashes[i]);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_receipt_sha3(
+    jobs: u32,
+    fires: u32,
+    overruns: u64,
+    max_drift_us: u64,
+    root: [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("timerfd-cron-receipt-v1|");
+    var buf: [24]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], jobs, .little);
+    std.mem.writeInt(u32, buf[4..8], fires, .little);
+    std.mem.writeInt(u64, buf[8..16], overruns, .little);
+    std.mem.writeInt(u64, buf[16..24], max_drift_us, .little);
+    h.update(&buf);
+    h.update(&root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hex_nibble(c: u8) CronError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex32(hex: []const u8) CronError![32]u8 {
+    if (hex.len != 64) return error.BadHexLength;
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+pub fn format_receipt_kyri(r: CronReceipt, out: []u8) CronError![]const u8 {
+    var rhb: [64]u8 = undefined;
+    var shb: [64]u8 = undefined;
+    const rhex = encode_hex(&r.root, &rhb);
+    const shex = encode_hex(&r.sha3, &shb);
+    return std.fmt.bufPrint(
+        out,
+        "format timerfd-cron-receipt-v1\n" ++
+            "jobs {d}\nfires {d}\noverruns {d}\nmax_drift_us {d}\n" ++
+            "root {s}\nsha3 {s}\n",
+        .{ r.jobs, r.fires, r.overruns, r.max_drift_us, rhex, shex },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_receipt_kyri(text: []const u8) CronError!CronReceipt {
+    var got_fmt = false;
+    var jobs: ?u32 = null;
+    var fires: ?u32 = null;
+    var overruns: ?u64 = null;
+    var max_drift_us: ?u64 = null;
+    var root_opt: ?[32]u8 = null;
+    var sha3_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "timerfd-cron-receipt-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, k, "jobs")) {
+            jobs = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "fires")) {
+            fires = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "overruns")) {
+            overruns = std.fmt.parseInt(u64, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "max_drift_us")) {
+            max_drift_us = std.fmt.parseInt(u64, v, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, k, "root")) {
+            root_opt = try decode_hex32(v);
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            sha3_opt = try decode_hex32(v);
+        }
+    }
+    if (!got_fmt or jobs == null or fires == null or overruns == null or
+        max_drift_us == null or root_opt == null or sha3_opt == null)
+    {
+        return error.MissingField;
+    }
+    const exp = compute_receipt_sha3(
+        jobs.?,
+        fires.?,
+        overruns.?,
+        max_drift_us.?,
+        root_opt.?,
+    );
+    if (!std.mem.eql(u8, &exp, &sha3_opt.?)) return error.DigestMismatch;
+    return CronReceipt{
+        .jobs = jobs.?,
+        .fires = fires.?,
+        .overruns = overruns.?,
+        .max_drift_us = max_drift_us.?,
+        .root = root_opt.?,
+        .sha3 = sha3_opt.?,
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) CronError![:0]const u8 {
+    if (path.len == 0 or path.len >= 240) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) CronError!void {
+    try validate_path(path);
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tb, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    tb[ts.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tb[0..ts.len :0]);
+    var db: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &db);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) CronError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(rrc);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn mono_now_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(ts.sec);
+    const n: u64 = @intCast(ts.nsec);
+    return s * 1_000_000 + n / 1_000;
+}
+
+fn create_signalfd() CronError!i32 {
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .TERM);
+    linux.sigaddset(&mask, .INT);
+    const pm = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    if (linux.errno(pm) != .SUCCESS) return error.KernelFailed;
+    const rc = linux.signalfd(
+        -1,
+        &mask,
+        linux.SFD.CLOEXEC | linux.SFD.NONBLOCK,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+    return @intCast(rc);
+}
+
+fn epoll_add(epfd: i32, fd: i32, tag: u64) CronError!void {
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag },
+    };
+    if (linux.errno(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev)) !=
+        .SUCCESS)
+    {
+        return error.KernelFailed;
+    }
+}
+
+pub fn run_scheduler(
+    sched: *const Schedule,
+    receipt_path: []const u8,
+) CronError!CronReceipt {
+    try validate_path(receipt_path);
+
+    const sfd = try create_signalfd();
+    defer _ = linux.close(sfd);
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+    try epoll_add(epfd, sfd, tag_signal);
+
+    var tfds: [max_jobs]i32 = @splat(-1);
+    defer {
+        var c: usize = 0;
+        while (c < sched.count) : (c += 1) {
+            if (tfds[c] >= 0) _ = linux.close(tfds[c]);
+        }
+    }
+
+    var start_us: [max_jobs]u64 = undefined;
+    var runs_done: [max_jobs]u32 = @splat(0);
+    var job_chains: [max_jobs][32]u8 = undefined;
+    var remaining_jobs: usize = sched.count;
+
+    var i: usize = 0;
+    while (i < sched.count) : (i += 1) {
+        const t_rc = linux.timerfd_create(
+            .MONOTONIC,
+            .{ .CLOEXEC = true, .NONBLOCK = true },
+        );
+        if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+        tfds[i] = @intCast(t_rc);
+        try epoll_add(epfd, tfds[i], @intCast(i));
+
+        const pms = sched.jobs[i].period_ms;
+        const secs: isize = @intCast(pms / 1000);
+        const nsecs: isize = @intCast((pms % 1000) * 1_000_000);
+        const spec = linux.itimerspec{
+            .it_interval = .{ .sec = secs, .nsec = nsecs },
+            .it_value = .{ .sec = secs, .nsec = nsecs },
+        };
+        start_us[i] = mono_now_us();
+        if (linux.errno(linux.timerfd_settime(tfds[i], .{}, &spec, null)) !=
+            .SUCCESS)
+        {
+            return error.KernelFailed;
+        }
+        job_chains[i] = @splat(0);
+    }
+
+    var total_fires: u32 = 0;
+    var overruns: u64 = 0;
+    var max_drift_us: u64 = 0;
+    var events: [16]linux.epoll_event = undefined;
+
+    while (remaining_jobs > 0) {
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 5_000);
+        const ne = linux.errno(nrc);
+        if (ne == .INTR) continue;
+        if (ne != .SUCCESS or nrc == 0) return error.KernelFailed;
+
+        var e: usize = 0;
+        while (e < nrc) : (e += 1) {
+            const tag = events[e].data.u64;
+            if (tag == tag_signal) return error.KernelFailed;
+            const idx: usize = @intCast(tag);
+            var exp: u64 = 0;
+            const rrc = linux.read(
+                tfds[idx],
+                std.mem.asBytes(&exp).ptr,
+                @sizeOf(u64),
+            );
+            if (linux.errno(rrc) != .SUCCESS or rrc != @sizeOf(u64)) continue;
+            if (exp > 1) overruns += (exp - 1);
+
+            const now = mono_now_us();
+            var tick: u64 = 0;
+            while (tick < exp and
+                runs_done[idx] < sched.jobs[idx].target_runs) : (tick += 1)
+            {
+                runs_done[idx] += 1;
+                total_fires += 1;
+                const step_us: u64 = sched.jobs[idx].period_ms * 1000;
+                const expected_us = start_us[idx] +
+                    (@as(u64, runs_done[idx]) * step_us);
+                const drift: u64 = if (now >= expected_us)
+                    now - expected_us
+                else
+                    expected_us - now;
+                if (drift > max_drift_us) max_drift_us = drift;
+
+                const fdig = compute_job_fire_digest(
+                    sched.jobs[idx].name_slice(),
+                    runs_done[idx],
+                );
+                var ch = Sha3_256.init(.{});
+                ch.update(&job_chains[idx]);
+                ch.update(&fdig);
+                ch.final(&job_chains[idx]);
+            }
+
+            if (runs_done[idx] >= sched.jobs[idx].target_runs) {
+                const zero_spec = linux.itimerspec{
+                    .it_interval = .{ .sec = 0, .nsec = 0 },
+                    .it_value = .{ .sec = 0, .nsec = 0 },
+                };
+                _ = linux.timerfd_settime(tfds[idx], .{}, &zero_spec, null);
+                _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, tfds[idx], null);
+                remaining_jobs -= 1;
+            }
+        }
+    }
+
+    const root = compute_schedule_root(sched, job_chains[0..sched.count]);
+    const sha3 = compute_receipt_sha3(
+        @intCast(sched.count),
+        total_fires,
+        overruns,
+        max_drift_us,
+        root,
+    );
+    const rec = CronReceipt{
+        .jobs = @intCast(sched.count),
+        .fires = total_fires,
+        .overruns = overruns,
+        .max_drift_us = max_drift_us,
+        .root = root,
+        .sha3 = sha3,
+    };
+    var kbuf: [512]u8 = undefined;
+    const ktxt = try format_receipt_kyri(rec, &kbuf);
+    try write_atomic_file(receipt_path, ktxt);
+    return rec;
+}
+
+fn run_selftest() CronError!void {
+    var refusals: u32 = 0;
+
+    // 1. BadPath
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 2. BadFormat (wrong header)
+    if (parse_schedule_kyri("format bad\njob a 10 1\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadFormat);
+        refusals += 1;
+    }
+    // 3. EmptySchedule
+    if (parse_schedule_kyri("format timerfd-cron-v1\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.EmptySchedule);
+        refusals += 1;
+    }
+    // 4. DuplicateJob
+    const dup = "format timerfd-cron-v1\njob hb 15 2\njob hb 20 2\n";
+    if (parse_schedule_kyri(dup)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.DuplicateJob);
+        refusals += 1;
+    }
+    // 5. BadJobName
+    const bn = "format timerfd-cron-v1\njob BAD! 15 2\n";
+    if (parse_schedule_kyri(bn)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadJobName);
+        refusals += 1;
+    }
+    // 6. BadPeriod (too small)
+    const bp1 = "format timerfd-cron-v1\njob hb 1 2\n";
+    if (parse_schedule_kyri(bp1)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPeriod);
+        refusals += 1;
+    }
+    // 7. BadPeriod (too large)
+    const bp2 = "format timerfd-cron-v1\njob hb 99999 2\n";
+    if (parse_schedule_kyri(bp2)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPeriod);
+        refusals += 1;
+    }
+    // 8. BadRuns (0)
+    const br = "format timerfd-cron-v1\njob hb 15 0\n";
+    if (parse_schedule_kyri(br)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadRuns);
+        refusals += 1;
+    }
+
+    // Valid schedule + receipt codec round-trip + refusals 9, 10
+    const good =
+        "format timerfd-cron-v1\n" ++
+        "job heartbeat 15 4\n" ++
+        "job snapshot 25 3\n" ++
+        "job audit 40 2\n";
+    const sc = try parse_schedule_kyri(good);
+    assert(sc.count == 3 and sc.jobs[0].target_runs == 4);
+
+    const zroot: [32]u8 = @splat(0x5a);
+    const rec = CronReceipt{
+        .jobs = 3,
+        .fires = 9,
+        .overruns = 0,
+        .max_drift_us = 250,
+        .root = zroot,
+        .sha3 = compute_receipt_sha3(3, 9, 0, 250, zroot),
+    };
+    var kbuf: [512]u8 = undefined;
+    const ktxt = try format_receipt_kyri(rec, &kbuf);
+    const parsed = try parse_receipt_kyri(ktxt);
+    assert(parsed.jobs == 3 and parsed.fires == 9);
+
+    // 9. MissingField
+    const trunc = "format timerfd-cron-receipt-v1\njobs 3\n";
+    if (parse_receipt_kyri(trunc)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+    // 10. DigestMismatch
+    var tam: [512]u8 = undefined;
+    @memcpy(tam[0..ktxt.len], ktxt);
+    const idx = std.mem.indexOf(u8, tam[0..ktxt.len], "fires 9").?;
+    tam[idx + 6] = '8';
+    if (parse_receipt_kyri(tam[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    assert(refusals == 10);
+    print("TIMERFD_CRON_SELFTEST_OK refusals={d}\n", .{refusals});
+}
+
+fn print_refusal(err: CronError) void {
+    print("REFUSED {s}\n", .{@errorName(err)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const demo_sched =
+            "format timerfd-cron-v1\n" ++
+            "job heartbeat 15 4\n" ++
+            "job snapshot 25 3\n" ++
+            "job audit 40 2\n";
+        const sc = parse_schedule_kyri(demo_sched) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = run_scheduler(&sc, args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var dbuf: [512]u8 = undefined;
+        const dtxt = read_file_small(args[2], &dbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const drec = parse_receipt_kyri(dtxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        if (!std.mem.eql(u8, &drec.sha3, &rec.sha3)) {
+            print_refusal(error.DigestMismatch);
+            std.process.exit(1);
+        }
+        var rhb: [64]u8 = undefined;
+        const rhex = encode_hex(&rec.root, &rhb);
+        print(
+            "TIMERFD_CRON_OK jobs={d} fires={d} overruns={d} " ++
+                "max_drift_us={d} root={s}\n",
+            .{
+                rec.jobs,
+                rec.fires,
+                rec.overruns,
+                rec.max_drift_us,
+                rhex[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--run")) {
+        if (args.len != 4) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var sbuf: [2048]u8 = undefined;
+        const stxt = read_file_small(args[2], &sbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const sc = parse_schedule_kyri(stxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = run_scheduler(&sc, args[3]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhb: [64]u8 = undefined;
+        const rhex = encode_hex(&rec.root, &rhb);
+        print(
+            "TIMERFD_CRON_OK jobs={d} fires={d} overruns={d} " ++
+                "max_drift_us={d} root={s}\n",
+            .{
+                rec.jobs,
+                rec.fires,
+                rec.overruns,
+                rec.max_drift_us,
+                rhex[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var dbuf: [512]u8 = undefined;
+        const dtxt = read_file_small(args[2], &dbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = parse_receipt_kyri(dtxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhb: [64]u8 = undefined;
+        const rhex = encode_hex(&rec.root, &rhb);
+        print("TIMERFD_CRON_VERIFY_OK jobs={d} fires={d} root={s}\n", .{
+            rec.jobs,
+            rec.fires,
+            rhex[0..16],
+        });
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

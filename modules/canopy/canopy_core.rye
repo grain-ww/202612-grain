@@ -1,0 +1,412 @@
+//! modules/canopy/canopy_core.rye -- Bounded treap / sorted-map.
+//!
+//! Canopy (`20261128.185916`): A treap (tree + heap) where each
+//! node carries a key (BST-ordered) and a priority (max-heap-
+//! ordered). Priorities derive from SHA3-256 of the key, so the
+//! treap shape is deterministic and reproducible across peers for
+//! identical datasets. All nodes live in a bounded Tally-style
+//! garden with explicit capacity -- zero unbounded allocation.
+//!
+//! External research silo:
+//!   external-research/20261128-185916-est_treap-sorted-map-
+//!   and-ring-buffer-structures.md
+//! Design doc:
+//!   active-designing/date/202611/20261128-185916-est_canopy-
+//!   chipring-soundnotice-data-structure-taxonomy.md
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261128.185916";
+pub const max_nodes: u32 = 4096;
+pub const max_key_len: u32 = 256;
+pub const max_depth: u32 = 64;
+const nil: u32 = std.math.maxInt(u32);
+const nl: u8 = 10;
+
+pub const CanopyError = error{
+    GardenFull,
+    KeyTooLong,
+    KeyNotFound,
+    DepthExceeded,
+    DuplicateKey,
+};
+
+pub const Node = struct {
+    key_buf: [max_key_len]u8,
+    key_len: u32,
+    priority: u64,
+    left: u32,
+    right: u32,
+    occupied: bool,
+
+    pub fn key(self: *const Node) []const u8 {
+        return self.key_buf[0..self.key_len];
+    }
+};
+
+pub const Canopy = struct {
+    garden: [max_nodes]Node,
+    root: u32,
+    count: u32,
+    free_head: u32,
+
+    pub fn init() Canopy {
+        var c: Canopy = undefined;
+        c.root = nil;
+        c.count = 0;
+        c.free_head = 0;
+        for (0..max_nodes) |i| {
+            c.garden[i].occupied = false;
+            c.garden[i].left = nil;
+            c.garden[i].right = nil;
+            if (i + 1 < max_nodes) {
+                c.garden[i].right = @intCast(i + 1);
+            } else {
+                c.garden[i].right = nil;
+            }
+        }
+        // invariant: initial garden is empty with full free list.
+        assert(c.count == 0 and c.root == nil);
+        return c;
+    }
+
+    fn alloc_node(self: *Canopy) CanopyError!u32 {
+        if (self.free_head == nil) return error.GardenFull;
+        const idx = self.free_head;
+        self.free_head = self.garden[idx].right;
+        self.garden[idx].left = nil;
+        self.garden[idx].right = nil;
+        self.garden[idx].occupied = true;
+        return idx;
+    }
+
+    fn free_node(self: *Canopy, idx: u32) void {
+        // invariant: freed node index lies within garden bounds.
+        assert(idx < max_nodes);
+        self.garden[idx].occupied = false;
+        self.garden[idx].right = self.free_head;
+        self.free_head = idx;
+    }
+
+    fn priority_from_key(k: []const u8) u64 {
+        var hasher = std.crypto.hash.sha3.Sha3_256.init(.{});
+        hasher.update(k);
+        const digest = hasher.finalResult();
+        return std.mem.readInt(u64, digest[0..8], .big);
+    }
+
+    fn key_cmp(a: []const u8, b: []const u8) i32 {
+        const min_len = @min(a.len, b.len);
+        for (0..min_len) |i| {
+            if (a[i] < b[i]) return -1;
+            if (a[i] > b[i]) return 1;
+        }
+        if (a.len < b.len) return -1;
+        if (a.len > b.len) return 1;
+        return 0;
+    }
+
+    pub fn insert(
+        self: *Canopy,
+        key_slice: []const u8,
+    ) CanopyError!void {
+        if (key_slice.len > max_key_len)
+            return error.KeyTooLong;
+        // invariant: count stays bounded by garden capacity.
+        assert(self.count <= max_nodes);
+
+        const idx = try self.alloc_node();
+        @memcpy(
+            self.garden[idx].key_buf[0..key_slice.len],
+            key_slice,
+        );
+        self.garden[idx].key_len =
+            @intCast(key_slice.len);
+        self.garden[idx].priority =
+            priority_from_key(key_slice);
+
+        self.root = self.insert_at(
+            self.root,
+            idx,
+            0,
+        ) catch |err| {
+            self.free_node(idx);
+            return err;
+        };
+        self.count += 1;
+        // invariant: count matches occupied nodes after insert.
+        assert(self.count <= max_nodes);
+    }
+
+    fn insert_at(
+        self: *Canopy,
+        node: u32,
+        new_idx: u32,
+        depth: u32,
+    ) CanopyError!u32 {
+        if (depth >= max_depth) return error.DepthExceeded;
+        if (node == nil) return new_idx;
+
+        const cmp = key_cmp(
+            self.garden[new_idx].key(),
+            self.garden[node].key(),
+        );
+        if (cmp == 0) return error.DuplicateKey;
+
+        if (cmp < 0) {
+            self.garden[node].left = try self.insert_at(
+                self.garden[node].left,
+                new_idx,
+                depth + 1,
+            );
+            if (self.garden[self.garden[node].left].priority >
+                self.garden[node].priority)
+            {
+                return self.rotate_right(node);
+            }
+        } else {
+            self.garden[node].right = try self.insert_at(
+                self.garden[node].right,
+                new_idx,
+                depth + 1,
+            );
+            if (self.garden[self.garden[node].right].priority >
+                self.garden[node].priority)
+            {
+                return self.rotate_left(node);
+            }
+        }
+        return node;
+    }
+
+    fn rotate_right(self: *Canopy, y: u32) u32 {
+        const x = self.garden[y].left;
+        // invariant: rotation pivot exists.
+        assert(x != nil);
+        self.garden[y].left = self.garden[x].right;
+        self.garden[x].right = y;
+        return x;
+    }
+
+    fn rotate_left(self: *Canopy, x: u32) u32 {
+        const y = self.garden[x].right;
+        // invariant: rotation pivot exists.
+        assert(y != nil);
+        self.garden[x].right = self.garden[y].left;
+        self.garden[y].left = x;
+        return y;
+    }
+
+    pub fn get(
+        self: *const Canopy,
+        key_slice: []const u8,
+    ) ?[]const u8 {
+        // invariant: key length within bounds.
+        assert(key_slice.len <= max_key_len);
+        var cur = self.root;
+        var depth: u32 = 0;
+        while (cur != nil and depth < max_depth) {
+            // invariant: cursor within garden bounds.
+            assert(cur < max_nodes);
+            const cmp = key_cmp(
+                key_slice,
+                self.garden[cur].key(),
+            );
+            if (cmp == 0) return self.garden[cur].key();
+            if (cmp < 0) {
+                cur = self.garden[cur].left;
+            } else {
+                cur = self.garden[cur].right;
+            }
+            depth += 1;
+        }
+        return null;
+    }
+
+    pub fn contains(
+        self: *const Canopy,
+        key_slice: []const u8,
+    ) bool {
+        // invariant: count bounded by garden capacity.
+        assert(self.count <= max_nodes);
+        return self.get(key_slice) != null;
+    }
+
+    pub fn remove(
+        self: *Canopy,
+        key_slice: []const u8,
+    ) CanopyError!void {
+        // invariant: count is nonzero before any removal.
+        assert(self.count > 0 or self.root == nil);
+        const before = self.count;
+        self.root = try self.remove_at(self.root, key_slice, 0);
+        self.count -= 1;
+        // invariant: count decremented by exactly one.
+        assert(self.count + 1 == before);
+    }
+
+    fn remove_at(
+        self: *Canopy,
+        node: u32,
+        key_slice: []const u8,
+        depth: u32,
+    ) CanopyError!u32 {
+        if (depth >= max_depth) return error.DepthExceeded;
+        if (node == nil) return error.KeyNotFound;
+
+        const cmp = key_cmp(
+            key_slice,
+            self.garden[node].key(),
+        );
+
+        if (cmp < 0) {
+            self.garden[node].left = try self.remove_at(
+                self.garden[node].left,
+                key_slice,
+                depth + 1,
+            );
+            return node;
+        }
+        if (cmp > 0) {
+            self.garden[node].right = try self.remove_at(
+                self.garden[node].right,
+                key_slice,
+                depth + 1,
+            );
+            return node;
+        }
+
+        const l = self.garden[node].left;
+        const r = self.garden[node].right;
+        if (l == nil and r == nil) {
+            self.free_node(node);
+            return nil;
+        }
+        if (l == nil) {
+            const new_root = self.rotate_left(node);
+            self.garden[new_root].left = try self.remove_at(
+                self.garden[new_root].left,
+                key_slice,
+                depth + 1,
+            );
+            return new_root;
+        }
+        if (r == nil) {
+            const new_root = self.rotate_right(node);
+            self.garden[new_root].right =
+                try self.remove_at(
+                self.garden[new_root].right,
+                key_slice,
+                depth + 1,
+            );
+            return new_root;
+        }
+        if (self.garden[l].priority >
+            self.garden[r].priority)
+        {
+            const new_root = self.rotate_right(node);
+            self.garden[new_root].right =
+                try self.remove_at(
+                self.garden[new_root].right,
+                key_slice,
+                depth + 1,
+            );
+            return new_root;
+        } else {
+            const new_root = self.rotate_left(node);
+            self.garden[new_root].left = try self.remove_at(
+                self.garden[new_root].left,
+                key_slice,
+                depth + 1,
+            );
+            return new_root;
+        }
+    }
+
+    pub fn node_count(self: *const Canopy) u32 {
+        // invariant: count bounded by max_nodes.
+        assert(self.count <= max_nodes);
+        return self.count;
+    }
+};
+
+fn run_selftest() !u8 {
+    var tree = Canopy.init();
+
+    // 1. Welcome: insert and retrieve keys in sorted order
+    try tree.insert("delta");
+    try tree.insert("alpha");
+    try tree.insert("gamma");
+    try tree.insert("beta");
+    if (tree.node_count() != 4) return error.CountMismatch;
+    if (!tree.contains("alpha")) return error.MissingKey;
+    if (!tree.contains("beta")) return error.MissingKey;
+    if (!tree.contains("gamma")) return error.MissingKey;
+    if (!tree.contains("delta")) return error.MissingKey;
+
+    // 2. Refusal A: duplicate key
+    if (tree.insert("alpha")) |_| {
+        return error.DuplicateAccepted;
+    } else |err| {
+        if (err != error.DuplicateKey) return err;
+    }
+
+    // 3. Refusal B: key too long
+    var long_key: [max_key_len + 1]u8 = undefined;
+    @memset(&long_key, 'x');
+    if (tree.insert(&long_key)) |_| {
+        return error.LongKeyAccepted;
+    } else |err| {
+        if (err != error.KeyTooLong) return err;
+    }
+
+    // 4. Welcome: absent key returns null
+    if (tree.contains("zzz")) return error.GhostKeyFound;
+
+    // 5. Welcome: remove two keys, verify count and absence
+    try tree.remove("alpha");
+    try tree.remove("gamma");
+    if (tree.node_count() != 2) return error.RemoveCountWrong;
+    if (tree.contains("alpha")) return error.RemovedKeyFound;
+    if (tree.contains("gamma")) return error.RemovedKeyFound;
+    if (!tree.contains("beta")) return error.SurvivorMissing;
+    if (!tree.contains("delta")) return error.SurvivorMissing;
+
+    // 6. Refusal C: remove absent key
+    if (tree.remove("alpha")) |_| {
+        return error.AbsentRemoveAccepted;
+    } else |err| {
+        if (err != error.KeyNotFound) return err;
+    }
+
+    // 7. Refusal D: garden full (Libra balance -- every welcome
+    //    path answered by its refusal)
+    var full = Canopy.init();
+    for (0..max_nodes) |i| {
+        var kb: [8]u8 = undefined;
+        _ = std.fmt.bufPrint(&kb, "{d:0>8}", .{i}) catch
+            return error.FmtFail;
+        try full.insert(&kb);
+    }
+    var overflow_key: [8]u8 = undefined;
+    _ = std.fmt.bufPrint(
+        &overflow_key,
+        "{d:0>8}",
+        .{@as(u32, max_nodes)},
+    ) catch return error.FmtFail;
+    if (full.insert(&overflow_key)) |_| {
+        return error.GardenFullAccepted;
+    } else |err| {
+        if (err != error.GardenFull) return err;
+    }
+
+    print("GREEN: canopy_core -- treap insert, get, " ++
+        "remove, & 4 refusals proven.{c}", .{nl});
+    return 0;
+}
+
+pub fn main() !u8 {
+    return run_selftest();
+}

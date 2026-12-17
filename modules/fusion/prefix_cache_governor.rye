@@ -1,0 +1,580 @@
+//! 20261214.025410-est -- Fusion Gemini 4 Prefix-Cache Governor (Ring 1).
+//!
+//! Zero-libc, zero-heap Gemini 4 prompt-cache economics & TTL auditor:
+//!   1. Exact 2027-01-12 pricing engine (`1.25x` write, `0.05x` = 95% off read,
+//!      `300 s` 5-min TTL, `< 240 s` safe turn budget) proving `-35%` on 2
+//!      turns, `-87%` on a 15-movement Calfive orbit, & `9.6x` churn blow-up.
+//!   2. Exact single-turn opt-out JSON emitter for BOTH Gemini 4 APIs
+//!      (`cache_control.mode="off"` / `cacheControl.mode="OFF"`).
+//!   3. Live Tier-0 SHA3-256 static-prefix digest across `GEMINI.md`,
+//!      `SHARED_RULES.brix`, & all 6 `.gemini/rules/*.md` + churn-marker guard.
+//!   4. Live `tools/witness/seconds.kyri` TTL audit verifying every registered
+//!      bion stays `<= 240,000 ms` inside the 5-min TTL window.
+//!   5. Atomic Ed25519 `.kyri` receipt (`--selftest`, `--audit`, `--optout`,
+//!      `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const write_bps: u64 = 125;
+const read_bps: u64 = 5;
+const base_bps: u64 = 100;
+const ttl_sec: u32 = 300;
+const safe_turn_ms: u32 = 240_000;
+
+const tier0_files = [_][]const u8{
+    "GEMINI.md",
+    "context/templates/model-rules/SHARED_RULES.brix",
+    ".gemini/rules/README.md",
+    ".gemini/rules/aether-purpose-and-sameness.md",
+    ".gemini/rules/air-stamp-and-naming.md",
+    ".gemini/rules/fire-tame-and-reds-first.md",
+    ".gemini/rules/water-voice-and-glasswall.md",
+    ".gemini/rules/earth-rooms-molt-and-seed.md",
+};
+
+const CacheError = error{
+    BadArgs,
+    ZeroTokens,
+    ZeroReuses,
+    BadApiKind,
+    PrefixChurnMarker,
+    TtlCeilingExceeded,
+    EmptySecondsFile,
+    BadSecondsLine,
+    CostInvariantBroken,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const CacheMode = enum(u8) {
+    auto_cache = 0,
+    opt_out_off = 1,
+};
+
+const PolicyEval = struct {
+    mode: CacheMode,
+    cached_bps_total: u64,
+    plain_bps_total: u64,
+    churned_bps_total: u64,
+    save_pct: u32,
+};
+
+fn evaluate_policy(
+    tokens: u64,
+    reuses: u32,
+    turn_s: u32,
+    prefix_frozen: bool,
+) CacheError!PolicyEval {
+    if (tokens == 0) return error.ZeroTokens;
+    if (reuses == 0) return error.ZeroReuses;
+    const plain = tokens * @as(u64, reuses) * base_bps;
+    const churned = tokens * @as(u64, reuses) * write_bps;
+    if (reuses < 2 or turn_s > ttl_sec or !prefix_frozen) {
+        return PolicyEval{
+            .mode = .opt_out_off,
+            .cached_bps_total = plain,
+            .plain_bps_total = plain,
+            .churned_bps_total = churned,
+            .save_pct = 0,
+        };
+    }
+    const cached = tokens * write_bps +
+        tokens * @as(u64, reuses - 1) * read_bps;
+    const save_pct: u32 = @intCast(((plain - cached) * 100) / plain);
+    return PolicyEval{
+        .mode = .auto_cache,
+        .cached_bps_total = cached,
+        .plain_bps_total = plain,
+        .churned_bps_total = churned,
+        .save_pct = save_pct,
+    };
+}
+
+fn optout_json(api: []const u8) CacheError![]const u8 {
+    if (std.mem.eql(u8, api, "interactions")) {
+        return "{\"cache_control\":{\"mode\":\"off\"}}\n";
+    }
+    if (std.mem.eql(u8, api, "generateContent")) {
+        return "{\"cacheControl\":{\"mode\":\"OFF\"}}\n";
+    }
+    return error.BadApiKind;
+}
+
+fn check_no_churn_markers(data: []const u8) CacheError!void {
+    if (std.mem.indexOf(u8, data, "COUNT=") != null) {
+        return error.PrefixChurnMarker;
+    }
+    if (std.mem.indexOf(u8, data, "LIVE_COMMIT=") != null) {
+        return error.PrefixChurnMarker;
+    }
+}
+
+fn parse_seconds_ttl(
+    raw: []const u8,
+    ceiling_ms: u32,
+) CacheError!struct { count: u32, max_ms: u32 } {
+    var count: u32 = 0;
+    var max_ms: u32 = 0;
+    var joined: [256]u8 = undefined;
+    var j_len: usize = 0;
+    var in_sec = false;
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (true) {
+        const next_opt = it.next();
+        if (next_opt) |line| {
+            if (in_sec and std.mem.startsWith(u8, line, "+ ")) {
+                const rest = line[2..];
+                if (j_len + rest.len > joined.len) return error.BadSecondsLine;
+                @memcpy(joined[j_len .. j_len + rest.len], rest);
+                j_len += rest.len;
+                continue;
+            }
+        }
+        if (in_sec) {
+            var toks = std.mem.tokenizeScalar(u8, joined[0..j_len], ' ');
+            _ = toks.next(); // "sec"
+            _ = toks.next() orelse return error.BadSecondsLine; // name
+            const ms_s = toks.next() orelse return error.BadSecondsLine;
+            const ms = std.fmt.parseInt(u32, ms_s, 10) catch
+                return error.BadSecondsLine;
+            if (ms > ceiling_ms) return error.TtlCeilingExceeded;
+            if (ms > max_ms) max_ms = ms;
+            count += 1;
+            in_sec = false;
+            j_len = 0;
+        }
+        const line = next_opt orelse break;
+        if (std.mem.startsWith(u8, line, "sec ")) {
+            if (line.len > joined.len) return error.BadSecondsLine;
+            @memcpy(joined[0..line.len], line);
+            j_len = line.len;
+            in_sec = true;
+        }
+    }
+    if (count == 0) return error.EmptySecondsFile;
+    return .{ .count = count, .max_ms = max_ms };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-fusion-prefix-cache-governor-v1-seed");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) CacheError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) CacheError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_fd(fd: i32, msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(fd, msg.ptr + off, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        off += rc;
+    }
+}
+
+fn write_stderr(msg: []const u8) void {
+    write_fd(2, msg);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) CacheError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) CacheError!void {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(tb[0..255], "{s}.tmp", .{path}) catch
+        return error.IoFailed;
+    tb[ts.len] = 0;
+    const tz: [*:0]const u8 = tb[0..ts.len :0].ptr;
+    var db: [256]u8 = undefined;
+    const ds = std.fmt.bufPrint(db[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    db[ds.len] = 0;
+    const dz: [*:0]const u8 = db[0..ds.len :0].ptr;
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    };
+    const rc = linux.open(tz, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tz, dz)) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bounded(path: []const u8, buf: []u8) CacheError![]const u8 {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var pb: [256]u8 = undefined;
+    const ps = std.fmt.bufPrint(pb[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    pb[ps.len] = 0;
+    const pz: [*:0]const u8 = pb[0..ps.len :0].ptr;
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        off += rrc;
+    }
+    return buf[0..off];
+}
+
+const AuditSummary = struct {
+    tier0_count: u32,
+    tier0_bytes: u32,
+    bions: u32,
+    max_ms: u32,
+    orbit_save_pct: u32,
+    tier0_root: [32]u8,
+};
+
+fn run_live_audit(
+    root_dir: []const u8,
+    seconds_path: []const u8,
+) CacheError!AuditSummary {
+    var fbuf: [65_536]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("pcg-tier0-v1|");
+    var tot_bytes: u32 = 0;
+
+    for (tier0_files) |rel| {
+        var pb: [256]u8 = undefined;
+        const full = std.fmt.bufPrint(&pb, "{s}/{s}", .{ root_dir, rel })
+            catch return error.IoFailed;
+        const content = try read_file_bounded(full, &fbuf);
+        try check_no_churn_markers(content);
+        h.update(rel);
+        h.update("|");
+        h.update(content);
+        h.update("\n");
+        tot_bytes += @intCast(content.len);
+    }
+    var root: [32]u8 = undefined;
+    h.final(&root);
+
+    const sec_raw = try read_file_bounded(seconds_path, &fbuf);
+    const sec_stat = try parse_seconds_ttl(sec_raw, safe_turn_ms);
+    const ev15 = try evaluate_policy(10_000, 15, 120, true);
+    if (ev15.save_pct != 87) return error.CostInvariantBroken;
+
+    return AuditSummary{
+        .tier0_count = tier0_files.len,
+        .tier0_bytes = tot_bytes,
+        .bions = sec_stat.count,
+        .max_ms = sec_stat.max_ms,
+        .orbit_save_pct = ev15.save_pct,
+        .tier0_root = root,
+    };
+}
+
+fn format_body(s: AuditSummary, out: []u8) CacheError![]const u8 {
+    var hex: [64]u8 = undefined;
+    _ = hex_encode(&s.tier0_root, &hex);
+    return std.fmt.bufPrint(
+        out,
+        "format prefix-cache-governor-v1\n" ++
+            "stamp 20261214.025410\n" ++
+            "tier0 {d} {d}\n" ++
+            "ttl {d} {d} {d}\n" ++
+            "orbit_save_pct {d}\n" ++
+            "tier0_root {s}\n",
+        .{
+            s.tier0_count,    s.tier0_bytes,
+            s.bions,       s.max_ms,
+            safe_turn_ms,     s.orbit_save_pct,
+            hex[0..64],
+        },
+    ) catch return error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: AuditSummary) CacheError!void {
+    var body_buf: [512]u8 = undefined;
+    const body = try format_body(s, &body_buf);
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    const sig_b = sig.toBytes();
+    const pk_b = kp.public_key.toBytes();
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    _ = hex_encode(&pk_b, &pk_hex);
+    _ = hex_encode(&sig_b, &sig_hex);
+
+    var full: [1024]u8 = undefined;
+    const txt = std.fmt.bufPrint(
+        &full,
+        "{s}pubkey {s}\nsig {s}\n",
+        .{ body, pk_hex[0..64], sig_hex[0..128] },
+    ) catch return error.IoFailed;
+    try write_file_atomic(path, txt);
+}
+
+fn verify_receipt(
+    root_dir: []const u8,
+    seconds_path: []const u8,
+    receipt_path: []const u8,
+) CacheError!AuditSummary {
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try read_file_bounded(receipt_path, &raw_buf);
+
+    const pk_tag = "pubkey ";
+    const sig_tag = "sig ";
+    const pk_pos = std.mem.indexOf(u8, raw, pk_tag) orelse
+        return error.TamperedReceipt;
+    const body = raw[0..pk_pos];
+    const tail = raw[pk_pos..];
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = it.next() orelse return error.TamperedReceipt;
+    const sig_line = it.next() orelse return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, pk_line, pk_tag)) {
+        return error.TamperedReceipt;
+    }
+    if (!std.mem.startsWith(u8, sig_line, sig_tag)) {
+        return error.TamperedReceipt;
+    }
+
+    const exp = try run_live_audit(root_dir, seconds_path);
+    var exp_buf: [512]u8 = undefined;
+    const exp_body = try format_body(exp, &exp_buf);
+    if (!std.mem.eql(u8, body, exp_body)) return error.TamperedReceipt;
+
+    var pk_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+    try hex_decode(pk_line[pk_tag.len..], &pk_b);
+    try hex_decode(sig_line[sig_tag.len..], &sig_b);
+
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_b, &kp.public_key.toBytes())) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(pk_b) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return exp;
+}
+
+fn run_selftest() CacheError!void {
+    var refused: u32 = 0;
+
+    // 1. ZeroTokens refused
+    if (evaluate_policy(0, 15, 60, true)) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.ZeroTokens) refused += 1 else return e;
+    }
+    // 2. ZeroReuses refused
+    if (evaluate_policy(1000, 0, 60, true)) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.ZeroReuses) refused += 1 else return e;
+    }
+    // 3. Single-turn -> opt_out_off (0% surcharge)
+    const e1 = try evaluate_policy(10_000, 1, 10, true);
+    if (e1.mode != .opt_out_off or e1.cached_bps_total != e1.plain_bps_total) {
+        return error.CostInvariantBroken;
+    }
+    // 4. 2-turn frozen inside TTL -> auto_cache, -35% savings
+    const e2 = try evaluate_policy(10_000, 2, 120, true);
+    if (e2.mode != .auto_cache or e2.save_pct != 35) {
+        return error.CostInvariantBroken;
+    }
+    // 5. 15-turn frozen orbit -> -87% savings & 9.6x churn blow-up
+    const e15 = try evaluate_policy(10_000, 15, 120, true);
+    if (e15.mode != .auto_cache or e15.save_pct != 87) {
+        return error.CostInvariantBroken;
+    }
+    if ((e15.churned_bps_total * 10) / e15.cached_bps_total != 96) {
+        return error.CostInvariantBroken;
+    }
+    // 6. Expired TTL (> 300s) -> opt_out_off
+    const ex = try evaluate_policy(10_000, 15, 301, true);
+    if (ex.mode != .opt_out_off) return error.CostInvariantBroken;
+    // 7. Unfrozen prefix -> opt_out_off
+    const eu = try evaluate_policy(10_000, 15, 60, false);
+    if (eu.mode != .opt_out_off) return error.CostInvariantBroken;
+
+    // 3..10: Named refusal suite
+    // 3. BadApiKind
+    if (optout_json("bogus")) |_| return error.CostInvariantBroken else |e| {
+        if (e == error.BadApiKind) refused += 1 else return e;
+    }
+    const j1 = try optout_json("interactions");
+    const j2 = try optout_json("generateContent");
+    if (std.mem.indexOf(u8, j1, "\"mode\":\"off\"") == null or
+        std.mem.indexOf(u8, j2, "\"mode\":\"OFF\"") == null)
+    {
+        return error.CostInvariantBroken;
+    }
+    // 4. PrefixChurnMarker (COUNT=)
+    if (check_no_churn_markers("header\nCOUNT=1460\n")) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.PrefixChurnMarker) refused += 1 else return e;
+    }
+    // 5. PrefixChurnMarker (LIVE_COMMIT=)
+    if (check_no_churn_markers("LIVE_COMMIT=deadbeef\n")) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.PrefixChurnMarker) refused += 1 else return e;
+    }
+    // 6. EmptySecondsFile
+    if (parse_seconds_ttl("# header only\n", safe_turn_ms)) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.EmptySecondsFile) refused += 1 else return e;
+    }
+    // 7. BadSecondsLine
+    if (parse_seconds_ttl("sec foo notanumber rishi\n", safe_turn_ms)) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.BadSecondsLine) refused += 1 else return e;
+    }
+    // 8. TtlCeilingExceeded
+    if (parse_seconds_ttl("sec slow 240001 rishi\n", safe_turn_ms)) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.TtlCeilingExceeded) refused += 1 else return e;
+    }
+    // 9. TamperedReceipt (bad hex)
+    var tmp: [32]u8 = undefined;
+    if (hex_decode("zzzz", &tmp)) |_| {
+        return error.CostInvariantBroken;
+    } else |e| {
+        if (e == error.TamperedReceipt) refused += 1 else return e;
+    }
+    // 10. BadSignature
+    const kp = demo_keypair();
+    var sig = kp.sign("pcg-test", null) catch return error.BadSignature;
+    var sb = sig.toBytes();
+    sb[0] ^= 1;
+    sig = Ed25519.Signature.fromBytes(sb);
+    if (sig.verify("pcg-test", kp.public_key)) |_| {
+        return error.CostInvariantBroken;
+    } else |_| {
+        refused += 1;
+    }
+
+    if (refused != 10) return error.CostInvariantBroken;
+    var msg: [128]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &msg,
+        "PCG_SELFTEST_OK save2=35 save15=87 ttl_s=300 safe_ms=240000 " ++
+            "refusals={d}\n",
+        .{refused},
+    ) catch return error.IoFailed;
+    write_stderr(out);
+}
+
+fn print_err(e: CacheError) u8 {
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "PCG_REFUSED {s}\n", .{@errorName(e)})
+        catch "PCG_REFUSED Unknown\n";
+    write_stderr(s);
+    return 1;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return print_err(error.BadArgs);
+
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return print_err(error.BadArgs);
+        run_selftest() catch |e| return print_err(e);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--optout")) {
+        const api = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const js = optout_json(api) catch |e| return print_err(e);
+        write_fd(1, js);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--audit")) {
+        const root = iter.next() orelse return print_err(error.BadArgs);
+        const secs = iter.next() orelse return print_err(error.BadArgs);
+        const rcpt = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = run_live_audit(root, secs) catch |e| return print_err(e);
+        write_receipt(rcpt, s) catch |e| return print_err(e);
+        var hex: [64]u8 = undefined;
+        _ = hex_encode(&s.tier0_root, &hex);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "PCG_OK tier0={d} bions={d} max_ms={d} save15={d} root={s}\n",
+            .{
+                s.tier0_count, s.bions,
+                s.max_ms,      s.orbit_save_pct,
+                hex[0..16],
+            },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        const root = iter.next() orelse return print_err(error.BadArgs);
+        const secs = iter.next() orelse return print_err(error.BadArgs);
+        const rcpt = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = verify_receipt(root, secs, rcpt) catch |e|
+            return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "PCG_VERIFY_OK tier0={d} bions={d} max_ms={d} ed25519=1\n",
+            .{ s.tier0_count, s.bions, s.max_ms },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    return print_err(error.BadArgs);
+}

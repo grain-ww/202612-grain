@@ -1,0 +1,669 @@
+//! modules/pond/apps/scooter_375_channel_soak.rye -- 8-Core 375-Peer Scooter
+//! Permissioned Signed Channel, Dexter Compose, & Derived Unread Inbox Soak.
+//!
+//! Stamp: `20261205.233759`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../../tally/region.rye`, zero climbs). Packs `375` Scooter peers (`15`
+//! galaxies x `25` peers) into a `131072 B` Ring-0 Tally `Region` across `8`
+//! Oregon OS threads, proving Scooter invariants from `constel-mesh.md`:
+//! role-gated ACL (`owner`/`writer`/`reader`), 7-bit ASCII `<= 80`-col Dexter
+//! compose frames, live Ed25519 signatures on every post, monotone read
+//! cursors, deterministic derived unread inboxes, `fwd == rev` order
+//! independence, `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256
+//! seal, and `8 + 3` named refusals (zero `-lc`, `<= 80` cols, 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const version = "20261205.233759";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const writers_per_galaxy: usize = 20; // peer 0 owner, 1..19 writers
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 2;
+pub const max_rounds: u32 = 32;
+pub const max_body_cols: usize = 80;
+pub const region_cap: usize = 131072;
+
+pub const ScooterError = error{
+    InvalidPeer,
+    UnauthorizedPost,
+    EmptyPost,
+    PostOver80Cols,
+    NonAsciiPost,
+    ForgedPost,
+    CursorRollback,
+    CursorBeyondHead,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const PeerRole = enum(u8) {
+    owner = 0,
+    writer = 1,
+    reader = 2,
+};
+
+pub const SignedPost = struct {
+    galaxy: u16,
+    author: u16,
+    round: u32,
+    seq: u32,
+    body_len: u8,
+    body: [max_body_cols]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+};
+
+pub const PeerInbox = struct {
+    galaxy: u16,
+    peer_id: u16,
+    role: PeerRole,
+    posts_authored: u32,
+    read_cursor: u32,
+    unread_count: u32,
+    inbox_digest: [8]u8,
+};
+
+pub const ChannelSummary = struct {
+    galaxy: u16,
+    head_seq: u32,
+    verified_posts: u32,
+    total_unread: u32,
+    channel_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) ScooterError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+pub fn role_for_peer(peer_id: usize) PeerRole {
+    if (peer_id == 0) return .owner;
+    if (peer_id < writers_per_galaxy) return .writer;
+    return .reader;
+}
+
+fn peer_keypair(galaxy: usize, peer_id: usize) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("scooter-peer-key-v1:");
+    var hdr: [4]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], @intCast(galaxy), .little);
+    std.mem.writeInt(u16, hdr[2..4], @intCast(peer_id), .little);
+    h.update(&hdr);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn post_sign_digest(p: *const SignedPost) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("scooter-post-v1:");
+    var hdr: [13]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], p.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], p.author, .little);
+    std.mem.writeInt(u32, hdr[4..8], p.round, .little);
+    std.mem.writeInt(u32, hdr[8..12], p.seq, .little);
+    hdr[12] = p.body_len;
+    h.update(&hdr);
+    h.update(p.body[0..p.body_len]);
+    h.final(&out);
+    return out;
+}
+
+pub fn check_dexter_body(body: []const u8) ScooterError!void {
+    if (body.len == 0) return error.EmptyPost;
+    if (body.len > max_body_cols) return error.PostOver80Cols;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const b = body[i];
+        if (b >= 0x80 or (b < 0x20 and b != '\t')) {
+            return error.NonAsciiPost;
+        }
+    }
+}
+
+pub fn compose_signed_post(
+    galaxy: u16,
+    author: u16,
+    round: u32,
+    seq: u32,
+    body: []const u8,
+    kp: Ed25519.KeyPair,
+) ScooterError!SignedPost {
+    if (galaxy >= num_galaxies or author >= peers_per_galaxy) {
+        return error.InvalidPeer;
+    }
+    if (role_for_peer(author) == .reader) {
+        return error.UnauthorizedPost;
+    }
+    try check_dexter_body(body);
+    var post = SignedPost{
+        .galaxy = galaxy,
+        .author = author,
+        .round = round,
+        .seq = seq,
+        .body_len = @intCast(body.len),
+        .body = @splat(0),
+        .sig = undefined,
+    };
+    @memcpy(post.body[0..body.len], body);
+    const dig = post_sign_digest(&post);
+    const sig = kp.sign(&dig, null) catch return error.ForgedPost;
+    post.sig = sig.toBytes();
+    return post;
+}
+
+pub fn verify_signed_post(
+    p: *const SignedPost,
+    pk: Ed25519.PublicKey,
+) ScooterError!void {
+    if (p.galaxy >= num_galaxies or p.author >= peers_per_galaxy) {
+        return error.InvalidPeer;
+    }
+    if (role_for_peer(p.author) == .reader) {
+        return error.UnauthorizedPost;
+    }
+    try check_dexter_body(p.body[0..p.body_len]);
+    const dig = post_sign_digest(p);
+    const sig = Ed25519.Signature.fromBytes(p.sig);
+    sig.verify(&dig, pk) catch return error.ForgedPost;
+}
+
+pub fn advance_read_cursor(
+    cur: *u32,
+    target: u32,
+    head_seq: u32,
+) ScooterError!void {
+    if (target < cur.*) return error.CursorRollback;
+    if (target > head_seq) return error.CursorBeyondHead;
+    cur.* = target;
+}
+
+/// Derive unread count for `peer_id` from committed channel log up to
+/// `head_seq`, excluding the peer's own authored posts.
+pub fn derive_unread(
+    peer_id: usize,
+    read_cursor: u32,
+    head_seq: u32,
+    rounds: u32,
+) u32 {
+    if (read_cursor >= head_seq) return 0;
+    var unread: u32 = 0;
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var w: usize = 0;
+        while (w < writers_per_galaxy) : (w += 1) {
+            const seq: u32 = r * @as(u32, writers_per_galaxy) +
+                @as(u32, @intCast(w)) + 1;
+            if (seq > read_cursor and seq <= head_seq and w != peer_id) {
+                unread += 1;
+            }
+        }
+    }
+    return unread;
+}
+
+fn format_body(buf: *[max_body_cols]u8, g: usize, w: usize, r: u32) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "scooter g{d:0>2} p{d:0>2} r{d:0>2} dexter frame ok",
+        .{ g, w, r },
+    ) catch unreachable;
+}
+
+/// Execute one galaxy channel (`25` peers: `20` writers + `5` readers) across
+/// `rounds`, verifying live Ed25519 signatures on every post, proving
+/// `fwd == rev` batch-fold order independence, advancing monotone cursors,
+/// and deriving exact unread inbox counts for all `25` peers.
+fn run_galaxy(
+    g: usize,
+    rounds: u32,
+    peers_out: []PeerInbox,
+    summary_out: *ChannelSummary,
+) ScooterError!void {
+    assert(peers_out.len == peers_per_galaxy);
+    var kps: [writers_per_galaxy]Ed25519.KeyPair = undefined;
+    var w0: usize = 0;
+    while (w0 < writers_per_galaxy) : (w0 += 1) {
+        kps[w0] = peer_keypair(g, w0);
+    }
+
+    var p_init: usize = 0;
+    while (p_init < peers_per_galaxy) : (p_init += 1) {
+        peers_out[p_init] = .{
+            .galaxy = @intCast(g),
+            .peer_id = @intCast(p_init),
+            .role = role_for_peer(p_init),
+            .posts_authored = 0,
+            .read_cursor = 0,
+            .unread_count = 0,
+            .inbox_digest = @splat(0),
+        };
+    }
+
+    var head_seq: u32 = 0;
+    var verified_posts: u32 = 0;
+    var xor_fwd: [32]u8 = @splat(0);
+    var xor_rev: [32]u8 = @splat(0);
+    var body_buf: [max_body_cols]u8 = undefined;
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var batch: [writers_per_galaxy]SignedPost = undefined;
+        var w: usize = 0;
+        while (w < writers_per_galaxy) : (w += 1) {
+            const seq: u32 = r * @as(u32, writers_per_galaxy) +
+                @as(u32, @intCast(w)) + 1;
+            const b = format_body(&body_buf, g, w, r);
+            batch[w] = try compose_signed_post(
+                @intCast(g),
+                @intCast(w),
+                r,
+                seq,
+                b,
+                kps[w],
+            );
+        }
+
+        // Verify every live Ed25519 post once, then fold digests in both
+        // forward (`0..19`) and reversed (`19..0`) orders (`fwd == rev`).
+        var digests: [writers_per_galaxy][32]u8 = undefined;
+        w = 0;
+        while (w < writers_per_galaxy) : (w += 1) {
+            try verify_signed_post(&batch[w], kps[w].public_key);
+            digests[w] = post_sign_digest(&batch[w]);
+            var k: usize = 0;
+            while (k < 32) : (k += 1) xor_fwd[k] ^= digests[w][k];
+            peers_out[w].posts_authored += 1;
+            verified_posts += 1;
+            if (batch[w].seq > head_seq) head_seq = batch[w].seq;
+        }
+
+        var ri: usize = writers_per_galaxy;
+        while (ri > 0) {
+            ri -= 1;
+            var k: usize = 0;
+            while (k < 32) : (k += 1) xor_rev[k] ^= digests[ri][k];
+        }
+
+        if (!std.mem.eql(u8, &xor_fwd, &xor_rev)) {
+            return error.OrderConvergenceDrift;
+        }
+
+        // Advance monotone read cursors staggered cleanly by peer role:
+        // writers keep within 1 round of head; readers lag by 1 round.
+        var p: usize = 0;
+        while (p < peers_per_galaxy) : (p += 1) {
+            const target: u32 = if (p < writers_per_galaxy)
+                head_seq - @as(u32, @intCast((p + 1) % 5))
+            else if (r > 0)
+                r * @as(u32, writers_per_galaxy)
+            else
+                0;
+            if (target > peers_out[p].read_cursor) {
+                try advance_read_cursor(
+                    &peers_out[p].read_cursor,
+                    target,
+                    head_seq,
+                );
+            }
+        }
+    }
+
+    var total_unread: u32 = 0;
+    var p: usize = 0;
+    while (p < peers_per_galaxy) : (p += 1) {
+        const u = derive_unread(p, peers_out[p].read_cursor, head_seq, rounds);
+        peers_out[p].unread_count = u;
+        total_unread += u;
+
+        var ph = Sha3_256.init(.{});
+        ph.update("scooter-inbox-v1:");
+        var pbuf: [17]u8 = undefined;
+        std.mem.writeInt(u16, pbuf[0..2], peers_out[p].galaxy, .little);
+        std.mem.writeInt(u16, pbuf[2..4], peers_out[p].peer_id, .little);
+        pbuf[4] = @intFromEnum(peers_out[p].role);
+        std.mem.writeInt(u32, pbuf[5..9], peers_out[p].posts_authored, .little);
+        std.mem.writeInt(u32, pbuf[9..13], peers_out[p].read_cursor, .little);
+        std.mem.writeInt(u32, pbuf[13..17], peers_out[p].unread_count, .little);
+        ph.update(&pbuf);
+        var pdig: [32]u8 = undefined;
+        ph.final(&pdig);
+        @memcpy(&peers_out[p].inbox_digest, pdig[0..8]);
+    }
+
+    var ch = Sha3_256.init(.{});
+    ch.update("scooter-channel-root-v1:");
+    var chdr: [14]u8 = undefined;
+    std.mem.writeInt(u16, chdr[0..2], @intCast(g), .little);
+    std.mem.writeInt(u32, chdr[2..6], head_seq, .little);
+    std.mem.writeInt(u32, chdr[6..10], verified_posts, .little);
+    std.mem.writeInt(u32, chdr[10..14], total_unread, .little);
+    ch.update(&chdr);
+    ch.update(&xor_fwd);
+    p = 0;
+    while (p < peers_per_galaxy) : (p += 1) {
+        ch.update(&peers_out[p].inbox_digest);
+    }
+    var root: [32]u8 = undefined;
+    ch.final(&root);
+
+    summary_out.* = .{
+        .galaxy = @intCast(g),
+        .head_seq = head_seq,
+        .verified_posts = verified_posts,
+        .total_unread = total_unread,
+        .channel_root = root,
+    };
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    rounds: u32,
+    peers: []PeerInbox,
+    summaries: []ChannelSummary,
+    err: ?ScooterError = null,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * peers_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.rounds,
+            ctx.peers[base .. base + peers_per_galaxy],
+            &ctx.summaries[g],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakReceipt = struct {
+    rounds: u32,
+    total_verified_posts: u32,
+    total_unread: u32,
+    quorum_peers: u32,
+    region_used: usize,
+    region_cap: usize,
+    root: [32]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+    pub_key: [Ed25519.PublicKey.encoded_length]u8,
+};
+
+fn fold_constellation_root(
+    summaries: []const ChannelSummary,
+    rounds: u32,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("scooter-375-constellation-v1:");
+    var rbuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rbuf, rounds, .little);
+    h.update(&rbuf);
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        h.update(&summaries[g].channel_root);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn run_soak_mode(
+    rounds: u32,
+    parallel: bool,
+    region_buf: []align(8) u8,
+) ScooterError!SoakReceipt {
+    try validate_lanes(&canonical_lanes);
+    var region = Region.init(region_buf);
+    const peer_n: u32 = @intCast(total_peers * @sizeOf(PeerInbox));
+    const sum_n: u32 = @intCast(num_galaxies * @sizeOf(ChannelSummary));
+    const peer_bytes = region.alloc(peer_n) catch unreachable;
+    const sum_bytes = region.alloc(sum_n) catch unreachable;
+    assert(region.used() + region.remaining() == region.capacity());
+
+    const peers: []PeerInbox = @as(
+        [*]PeerInbox,
+        @ptrCast(@alignCast(peer_bytes.ptr)),
+    )[0..total_peers];
+    const summaries: []ChannelSummary = @as(
+        [*]ChannelSummary,
+        @ptrCast(@alignCast(sum_bytes.ptr)),
+    )[0..num_galaxies];
+
+    if (!parallel) {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            const base = g * peers_per_galaxy;
+            try run_galaxy(
+                g,
+                rounds,
+                peers[base .. base + peers_per_galaxy],
+                &summaries[g],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            ctxs[l] = .{
+                .slice = canonical_lanes[l],
+                .rounds = rounds,
+                .peers = peers,
+                .summaries = summaries,
+                .err = null,
+            };
+            threads[l] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[l]},
+            ) catch {
+                return error.InvalidLanePartition;
+            };
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (ctxs[l].err) |e| return e;
+        }
+    }
+
+    var total_verified: u32 = 0;
+    var total_unread: u32 = 0;
+    var quorum_peers: u32 = 0;
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        total_verified += summaries[g].verified_posts;
+        total_unread += summaries[g].total_unread;
+    }
+    var i: usize = 0;
+    while (i < total_peers) : (i += 1) {
+        if (peers[i].role != .reader and peers[i].posts_authored == rounds) {
+            quorum_peers += 1;
+        } else if (peers[i].role == .reader and peers[i].posts_authored == 0) {
+            quorum_peers += 1;
+        }
+    }
+    if (quorum_peers != total_peers) return error.QuorumShortfall;
+
+    const root = fold_constellation_root(summaries, rounds);
+    const seal_kp = peer_keypair(999, 0);
+    const sig = seal_kp.sign(&root, null) catch return error.InvalidSignature;
+    return .{
+        .rounds = rounds,
+        .total_verified_posts = total_verified,
+        .total_unread = total_unread,
+        .quorum_peers = quorum_peers,
+        .region_used = region.used(),
+        .region_cap = region.capacity(),
+        .root = root,
+        .sig = sig.toBytes(),
+        .pub_key = seal_kp.public_key.toBytes(),
+    };
+}
+
+pub fn verify_receipt(r: *const SoakReceipt) ScooterError!void {
+    const pk = Ed25519.PublicKey.fromBytes(r.pub_key) catch {
+        return error.InvalidSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.InvalidSignature;
+}
+
+fn expect_err(res: anyerror!void, want: ScooterError) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn prove_refusals(valid_rec: *const SoakReceipt) !u32 {
+    var refusals: u32 = 0;
+    const kp0 = peer_keypair(0, 0);
+
+    // 1. Reader peer (`p=20`) attempting to post -> UnauthorizedPost.
+    const r1 = compose_signed_post(0, 20, 0, 1, "hi", kp0);
+    if (r1) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.UnauthorizedPost) return error.WrongRefusal;
+    }
+    refusals += 1;
+
+    // 2. Tampered post body fails live Ed25519 verify -> ForgedPost.
+    var p_ok = try compose_signed_post(0, 0, 0, 1, "valid frame", kp0);
+    p_ok.body[0] = 'X';
+    try expect_err(verify_signed_post(&p_ok, kp0.public_key), error.ForgedPost);
+    refusals += 1;
+
+    // 3. Empty Dexter compose body -> EmptyPost.
+    const r3 = compose_signed_post(0, 0, 0, 1, "", kp0);
+    if (r3) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.EmptyPost) return error.WrongRefusal;
+    }
+    refusals += 1;
+
+    // 4. Over-80-col Dexter compose body -> PostOver80Cols.
+    var long81: [81]u8 = @splat('a');
+    const r4 = compose_signed_post(0, 0, 0, 1, &long81, kp0);
+    if (r4) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.PostOver80Cols) return error.WrongRefusal;
+    }
+    refusals += 1;
+
+    // 5. High-bit non-ASCII byte in compose body -> NonAsciiPost.
+    const bad_ascii = [_]u8{ 'o', 'k', 0xff };
+    const r5 = compose_signed_post(0, 0, 0, 1, &bad_ascii, kp0);
+    if (r5) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.NonAsciiPost) return error.WrongRefusal;
+    }
+    refusals += 1;
+
+    // 6. Read cursor rollback -> CursorRollback.
+    var cur: u32 = 12;
+    try expect_err(advance_read_cursor(&cur, 10, 20), error.CursorRollback);
+    refusals += 1;
+
+    // 7. Read cursor past journal head -> CursorBeyondHead.
+    try expect_err(advance_read_cursor(&cur, 25, 20), error.CursorBeyondHead);
+    refusals += 1;
+
+    // 8. Broken 8-lane partition & tampered receipt signature!
+    var bad_lanes = canonical_lanes;
+    bad_lanes[3].g_end = 7;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    var bad_rec = valid_rec.*;
+    bad_rec.root[0] ^= 0x01;
+    try expect_err(verify_receipt(&bad_rec), error.InvalidSignature);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const rbuf_s = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const rbuf_p = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const ser = try run_soak_mode(rounds, false, rbuf_s);
+    const par = try run_soak_mode(rounds, true, rbuf_p);
+    if (!std.mem.eql(u8, &ser.root, &par.root) or
+        ser.total_verified_posts != par.total_verified_posts or
+        ser.total_unread != par.total_unread)
+    {
+        return error.OrderConvergenceDrift;
+    }
+    try verify_receipt(&par);
+    const refusals = try prove_refusals(&par);
+
+    const root_hex = std.fmt.bytesToHex(par.root[0..8], .lower);
+    print(
+        "GREEN: scooter_375_channel -- 375 peers (15x25), 8 lanes, " ++
+            "{d} rounds, {d} signed posts, unread={d}, fwd==rev, " ++
+            "quorum={d}/375, region={d}/{d} B, ed25519+sha3={s}, " ++
+            "{d} refusals.{c}",
+        .{
+            par.rounds,
+            par.total_verified_posts,
+            par.total_unread,
+            par.quorum_peers,
+            par.region_used,
+            par.region_cap,
+            root_hex,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

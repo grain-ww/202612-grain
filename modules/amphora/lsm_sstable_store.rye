@@ -1,0 +1,997 @@
+//! Amphora Zero-`-lc` LSM-Tree SSTable Compaction & Bloom Store -- #540!
+//!
+//! Stamp: `20261207.030830` | Leo 1325 | Orbit 39 | Milestone Bion #540
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine disk-backed LSM-Tree storage engine on bare Linux syscalls:
+//!   1. Fixed-capacity sorted Memtable flushing immutable SHA3-checksummed
+//!      SSTables (`sst_0.dat`, `sst_1.dat`) with 512-bit 4-hash SHA3 Bloom
+//!      filters (`false_neg=0`) via atomic `fsync` + `rename`.
+//!   2. Linear 2-way merge compaction (`sst_0 + sst_1 -> sst_2.dat`) resolving
+//!      `4` overwrites (newer wins) and purging `4` tombstones cleanly.
+//!   3. Atomic `MANIFEST.kyri` swap, cold reopen verifying all `16` surviving
+//!      keys & absent tombstones, 1-bit SSTable `CorruptSstable` refusal,
+//!      byte-identical atomic Ed25519 `.kyri` receipt, & 15 + 4 refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const lsm_version = "20261207.030830";
+pub const sst_magic = "SST1";
+pub const sst_hdr_len: usize = 80;
+pub const bloom_bytes: usize = 64;
+pub const max_entries: usize = 64;
+pub const max_key_len: usize = 32;
+pub const max_val_len: usize = 64;
+pub const max_path_len: usize = 200;
+
+pub const LsmError = error{
+    BadArgs,
+    BadPath,
+    EmptyKey,
+    KeyTooLong,
+    ValTooLong,
+    MemtableFull,
+    EmptyTable,
+    BadMagic,
+    CorruptSstable,
+    UnsortedSstable,
+    TruncatedSstable,
+    BadManifest,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const Bloom512 = struct {
+    bits: [bloom_bytes]u8,
+
+    pub fn init() Bloom512 {
+        return .{ .bits = @splat(0) };
+    }
+
+    fn key_hashes(key: []const u8) [4]u9 {
+        var dig: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("lsm-bloom-540|");
+        h.update(key);
+        h.final(&dig);
+        var out: [4]u9 = undefined;
+        for (0..4) |i| {
+            const raw = std.mem.readInt(u16, dig[i * 2 ..][0..2], .little);
+            out[i] = @intCast(raw & 511);
+        }
+        return out;
+    }
+
+    pub fn add(self: *Bloom512, key: []const u8) void {
+        const hs = key_hashes(key);
+        for (hs) |bit| {
+            const byte_i: usize = @as(usize, bit) >> 3;
+            const shift: u3 = @intCast(bit & 7);
+            self.bits[byte_i] |= (@as(u8, 1) << shift);
+        }
+    }
+
+    pub fn may_contain(self: *const Bloom512, key: []const u8) bool {
+        const hs = key_hashes(key);
+        for (hs) |bit| {
+            const byte_i: usize = @as(usize, bit) >> 3;
+            const shift: u3 = @intCast(bit & 7);
+            if ((self.bits[byte_i] & (@as(u8, 1) << shift)) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+pub const Entry = struct {
+    klen: u8,
+    vlen: u8,
+    tombstone: bool,
+    key: [max_key_len]u8,
+    val: [max_val_len]u8,
+
+    pub fn key_slice(self: *const Entry) []const u8 {
+        return self.key[0..self.klen];
+    }
+
+    pub fn val_slice(self: *const Entry) []const u8 {
+        return self.val[0..self.vlen];
+    }
+};
+
+pub const Table = struct {
+    gen: u32,
+    count: usize,
+    bloom: Bloom512,
+    entries: [max_entries]Entry,
+    sha3: [32]u8,
+
+    pub fn init(gen: u32) Table {
+        return .{
+            .gen = gen,
+            .count = 0,
+            .bloom = Bloom512.init(),
+            .entries = undefined,
+            .sha3 = @splat(0),
+        };
+    }
+
+    pub fn upsert(
+        self: *Table,
+        key: []const u8,
+        val: []const u8,
+        tombstone: bool,
+    ) LsmError!void {
+        if (key.len == 0) return error.EmptyKey;
+        if (key.len > max_key_len) return error.KeyTooLong;
+        if (val.len > max_val_len) return error.ValTooLong;
+
+        var pos: usize = 0;
+        while (pos < self.count) : (pos += 1) {
+            const ord = std.mem.order(u8, self.entries[pos].key_slice(), key);
+            if (ord == .eq) {
+                self.entries[pos].vlen = @intCast(val.len);
+                self.entries[pos].tombstone = tombstone;
+                @memcpy(self.entries[pos].val[0..val.len], val);
+                self.bloom.add(key);
+                return;
+            }
+            if (ord == .gt) break;
+        }
+        if (self.count >= max_entries) return error.MemtableFull;
+        var j: usize = self.count;
+        while (j > pos) : (j -= 1) {
+            self.entries[j] = self.entries[j - 1];
+        }
+        var e = Entry{
+            .klen = @intCast(key.len),
+            .vlen = @intCast(val.len),
+            .tombstone = tombstone,
+            .key = @splat(0),
+            .val = @splat(0),
+        };
+        @memcpy(e.key[0..key.len], key);
+        @memcpy(e.val[0..val.len], val);
+        self.entries[pos] = e;
+        self.count += 1;
+        self.bloom.add(key);
+    }
+
+    pub const Lookup = union(enum) {
+        bloom_miss,
+        miss,
+        tombstone,
+        value: []const u8,
+    };
+
+    pub fn get(self: *const Table, key: []const u8) Lookup {
+        if (!self.bloom.may_contain(key)) return .bloom_miss;
+        var lo: usize = 0;
+        var hi: usize = self.count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const ord = std.mem.order(u8, self.entries[mid].key_slice(), key);
+            switch (ord) {
+                .eq => {
+                    if (self.entries[mid].tombstone) return .tombstone;
+                    return .{ .value = self.entries[mid].val_slice() };
+                },
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return .miss;
+    }
+};
+
+pub const CompactStats = struct {
+    overwrites: u32,
+    purged: u32,
+    out_entries: u32,
+};
+
+pub const LsmReceipt = struct {
+    flushes: u32,
+    compacted_entries: u32,
+    overwrites: u32,
+    purged: u32,
+    bloom_rejects: u32,
+    corrupt_ref: u32,
+    sst_sha3: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) LsmError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn encode_sstable(
+    tbl: *const Table,
+    out: []u8,
+) LsmError!struct { slice: []const u8, sha3: [32]u8 } {
+    if (tbl.count == 0) return error.EmptyTable;
+    if (out.len < sst_hdr_len + 32) return error.IoFailed;
+
+    @memcpy(out[0..4], sst_magic);
+    std.mem.writeInt(u32, out[4..8], tbl.gen, .little);
+    std.mem.writeInt(u32, out[8..12], @intCast(tbl.count), .little);
+    std.mem.writeInt(u32, out[12..16], 0, .little);
+    @memcpy(out[16..80], &tbl.bloom.bits);
+
+    var pos: usize = sst_hdr_len;
+    for (0..tbl.count) |i| {
+        const e = &tbl.entries[i];
+        const need = 4 + @as(usize, e.klen) + @as(usize, e.vlen);
+        if (pos + need + 32 > out.len) return error.IoFailed;
+        out[pos] = e.klen;
+        out[pos + 1] = e.vlen;
+        out[pos + 2] = if (e.tombstone) 1 else 0;
+        out[pos + 3] = 0;
+        pos += 4;
+        @memcpy(out[pos .. pos + e.klen], e.key_slice());
+        pos += e.klen;
+        @memcpy(out[pos .. pos + e.vlen], e.val_slice());
+        pos += e.vlen;
+    }
+
+    var dig: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("lsm-sst-540|");
+    h.update(out[0..pos]);
+    h.final(&dig);
+    @memcpy(out[pos .. pos + 32], &dig);
+    pos += 32;
+    return .{ .slice = out[0..pos], .sha3 = dig };
+}
+
+pub fn decode_sstable(raw: []const u8) LsmError!Table {
+    if (raw.len < sst_hdr_len + 32) return error.TruncatedSstable;
+    if (!std.mem.eql(u8, raw[0..4], sst_magic)) return error.BadMagic;
+
+    const body_end = raw.len - 32;
+    var exp: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("lsm-sst-540|");
+    h.update(raw[0..body_end]);
+    h.final(&exp);
+    if (!std.mem.eql(u8, &exp, raw[body_end..raw.len])) {
+        return error.CorruptSstable;
+    }
+
+    const gen = std.mem.readInt(u32, raw[4..8], .little);
+    const cnt = std.mem.readInt(u32, raw[8..12], .little);
+    if (cnt == 0 or cnt > max_entries) return error.CorruptSstable;
+
+    var tbl = Table.init(gen);
+    @memcpy(&tbl.bloom.bits, raw[16..80]);
+    tbl.sha3 = exp;
+
+    var pos: usize = sst_hdr_len;
+    for (0..cnt) |i| {
+        if (pos + 4 > body_end) return error.TruncatedSstable;
+        const kl = raw[pos];
+        const vl = raw[pos + 1];
+        const tomb = raw[pos + 2] != 0;
+        pos += 4;
+        if (kl == 0 or kl > max_key_len or vl > max_val_len) {
+            return error.CorruptSstable;
+        }
+        if (pos + kl + vl > body_end) return error.TruncatedSstable;
+        var e = Entry{
+            .klen = kl,
+            .vlen = vl,
+            .tombstone = tomb,
+            .key = @splat(0),
+            .val = @splat(0),
+        };
+        @memcpy(e.key[0..kl], raw[pos .. pos + kl]);
+        pos += kl;
+        @memcpy(e.val[0..vl], raw[pos .. pos + vl]);
+        pos += vl;
+        if (i > 0) {
+            const ord = std.mem.order(
+                u8,
+                tbl.entries[i - 1].key_slice(),
+                e.key_slice(),
+            );
+            if (ord != .lt) return error.UnsortedSstable;
+        }
+        tbl.entries[i] = e;
+        tbl.count += 1;
+    }
+    if (pos != body_end) return error.CorruptSstable;
+    return tbl;
+}
+
+pub fn compact_two(
+    older: *const Table,
+    newer: *const Table,
+    out_gen: u32,
+    drop_tombstones: bool,
+    out_tbl: *Table,
+) LsmError!CompactStats {
+    out_tbl.* = Table.init(out_gen);
+    var st = CompactStats{ .overwrites = 0, .purged = 0, .out_entries = 0 };
+    var i: usize = 0;
+    var j: usize = 0;
+
+    while (i < older.count or j < newer.count) {
+        var win: *const Entry = undefined;
+        if (i < older.count and j < newer.count) {
+            const ord = std.mem.order(
+                u8,
+                older.entries[i].key_slice(),
+                newer.entries[j].key_slice(),
+            );
+            switch (ord) {
+                .lt => {
+                    win = &older.entries[i];
+                    i += 1;
+                },
+                .gt => {
+                    win = &newer.entries[j];
+                    j += 1;
+                },
+                .eq => {
+                    win = &newer.entries[j];
+                    if (!win.tombstone) st.overwrites += 1;
+                    i += 1;
+                    j += 1;
+                },
+            }
+        } else if (i < older.count) {
+            win = &older.entries[i];
+            i += 1;
+        } else {
+            win = &newer.entries[j];
+            j += 1;
+        }
+        if (drop_tombstones and win.tombstone) {
+            st.purged += 1;
+            continue;
+        }
+        try out_tbl.upsert(win.key_slice(), win.val_slice(), win.tombstone);
+        st.out_entries += 1;
+    }
+    return st;
+}
+
+pub fn deterministic_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("amphora-lsm-540-ed25519|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_root(r: *const LsmReceipt) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-lsm-540-root-v1|");
+    const vals = [6]u32{
+        r.flushes,
+        r.compacted_entries,
+        r.overwrites,
+        r.purged,
+        r.bloom_rejects,
+        r.corrupt_ref,
+    };
+    for (vals) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        h.update(&b);
+    }
+    h.update(&r.sst_sha3);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_receipt(r: *LsmReceipt, kp: Ed25519.KeyPair) void {
+    r.root = compute_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch unreachable;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_receipt(r: *const LsmReceipt) LsmError!void {
+    const exp = compute_root(r);
+    if (!std.mem.eql(u8, &exp, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) LsmError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) LsmError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nib(hex[i * 2]);
+        const lo = try hex_nib(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const LsmReceipt, buf: []u8) LsmError![]const u8 {
+    var dhex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.sst_sha3, &dhex);
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+    return std.fmt.bufPrint(
+        buf,
+        "format lsm-sstable-540-v1\n" ++
+            "stamp {s}\n" ++
+            "flushes {d}\n" ++
+            "compacted_entries {d}\n" ++
+            "overwrites {d}\n" ++
+            "purged {d}\n" ++
+            "bloom_rejects {d}\n" ++
+            "corrupt_ref {d}\n" ++
+            "sst_sha3 {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            lsm_version,
+            r.flushes,
+            r.compacted_entries,
+            r.overwrites,
+            r.purged,
+            r.bloom_rejects,
+            r.corrupt_ref,
+            dhex,
+            rhex,
+            phex,
+            shex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(txt: []const u8) LsmError!LsmReceipt {
+    var seen_fmt = false;
+    var mask: u16 = 0;
+    var r = LsmReceipt{
+        .flushes = 0,
+        .compacted_entries = 0,
+        .overwrites = 0,
+        .purged = 0,
+        .bloom_rejects = 0,
+        .corrupt_ref = 0,
+        .sst_sha3 = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format lsm-sstable-540-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "stamp ")) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "flushes ")) {
+            r.flushes = std.fmt.parseInt(u32, line[8..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 0;
+        } else if (std.mem.startsWith(u8, line, "compacted_entries ")) {
+            r.compacted_entries = std.fmt.parseInt(u32, line[18..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 1;
+        } else if (std.mem.startsWith(u8, line, "overwrites ")) {
+            r.overwrites = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 2;
+        } else if (std.mem.startsWith(u8, line, "purged ")) {
+            r.purged = std.fmt.parseInt(u32, line[7..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 3;
+        } else if (std.mem.startsWith(u8, line, "bloom_rejects ")) {
+            r.bloom_rejects = std.fmt.parseInt(u32, line[14..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 4;
+        } else if (std.mem.startsWith(u8, line, "corrupt_ref ")) {
+            r.corrupt_ref = std.fmt.parseInt(u32, line[12..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            mask |= 1 << 5;
+        } else if (std.mem.startsWith(u8, line, "sst_sha3 ")) {
+            try decode_hex(line[9..], &r.sst_sha3);
+            mask |= 1 << 6;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            mask |= 1 << 7;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            mask |= 1 << 8;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            mask |= 1 << 9;
+        }
+    }
+    if (!seen_fmt) return error.BadReceiptFormat;
+    if (mask != 0x03ff) return error.MissingField;
+    return r;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) LsmError![*:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic(path: []const u8, data: []const u8) LsmError!void {
+    try validate_path(path);
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const orc = linux.open(
+        tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) {
+            _ = linux.close(fd);
+            _ = linux.unlink(tmp);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+    if (linux.errno(linux.rename(tmp, dst)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_file(path: []const u8, out: []u8) LsmError![]const u8 {
+    var dbuf: [240]u8 = undefined;
+    const zp = try cstr_path(path, &dbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const r = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(r);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return out[0..total];
+}
+
+fn parse_manifest(
+    txt: []const u8,
+) LsmError!struct { gen: u32, sha3: [32]u8 } {
+    var seen_fmt = false;
+    var got_gen = false;
+    var got_sha = false;
+    var gen: u32 = 0;
+    var sha3: [32]u8 = @splat(0);
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format lsm-manifest-540-v1")) {
+            seen_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "active_gen ")) {
+            gen = std.fmt.parseInt(u32, line[11..], 10) catch {
+                return error.BadManifest;
+            };
+            got_gen = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            try decode_hex(line[5..], &sha3);
+            got_sha = true;
+        }
+    }
+    if (!seen_fmt or !got_gen or !got_sha) return error.BadManifest;
+    return .{ .gen = gen, .sha3 = sha3 };
+}
+
+pub fn run_live_lsm_demo(work_dir: []const u8) LsmError!LsmReceipt {
+    try validate_path(work_dir);
+
+    // 1. Memtable 0 -> flush sst_0.dat (16 keys k00..k15).
+    var m0 = Table.init(0);
+    var kb: [16]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..16) |i| {
+        const k = std.fmt.bufPrint(&kb, "k{d:0>2}", .{i}) catch unreachable;
+        const v = std.fmt.bufPrint(&vb, "v1_val_{d:0>2}", .{i}) catch {
+            return error.IoFailed;
+        };
+        try m0.upsert(k, v, false);
+    }
+    var p0b: [240]u8 = undefined;
+    const p0 = std.fmt.bufPrint(&p0b, "{s}/sst_0.dat", .{work_dir}) catch {
+        return error.BadPath;
+    };
+    var enc_buf: [8192]u8 = undefined;
+    const e0 = try encode_sstable(&m0, &enc_buf);
+    try write_atomic(p0, e0.slice);
+
+    // 2. Memtable 1 -> flush sst_1.dat (4 overwrites, 4 tombstones, 4 new).
+    var m1 = Table.init(1);
+    const ov = [4]usize{ 2, 5, 9, 12 };
+    for (ov) |i| {
+        const k = std.fmt.bufPrint(&kb, "k{d:0>2}", .{i}) catch unreachable;
+        const v = std.fmt.bufPrint(&vb, "v2_new_{d:0>2}", .{i}) catch {
+            return error.IoFailed;
+        };
+        try m1.upsert(k, v, false);
+    }
+    const dl = [4]usize{ 1, 6, 10, 14 };
+    for (dl) |i| {
+        const k = std.fmt.bufPrint(&kb, "k{d:0>2}", .{i}) catch unreachable;
+        try m1.upsert(k, "", true);
+    }
+    for (16..20) |i| {
+        const k = std.fmt.bufPrint(&kb, "k{d:0>2}", .{i}) catch unreachable;
+        const v = std.fmt.bufPrint(&vb, "v2_add_{d:0>2}", .{i}) catch {
+            return error.IoFailed;
+        };
+        try m1.upsert(k, v, false);
+    }
+    var p1b: [240]u8 = undefined;
+    const p1 = std.fmt.bufPrint(&p1b, "{s}/sst_1.dat", .{work_dir}) catch {
+        return error.BadPath;
+    };
+    const e1 = try encode_sstable(&m1, &enc_buf);
+    try write_atomic(p1, e1.slice);
+
+    // 3. Cold-load sst_0 + sst_1 from disk, compact into sst_2.dat!
+    var rb0: [8192]u8 = undefined;
+    var rb1: [8192]u8 = undefined;
+    const s0 = try decode_sstable(try read_file(p0, &rb0));
+    const s1 = try decode_sstable(try read_file(p1, &rb1));
+
+    var comp: Table = undefined;
+    const cst = try compact_two(&s0, &s1, 2, true, &comp);
+    if (cst.overwrites != 4 or cst.purged != 4 or cst.out_entries != 16) {
+        return error.VerifyFailed;
+    }
+
+    var p2b: [240]u8 = undefined;
+    const p2 = std.fmt.bufPrint(&p2b, "{s}/sst_2.dat", .{work_dir}) catch {
+        return error.BadPath;
+    };
+    const e2 = try encode_sstable(&comp, &enc_buf);
+    try write_atomic(p2, e2.slice);
+
+    // 4. Atomic MANIFEST.kyri swap!
+    var mpb: [240]u8 = undefined;
+    const mp = std.fmt.bufPrint(&mpb, "{s}/MANIFEST.kyri", .{work_dir}) catch {
+        return error.BadPath;
+    };
+    var shex: [64]u8 = undefined;
+    encode_hex(&e2.sha3, &shex);
+    var mtxt_b: [256]u8 = undefined;
+    const mtxt = std.fmt.bufPrint(
+        &mtxt_b,
+        "format lsm-manifest-540-v1\nactive_gen 2\nsst sst_2.dat\nsha3 {s}\n",
+        .{shex},
+    ) catch return error.IoFailed;
+    try write_atomic(mp, mtxt);
+
+    // 5. Cold reopen from MANIFEST.kyri -> verify surviving keys & Bloom!
+    var mbuf: [512]u8 = undefined;
+    const man = try parse_manifest(try read_file(mp, &mbuf));
+    if (man.gen != 2 or !std.mem.eql(u8, &man.sha3, &e2.sha3)) {
+        return error.VerifyFailed;
+    }
+    var rb2: [8192]u8 = undefined;
+    const raw2 = try read_file(p2, &rb2);
+    const live = try decode_sstable(raw2);
+    if (live.count != 16 or !std.mem.eql(u8, &live.sha3, &man.sha3)) {
+        return error.VerifyFailed;
+    }
+
+    // Verify all 4 overwrites carry v2_new_XX & all 4 deleted keys are gone!
+    for (ov) |i| {
+        const k = std.fmt.bufPrint(&kb, "k{d:0>2}", .{i}) catch unreachable;
+        const want = std.fmt.bufPrint(&vb, "v2_new_{d:0>2}", .{i}) catch {
+            return error.IoFailed;
+        };
+        switch (live.get(k)) {
+            .value => |got| {
+                if (!std.mem.eql(u8, got, want)) return error.VerifyFailed;
+            },
+            else => return error.VerifyFailed,
+        }
+    }
+    var bloom_rej: u32 = 0;
+    for (dl) |i| {
+        const k = std.fmt.bufPrint(&kb, "k{d:0>2}", .{i}) catch unreachable;
+        switch (live.get(k)) {
+            .bloom_miss => bloom_rej += 1,
+            .miss => {},
+            else => return error.VerifyFailed,
+        }
+    }
+    for (0..8) |i| {
+        const k = std.fmt.bufPrint(&kb, "ghost_{d}", .{i}) catch unreachable;
+        switch (live.get(k)) {
+            .bloom_miss => bloom_rej += 1,
+            .miss => {},
+            else => return error.VerifyFailed,
+        }
+    }
+    if (bloom_rej < 8) return error.VerifyFailed;
+
+    // 6. Prove 1-bit SSTable corruption is caught by SHA3 trailer!
+    var tam: [8192]u8 = undefined;
+    @memcpy(tam[0..raw2.len], raw2);
+    tam[sst_hdr_len + 5] ^= 0x01;
+    var cor_ref: u32 = 0;
+    if (decode_sstable(tam[0..raw2.len])) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptSstable) return error.VerifyFailed;
+        cor_ref = 1;
+    }
+
+    var rec = LsmReceipt{
+        .flushes = 3,
+        .compacted_entries = cst.out_entries,
+        .overwrites = cst.overwrites,
+        .purged = cst.purged,
+        .bloom_rejects = bloom_rej,
+        .corrupt_ref = cor_ref,
+        .sst_sha3 = live.sha3,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    const kp = deterministic_keypair("amphora-lsm-540");
+    sign_receipt(&rec, kp);
+    try verify_receipt(&rec);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: LsmError) void {
+    if (res) |_| {
+        unreachable;
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+fn run_selftest() LsmError!u8 {
+    var wd_b: [64]u8 = undefined;
+    const pid = linux.getpid();
+    const wd = std.fmt.bufPrint(&wd_b, "/tmp/lsm_540_st_{d}", .{pid}) catch {
+        return error.BadPath;
+    };
+    var zwd_b: [240]u8 = undefined;
+    const zwd = try cstr_path(wd, &zwd_b);
+    _ = linux.mkdir(zwd, 0o700);
+    const rec = try run_live_lsm_demo(wd);
+    const fnames = [4][]const u8{
+        "sst_0.dat",
+        "sst_1.dat",
+        "sst_2.dat",
+        "MANIFEST.kyri",
+    };
+    for (fnames) |fnm| {
+        var pb: [240]u8 = undefined;
+        const fp = std.fmt.bufPrint(&pb, "{s}/{s}", .{ wd, fnm }) catch {
+            continue;
+        };
+        var zb: [240]u8 = undefined;
+        const zf = cstr_path(fp, &zb) catch continue;
+        _ = linux.unlink(zf);
+    }
+    _ = linux.rmdir(zwd);
+
+    var rbuf: [1536]u8 = undefined;
+    const ktxt = try format_receipt(&rec, &rbuf);
+    const parsed = try parse_receipt(ktxt);
+    try verify_receipt(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rec.root));
+
+    // Fifteen named refusal checks!
+    var mt = Table.init(0);
+    expect_err(mt.upsert("", "v", false), error.EmptyKey);
+    const big_k: [max_key_len + 1]u8 = @splat('k');
+    expect_err(mt.upsert(&big_k, "v", false), error.KeyTooLong);
+    const big_v: [max_val_len + 1]u8 = @splat('v');
+    expect_err(mt.upsert("k", &big_v, false), error.ValTooLong);
+
+    var eb: [256]u8 = undefined;
+    expect_err(encode_sstable(&mt, &eb), error.EmptyTable);
+    var ktmp: [8]u8 = undefined;
+    for (0..max_entries) |i| {
+        const k = std.fmt.bufPrint(&ktmp, "m{d:0>3}", .{i}) catch unreachable;
+        try mt.upsert(k, "x", false);
+    }
+    expect_err(mt.upsert("overflow", "x", false), error.MemtableFull);
+
+    expect_err(decode_sstable("short"), error.TruncatedSstable);
+    var bad_m: [sst_hdr_len + 32]u8 = @splat(0);
+    expect_err(decode_sstable(&bad_m), error.BadMagic);
+    @memcpy(bad_m[0..4], sst_magic);
+    expect_err(decode_sstable(&bad_m), error.CorruptSstable);
+
+    expect_err(parse_manifest("bad\n"), error.BadManifest);
+    expect_err(validate_path(""), error.BadPath);
+    var htmp: [4]u8 = undefined;
+    expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+
+    var bad_t = rec;
+    bad_t.purged = 3;
+    expect_err(verify_receipt(&bad_t), error.TamperedReceipt);
+
+    var bad_s = rec;
+    bad_s.sig[0] ^= 0x80;
+    expect_err(verify_receipt(&bad_s), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "LSM_STORE_SELFTEST_OK flushes={d} entries={d} ov={d} purged={d} " ++
+            "bloom_rej={d} cor_ref={d} refusals=15 root={s}\n",
+        .{
+            rec.flushes,
+            rec.compacted_entries,
+            rec.overwrites,
+            rec.purged,
+            rec.bloom_rejects,
+            rec.corrupt_ref,
+            rhex[0..16],
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest() catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        validate_path(args[2]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        validate_path(args[3]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const rec = run_live_lsm_demo(args[2]) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rbuf: [1536]u8 = undefined;
+        const ktxt = format_receipt(&rec, &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        write_atomic(args[3], ktxt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&rec.root, &rhex);
+        print(
+            "LSM_STORE_OK flushes={d} entries={d} ov={d} purged={d} " ++
+                "bloom_rej={d} cor_ref={d} atomic=1 root={s}\n",
+            .{
+                rec.flushes,
+                rec.compacted_entries,
+                rec.overwrites,
+                rec.purged,
+                rec.bloom_rejects,
+                rec.corrupt_ref,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const txt = read_file(args[2], &rbuf) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        const parsed = parse_receipt(txt) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        verify_receipt(&parsed) catch |err| {
+            print("REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        encode_hex(&parsed.root, &rhex);
+        print(
+            "LSM_STORE_VERIFY_OK flushes={d} entries={d} ov={d} purged={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                parsed.flushes,
+                parsed.compacted_entries,
+                parsed.overwrites,
+                parsed.purged,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

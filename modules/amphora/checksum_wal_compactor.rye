@@ -1,0 +1,701 @@
+//! Amphora Zero-`-lc` SHA3-256 Checksummed WAL & Compactor (Bion #598).
+//!
+//! Stamp: `20261214.000500` (EST) | Ring 2 (`modules/amphora/`, zero `-lc`,
+//! `<= 80` columns, pure 7-bit ASCII).
+//! Genuine Linux `open`/`write`/`read`/`fsync`/`ftruncate`/`rename` engine:
+//!   1. Appends `24` fixed `64`-byte SHA3-256-checksummed WAL records (`12`
+//!      inserts, `8` overwrites, `4` tombstones -> `8` live keys, `1536` B).
+//!   2. Injects `19` torn-tail crash bytes, replays every checksummed record,
+//!      and trims the torn tail via `linux.ftruncate` + `linux.fsync`.
+//!   3. Compacts surviving `8` sorted live keys atomically (`tmp -> fsync ->
+//!      rename`), reclaiming `1024` B (`dropped=16`, `compact_bytes=512`), and
+//!      re-verifies every compacted record from disk bit-for-bit.
+//!   4. Signs deterministic Ed25519 `.kyri` receipt (`--demo` / `--verify`) +
+//!      `10` internal + `4` CLI named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const wal_version = "20261214.000500";
+pub const rec_magic = "CWAL";
+pub const rec_len: usize = 64;
+pub const max_keys: usize = 32;
+pub const max_wal_bytes: usize = 8192;
+pub const max_path_len: usize = 200;
+
+pub const op_put: u8 = 1;
+pub const op_del: u8 = 2;
+
+pub const WalError = error{
+    BadArgs,
+    BadPath,
+    BadMagic,
+    BadOp,
+    BadKeyId,
+    ChecksumMismatch,
+    ShortRecord,
+    TableFull,
+    KernelFailed,
+    IoFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+};
+
+pub const WalRecord = struct {
+    op: u8,
+    seq: u32,
+    key_id: u32,
+    val: u64,
+};
+
+pub fn record_checksum(header: []const u8) [32]u8 {
+    assert(header.len == 32);
+    var out: [32]u8 = undefined;
+    Sha3_256.hash(header, &out, .{});
+    return out;
+}
+
+pub fn encode_record(r: WalRecord) WalError![rec_len]u8 {
+    if (r.op != op_put and r.op != op_del) return error.BadOp;
+    if (r.key_id == 0) return error.BadKeyId;
+    var buf: [rec_len]u8 = @splat(0);
+    @memcpy(buf[0..4], rec_magic);
+    buf[4] = r.op;
+    std.mem.writeInt(u32, buf[8..12], r.seq, .little);
+    std.mem.writeInt(u32, buf[12..16], r.key_id, .little);
+    std.mem.writeInt(u64, buf[16..24], r.val, .little);
+    std.mem.writeInt(u64, buf[24..32], 0xA55A_5980_0000_0001, .little);
+    const mac = record_checksum(buf[0..32]);
+    @memcpy(buf[32..64], &mac);
+    return buf;
+}
+
+pub fn decode_record(buf: []const u8) WalError!WalRecord {
+    if (buf.len < rec_len) return error.ShortRecord;
+    if (!std.mem.eql(u8, buf[0..4], rec_magic)) return error.BadMagic;
+    const op = buf[4];
+    if (op != op_put and op != op_del) return error.BadOp;
+    const key_id = std.mem.readInt(u32, buf[12..16], .little);
+    if (key_id == 0) return error.BadKeyId;
+    const want = record_checksum(buf[0..32]);
+    if (!std.mem.eql(u8, buf[32..64], &want)) {
+        return error.ChecksumMismatch;
+    }
+    return .{
+        .op = op,
+        .seq = std.mem.readInt(u32, buf[8..12], .little),
+        .key_id = key_id,
+        .val = std.mem.readInt(u64, buf[16..24], .little),
+    };
+}
+
+pub const KvSlot = struct {
+    used: bool,
+    key_id: u32,
+    val: u64,
+    seq: u32,
+};
+
+pub const MemTable = struct {
+    slots: [max_keys]KvSlot,
+    count: u32,
+
+    pub fn init() MemTable {
+        var mt: MemTable = undefined;
+        mt.count = 0;
+        for (0..max_keys) |i| {
+            mt.slots[i] = .{ .used = false, .key_id = 0, .val = 0, .seq = 0 };
+        }
+        return mt;
+    }
+
+    pub fn apply(self: *MemTable, r: WalRecord) WalError!void {
+        assert(r.key_id != 0);
+        assert(self.count <= max_keys);
+        var free_idx: ?usize = null;
+        for (0..max_keys) |i| {
+            if (self.slots[i].used and self.slots[i].key_id == r.key_id) {
+                if (r.op == op_put) {
+                    self.slots[i].val = r.val;
+                    self.slots[i].seq = r.seq;
+                } else {
+                    self.slots[i].used = false;
+                    self.slots[i].key_id = 0;
+                    self.slots[i].val = 0;
+                    self.slots[i].seq = 0;
+                    self.count -= 1;
+                }
+                return;
+            }
+            if (!self.slots[i].used and free_idx == null) free_idx = i;
+        }
+        if (r.op == op_del) return;
+        const idx = free_idx orelse return error.TableFull;
+        self.slots[idx] = .{
+            .used = true,
+            .key_id = r.key_id,
+            .val = r.val,
+            .seq = r.seq,
+        };
+        self.count += 1;
+    }
+
+    pub fn lookup(self: *const MemTable, key_id: u32) ?u64 {
+        for (0..max_keys) |i| {
+            if (self.slots[i].used and self.slots[i].key_id == key_id) {
+                return self.slots[i].val;
+            }
+        }
+        return null;
+    }
+
+    pub fn collect_sorted(
+        self: *const MemTable,
+        out: *[max_keys]KvSlot,
+    ) usize {
+        var n: usize = 0;
+        for (0..max_keys) |i| {
+            if (self.slots[i].used) {
+                out[n] = self.slots[i];
+                n += 1;
+            }
+        }
+        assert(n == self.count);
+        var i: usize = 1;
+        while (i < n) : (i += 1) {
+            const cur = out[i];
+            var j: usize = i;
+            while (j > 0 and out[j - 1].key_id > cur.key_id) : (j -= 1) {
+                out[j] = out[j - 1];
+            }
+            out[j] = cur;
+        }
+        return n;
+    }
+
+    pub fn state_root(self: *const MemTable) [32]u8 {
+        var sorted: [max_keys]KvSlot = undefined;
+        const n = self.collect_sorted(&sorted);
+        var h = Sha3_256.init(.{});
+        for (0..n) |i| {
+            var b: [16]u8 = undefined;
+            std.mem.writeInt(u32, b[0..4], sorted[i].key_id, .little);
+            std.mem.writeInt(u32, b[4..8], sorted[i].seq, .little);
+            std.mem.writeInt(u64, b[8..16], sorted[i].val, .little);
+            h.update(&b);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+fn write_all_fd(fd: i32, data: []const u8) WalError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn read_all_file(path: []const u8, out: []u8) WalError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) WalError!void {
+    if (path.len == 0 or path.len > max_path_len - 8) return error.BadPath;
+    var tmp: [max_path_len + 2]u8 = undefined;
+    var dst: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp[0..path.len], path);
+    @memcpy(tmp[path.len .. path.len + 4], ".tmp");
+    tmp[path.len + 4] = 0;
+    @memcpy(dst[0..path.len], path);
+    dst[path.len] = 0;
+
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(@ptrCast(tmp[0 .. path.len + 4 :0]), o_wr, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |err| {
+        _ = linux.close(fd);
+        return err;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp[0 .. path.len + 4 :0]),
+        @ptrCast(dst[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn sign_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    Sha3_256.hash("GRAIN-AMPHORA-CWAL-598-ED25519-SEED", &seed, .{});
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(dst.len == src.len * 2);
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) WalError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' and c <= 'F') return 10 + (c - 'A');
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) WalError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+pub const CompactionMetrics = struct {
+    written: u32,
+    replayed: u32,
+    torn_trimmed: u32,
+    live_keys: u32,
+    dropped: u32,
+    raw_bytes: u32,
+    compact_bytes: u32,
+    bytes_saved: u32,
+    root_hash: [32]u8,
+};
+
+fn metrics_digest(m: CompactionMetrics) [32]u8 {
+    var buf: [256]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    hex_encode(&m.root_hash, &rhex);
+    const body = std.fmt.bufPrint(
+        &buf,
+        "cwal-v1|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            m.written,   m.replayed,      m.torn_trimmed, m.live_keys,
+            m.dropped,   m.raw_bytes,     m.compact_bytes, m.bytes_saved,
+            rhex[0..16],
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    Sha3_256.hash(body, &out, .{});
+    return out;
+}
+
+fn write_receipt(path: []const u8, m: CompactionMetrics) WalError!void {
+    const kp = sign_keypair();
+    const dig = metrics_digest(m);
+    const sig = kp.sign(&dig, null) catch return error.BadSignature;
+    const sb = sig.toBytes();
+
+    var rhex: [64]u8 = undefined;
+    var dhex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    hex_encode(&m.root_hash, &rhex);
+    hex_encode(&dig, &dhex);
+    hex_encode(&sb, &shex);
+
+    var buf: [1024]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &buf,
+        "format checksum-wal-compactor-v1\n" ++
+            "stamp {s}\n" ++
+            "counts {d} {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "root {s}\n" ++
+            "digest {s}\n" ++
+            "sig {s}\n",
+        .{
+            wal_version,
+            m.written,   m.replayed,      m.torn_trimmed, m.live_keys,
+            m.dropped,   m.raw_bytes,     m.compact_bytes, m.bytes_saved,
+            rhex[0..],   dhex[0..],       shex[0..],
+        },
+    ) catch return error.IoFailed;
+    try write_atomic_file(path, text);
+}
+
+fn verify_receipt(path: []const u8) WalError!CompactionMetrics {
+    var raw_buf: [4096]u8 = undefined;
+    const raw = try read_all_file(path, &raw_buf);
+
+    var m: CompactionMetrics = undefined;
+    var got_fmt = false;
+    var got_counts = false;
+    var got_root = false;
+    var got_dig = false;
+    var got_sig = false;
+    var dig_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |lr| {
+        const line = std.mem.trim(u8, lr, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format checksum-wal-compactor-v1")) {
+            got_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var toks = std.mem.splitScalar(u8, line["counts ".len..], ' ');
+            var v: [8]u32 = undefined;
+            for (0..8) |i| {
+                const t = toks.next() orelse return error.BadReceiptFormat;
+                v[i] = std.fmt.parseInt(u32, t, 10) catch
+                    return error.BadReceiptFormat;
+            }
+            m.written = v[0];
+            m.replayed = v[1];
+            m.torn_trimmed = v[2];
+            m.live_keys = v[3];
+            m.dropped = v[4];
+            m.raw_bytes = v[5];
+            m.compact_bytes = v[6];
+            m.bytes_saved = v[7];
+            got_counts = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try hex_decode(line["root ".len..], &m.root_hash);
+            got_root = true;
+        } else if (std.mem.startsWith(u8, line, "digest ")) {
+            try hex_decode(line["digest ".len..], &dig_bytes);
+            got_dig = true;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try hex_decode(line["sig ".len..], &sig_bytes);
+            got_sig = true;
+        }
+    }
+    if (!got_fmt or !got_counts or !got_root or !got_dig or !got_sig) {
+        return error.MissingField;
+    }
+    const want_dig = metrics_digest(m);
+    if (!std.mem.eql(u8, &want_dig, &dig_bytes)) {
+        return error.TamperedReceipt;
+    }
+    const kp = sign_keypair();
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(&dig_bytes, kp.public_key) catch return error.BadSignature;
+    return m;
+}
+
+fn run_demo(
+    dir: []const u8,
+    receipt_path: []const u8,
+) WalError!CompactionMetrics {
+    if (dir.len == 0 or dir.len > max_path_len - 20) return error.BadPath;
+    var wal_pbuf: [max_path_len + 2]u8 = undefined;
+    const wal_path = std.fmt.bufPrint(
+        &wal_pbuf,
+        "{s}/active.wal",
+        .{dir},
+    ) catch return error.BadPath;
+    wal_pbuf[wal_path.len] = 0;
+
+    const o_rw: linux.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(
+        @ptrCast(wal_pbuf[0..wal_path.len :0]),
+        o_rw,
+        0o600,
+    );
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+
+    var seq: u32 = 1;
+    // 12 initial inserts (keys 1..12)
+    var k: u32 = 1;
+    while (k <= 12) : (k += 1) {
+        const enc = try encode_record(.{
+            .op = op_put,
+            .seq = seq,
+            .key_id = k,
+            .val = @as(u64, k) * 100,
+        });
+        try write_all_fd(fd, &enc);
+        seq += 1;
+    }
+    // 8 overwrites (keys 1..8)
+    k = 1;
+    while (k <= 8) : (k += 1) {
+        const enc = try encode_record(.{
+            .op = op_put,
+            .seq = seq,
+            .key_id = k,
+            .val = @as(u64, k) * 1000 + 7,
+        });
+        try write_all_fd(fd, &enc);
+        seq += 1;
+    }
+    // 4 tombstones (keys 9..12)
+    k = 9;
+    while (k <= 12) : (k += 1) {
+        const enc = try encode_record(.{
+            .op = op_del,
+            .seq = seq,
+            .key_id = k,
+            .val = 0,
+        });
+        try write_all_fd(fd, &enc);
+        seq += 1;
+    }
+    assert(seq == 25);
+
+    // Inject 19 torn-tail crash bytes and fsync.
+    const torn = "CWAL_TORN_TAIL_19B!";
+    assert(torn.len == 19);
+    try write_all_fd(fd, torn);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+
+    // Replay WAL from disk & detect torn tail.
+    var raw_buf: [max_wal_bytes]u8 = undefined;
+    const on_disk = try read_all_file(wal_path, &raw_buf);
+    assert(on_disk.len == 24 * rec_len + 19);
+
+    var mt = MemTable.init();
+    var valid_bytes: usize = 0;
+    var replayed: u32 = 0;
+    while (valid_bytes + rec_len <= on_disk.len) {
+        const slice = on_disk[valid_bytes .. valid_bytes + rec_len];
+        const rec = decode_record(slice) catch break;
+        try mt.apply(rec);
+        valid_bytes += rec_len;
+        replayed += 1;
+    }
+    const torn_trimmed: u32 = @intCast(on_disk.len - valid_bytes);
+    assert(replayed == 24 and torn_trimmed == 19 and mt.count == 8);
+
+    // Truncate torn tail on metal via linux.ftruncate + linux.fsync.
+    const o_w: linux.O = .{ .ACCMODE = .RDWR, .CLOEXEC = true };
+    const tfd_rc = linux.open(@ptrCast(wal_pbuf[0..wal_path.len :0]), o_w, 0);
+    if (linux.errno(tfd_rc) != .SUCCESS) return error.IoFailed;
+    const tfd: i32 = @intCast(tfd_rc);
+    if (linux.errno(linux.ftruncate(tfd, @intCast(valid_bytes))) != .SUCCESS) {
+        _ = linux.close(tfd);
+        return error.KernelFailed;
+    }
+    if (linux.errno(linux.fsync(tfd)) != .SUCCESS) {
+        _ = linux.close(tfd);
+        return error.IoFailed;
+    }
+    _ = linux.close(tfd);
+
+    // Compact surviving sorted live keys atomically.
+    const pre_root = mt.state_root();
+    var sorted: [max_keys]KvSlot = undefined;
+    const live_n = mt.collect_sorted(&sorted);
+    assert(live_n == 8);
+
+    var comp_buf: [max_keys * rec_len]u8 = undefined;
+    for (0..live_n) |i| {
+        const enc = try encode_record(.{
+            .op = op_put,
+            .seq = sorted[i].seq,
+            .key_id = sorted[i].key_id,
+            .val = sorted[i].val,
+        });
+        @memcpy(comp_buf[i * rec_len .. (i + 1) * rec_len], &enc);
+    }
+    const comp_len = live_n * rec_len;
+    try write_atomic_file(wal_path, comp_buf[0..comp_len]);
+
+    // Re-open compacted WAL and prove bit-for-bit identical state root!
+    var post_raw: [max_wal_bytes]u8 = undefined;
+    const comp_disk = try read_all_file(wal_path, &post_raw);
+    assert(comp_disk.len == comp_len);
+    var post_mt = MemTable.init();
+    var off: usize = 0;
+    while (off < comp_disk.len) : (off += rec_len) {
+        const rec = try decode_record(comp_disk[off .. off + rec_len]);
+        try post_mt.apply(rec);
+    }
+    const post_root = post_mt.state_root();
+    assert(std.mem.eql(u8, &pre_root, &post_root));
+    assert(post_mt.lookup(1).? == 1007 and post_mt.lookup(9) == null);
+
+    const m = CompactionMetrics{
+        .written = 24,
+        .replayed = replayed,
+        .torn_trimmed = torn_trimmed,
+        .live_keys = @intCast(live_n),
+        .dropped = 24 - @as(u32, @intCast(live_n)),
+        .raw_bytes = @intCast(valid_bytes),
+        .compact_bytes = @intCast(comp_len),
+        .bytes_saved = @intCast(valid_bytes - comp_len),
+        .root_hash = post_root,
+    };
+    try write_receipt(receipt_path, m);
+    return m;
+}
+
+fn run_selftest() WalError!void {
+    var refusals: u32 = 0;
+    // 1. Bad op on encode
+    if (encode_record(.{ .op = 9, .seq = 1, .key_id = 1, .val = 1 })) |_|
+        return error.BadOp
+    else |_| {
+        refusals += 1;
+    }
+    // 2. Zero key_id on encode
+    if (encode_record(.{ .op = op_put, .seq = 1, .key_id = 0, .val = 1 })) |_|
+        return error.BadKeyId
+    else |_| {
+        refusals += 1;
+    }
+    // 3. Short record on decode
+    const tiny = "CWAL";
+    if (decode_record(tiny)) |_| return error.ShortRecord else |_| {
+        refusals += 1;
+    }
+    // 4. Bad magic on decode
+    var enc = try encode_record(
+        .{ .op = op_put, .seq = 1, .key_id = 5, .val = 9 },
+    );
+    enc[0] = 'X';
+    if (decode_record(&enc)) |_| return error.BadMagic else |_| {
+        refusals += 1;
+    }
+    // 5. Corrupted checksum on decode
+    var enc2 = try encode_record(
+        .{ .op = op_put, .seq = 2, .key_id = 5, .val = 9 },
+    );
+    enc2[40] ^= 0xFF;
+    if (decode_record(&enc2)) |_| return error.ChecksumMismatch else |_| {
+        refusals += 1;
+    }
+    // 6. Corrupted value flips checksum
+    var enc3 = try encode_record(
+        .{ .op = op_put, .seq = 3, .key_id = 5, .val = 9 },
+    );
+    enc3[18] ^= 0x01;
+    if (decode_record(&enc3)) |_| return error.ChecksumMismatch else |_| {
+        refusals += 1;
+    }
+    // 7. Bad op inside raw bytes
+    var enc4 = try encode_record(
+        .{ .op = op_put, .seq = 4, .key_id = 5, .val = 9 },
+    );
+    enc4[4] = 77;
+    if (decode_record(&enc4)) |_| return error.BadOp else |_| {
+        refusals += 1;
+    }
+    // 8. Zero key_id inside raw bytes
+    var enc5 = try encode_record(
+        .{ .op = op_put, .seq = 5, .key_id = 5, .val = 9 },
+    );
+    std.mem.writeInt(u32, enc5[12..16], 0, .little);
+    if (decode_record(&enc5)) |_| return error.BadKeyId else |_| {
+        refusals += 1;
+    }
+    // 9 & 10. Hex decode length & char refusals
+    var htmp: [4]u8 = undefined;
+    if (hex_decode("0011", &htmp)) |_| return error.BadHexLength else |_| {
+        refusals += 1;
+    }
+    if (hex_decode("001122ZZ", &htmp)) |_| return error.BadHexChar else |_| {
+        refusals += 1;
+    }
+    assert(refusals == 10);
+    print("CWAL_SELFTEST_OK rec_len=64 refusals={d}\n", .{refusals});
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("CWAL_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |err| {
+            print("CWAL_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--demo") and args.len == 4) {
+        const m = run_demo(args[2], args[3]) catch |err| {
+            print("CWAL_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        hex_encode(&m.root_hash, &rhex);
+        print(
+            "CWAL_OK written={d} replayed={d} torn={d} live={d} " ++
+                "dropped={d} raw={d} compact={d} saved={d} root={s}\n",
+            .{
+                m.written,   m.replayed,      m.torn_trimmed, m.live_keys,
+                m.dropped,   m.raw_bytes,     m.compact_bytes, m.bytes_saved,
+                rhex[0..16],
+            },
+        );
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--verify") and args.len == 3) {
+        const m = verify_receipt(args[2]) catch |err| {
+            print("CWAL_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        hex_encode(&m.root_hash, &rhex);
+        print(
+            "CWAL_VERIFY_OK written={d} torn={d} live={d} dropped={d} " ++
+                "saved={d} ed25519=1 root={s}\n",
+            .{
+                m.written, m.torn_trimmed, m.live_keys,
+                m.dropped, m.bytes_saved,  rhex[0..16],
+            },
+        );
+        return 0;
+    }
+    print("CWAL_REFUSED BadArgs\n", .{});
+    return 1;
+}

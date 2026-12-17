@@ -1,0 +1,608 @@
+//! modules/comlink/custody_375_soak.rye -- 8-Core 375-Seat Custody Key
+//! Rotation, 3-of-5 Guardian Social Recovery, & Timelock Veto Soak.
+//!
+//! Stamp: `20261206.001918`
+//! Ring 2 (`modules/comlink`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `375` steward seats (`15`
+//! galaxies x `25` seats) into a `131072 B` Ring-0 Tally `Region` across `8`
+//! Oregon OS threads, proving `custody.md` invariants: hybrid dual-era keys
+//! (classical + PQ), bounded Caravan capability lattice, monotonic key
+//! rotation with revoked-key rejection, `3`-of-`5` guardian threshold social
+//! recovery behind a timelocked challenge window, owner veto cancellation,
+//! `fwd == rev` convergence, `quorum=375/375`, `serial == parallel` Ed25519 +
+//! SHA3-256 seal, and `8 + 3` named refusals (zero `-lc`, `<= 80` cols).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.001918";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const seats_per_galaxy: usize = 25;
+pub const total_seats: usize = num_galaxies * seats_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const num_guardians: u8 = 5;
+pub const guardian_threshold: u8 = 3;
+pub const timelock_rounds: u32 = 2;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 48;
+pub const region_cap: usize = 131072;
+
+// Caravan least-privilege capability lattice bits (`custody.md`).
+pub const cap_sign: u16 = 0x0001;
+pub const cap_rotate: u16 = 0x0002;
+pub const cap_recover: u16 = 0x0004;
+pub const cap_veto: u16 = 0x0008;
+pub const cap_all: u16 = cap_sign | cap_rotate | cap_recover | cap_veto;
+
+pub const CustodyError = error{
+    InvalidSeat,
+    RevokedKey,
+    CapabilityDenied,
+    GuardianQuorumShortfall,
+    DuplicateGuardian,
+    TimelockActive,
+    NoPendingRecovery,
+    RecoveryAlreadyPending,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const SeatCustody = struct {
+    galaxy: u16,
+    seat_id: u16,
+    epoch: u32,
+    cap_mask: u16,
+    classical_key: [32]u8,
+    pq_key: [32]u8,
+    pending_active: bool,
+    pending_unlock: u32,
+    pending_guardians: u8,
+    rotations: u32,
+    recoveries: u32,
+    vetoes: u32,
+};
+
+pub const GalaxyCustodySeal = struct {
+    galaxy: u16,
+    rotations: u32,
+    recoveries: u32,
+    vetoes: u32,
+    galaxy_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) CustodyError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+fn derive_key(tag: []const u8, g: u16, seat: u16, epoch: u32) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(tag);
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u16, b[0..2], g, .little);
+    std.mem.writeInt(u16, b[2..4], seat, .little);
+    std.mem.writeInt(u32, b[4..8], epoch, .little);
+    h.update(&b);
+    h.final(&out);
+    return out;
+}
+
+pub fn init_seat(g: u16, seat_id: u16) SeatCustody {
+    return .{
+        .galaxy = g,
+        .seat_id = seat_id,
+        .epoch = 1,
+        .cap_mask = cap_all,
+        .classical_key = derive_key("custody-ed25519-v1:", g, seat_id, 1),
+        .pq_key = derive_key("custody-mldsa-v1:", g, seat_id, 1),
+        .pending_active = false,
+        .pending_unlock = 0,
+        .pending_guardians = 0,
+        .rotations = 0,
+        .recoveries = 0,
+        .vetoes = 0,
+    };
+}
+
+/// Verify presented dual-era key epoch against active seat state.
+pub fn verify_seat_auth(
+    s: *const SeatCustody,
+    presented_epoch: u32,
+) CustodyError!void {
+    if ((s.cap_mask & cap_sign) == 0) return error.CapabilityDenied;
+    if (presented_epoch != s.epoch) return error.RevokedKey;
+}
+
+/// Rotate seat to next monotonic dual-era keypair (`classical` + `pq`).
+pub fn rotate_seat(s: *SeatCustody) CustodyError!void {
+    if ((s.cap_mask & cap_rotate) == 0) return error.CapabilityDenied;
+    s.epoch += 1;
+    s.classical_key = derive_key(
+        "custody-ed25519-v1:",
+        s.galaxy,
+        s.seat_id,
+        s.epoch,
+    );
+    s.pq_key = derive_key(
+        "custody-mldsa-v1:",
+        s.galaxy,
+        s.seat_id,
+        s.epoch,
+    );
+    s.rotations += 1;
+}
+
+/// Propose `3`-of-`5` guardian social recovery behind a timelock window.
+pub fn propose_recovery(
+    s: *SeatCustody,
+    guardians: []const u8,
+    now_round: u32,
+) CustodyError!void {
+    if ((s.cap_mask & cap_recover) == 0) return error.CapabilityDenied;
+    if (s.pending_active) return error.RecoveryAlreadyPending;
+    var mask: u8 = 0;
+    var count: u8 = 0;
+    var i: usize = 0;
+    while (i < guardians.len) : (i += 1) {
+        const gid = guardians[i];
+        if (gid >= num_guardians) return error.InvalidSeat;
+        const bit: u8 = @as(u8, 1) << @intCast(gid);
+        if ((mask & bit) != 0) return error.DuplicateGuardian;
+        mask |= bit;
+        count += 1;
+    }
+    if (count < guardian_threshold) return error.GuardianQuorumShortfall;
+    s.pending_active = true;
+    s.pending_unlock = now_round + timelock_rounds;
+    s.pending_guardians = mask;
+}
+
+/// Owner exercises `cap_veto` during timelock window to cancel recovery.
+pub fn veto_recovery(s: *SeatCustody) CustodyError!void {
+    if ((s.cap_mask & cap_veto) == 0) return error.CapabilityDenied;
+    if (!s.pending_active) return error.NoPendingRecovery;
+    s.pending_active = false;
+    s.pending_unlock = 0;
+    s.pending_guardians = 0;
+    s.vetoes += 1;
+}
+
+/// Finalize timelocked social recovery once `now_round >= pending_unlock`.
+pub fn finalize_recovery(s: *SeatCustody, now_round: u32) CustodyError!void {
+    if (!s.pending_active) return error.NoPendingRecovery;
+    if (now_round < s.pending_unlock) return error.TimelockActive;
+    s.pending_active = false;
+    s.pending_unlock = 0;
+    s.pending_guardians = 0;
+    s.epoch += 1;
+    s.classical_key = derive_key(
+        "custody-ed25519-v1:",
+        s.galaxy,
+        s.seat_id,
+        s.epoch,
+    );
+    s.pq_key = derive_key(
+        "custody-mldsa-v1:",
+        s.galaxy,
+        s.seat_id,
+        s.epoch,
+    );
+    s.recoveries += 1;
+}
+
+fn seat_digest(s: *const SeatCustody) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("custody-seat-v1:");
+    var b: [20]u8 = undefined;
+    std.mem.writeInt(u16, b[0..2], s.galaxy, .little);
+    std.mem.writeInt(u16, b[2..4], s.seat_id, .little);
+    std.mem.writeInt(u32, b[4..8], s.epoch, .little);
+    std.mem.writeInt(u32, b[8..12], s.rotations, .little);
+    std.mem.writeInt(u32, b[12..16], s.recoveries, .little);
+    std.mem.writeInt(u32, b[16..20], s.vetoes, .little);
+    h.update(&b);
+    h.update(&s.classical_key);
+    h.update(&s.pq_key);
+    h.final(&out);
+    return out;
+}
+
+fn run_galaxy(
+    g: usize,
+    rounds: u32,
+    seats: []SeatCustody,
+    seal: *GalaxyCustodySeal,
+) CustodyError!void {
+    assert(seats.len == seats_per_galaxy);
+    var p0: usize = 0;
+    while (p0 < seats_per_galaxy) : (p0 += 1) {
+        seats[p0] = init_seat(@intCast(g), @intCast(p0));
+    }
+
+    var xor_fwd: [32]u8 = @splat(0);
+    var xor_rev: [32]u8 = @splat(0);
+    const g_quorum = [_]u8{ 0, 2, 4 };
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var digs: [seats_per_galaxy][32]u8 = undefined;
+        var p: usize = 0;
+        while (p < seats_per_galaxy) : (p += 1) {
+            if (p % 5 == 0) {
+                if (seats[p].pending_active and
+                    r >= seats[p].pending_unlock)
+                {
+                    try finalize_recovery(&seats[p], r);
+                } else if (!seats[p].pending_active and
+                    r + timelock_rounds < rounds)
+                {
+                    try propose_recovery(&seats[p], &g_quorum, r);
+                } else {
+                    try rotate_seat(&seats[p]);
+                }
+            } else if (p % 5 == 4) {
+                try propose_recovery(&seats[p], &g_quorum, r);
+                try veto_recovery(&seats[p]);
+                try rotate_seat(&seats[p]);
+            } else {
+                try rotate_seat(&seats[p]);
+            }
+            // Verify live epoch passes auth and prior epoch fails RevokedKey.
+            try verify_seat_auth(&seats[p], seats[p].epoch);
+            if (seats[p].epoch > 1) {
+                if (verify_seat_auth(&seats[p], seats[p].epoch - 1)) |_| {
+                    return error.RevokedKey;
+                } else |e| if (e != error.RevokedKey) return e;
+            }
+            digs[p] = seat_digest(&seats[p]);
+            var k: usize = 0;
+            while (k < 32) : (k += 1) xor_fwd[k] ^= digs[p][k];
+        }
+
+        // Reversed seat order fold (`fwd == rev`).
+        var ri: usize = seats_per_galaxy;
+        while (ri > 0) {
+            ri -= 1;
+            var k: usize = 0;
+            while (k < 32) : (k += 1) xor_rev[k] ^= digs[ri][k];
+        }
+        if (!std.mem.eql(u8, &xor_fwd, &xor_rev)) {
+            return error.OrderConvergenceDrift;
+        }
+    }
+
+    var rot_s: u32 = 0;
+    var rec_s: u32 = 0;
+    var vet_s: u32 = 0;
+    var gh = Sha3_256.init(.{});
+    gh.update("custody-375-galaxy-v1:");
+    var p: usize = 0;
+    while (p < seats_per_galaxy) : (p += 1) {
+        rot_s += seats[p].rotations;
+        rec_s += seats[p].recoveries;
+        vet_s += seats[p].vetoes;
+        const d = seat_digest(&seats[p]);
+        gh.update(&d);
+    }
+    var hdr: [14]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], @intCast(g), .little);
+    std.mem.writeInt(u32, hdr[2..6], rot_s, .little);
+    std.mem.writeInt(u32, hdr[6..10], rec_s, .little);
+    std.mem.writeInt(u32, hdr[10..14], vet_s, .little);
+    gh.update(&hdr);
+    gh.update(&xor_fwd);
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+
+    seal.* = .{
+        .galaxy = @intCast(g),
+        .rotations = rot_s,
+        .recoveries = rec_s,
+        .vetoes = vet_s,
+        .galaxy_root = root,
+    };
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    rounds: u32,
+    seats: []SeatCustody,
+    seals: []GalaxyCustodySeal,
+    err: ?CustodyError = null,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * seats_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.rounds,
+            ctx.seats[base .. base + seats_per_galaxy],
+            &ctx.seals[g],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+fn seal_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("custody-375-seal-key-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub const SoakReceipt = struct {
+    rounds: u32,
+    rotations: u32,
+    recoveries: u32,
+    vetoes: u32,
+    quorum_seats: u32,
+    region_used: usize,
+    region_cap: usize,
+    root: [32]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+    pub_key: [Ed25519.PublicKey.encoded_length]u8,
+};
+
+fn run_soak_mode(
+    rounds: u32,
+    parallel: bool,
+    region_buf: []align(8) u8,
+) CustodyError!SoakReceipt {
+    try validate_lanes(&canonical_lanes);
+    var region = Region.init(region_buf);
+    const seat_n: u32 = @intCast(total_seats * @sizeOf(SeatCustody));
+    const seal_n: u32 = @intCast(num_galaxies * @sizeOf(GalaxyCustodySeal));
+    const seat_bytes = region.alloc(seat_n) catch unreachable;
+    const seal_bytes = region.alloc(seal_n) catch unreachable;
+    assert(region.used() + region.remaining() == region.capacity());
+
+    const seats: []SeatCustody = @as(
+        [*]SeatCustody,
+        @ptrCast(@alignCast(seat_bytes.ptr)),
+    )[0..total_seats];
+    const seals: []GalaxyCustodySeal = @as(
+        [*]GalaxyCustodySeal,
+        @ptrCast(@alignCast(seal_bytes.ptr)),
+    )[0..num_galaxies];
+
+    if (!parallel) {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            const base = g * seats_per_galaxy;
+            try run_galaxy(
+                g,
+                rounds,
+                seats[base .. base + seats_per_galaxy],
+                &seals[g],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            ctxs[l] = .{
+                .slice = canonical_lanes[l],
+                .rounds = rounds,
+                .seats = seats,
+                .seals = seals,
+                .err = null,
+            };
+            threads[l] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[l]},
+            ) catch {
+                return error.InvalidLanePartition;
+            };
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (ctxs[l].err) |e| return e;
+        }
+    }
+
+    var rots: u32 = 0;
+    var recs: u32 = 0;
+    var vets: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("custody-375-constellation-v1:");
+    var rbuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rbuf, rounds, .little);
+    h.update(&rbuf);
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        rots += seals[g].rotations;
+        recs += seals[g].recoveries;
+        vets += seals[g].vetoes;
+        h.update(&seals[g].galaxy_root);
+    }
+
+    var quorum: u32 = 0;
+    var i: usize = 0;
+    while (i < total_seats) : (i += 1) {
+        if (seats[i].epoch > 1 and !seats[i].pending_active) quorum += 1;
+    }
+    if (quorum != total_seats) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = seal_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    return .{
+        .rounds = rounds,
+        .rotations = rots,
+        .recoveries = recs,
+        .vetoes = vets,
+        .quorum_seats = quorum,
+        .region_used = region.used(),
+        .region_cap = region.capacity(),
+        .root = root,
+        .sig = sig.toBytes(),
+        .pub_key = kp.public_key.toBytes(),
+    };
+}
+
+pub fn verify_receipt(r: *const SoakReceipt) CustodyError!void {
+    const pk = Ed25519.PublicKey.fromBytes(r.pub_key) catch {
+        return error.InvalidSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.InvalidSignature;
+}
+
+fn expect_err(res: anyerror!void, want: CustodyError) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn prove_refusals(valid_rec: *const SoakReceipt) !u32 {
+    var refusals: u32 = 0;
+    var s = init_seat(0, 0);
+
+    // 1. RevokedKey after rotation.
+    try rotate_seat(&s);
+    try expect_err(verify_seat_auth(&s, 1), error.RevokedKey);
+    refusals += 1;
+
+    // 2. CapabilityDenied when `cap_rotate` removed.
+    s.cap_mask &= ~cap_rotate;
+    try expect_err(rotate_seat(&s), error.CapabilityDenied);
+    s.cap_mask = cap_all;
+    refusals += 1;
+
+    // 3. GuardianQuorumShortfall (`2`-of-`5` refused).
+    const short_g = [_]u8{ 0, 1 };
+    try expect_err(
+        propose_recovery(&s, &short_g, 0),
+        error.GuardianQuorumShortfall,
+    );
+    refusals += 1;
+
+    // 4. DuplicateGuardian (`{0, 0, 1}` refused).
+    const dup_g = [_]u8{ 0, 0, 1 };
+    try expect_err(propose_recovery(&s, &dup_g, 0), error.DuplicateGuardian);
+    refusals += 1;
+
+    // 5. TimelockActive (finalizing at round 1 when unlock is round 2).
+    const ok_g = [_]u8{ 0, 2, 4 };
+    try propose_recovery(&s, &ok_g, 0);
+    try expect_err(finalize_recovery(&s, 1), error.TimelockActive);
+    try veto_recovery(&s);
+    refusals += 1;
+
+    // 6. NoPendingRecovery (veto/finalize when idle).
+    try expect_err(veto_recovery(&s), error.NoPendingRecovery);
+    try expect_err(finalize_recovery(&s, 5), error.NoPendingRecovery);
+    refusals += 1;
+
+    // 7. InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[4].g_end = 9;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. InvalidSignature on tampered constellation receipt.
+    var bad_rec = valid_rec.*;
+    bad_rec.root[0] ^= 0x01;
+    try expect_err(verify_receipt(&bad_rec), error.InvalidSignature);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const rbuf_s = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const rbuf_p = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const ser = try run_soak_mode(rounds, false, rbuf_s);
+    const par = try run_soak_mode(rounds, true, rbuf_p);
+    if (!std.mem.eql(u8, &ser.root, &par.root) or
+        ser.rotations != par.rotations or
+        ser.recoveries != par.recoveries or
+        ser.vetoes != par.vetoes)
+    {
+        return error.OrderConvergenceDrift;
+    }
+    try verify_receipt(&par);
+    const refusals = try prove_refusals(&par);
+
+    const root_hex = std.fmt.bytesToHex(par.root[0..8], .lower);
+    print(
+        "GREEN: custody_375 -- 375 seats (15x25), 8 lanes, {d} rounds, " ++
+            "{d} rot/{d} rec/{d} veto (3-of-5), fwd==rev, quorum={d}/375, " ++
+            "region={d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            par.rounds,
+            par.rotations,
+            par.recoveries,
+            par.vetoes,
+            par.quorum_seats,
+            par.region_used,
+            par.region_cap,
+            root_hex,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

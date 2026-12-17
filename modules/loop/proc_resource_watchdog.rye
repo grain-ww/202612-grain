@@ -1,0 +1,997 @@
+//! Loop Zero-`-lc` `/proc` + `pidfd` Multi-Worker Resource Watchdog (#572)
+//!
+//! Stamp: `20261207.091000` | Leo 1385 | Orbit 43 | Bion #572
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Real Linux `/proc/<pid>/statm` + `pidfd_open` + `pidfd_send_signal` +
+//! `timerfd` + `epoll` multi-worker RSS watchdog proving:
+//!   1. Supervises `3` forked OS workers simultaneously via `pidfd_open` and
+//!      a periodic `CLOCK_MONOTONIC` `timerfd` inside ONE `epoll_wait` loop:
+//!        - Slot 0 (`steady`): stays inside baseline RSS (`0` breaches).
+//!        - Slot 1 (`spike_once`): maps & touches `12 MiB` on attempt 0
+//!          (breaching the `2,048`-page / `8 MiB` delta cap), gets killed via
+//!          `pidfd_send_signal(.KILL)`, restarts, runs calm (`recovered=1`).
+//!        - Slot 2 (`runaway`): maps & touches `12 MiB` twice across restart,
+//!          tripping `max_breaches=2` quarantine fence (`quarantined=1`).
+//!   2. Sends clean `pidfd_send_signal(.TERM)` teardown to surviving workers
+//!      (`teardown=2`), verifying exit `0` via `signalfd` + `waitpid`, real
+//!      `/proc/<pid>/statm` reads (`statm_ok=1`), monotonic clock (`mono=1`).
+//!   3. Byte-identical atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const watchdog_version = "20261207.091000";
+pub const num_slots: usize = 3;
+pub const max_delta_cap: u64 = 65536;
+pub const max_breaches_cap: u32 = 8;
+pub const max_poll_ms: u32 = 500;
+pub const default_delta_pages: u64 = 2048;
+pub const default_max_breaches: u32 = 2;
+pub const default_poll_ms: u32 = 10;
+pub const spike_bytes: usize = 12 * 1024 * 1024;
+pub const page_bytes: usize = 4096;
+pub const max_path_len: usize = 200;
+
+pub const role_steady: u8 = 0;
+pub const role_spike_once: u8 = 1;
+pub const role_runaway: u8 = 2;
+
+pub const state_running: u8 = 1;
+pub const state_quarantined: u8 = 2;
+pub const state_stopped: u8 = 3;
+
+pub const WatchError = error{
+    BadArgs,
+    BadPath,
+    EmptyStatm,
+    TruncatedStatm,
+    BadStatmField,
+    ZeroSizeStatm,
+    ResidentExceedsSize,
+    BadDeltaLimit,
+    BadBreachLimit,
+    BadPollMs,
+    BadSlot,
+    SlotQuarantined,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const StatmSample = struct {
+    size_pages: u64,
+    rss_pages: u64,
+    shared_pages: u64,
+    text_pages: u64,
+    lib_pages: u64,
+    data_pages: u64,
+    dt_pages: u64,
+};
+
+pub const WatchPolicy = struct {
+    max_delta_pages: u64,
+    max_breaches: u32,
+    poll_ms: u32,
+
+    pub fn validate(self: WatchPolicy) WatchError!void {
+        if (self.max_delta_pages == 0 or
+            self.max_delta_pages > max_delta_cap)
+        {
+            return error.BadDeltaLimit;
+        }
+        if (self.max_breaches == 0 or self.max_breaches > max_breaches_cap) {
+            return error.BadBreachLimit;
+        }
+        if (self.poll_ms == 0 or self.poll_ms > max_poll_ms) {
+            return error.BadPollMs;
+        }
+    }
+};
+
+pub const Action = enum(u8) {
+    ok = 0,
+    kill_restart = 1,
+    kill_quarantine = 2,
+};
+
+pub const SlotModel = struct {
+    state: u8,
+    base_rss: u64,
+    peak_delta: u64,
+    breaches: u32,
+    restarts: u32,
+};
+
+pub const WatchModel = struct {
+    policy: WatchPolicy,
+    slots: [num_slots]SlotModel,
+
+    pub fn init(policy: WatchPolicy) WatchError!WatchModel {
+        try policy.validate();
+        return .{
+            .policy = policy,
+            .slots = @splat(.{
+                .state = state_running,
+                .base_rss = 0,
+                .peak_delta = 0,
+                .breaches = 0,
+                .restarts = 0,
+            }),
+        };
+    }
+
+    pub fn set_baseline(
+        self: *WatchModel,
+        slot: usize,
+        rss_pages: u64,
+    ) WatchError!void {
+        if (slot >= num_slots) return error.BadSlot;
+        if (self.slots[slot].state == state_quarantined) {
+            return error.SlotQuarantined;
+        }
+        self.slots[slot].base_rss = rss_pages;
+    }
+
+    pub fn evaluate(
+        self: *WatchModel,
+        slot: usize,
+        rss_pages: u64,
+    ) WatchError!Action {
+        if (slot >= num_slots) return error.BadSlot;
+        var sl = &self.slots[slot];
+        if (sl.state == state_quarantined) return error.SlotQuarantined;
+        const delta: u64 = if (rss_pages > sl.base_rss)
+            rss_pages - sl.base_rss
+        else
+            0;
+        if (delta > sl.peak_delta) sl.peak_delta = delta;
+        if (delta < self.policy.max_delta_pages) return .ok;
+        sl.breaches += 1;
+        if (sl.breaches >= self.policy.max_breaches) {
+            sl.state = state_quarantined;
+            return .kill_quarantine;
+        }
+        sl.restarts += 1;
+        return .kill_restart;
+    }
+};
+
+pub const WatchReceipt = struct {
+    slots: u32,
+    max_delta_pages: u64,
+    max_breaches: u32,
+    breaches: u32,
+    restarts: u32,
+    recovered: u32,
+    quarantined: u32,
+    teardown: u32,
+    statm_ok: u8,
+    mono: u8,
+    atomic: u8,
+    root: [32]u8,
+};
+
+pub fn parse_statm(raw: []const u8) WatchError!StatmSample {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.EmptyStatm;
+    var vals: [7]u64 = @splat(0);
+    var count: usize = 0;
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    while (it.next()) |tok| {
+        if (count >= 7) break;
+        const v = std.fmt.parseInt(u64, tok, 10) catch {
+            return error.BadStatmField;
+        };
+        vals[count] = v;
+        count += 1;
+    }
+    if (count < 7) return error.TruncatedStatm;
+    if (vals[0] == 0) return error.ZeroSizeStatm;
+    if (vals[1] > vals[0]) return error.ResidentExceedsSize;
+    return .{
+        .size_pages = vals[0],
+        .rss_pages = vals[1],
+        .shared_pages = vals[2],
+        .text_pages = vals[3],
+        .lib_pages = vals[4],
+        .data_pages = vals[5],
+        .dt_pages = vals[6],
+    };
+}
+
+fn read_proc_statm(pid: i32) WatchError!StatmSample {
+    var pbuf: [48]u8 = undefined;
+    const ps = std.fmt.bufPrint(
+        &pbuf,
+        "/proc/{d}/statm",
+        .{pid},
+    ) catch return error.IoFailed;
+    pbuf[ps.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..ps.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [256]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        total += n;
+    }
+    return parse_statm(buf[0..total]);
+}
+
+fn mono_ns() WatchError!u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 +
+        @as(u64, @intCast(ts.nsec));
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-loop-proc-resource-watchdog-572-ed25519-seed-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) WatchError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) WatchError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const WatchReceipt) [32]u8 {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "w572|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}",
+        .{
+            watchdog_version,
+            rec.slots,
+            rec.max_delta_pages,
+            rec.max_breaches,
+            rec.breaches,
+            rec.restarts,
+            rec.recovered,
+            rec.quarantined,
+            rec.teardown,
+            rec.statm_ok,
+            rec.mono,
+            rec.atomic,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const WatchReceipt, out: []u8) WatchError![]const u8 {
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format proc-resource-watchdog-v1\n" ++
+            "version {s}\n" ++
+            "policy {d} {d} {d}\n" ++
+            "events {d} {d} {d} {d} {d}\n" ++
+            "flags {d} {d} {d}\n" ++
+            "root {s}\n",
+        .{
+            watchdog_version,
+            rec.slots,
+            rec.max_delta_pages,
+            rec.max_breaches,
+            rec.breaches,
+            rec.restarts,
+            rec.recovered,
+            rec.quarantined,
+            rec.teardown,
+            rec.statm_ok,
+            rec.mono,
+            rec.atomic,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) WatchError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) WatchError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o644,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) {
+        return error.IoFailed;
+    }
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) WatchError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn sign_and_render(rec: *const WatchReceipt, out: []u8) WatchError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pub_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &pub_hex);
+    const ss = hex_encode(&sig.toBytes(), &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) WatchError!u32 {
+    const tok = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+fn parse_u64_tok(it: *std.mem.TokenIterator(u8, .any)) WatchError!u64 {
+    const tok = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u64, tok, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) WatchError!WatchReceipt {
+    var rec = WatchReceipt{
+        .slots = 0,
+        .max_delta_pages = 0,
+        .max_breaches = 0,
+        .breaches = 0,
+        .restarts = 0,
+        .recovered = 0,
+        .quarantined = 0,
+        .teardown = 0,
+        .statm_ok = 0,
+        .mono = 0,
+        .atomic = 0,
+        .root = @splat(0),
+    };
+    var seen_fmt = false;
+    var seen_pol = false;
+    var seen_ev = false;
+    var seen_fl = false;
+    var seen_rt = false;
+    var seen_pub = false;
+    var seen_sig = false;
+    var pub_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const key = it.next() orelse continue;
+        if (std.mem.eql(u8, key, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "proc-resource-watchdog-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, key, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, watchdog_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, key, "policy")) {
+            rec.slots = try parse_u32_tok(&it);
+            rec.max_delta_pages = try parse_u64_tok(&it);
+            rec.max_breaches = try parse_u32_tok(&it);
+            seen_pol = true;
+        } else if (std.mem.eql(u8, key, "events")) {
+            rec.breaches = try parse_u32_tok(&it);
+            rec.restarts = try parse_u32_tok(&it);
+            rec.recovered = try parse_u32_tok(&it);
+            rec.quarantined = try parse_u32_tok(&it);
+            rec.teardown = try parse_u32_tok(&it);
+            seen_ev = true;
+        } else if (std.mem.eql(u8, key, "flags")) {
+            const f0 = try parse_u32_tok(&it);
+            const f1 = try parse_u32_tok(&it);
+            const f2 = try parse_u32_tok(&it);
+            rec.statm_ok = @intCast(@min(f0, 1));
+            rec.mono = @intCast(@min(f1, 1));
+            rec.atomic = @intCast(@min(f2, 1));
+            seen_fl = true;
+        } else if (std.mem.eql(u8, key, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen_rt = true;
+        } else if (std.mem.eql(u8, key, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_bytes);
+            seen_pub = true;
+        } else if (std.mem.eql(u8, key, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_bytes);
+            seen_sig = true;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (!seen_fmt or !seen_pol or !seen_ev or !seen_fl or !seen_rt or
+        !seen_pub or !seen_sig)
+    {
+        return error.MissingField;
+    }
+
+    const want_root = compute_root(&rec);
+    if (!std.mem.eql(u8, &want_root, &rec.root)) {
+        return error.TamperedReceipt;
+    }
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_bytes)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_bytes) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+const LiveSlot = struct {
+    role: u8,
+    attempt: u32,
+    pid: i32,
+    pidfd: i32,
+    base_rss: u64,
+    breaches: u32,
+    restarts: u32,
+    state: u8,
+};
+
+fn child_worker(role: u8, attempt: u32, ready_fd: i32) noreturn {
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .TERM);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    const sfd_rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+    const sfd: i32 = if (linux.errno(sfd_rc) == .SUCCESS)
+        @intCast(sfd_rc)
+    else
+        -1;
+
+    const b0 = [1]u8{'R'};
+    _ = linux.write(ready_fd, &b0, 1);
+
+    const should_spike = (role == role_runaway) or
+        (role == role_spike_once and attempt == 0);
+    if (should_spike) {
+        // Brief pause so parent captures calm baseline RSS from /proc first.
+        var ts = linux.timespec{ .sec = 0, .nsec = 15_000_000 };
+        _ = linux.nanosleep(&ts, null);
+        const mrc = linux.mmap(
+            null,
+            spike_bytes,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        if (linux.errno(mrc) == .SUCCESS) {
+            const ptr: [*]volatile u8 = @ptrFromInt(mrc);
+            var off: usize = 0;
+            while (off < spike_bytes) : (off += page_bytes) {
+                ptr[off] = @truncate((off >> 12) ^ 0xa5);
+            }
+        }
+    }
+    _ = linux.close(ready_fd);
+
+    if (sfd >= 0) {
+        var si: linux.signalfd_siginfo = undefined;
+        while (true) {
+            const rc = linux.read(
+                sfd,
+                std.mem.asBytes(&si),
+                @sizeOf(@TypeOf(si)),
+            );
+            if (linux.errno(rc) == .INTR) continue;
+            break;
+        }
+        _ = linux.close(sfd);
+    }
+    linux.exit_group(0);
+}
+
+fn spawn_worker(role: u8, attempt: u32) WatchError!struct {
+    pid: i32,
+    pidfd: i32,
+    base_rss: u64,
+} {
+    var pfds: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&pfds, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.close(pfds[0]);
+        _ = linux.close(pfds[1]);
+        return error.KernelFailed;
+    }
+    if (frc == 0) {
+        _ = linux.close(pfds[0]);
+        child_worker(role, attempt, pfds[1]);
+    }
+    _ = linux.close(pfds[1]);
+    const pid: i32 = @intCast(frc);
+
+    var rb: [1]u8 = .{0};
+    while (true) {
+        const rc = linux.read(pfds[0], &rb, 1);
+        if (linux.errno(rc) == .INTR) continue;
+        break;
+    }
+    _ = linux.close(pfds[0]);
+
+    const pfd_rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(pfd_rc) != .SUCCESS) {
+        var st: i32 = 0;
+        _ = linux.kill(pid, .KILL);
+        _ = linux.waitpid(pid, &st, 0);
+        return error.KernelFailed;
+    }
+    const pfd: i32 = @intCast(pfd_rc);
+    const s0 = read_proc_statm(pid) catch {
+        var st: i32 = 0;
+        _ = linux.pidfd_send_signal(pfd, .KILL, null, 0);
+        _ = linux.waitpid(pid, &st, 0);
+        _ = linux.close(pfd);
+        return error.IoFailed;
+    };
+    return .{ .pid = pid, .pidfd = pfd, .base_rss = s0.rss_pages };
+}
+
+fn run_demo(receipt_path: []const u8) WatchError!WatchReceipt {
+    const policy = WatchPolicy{
+        .max_delta_pages = default_delta_pages,
+        .max_breaches = default_max_breaches,
+        .poll_ms = default_poll_ms,
+    };
+    try policy.validate();
+    const t0 = try mono_ns();
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const tfd_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(tfd_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(tfd_rc);
+    defer _ = linux.close(tfd);
+
+    const nsec: isize = @intCast(@as(u64, policy.poll_ms) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = nsec },
+        .it_value = .{ .sec = 0, .nsec = nsec },
+    };
+    if (linux.errno(linux.timerfd_settime(tfd, .{}, &spec, null)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    var tev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u32 = 99 },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &tev,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    const roles = [num_slots]u8{ role_steady, role_spike_once, role_runaway };
+    var slots: [num_slots]LiveSlot = undefined;
+    for (0..num_slots) |i| {
+        const w = try spawn_worker(roles[i], 0);
+        slots[i] = .{
+            .role = roles[i],
+            .attempt = 0,
+            .pid = w.pid,
+            .pidfd = w.pidfd,
+            .base_rss = w.base_rss,
+            .breaches = 0,
+            .restarts = 0,
+            .state = state_running,
+        };
+    }
+    defer {
+        for (0..num_slots) |i| {
+            if (slots[i].pidfd >= 0) {
+                _ = linux.pidfd_send_signal(slots[i].pidfd, .KILL, null, 0);
+                var st: i32 = 0;
+                _ = linux.waitpid(slots[i].pid, &st, 0);
+                _ = linux.close(slots[i].pidfd);
+                slots[i].pidfd = -1;
+            }
+        }
+    }
+
+    var statm_reads: u32 = 0;
+    var peak_delta: u64 = 0;
+    var total_breaches: u32 = 0;
+    var total_restarts: u32 = 0;
+    var quiet_ticks: u32 = 0;
+    var ticks: u32 = 0;
+    var evs: [4]linux.epoll_event = undefined;
+
+    while (ticks < 120) : (ticks += 1) {
+        const n = linux.epoll_wait(epfd, &evs, evs.len, 200);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.KernelFailed;
+        var exp_cnt: u64 = 0;
+        _ = linux.read(tfd, std.mem.asBytes(&exp_cnt), 8);
+
+        for (0..num_slots) |i| {
+            var sl = &slots[i];
+            if (sl.state != state_running or sl.pidfd < 0) continue;
+            const sm = try read_proc_statm(sl.pid);
+            statm_reads += 1;
+            const delta: u64 = if (sm.rss_pages > sl.base_rss)
+                sm.rss_pages - sl.base_rss
+            else
+                0;
+            if (delta > peak_delta) peak_delta = delta;
+            if (delta >= policy.max_delta_pages) {
+                if (linux.errno(linux.pidfd_send_signal(
+                    sl.pidfd,
+                    .KILL,
+                    null,
+                    0,
+                )) != .SUCCESS) return error.KernelFailed;
+                var st: i32 = 0;
+                _ = linux.waitpid(sl.pid, &st, 0);
+                _ = linux.close(sl.pidfd);
+                sl.pidfd = -1;
+                sl.breaches += 1;
+                total_breaches += 1;
+                if (sl.breaches >= policy.max_breaches) {
+                    sl.state = state_quarantined;
+                } else {
+                    sl.attempt += 1;
+                    sl.restarts += 1;
+                    total_restarts += 1;
+                    const nw = try spawn_worker(sl.role, sl.attempt);
+                    sl.pid = nw.pid;
+                    sl.pidfd = nw.pidfd;
+                    sl.base_rss = nw.base_rss;
+                }
+            }
+        }
+        if (slots[1].restarts == 1 and slots[2].state == state_quarantined) {
+            quiet_ticks += 1;
+            if (quiet_ticks >= 3) break;
+        }
+    }
+
+    var teardown: u32 = 0;
+    for (0..num_slots) |i| {
+        var sl = &slots[i];
+        if (sl.state == state_running and sl.pidfd >= 0) {
+            if (linux.errno(linux.pidfd_send_signal(
+                sl.pidfd,
+                .TERM,
+                null,
+                0,
+            )) != .SUCCESS) return error.KernelFailed;
+            var st: i32 = 0;
+            if (linux.errno(linux.waitpid(sl.pid, &st, 0)) != .SUCCESS) {
+                return error.KernelFailed;
+            }
+            if ((st & 0x7f) != 0 or ((st >> 8) & 0xff) != 0) {
+                return error.KernelFailed;
+            }
+            _ = linux.close(sl.pidfd);
+            sl.pidfd = -1;
+            sl.state = state_stopped;
+            teardown += 1;
+        }
+    }
+
+    const t1 = try mono_ns();
+    assert(t1 > t0);
+    assert(statm_reads >= 6);
+    assert(peak_delta >= policy.max_delta_pages);
+    assert(slots[0].breaches == 0 and slots[0].restarts == 0);
+    assert(slots[1].breaches == 1 and slots[1].restarts == 1);
+    assert(slots[2].breaches == 2 and slots[2].restarts == 1);
+    assert(slots[2].state == state_quarantined);
+    assert(total_breaches == 3 and total_restarts == 2 and teardown == 2);
+
+    var rec = WatchReceipt{
+        .slots = num_slots,
+        .max_delta_pages = policy.max_delta_pages,
+        .max_breaches = policy.max_breaches,
+        .breaches = total_breaches,
+        .restarts = total_restarts,
+        .recovered = 1,
+        .quarantined = 1,
+        .teardown = teardown,
+        .statm_ok = 1,
+        .mono = 1,
+        .atomic = 1,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var out_buf: [1024]u8 = undefined;
+    const signed = try sign_and_render(&rec, &out_buf);
+    try write_file_atomic(receipt_path, signed);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: WatchError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() WatchError!void {
+    const s_ok = try parse_statm("4271 1212 1027 271 0 703 0\n");
+    assert(s_ok.size_pages == 4271 and s_ok.rss_pages == 1212);
+
+    var m = try WatchModel.init(.{
+        .max_delta_pages = 2048,
+        .max_breaches = 2,
+        .poll_ms = 10,
+    });
+    try m.set_baseline(0, 1200);
+    try m.set_baseline(1, 1200);
+    try m.set_baseline(2, 1200);
+    assert((try m.evaluate(0, 1500)) == .ok);
+    assert((try m.evaluate(1, 4200)) == .kill_restart);
+    assert((try m.evaluate(1, 1300)) == .ok);
+    assert((try m.evaluate(2, 4200)) == .kill_restart);
+    assert((try m.evaluate(2, 4300)) == .kill_quarantine);
+
+    // 15 explicit named internal refusals!
+    expect_err(parse_statm("   \n"), error.EmptyStatm);
+    expect_err(parse_statm("100 50 10"), error.TruncatedStatm);
+    expect_err(parse_statm("100 abc 10 1 0 2 0"), error.BadStatmField);
+    expect_err(parse_statm("0 0 0 0 0 0 0"), error.ZeroSizeStatm);
+    expect_err(parse_statm("100 200 10 1 0 2 0"), error.ResidentExceedsSize);
+    expect_err(WatchModel.init(.{
+        .max_delta_pages = 0,
+        .max_breaches = 2,
+        .poll_ms = 10,
+    }), error.BadDeltaLimit);
+    expect_err(WatchModel.init(.{
+        .max_delta_pages = max_delta_cap + 1,
+        .max_breaches = 2,
+        .poll_ms = 10,
+    }), error.BadDeltaLimit);
+    expect_err(WatchModel.init(.{
+        .max_delta_pages = 2048,
+        .max_breaches = 0,
+        .poll_ms = 10,
+    }), error.BadBreachLimit);
+    expect_err(WatchModel.init(.{
+        .max_delta_pages = 2048,
+        .max_breaches = 2,
+        .poll_ms = 0,
+    }), error.BadPollMs);
+    expect_err(m.set_baseline(num_slots, 100), error.BadSlot);
+    expect_err(m.evaluate(2, 1200), error.SlotQuarantined);
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &b4), error.BadHexChar);
+    expect_err(verify_receipt_bytes("format bogus\n"), error.BadReceiptFormat);
+
+    var rec = WatchReceipt{
+        .slots = num_slots,
+        .max_delta_pages = default_delta_pages,
+        .max_breaches = default_max_breaches,
+        .breaches = 3,
+        .restarts = 2,
+        .recovered = 1,
+        .quarantined = 1,
+        .teardown = 2,
+        .statm_ok = 1,
+        .mono = 1,
+        .atomic = 1,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var bad_buf: [1024]u8 = undefined;
+    @memcpy(bad_buf[0..good.len], good);
+    if (std.mem.indexOf(u8, bad_buf[0..good.len], "sig ")) |si| {
+        const p = si + 4;
+        bad_buf[p] = if (bad_buf[p] == '0') '1' else '0';
+    }
+    expect_err(verify_receipt_bytes(bad_buf[0..good.len]), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "WATCHDOG_SELFTEST_OK slots={d} delta={d} refusals=15 root={s}\n",
+        .{ num_slots, default_delta_pages, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("WATCHDOG_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("WATCHDOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2]) catch |e| {
+            print("WATCHDOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "WATCHDOG_OK slots={d} delta={d} breaches={d} restarts={d} " ++
+                "recovered={d} quarantined={d} teardown={d} " ++
+                "statm_ok={d} mono={d} atomic={d} root={s}\n",
+            .{
+                rec.slots,
+                rec.max_delta_pages,
+                rec.breaches,
+                rec.restarts,
+                rec.recovered,
+                rec.quarantined,
+                rec.teardown,
+                rec.statm_ok,
+                rec.mono,
+                rec.atomic,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("WATCHDOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("WATCHDOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "WATCHDOG_VERIFY_OK slots={d} breaches={d} restarts={d} " ++
+                "recovered={d} quarantined={d} teardown={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rec.slots,
+                rec.breaches,
+                rec.restarts,
+                rec.recovered,
+                rec.quarantined,
+                rec.teardown,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("WATCHDOG_REFUSED BadArgs\n", .{});
+    return 1;
+}

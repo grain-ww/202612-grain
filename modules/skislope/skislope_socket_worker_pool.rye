@@ -1,0 +1,716 @@
+//! SkiSlope Multi-Process Loopback Socket Worker Pool + Ring-0 Atomic WAL.
+//!
+//! 20261206-181800-est | Virgo 1221 | Bion #487
+//! Ring 3 -> Ring 0 (`modules/skislope/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Spawns real OS worker child processes over Linux `AF_INET` `SOCK_DGRAM`
+//! loopback sockets (`127.0.0.1`, ephemeral ports) to execute causal 5-wave
+//! (`40`-task) SkiSlope DAG waves in parallel, persisting each wave atomically
+//! via Ring-0 `vn_fractal_wal.save_disk_atomic` (`fsync`+`rename`+dir-`fsync`):
+//!   - Phase 1 (`--run-crash`): executes waves 0..2 across live OS socket
+//!     workers, writes 19 B torn WAL tail, and exits 42.
+//!   - Phase 2 (`--resume-pool`): removes planted pre-rename orphan `.tmp`,
+//!     proves strict `TornFrame`, recovers waves 0..2 (`reused=3`), compacts
+//!     via `promote_to_vn()`, dispatches ONLY waves 3..4 (`computed=2`) across
+//!     socket workers, and writes clean dual-SB WAL!
+//!   - Audit: idempotent reload (`reused=5 computed=0`), single-SB survival,
+//!     and bit-exact `weave_root` parity against the single-process oracle!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+const sdr = @import("skislope_durable_resume.rye");
+
+pub const pool_version = "20261206.181800";
+pub const total_waves: u32 = sdr.total_waves; // 5
+pub const tasks_per_wave: u32 = sdr.tasks_per_wave; // 8
+pub const workers_per_wave: usize = 4; // 2 tasks per OS worker process
+pub const req_magic = "SKTQ";
+pub const res_magic = "SKTR";
+pub const rdy_magic = "SKRD";
+pub const disk_magic: [8]u8 = "SKSP0001".*;
+pub const wire_bytes: usize = 48;
+pub const rdy_bytes: usize = 12;
+const nl: u8 = 0x0a;
+
+pub const PoolError = error{
+    BadReqLen,
+    BadReqMagic,
+    BadReqTag,
+    BadResLen,
+    BadResMagic,
+    BadResTag,
+    BadReady,
+    SocketFailed,
+    Timeout,
+    InvalidCrashWave,
+    ChildFailed,
+    MissingWave,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const TaskRequest = struct {
+    wave_id: u32,
+    task_id: u32,
+    prev_root: [32]u8,
+};
+
+pub const TaskResult = struct {
+    wave_id: u32,
+    task_id: u32,
+    task_dig: [32]u8,
+};
+
+fn wire_tag(domain: []const u8, raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update(domain);
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn encode_req(req: TaskRequest, out: *[wire_bytes]u8) void {
+    @memcpy(out[0..4], req_magic);
+    std.mem.writeInt(u32, out[4..8], req.wave_id, .little);
+    std.mem.writeInt(u32, out[8..12], req.task_id, .little);
+    @memcpy(out[12..44], &req.prev_root);
+    const t = wire_tag("sk-req-v1|", out[0..44]);
+    std.mem.writeInt(u32, out[44..48], t, .little);
+}
+
+pub fn decode_req(raw: []const u8) PoolError!TaskRequest {
+    if (raw.len != wire_bytes) return error.BadReqLen;
+    if (!std.mem.eql(u8, raw[0..4], req_magic)) return error.BadReqMagic;
+    const got = std.mem.readInt(u32, raw[44..48], .little);
+    if (got != wire_tag("sk-req-v1|", raw[0..44])) return error.BadReqTag;
+    var pr: [32]u8 = undefined;
+    @memcpy(&pr, raw[12..44]);
+    return .{
+        .wave_id = std.mem.readInt(u32, raw[4..8], .little),
+        .task_id = std.mem.readInt(u32, raw[8..12], .little),
+        .prev_root = pr,
+    };
+}
+
+pub fn encode_res(res: TaskResult, out: *[wire_bytes]u8) void {
+    @memcpy(out[0..4], res_magic);
+    std.mem.writeInt(u32, out[4..8], res.wave_id, .little);
+    std.mem.writeInt(u32, out[8..12], res.task_id, .little);
+    @memcpy(out[12..44], &res.task_dig);
+    const t = wire_tag("sk-res-v1|", out[0..44]);
+    std.mem.writeInt(u32, out[44..48], t, .little);
+}
+
+pub fn decode_res(raw: []const u8) PoolError!TaskResult {
+    if (raw.len != wire_bytes) return error.BadResLen;
+    if (!std.mem.eql(u8, raw[0..4], res_magic)) return error.BadResMagic;
+    const got = std.mem.readInt(u32, raw[44..48], .little);
+    if (got != wire_tag("sk-res-v1|", raw[0..44])) return error.BadResTag;
+    var td: [32]u8 = undefined;
+    @memcpy(&td, raw[12..44]);
+    return .{
+        .wave_id = std.mem.readInt(u32, raw[4..8], .little),
+        .task_id = std.mem.readInt(u32, raw[8..12], .little),
+        .task_dig = td,
+    };
+}
+
+fn compute_task_digest(wave_id: u32, task_id: u32, prev_root: [32]u8) [32]u8 {
+    var th = Sha3_256.init(.{});
+    th.update("task|");
+    var wb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &wb, wave_id, .little);
+    th.update(&wb);
+    var tb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tb, task_id, .little);
+    th.update(&tb);
+    th.update(&prev_root);
+    var dig: [32]u8 = undefined;
+    th.final(&dig);
+    return dig;
+}
+
+fn fold_wave_root(
+    wave_id: u32,
+    prev_root: [32]u8,
+    task_digs: *const [tasks_per_wave][32]u8,
+) [32]u8 {
+    var wh = Sha3_256.init(.{});
+    wh.update("skislope-wave-v1|");
+    var wb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &wb, wave_id, .little);
+    wh.update(&wb);
+    wh.update(&prev_root);
+    var t: usize = 0;
+    while (t < tasks_per_wave) : (t += 1) {
+        wh.update(&task_digs[t]);
+    }
+    var out: [32]u8 = undefined;
+    wh.final(&out);
+    return out;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_udp_loopback() PoolError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&bind_a), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    var actual: linux.sockaddr.in = undefined;
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &alen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn poll_readable(fd: std.posix.fd_t, timeout_ms: i32) PoolError!bool {
+    var pfd = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        return rc > 0;
+    }
+}
+
+/// OS worker child process: registers ready over UDP, executes `quota` tasks,
+/// and sends back SHA3-256 signed `TaskResult` datagrams!
+fn run_worker(coord_port: u16, worker_id: u32, quota: u32) !u8 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const dst = loopback_addr(coord_port);
+
+    var rdy: [rdy_bytes]u8 = undefined;
+    @memcpy(rdy[0..4], rdy_magic);
+    std.mem.writeInt(u32, rdy[4..8], worker_id, .little);
+    std.mem.writeInt(u32, rdy[8..12], quota, .little);
+    const s0 = linux.sendto(
+        sock.fd,
+        &rdy,
+        rdy_bytes,
+        0,
+        @ptrCast(&dst),
+        @sizeOf(linux.sockaddr.in),
+    );
+    if (linux.errno(s0) != .SUCCESS or s0 != rdy_bytes) {
+        return error.SocketFailed;
+    }
+
+    var done: u32 = 0;
+    while (done < quota) : (done += 1) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var rbuf: [wire_bytes]u8 = undefined;
+        const rrc = linux.recvfrom(sock.fd, &rbuf, wire_bytes, 0, null, null);
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+        const req = try decode_req(rbuf[0..rrc]);
+        const dig = compute_task_digest(
+            req.wave_id,
+            req.task_id,
+            req.prev_root,
+        );
+        var obuf: [wire_bytes]u8 = undefined;
+        encode_res(.{
+            .wave_id = req.wave_id,
+            .task_id = req.task_id,
+            .task_dig = dig,
+        }, &obuf);
+        const wrc = linux.sendto(
+            sock.fd,
+            &obuf,
+            wire_bytes,
+            0,
+            @ptrCast(&dst),
+            @sizeOf(linux.sockaddr.in),
+        );
+        if (linux.errno(wrc) != .SUCCESS or wrc != wire_bytes) {
+            return error.SocketFailed;
+        }
+    }
+    return 0;
+}
+
+/// Dispatch one 8-task wave across 4 live OS socket worker child processes!
+fn execute_wave_over_pool(
+    io: std.Io,
+    self_exe: []const u8,
+    wave_id: u32,
+    prev_root: [32]u8,
+) !sdr.WaveRecord {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+
+    var port_buf: [16]u8 = undefined;
+    const port_s = std.fmt.bufPrint(&port_buf, "{d}", .{sock.port}) catch
+        return error.BadArgs;
+
+    var children: [workers_per_wave]std.process.Child = undefined;
+    var wid_bufs: [workers_per_wave][8]u8 = undefined;
+    for (0..workers_per_wave) |w| {
+        const ws = std.fmt.bufPrint(&wid_bufs[w], "{d}", .{w}) catch
+            return error.BadArgs;
+        const argv = [_][]const u8{ self_exe, "--worker", port_s, ws, "2" };
+        children[w] = try std.process.spawn(io, .{ .argv = &argv });
+    }
+
+    var worker_seen: [workers_per_wave]bool = undefined;
+    @memset(&worker_seen, false);
+    var ready_n: usize = 0;
+
+    var task_digs: [tasks_per_wave][32]u8 = undefined;
+    var task_seen: [tasks_per_wave]bool = undefined;
+    @memset(&task_seen, false);
+    var results_n: u32 = 0;
+
+    while (results_n < tasks_per_wave) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var buf: [wire_bytes]u8 = undefined;
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rrc = linux.recvfrom(
+            sock.fd,
+            &buf,
+            wire_bytes,
+            0,
+            @ptrCast(&peer),
+            &plen,
+        );
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+
+        if (rrc == rdy_bytes and std.mem.eql(u8, buf[0..4], rdy_magic)) {
+            const wid = std.mem.readInt(u32, buf[4..8], .little);
+            if (wid >= workers_per_wave) return error.BadReady;
+            if (!worker_seen[wid]) {
+                worker_seen[wid] = true;
+                ready_n += 1;
+                // Dispatch this worker's 2 tasks right away over loopback UDP!
+                var k: u32 = 0;
+                while (k < 2) : (k += 1) {
+                    const tid = wid * 2 + k;
+                    var qbuf: [wire_bytes]u8 = undefined;
+                    encode_req(.{
+                        .wave_id = wave_id,
+                        .task_id = tid,
+                        .prev_root = prev_root,
+                    }, &qbuf);
+                    const wrc = linux.sendto(
+                        sock.fd,
+                        &qbuf,
+                        wire_bytes,
+                        0,
+                        @ptrCast(&peer),
+                        plen,
+                    );
+                    if (linux.errno(wrc) != .SUCCESS or wrc != wire_bytes) {
+                        return error.SocketFailed;
+                    }
+                }
+            }
+            continue;
+        }
+
+        const res = try decode_res(buf[0..rrc]);
+        if (res.wave_id != wave_id or res.task_id >= tasks_per_wave) {
+            return error.ParityMismatch;
+        }
+        if (!task_seen[res.task_id]) {
+            task_seen[res.task_id] = true;
+            task_digs[res.task_id] = res.task_dig;
+            results_n += 1;
+        }
+    }
+    assert(ready_n == workers_per_wave);
+
+    for (0..workers_per_wave) |w| {
+        const term = try children[w].wait(io);
+        switch (term) {
+            .exited => |c| if (c != 0) return error.ChildFailed,
+            else => return error.ChildFailed,
+        }
+    }
+
+    return .{
+        .wave_id = wave_id,
+        .tasks_done = tasks_per_wave,
+        .wave_root = fold_wave_root(wave_id, prev_root, &task_digs),
+    };
+}
+
+fn scan_waves(
+    store: *const ram.RamFractalGarden,
+    out_recs: *[total_waves]sdr.WaveRecord,
+) !u32 {
+    var seen: [total_waves]bool = undefined;
+    @memset(&seen, false);
+    var count: u32 = 0;
+    var page: usize = 0;
+    while (page < ram.total_pages) : (page += 1) {
+        var mask = store.page_occ[page];
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const view = try store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            });
+            const rec = try sdr.decode_wave_rec(view);
+            if (rec.wave_id >= total_waves) return error.MissingWave;
+            out_recs[rec.wave_id] = rec;
+            seen[rec.wave_id] = true;
+            count += 1;
+        }
+    }
+    var w: u32 = 0;
+    while (w < count) : (w += 1) {
+        if (!seen[w]) return error.MissingWave;
+    }
+    return count;
+}
+
+fn oracle_weave_root() [32]u8 {
+    var root = sdr.initial_root();
+    var w: u32 = 0;
+    while (w < total_waves) : (w += 1) {
+        root = sdr.compute_wave(w, root).wave_root;
+    }
+    return root;
+}
+
+fn run_crash_phase(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+    crash_after: u32,
+) !u8 {
+    if (crash_after >= total_waves) {
+        print("REFUSED InvalidCrashWave{c}", .{nl});
+        return 1;
+    }
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+
+    var cur_root = sdr.initial_root();
+    var w: u32 = 0;
+    while (w <= crash_after) : (w += 1) {
+        const rec = try execute_wave_over_pool(io, self_exe, w, cur_root);
+        var enc: [sdr.rec_bytes]u8 = undefined;
+        sdr.encode_wave_rec(rec, &enc);
+        _ = try vault.put(sdr.key_prefix | @as(u64, w), &enc);
+        _ = try vault.checkpoint();
+        const junk: usize = if (w == crash_after) 19 else 0;
+        _ = try vault.save_disk_atomic(
+            io,
+            wal_path,
+            &disk_magic,
+            junk,
+            garden,
+        );
+        cur_root = rec.wave_root;
+    }
+    return 42;
+}
+
+fn run_resume_phase(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+    expect_torn: bool,
+) !struct { reused: u32, computed: u32, root: [32]u8, disk_bytes: usize } {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    var dbytes = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+
+    if (expect_torn) {
+        if (vault.recover_into(store, true)) |_| {
+            return error.ParityMismatch;
+        } else |e| {
+            assert(e == error.TornFrame);
+        }
+        try store.init(raw);
+        _ = try vault.recover_and_resume(store, false);
+        _ = try vault.demote_to_ram();
+        _ = try vault.promote_to_vn();
+    } else {
+        _ = try vault.recover_and_resume(store, true);
+    }
+
+    var recs: [total_waves]sdr.WaveRecord = undefined;
+    const reused = try scan_waves(store, &recs);
+    var cur_root = if (reused == 0)
+        sdr.initial_root()
+    else
+        recs[reused - 1].wave_root;
+
+    var computed: u32 = 0;
+    var w: u32 = reused;
+    while (w < total_waves) : (w += 1) {
+        const rec = try execute_wave_over_pool(io, self_exe, w, cur_root);
+        var enc: [sdr.rec_bytes]u8 = undefined;
+        sdr.encode_wave_rec(rec, &enc);
+        _ = try vault.put(sdr.key_prefix | @as(u64, w), &enc);
+        _ = try vault.checkpoint();
+        dbytes = try vault.save_disk_atomic(
+            io,
+            wal_path,
+            &disk_magic,
+            0,
+            garden,
+        );
+        cur_root = rec.wave_root;
+        computed += 1;
+    }
+
+    // Single-SB fault survival check on final vault.
+    const saved_sb0 = vault.sb[0];
+    vault.sb[0].magic ^= 0xffff;
+    const surv = try vault.active_superblock();
+    assert(surv.seq > 0);
+    vault.sb[0] = saved_sb0;
+
+    return .{
+        .reused = reused,
+        .computed = computed,
+        .root = cur_root,
+        .disk_bytes = dbytes,
+    };
+}
+
+fn run_pool_bench(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        print("REFUSED PathTooLong{c}", .{nl});
+        return 1;
+    }
+
+    // Phase 1: Spawn crash-phase child (runs waves 0..2 via 12 OS workers).
+    const argv1 = [_][]const u8{ self_exe, "--run-crash", wal_path, "2" };
+    var ch1 = try std.process.spawn(io, .{ .argv = &argv1 });
+    const t1 = try ch1.wait(io);
+    switch (t1) {
+        .exited => |c| if (c != 42) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Plant pre-rename orphan `.tmp` & confirm cleanup leaves WAL intact.
+    var tmp_buf: [wal.max_disk_path_bytes + 4]u8 = undefined;
+    @memcpy(tmp_buf[0..wal_path.len], wal_path);
+    @memcpy(tmp_buf[wal_path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. wal_path.len + 4];
+    {
+        var tf = try std.Io.Dir.cwd().createFile(
+            io,
+            tmp_path,
+            .{ .truncate = true },
+        );
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN-SKISLOPE-TMP");
+    }
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+
+    // Phase 2: Cold resume (reuses 3 waves, dispatches 2 waves via 8 workers).
+    const p2 = try run_resume_phase(io, garden, self_exe, wal_path, true);
+    assert(p2.reused == 3 and p2.computed == 2);
+
+    // Phase 3: Idempotent cold resume (reuses 5 waves, 0 workers spawned!).
+    const p3 = try run_resume_phase(io, garden, self_exe, wal_path, false);
+    assert(p3.reused == 5 and p3.computed == 0);
+
+    const want = oracle_weave_root();
+    if (!std.mem.eql(u8, &p2.root, &want) or
+        !std.mem.eql(u8, &p3.root, &want))
+    {
+        return error.ParityMismatch;
+    }
+
+    const hex = std.fmt.bytesToHex(want[0..8], .lower);
+    print(
+        "POOL_OK waves=5 tasks=40 workers=20 reused={d} computed={d} " ++
+            "idempotent=5/0 crash=42 orphan_cleaned=1 sb_survived=1 " ++
+            "disk_bytes={d} weave_root={s}{c}",
+        .{ p2.reused, p2.computed, p2.disk_bytes, hex, nl },
+    );
+    return 0;
+}
+
+fn run_selftest(io: std.Io, garden: std.mem.Allocator) !u8 {
+    var refusals: u32 = 0;
+
+    // 1. Request & result encode/decode + 6 wire refusals.
+    var qbuf: [wire_bytes]u8 = undefined;
+    encode_req(.{
+        .wave_id = 1,
+        .task_id = 3,
+        .prev_root = sdr.initial_root(),
+    }, &qbuf);
+    const dq = try decode_req(&qbuf);
+    assert(dq.wave_id == 1 and dq.task_id == 3);
+
+    if (decode_req(qbuf[0..40])) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadReqLen);
+        refusals += 1;
+    }
+    qbuf[0] ^= 0x01;
+    if (decode_req(&qbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadReqMagic);
+        refusals += 1;
+    }
+    qbuf[0] ^= 0x01;
+    qbuf[20] ^= 0x40;
+    if (decode_req(&qbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadReqTag);
+        refusals += 1;
+    }
+
+    var rbuf: [wire_bytes]u8 = undefined;
+    encode_res(.{
+        .wave_id = 1,
+        .task_id = 3,
+        .task_dig = sdr.initial_root(),
+    }, &rbuf);
+    const dr = try decode_res(&rbuf);
+    assert(dr.wave_id == 1 and dr.task_id == 3);
+
+    if (decode_res(rbuf[0..40])) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadResLen);
+        refusals += 1;
+    }
+    rbuf[0] ^= 0x01;
+    if (decode_res(&rbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadResMagic);
+        refusals += 1;
+    }
+    rbuf[0] ^= 0x01;
+    rbuf[20] ^= 0x80;
+    if (decode_res(&rbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadResTag);
+        refusals += 1;
+    }
+
+    // 2. Ring-0 WAL torn tail + dual-SB refusals (2 more -> 8 total).
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    var wenc: [sdr.rec_bytes]u8 = undefined;
+    sdr.encode_wave_rec(sdr.compute_wave(0, sdr.initial_root()), &wenc);
+    _ = try vault.put(sdr.key_prefix, &wenc);
+    _ = try vault.checkpoint();
+
+    const st_wal = "/tmp/skislope_pool_st.wal";
+    _ = try vault.save_disk_atomic(io, st_wal, &disk_magic, 17, garden);
+    defer std.Io.Dir.cwd().deleteFile(io, st_wal) catch {};
+    _ = try vault.load_disk_verified(
+        io,
+        st_wal,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    try store.init(raw);
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+        refusals += 1;
+    }
+    vault.sb[0].magic ^= 0xffff;
+    vault.sb[1].magic ^= 0xffff;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        return run_selftest(io, garden);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--pool-bench")) {
+        return run_pool_bench(io, garden, args[0], args[2]);
+    }
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--run-crash")) {
+        const cw = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        return run_crash_phase(io, garden, args[0], args[2], cw);
+    }
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--worker")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const wid = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const quota = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        if (port == 0 or quota == 0 or quota > tasks_per_wave) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        return run_worker(port, wid, quota);
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

@@ -1,0 +1,660 @@
+//! modules/pollen/pollen_375_synapse_soak.rye -- 8-Core 375-Peer Pollen &
+//! Synapse Civic Bounty Search & Signed Draft Soak.
+//!
+//! Stamp: `20261206.021700`
+//! Ring 4 (`modules/pollen`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Meadows x `25` Synapse
+//! Peers (`375` peers total) inside a `131,072 B` Ring-0 Tally `Region` across
+//! `8` Oregon OS threads, proving Pond capability fences (source allowmask &
+//! TTL), SHA3-256 content-addressed bounty/draft receipts, conserved `WOOD`
+//! civic escrow (`supply=15,000,000`, `drift=0`), `fwd == rev` folds,
+//! `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts, and
+//! `8 + 3` named refusals (zero `-lc`, `<= 80` cols walled room, 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.021700";
+const nl: u8 = 10;
+
+pub const num_meadows: usize = 15;
+pub const peers_per_meadow: usize = 25;
+pub const total_peers: usize = num_meadows * peers_per_meadow; // 375
+pub const initial_meadow_wood: u64 = 1_000_000;
+pub const total_wood_supply: u64 = initial_meadow_wood * num_meadows;
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const PollenSoakError = error{
+    EmptyTitleRefused,
+    ZeroRewardRefused,
+    FenceDenied,
+    FenceExpired,
+    InvalidStateTransition,
+    EscrowShortfall,
+    AccountingDrift,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const BountyState = enum(u8) {
+    discovered,
+    claimed,
+    draft_ready,
+    completed,
+};
+
+pub const PondFence = struct {
+    allowed_mask: u8,
+    ttl_rounds: u32,
+};
+
+pub const SynapsePeer = struct {
+    last_digest: [32]u8,
+    wood_earned: u64,
+    evaluated: u32,
+    settled: u32,
+    blocked: u32,
+    meadow: u16,
+    peer_id: u16,
+};
+
+pub const MeadowBook = struct {
+    meadow: u16,
+    escrow_pool: u64,
+    wood_paid: u64,
+    evaluated_total: u32,
+    settled_total: u32,
+    blocked_total: u32,
+    draft_fold: [32]u8,
+    meadow_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    m_start: usize,
+    m_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .m_start = 0, .m_end = 2 },
+    .{ .m_start = 2, .m_end = 4 },
+    .{ .m_start = 4, .m_end = 6 },
+    .{ .m_start = 6, .m_end = 8 },
+    .{ .m_start = 8, .m_end = 10 },
+    .{ .m_start = 10, .m_end = 12 },
+    .{ .m_start = 12, .m_end = 14 },
+    .{ .m_start = 14, .m_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) PollenSoakError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].m_start != next or lanes[i].m_end <= lanes[i].m_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].m_end;
+    }
+    if (next != num_meadows) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+fn pollen_keypair() Ed25519.KeyPair {
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-pollen-375-synapse-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn check_fence(fence: PondFence, source_bit: u8) PollenSoakError!void {
+    if (fence.ttl_rounds == 0) return error.FenceExpired;
+    if ((fence.allowed_mask & source_bit) == 0) return error.FenceDenied;
+}
+
+pub fn advance_state(
+    cur: BountyState,
+    next: BountyState,
+) PollenSoakError!BountyState {
+    const ok = switch (cur) {
+        .discovered => next == .claimed,
+        .claimed => next == .draft_ready,
+        .draft_ready => next == .completed,
+        .completed => false,
+    };
+    if (!ok) return error.InvalidStateTransition;
+    return next;
+}
+
+pub fn seal_bounty_draft(
+    meadow: u16,
+    peer_id: u16,
+    round: u32,
+    title: []const u8,
+    reward_wood: u64,
+    fence: PondFence,
+    source_bit: u8,
+) PollenSoakError![32]u8 {
+    if (title.len == 0) return error.EmptyTitleRefused;
+    if (reward_wood == 0) return error.ZeroRewardRefused;
+    try check_fence(fence, source_bit);
+
+    var st = BountyState.discovered;
+    st = try advance_state(st, .claimed);
+    st = try advance_state(st, .draft_ready);
+    st = try advance_state(st, .completed);
+    assert(st == .completed);
+
+    var h = Sha3_256.init(.{});
+    h.update("grain-pollen-bounty-draft-v1");
+    mix_u64_le(&h, meadow);
+    mix_u64_le(&h, peer_id);
+    mix_u64_le(&h, round);
+    mix_u64_le(&h, reward_wood);
+    mix_u64_le(&h, source_bit);
+    h.update(title);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn settle_wood(
+    escrow_pool: *u64,
+    peer_wood: *u64,
+    reward: u64,
+) PollenSoakError!void {
+    if (reward == 0) return error.ZeroRewardRefused;
+    if (reward > escrow_pool.*) return error.EscrowShortfall;
+    escrow_pool.* -= reward;
+    peer_wood.* += reward;
+}
+
+fn init_meadow(
+    meadow_idx: usize,
+    peers: []SynapsePeer,
+    book: *MeadowBook,
+) void {
+    assert(peers.len == peers_per_meadow);
+    var p: usize = 0;
+    while (p < peers_per_meadow) : (p += 1) {
+        peers[p] = .{
+            .last_digest = @splat(0),
+            .wood_earned = 0,
+            .evaluated = 0,
+            .settled = 0,
+            .blocked = 0,
+            .meadow = @intCast(meadow_idx),
+            .peer_id = @intCast(meadow_idx * peers_per_meadow + p),
+        };
+    }
+    book.* = .{
+        .meadow = @intCast(meadow_idx),
+        .escrow_pool = initial_meadow_wood,
+        .wood_paid = 0,
+        .evaluated_total = 0,
+        .settled_total = 0,
+        .blocked_total = 0,
+        .draft_fold = @splat(0),
+        .meadow_root = @splat(0),
+    };
+}
+
+fn bounty_reward(meadow: usize, peer_idx: usize, round: u32) u64 {
+    return 100 + @as(u64, (meadow * 13 + peer_idx * 7 + round * 11) % 91);
+}
+
+fn bounty_title(
+    meadow: usize,
+    peer_idx: usize,
+    round: u32,
+    buf: *[48]u8,
+) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "pollen-m{d:0>2}-p{d:0>2}-r{d:0>2}",
+        .{ meadow, peer_idx, round },
+    ) catch unreachable;
+}
+
+fn run_meadow(
+    meadow_idx: usize,
+    peers: []SynapsePeer,
+    book: *MeadowBook,
+    rounds: u32,
+) PollenSoakError!void {
+    assert(peers.len == peers_per_meadow);
+    var tbuf: [48]u8 = undefined;
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+    const m_u16: u16 = @intCast(meadow_idx);
+    const open_fence = PondFence{ .allowed_mask = 0x0f, .ttl_rounds = 16 };
+    const closed_fence = PondFence{ .allowed_mask = 0x0f, .ttl_rounds = 0 };
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var p: usize = 0;
+        while (p < peers_per_meadow) : (p += 1) {
+            const title = bounty_title(meadow_idx, p, r, &tbuf);
+            const reward = bounty_reward(meadow_idx, p, r);
+            const sbit: u8 = @as(u8, 1) << @intCast((r + p) % 4);
+            peers[p].evaluated += 1;
+
+            if (((r + @as(u32, @intCast(p))) % 5) == 0) {
+                const blocked = seal_bounty_draft(
+                    m_u16,
+                    peers[p].peer_id,
+                    r,
+                    title,
+                    reward,
+                    closed_fence,
+                    sbit,
+                );
+                if (blocked) |_| {
+                    return error.AccountingDrift;
+                } else |err| {
+                    if (err != error.FenceExpired) return err;
+                    peers[p].blocked += 1;
+                }
+            } else {
+                const dig = try seal_bounty_draft(
+                    m_u16,
+                    peers[p].peer_id,
+                    r,
+                    title,
+                    reward,
+                    open_fence,
+                    sbit,
+                );
+                try settle_wood(
+                    &book.escrow_pool,
+                    &peers[p].wood_earned,
+                    reward,
+                );
+                book.wood_paid += reward;
+                peers[p].settled += 1;
+                peers[p].last_digest = dig;
+                xor_fold(&fwd_fold, dig);
+            }
+        }
+    }
+
+    // Reverse-order independent verification proving fwd == rev.
+    r = rounds;
+    while (r > 0) {
+        r -= 1;
+        var p: usize = peers_per_meadow;
+        while (p > 0) {
+            p -= 1;
+            if (((r + @as(u32, @intCast(p))) % 5) != 0) {
+                const title = bounty_title(meadow_idx, p, r, &tbuf);
+                const reward = bounty_reward(meadow_idx, p, r);
+                const sbit: u8 = @as(u8, 1) << @intCast((r + p) % 4);
+                const dig = try seal_bounty_draft(
+                    m_u16,
+                    @intCast(meadow_idx * peers_per_meadow + p),
+                    r,
+                    title,
+                    reward,
+                    open_fence,
+                    sbit,
+                );
+                xor_fold(&rev_fold, dig);
+            }
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+
+    var eval_sum: u32 = 0;
+    var set_sum: u32 = 0;
+    var blk_sum: u32 = 0;
+    var peer_wood_sum: u64 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-pollen-meadow-root-v1");
+    mix_u64_le(&h, meadow_idx);
+    mix_u64_le(&h, book.escrow_pool);
+    mix_u64_le(&h, book.wood_paid);
+    h.update(&fwd_fold);
+
+    var p: usize = 0;
+    while (p < peers_per_meadow) : (p += 1) {
+        if (peers[p].settled + peers[p].blocked != peers[p].evaluated) {
+            return error.AccountingDrift;
+        }
+        eval_sum += peers[p].evaluated;
+        set_sum += peers[p].settled;
+        blk_sum += peers[p].blocked;
+        peer_wood_sum += peers[p].wood_earned;
+        mix_u64_le(&h, peers[p].peer_id);
+        mix_u64_le(&h, peers[p].wood_earned);
+        mix_u64_le(&h, peers[p].settled);
+        mix_u64_le(&h, peers[p].blocked);
+    }
+
+    if (peer_wood_sum != book.wood_paid) return error.AccountingDrift;
+    if (book.escrow_pool + book.wood_paid != initial_meadow_wood) {
+        return error.AccountingDrift;
+    }
+    book.evaluated_total = eval_sum;
+    book.settled_total = set_sum;
+    book.blocked_total = blk_sum;
+    book.draft_fold = fwd_fold;
+    h.final(&book.meadow_root);
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    peers: []SynapsePeer,
+    books: []MeadowBook,
+    rounds: u32,
+    err: ?PollenSoakError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var m: usize = ctx.slice.m_start;
+    while (m < ctx.slice.m_end) : (m += 1) {
+        const base = m * peers_per_meadow;
+        run_meadow(
+            m,
+            ctx.peers[base .. base + peers_per_meadow],
+            &ctx.books[m],
+            ctx.rounds,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakSummary = struct {
+    evaluated_total: u64,
+    settled_total: u64,
+    blocked_total: u64,
+    wood_paid_total: u64,
+    wood_supply_total: u64,
+    quorum_peers: u32,
+    region_used: usize,
+    summary_root: [32]u8,
+};
+
+pub fn run_soak(rounds: u32, parallel: bool) PollenSoakError!SoakSummary {
+    try validate_lanes(&canonical_lanes);
+    const kp = pollen_keypair();
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    const peer_bytes = reg.alloc(total_peers * @sizeOf(SynapsePeer)) catch
+        return error.AccountingDrift;
+    const book_bytes = reg.alloc(num_meadows * @sizeOf(MeadowBook)) catch
+        return error.AccountingDrift;
+    const peers: []SynapsePeer = @alignCast(
+        std.mem.bytesAsSlice(SynapsePeer, peer_bytes),
+    );
+    const books: []MeadowBook = @alignCast(
+        std.mem.bytesAsSlice(MeadowBook, book_bytes),
+    );
+    const region_used = reg.used();
+
+    var m: usize = 0;
+    while (m < num_meadows) : (m += 1) {
+        const base = m * peers_per_meadow;
+        init_meadow(m, peers[base .. base + peers_per_meadow], &books[m]);
+    }
+
+    var ctxs: [num_lanes]WorkerCtx = undefined;
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        ctxs[i] = .{
+            .slice = canonical_lanes[i],
+            .peers = peers,
+            .books = books,
+            .rounds = rounds,
+            .err = null,
+        };
+    }
+
+    if (parallel) {
+        var threads: [num_lanes]std.Thread = undefined;
+        var sp: usize = 0;
+        while (sp < num_lanes) : (sp += 1) {
+            threads[sp] = std.Thread.spawn(
+                .{},
+                worker_main,
+                .{&ctxs[sp]},
+            ) catch return error.InvalidLanePartition;
+        }
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            threads[j].join();
+        }
+    } else {
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            worker_main(&ctxs[j]);
+        }
+    }
+
+    var k: usize = 0;
+    while (k < num_lanes) : (k += 1) {
+        if (ctxs[k].err) |e| return e;
+    }
+
+    var eval_total: u64 = 0;
+    var set_total: u64 = 0;
+    var blk_total: u64 = 0;
+    var paid_total: u64 = 0;
+    var supply_total: u64 = 0;
+    var quorum_peers: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-pollen-375-synapse-summary-v1");
+    mix_u64_le(&h, rounds);
+
+    m = 0;
+    while (m < num_meadows) : (m += 1) {
+        eval_total += books[m].evaluated_total;
+        set_total += books[m].settled_total;
+        blk_total += books[m].blocked_total;
+        paid_total += books[m].wood_paid;
+        supply_total += books[m].escrow_pool + books[m].wood_paid;
+        h.update(&books[m].meadow_root);
+        var p: usize = 0;
+        while (p < peers_per_meadow) : (p += 1) {
+            if (peers[m * peers_per_meadow + p].evaluated == rounds) {
+                quorum_peers += 1;
+            }
+        }
+    }
+    if (quorum_peers != total_peers) return error.QuorumShortfall;
+    if (set_total + blk_total != eval_total) return error.AccountingDrift;
+    if (supply_total != total_wood_supply) return error.AccountingDrift;
+
+    var summary_root: [32]u8 = undefined;
+    h.final(&summary_root);
+
+    const sig = kp.sign(&summary_root, null) catch
+        return error.InvalidReceiptSig;
+    sig.verify(&summary_root, kp.public_key) catch
+        return error.InvalidReceiptSig;
+
+    return .{
+        .evaluated_total = eval_total,
+        .settled_total = set_total,
+        .blocked_total = blk_total,
+        .wood_paid_total = paid_total,
+        .wood_supply_total = supply_total,
+        .quorum_peers = quorum_peers,
+        .region_used = region_used,
+        .summary_root = summary_root,
+    };
+}
+
+fn expect_err(res: anytype, want: PollenSoakError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |got| {
+        if (got != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    const ok_fence = PondFence{ .allowed_mask = 0x03, .ttl_rounds = 8 };
+    const exp_fence = PondFence{ .allowed_mask = 0x0f, .ttl_rounds = 0 };
+
+    // 1. Empty bounty title refused as EmptyTitleRefused.
+    try expect_err(
+        seal_bounty_draft(0, 0, 0, "", 100, ok_fence, 0x01),
+        error.EmptyTitleRefused,
+    );
+    refusals += 1;
+
+    // 2. Zero WOOD reward refused as ZeroRewardRefused.
+    try expect_err(
+        seal_bounty_draft(0, 0, 0, "civic", 0, ok_fence, 0x01),
+        error.ZeroRewardRefused,
+    );
+    refusals += 1;
+
+    // 3. Unpermitted source mask refused as FenceDenied.
+    try expect_err(
+        seal_bounty_draft(0, 0, 0, "civic", 100, ok_fence, 0x08),
+        error.FenceDenied,
+    );
+    refusals += 1;
+
+    // 4. Zero-TTL Pond fence refused as FenceExpired.
+    try expect_err(
+        seal_bounty_draft(0, 0, 0, "civic", 100, exp_fence, 0x01),
+        error.FenceExpired,
+    );
+    refusals += 1;
+
+    // 5. Skipping bounty lifecycle states refused as InvalidStateTransition.
+    try expect_err(
+        advance_state(.discovered, .completed),
+        error.InvalidStateTransition,
+    );
+    refusals += 1;
+
+    // 6. Payout above escrow refused as EscrowShortfall.
+    var pool: u64 = 50;
+    var earned: u64 = 0;
+    try expect_err(
+        settle_wood(&pool, &earned, 100),
+        error.EscrowShortfall,
+    );
+    refusals += 1;
+
+    // 7. Broken 8-lane meadow partition refused as InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].m_end = 1;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. 1-bit tamper on Ed25519 receipt sig refused as InvalidReceiptSig.
+    const kp = pollen_keypair();
+    var msg: [32]u8 = @splat(0x5a);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: PollenSoakError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch
+            break :blk error.InvalidReceiptSig;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidReceiptSig);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.settled_total != par.settled_total or
+        ser.blocked_total != par.blocked_total or
+        ser.wood_paid_total != par.wood_paid_total)
+    {
+        print("REFUSED AccountingDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: pollen_375_synapse_soak -- 375 peers (15x25), {d} lanes, " ++
+            "{d} rounds, {d} bounties ({d} settled/{d} fenced, " ++
+            "paid={d} WOOD, supply={d} drift=0), region={d}/{d} B, " ++
+            "fwd==rev, quorum={d}/375, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.evaluated_total,
+            par.settled_total,
+            par.blocked_total,
+            par.wood_paid_total,
+            par.wood_supply_total,
+            par.region_used,
+            region_cap,
+            par.quorum_peers,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

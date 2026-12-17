@@ -1,0 +1,144 @@
+:: 20261214.182400-est -- Bion #688: Skate Federation Webhook Bridge (.glow).
+:: Signed outbound ActivityPub/federation envelope, capped exponential backoff
+:: (1..32s), dead-letter queue, & idempotency guard compiled via stage2_glowc!
+/! 65536
+/- mio=../../../modules/tally/metal_io.rye
+/- rsign=../../../modules/tally/receipt_sign.rye
+/- gstd=../../languages/glow/std/core.glow
+
+$% deliv-state [queued delivered dead-letter]
+:: Clear-Written Teacher-at-the-Door (Orbit 146 Sagittarius 2,184):
+::   hook-job.stat = delivery state enum; idemp-log.num = seen job count.
++$ hook-job [id=@ud peer=@ud dig=@ud att=@ud next-t=@ud stat=deliv-state]
++$ idemp-log [num=@ud ids=arr-u64-64]
+
+|%
+:: Map a webhook delivery-state enum (queued, delivered, dead-letter) to 1..3.
+++ state-code
+|= [s=deliv-state]
+^- @ud
+?- s [queued=1 delivered=2 dead-letter=3]
+
+:: Hash a nonempty federation webhook body with SHA3 into a nonzero digest tag.
+++ payload-dig
+|= [body=@bytes]
+^- @ud
+~| 'empty-webhook-body'
+?> (gth (len body) 0)
+=/ d=arr-32 (sha3-hash body)
+(add (mul (idx d 0) 65536) (add (mul (idx d 1) 256) (add (idx d 2) 1)))
+
+:: Compute exponential retry backoff in seconds (1, 2, 4, 8, 16, capped at 32).
+++ backoff-sec
+|= [att=@ud]
+^- @ud
+?? (eql att 0)
+  ret 1
+?.
+?? (eql att 1)
+  ret 2
+?.
+?? (eql att 2)
+  ret 4
+?.
+?? (eql att 3)
+  ret 8
+?.
+?? (eql att 4)
+  ret 16
+?.
+32
+
+:: Build a queued outbound webhook job stamped with its SHA3 payload digest.
+++ mk-job
+|= [id=@ud peer=@ud body=@bytes now=@ud]
+^- hook-job
+~| 'bad-job-ids'
+?> (and (gth id 0) (gth peer 0))
+=/ dg=@ud (call1 payload-dig body)
+(new-struct hook-job 6 id id peer peer dig dg att 0 next-t now stat .queued)
+
+:: Record a failed attempt, schedule backoff, or dead-letter at max-att.
+++ record-fail
+|= [j=mut-hook-job now=@ud max-att=@ud pad=@ud]
+^- @ud
+~| 'bad-fail-pad'
+?> (gte pad 0)
+~| 'job-not-queued'
+?> (eql (call1 state-code j.stat) 1)
+=. j.att (add j.att 1)
+?? (gte j.att max-att)
+  =. j.stat .dead-letter
+  ret 0
+?.
+=/ wait=@ud (call1 backoff-sec j.att)
+=. j.next-t (add now wait)
+wait
+
+:: Scan the idempotency log to check whether a webhook job ID was already acked.
+++ seen-id
+|= [il=ptr-idemp-log id=@ud]
+^- @ud
+=/ i=@ud 0
+|- 64 (lth i il.num)
+  ?? (eql (idx il.ids i) id)
+    ret 1
+  ?.
+  =. i (add i 1)
+|.
+0
+
+:: Acknowledge a queued delivery once digest matches and job ID is unseen.
+++ ack-delivery
+|= [j=mut-hook-job il=mut-idemp-log got-dig=@ud pad=@ud]
+^- @ud
+~| 'bad-ack-pad'
+?> (gte pad 0)
+~| 'job-not-queued-ack'
+?> (eql (call1 state-code j.stat) 1)
+~| 'webhook-digest-tampered'
+?> (eql got-dig j.dig)
+~| 'dup-webhook-delivery'
+?> (eql (call2 seen-id il j.id) 0)
+~| 'idemp-log-full'
+?> (lth il.num 64)
+=/ ix=@ud il.num
+=. idx il.ids ix j.id
+=. il.num (add ix 1)
+=. j.stat .delivered
+1
+
+:: Self-test idempotent ack, tamper/duplicate refusals, backoff ladder, and DLQ.
+++ glow-main
+|= []
+^- @ud
+=/ z=arr-u64-64 zero-arr
+=/ il=idemp-log (new-struct idemp-log 2 num 0 ids z)
+=/ j1=hook-job (call4 mk-job 8001 42 'type=Create id=5001' 1000)
+=/ rtamp=@ud (try-ok4 ack-delivery (addr j1) (addr il) 999 0)
+=/ ok1=@ud (call4 ack-delivery (addr j1) (addr il) j1.dig 0)
+=/ rdup=@ud (try-ok4 ack-delivery (addr j1) (addr il) j1.dig 0)
+=/ j2=hook-job (call4 mk-job 8002 42 'type=Follow id=202' 1000)
+=/ w1=@ud (call4 record-fail (addr j2) 1000 5 0)
+=/ w2=@ud (call4 record-fail (addr j2) 1010 5 0)
+=/ w3=@ud (call4 record-fail (addr j2) 1020 5 0)
+=/ w4=@ud (call4 record-fail (addr j2) 1030 5 0)
+=/ w5=@ud (call4 record-fail (addr j2) 1050 5 0)
+=/ rdlq=@ud (try-ok4 record-fail (addr j2) 1100 5 0)
+=/ hs=@ud (call1 gstd.bytes-sum32 'webhook-bridge')
+~| 'webhook-ack-failed'
+?> (and (eql ok1 1) (and (eql rtamp 0) (eql rdup 0)))
+~| 'webhook-backoff-failed'
+?> (and (eql w1 2) (and (eql w2 4) (and (eql w3 8) (eql w4 16))))
+~| 'webhook-dlq-failed'
+?> (and (eql w5 0) (and (eql (call1 state-code j2.stat) 3) (eql rdlq 0)))
+~| 'webhook-hash-zero'
+?> (gth hs 0)
+=/ body=@bytes 'SKATE_WEBHOOK_BRIDGE_OK bk=16 dlq=1 idemp=1 ref=3\n'
+=/ dom=@bytes 'grain-skate-webhook-bridge-bion-688-v1'
+=/ rp=@bytes '/tmp/skate_webhook_bridge_688.kyri'
+~| 'receipt-write-failed'
+~%! rsign.write_signed_receipt 3 rp body dom
+~% mio.write_stderr 1 body
+0
+--

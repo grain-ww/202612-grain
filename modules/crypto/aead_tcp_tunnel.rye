@@ -1,0 +1,923 @@
+//! Authenticated X25519 + Ed25519 + ChaCha20-Poly1305 AEAD TCP Stream Tunnel.
+//!
+//! 20261206-191600-est | Virgo 1236 | Orbit 33 | Bion #496
+//! Ring 1 (`modules/crypto/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Pure Linux `AF_INET` `SOCK_STREAM` TCP (`TCP_NODELAY`, `MSG_NOSIGNAL`)
+//! encrypted duplex tunnel across real OS processes proving:
+//!   - Mutual Ed25519 identity auth + ephemeral X25519 ECDH transcript binding
+//!   - Directional SHA3-256 KDF (`k_c2s`, `k_s2c`, `chain`) + `secureZero`
+//!   - Encrypted variable-length ChaCha20-Poly1305 records (`1..256 B`)
+//!   - Strict monotonic anti-replay counter & mid-stream forward-secure rekey
+//!   - Live rogue-client MITM handshake refusal + bit-exact duplex parity!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const X25519 = std.crypto.dh.X25519;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const tunnel_version = "20261206.191600";
+pub const hs_magic = "ATUN";
+pub const rec_magic = "ATRC";
+pub const hs_bytes: usize = 101; // magic(4)+type(1)+epk(32)+sig(64)
+pub const rec_hdr_bytes: usize = 32; // magic(4)+ep(2)+len(2)+seq(8)+tag(16)
+pub const max_pt_bytes: usize = 256;
+pub const max_rec_bytes: usize = rec_hdr_bytes + max_pt_bytes;
+pub const kind_data: u8 = 0x10;
+pub const kind_rekey: u8 = 0x20;
+const nl: u8 = 0x0a;
+
+pub const TunnelError = error{
+    BadMagic,
+    BadLen,
+    WeakPublicKey,
+    HandshakeAuthFailed,
+    AuthFailed,
+    ReplayDetected,
+    EpochMismatch,
+    TruncatedEof,
+    PeerDisconnected,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const SessionKeys = struct {
+    k_c2s: [32]u8,
+    k_s2c: [32]u8,
+    chain: [32]u8,
+    epoch: u16,
+    tx_seq: u64,
+    rx_seq: u64,
+
+    pub fn ratchet(self: *SessionKeys) void {
+        const next_ep = self.epoch + 1;
+        var eb: [2]u8 = undefined;
+        std.mem.writeInt(u16, &eb, next_ep, .little);
+        const next_chain = kdf3("atun-ratchet-chain|", &self.chain, &eb);
+        const next_c2s = kdf3("atun-ratchet-c2s|", &next_chain, &eb);
+        const next_s2c = kdf3("atun-ratchet-s2c|", &next_chain, &eb);
+        std.crypto.secureZero(u8, &self.k_c2s);
+        std.crypto.secureZero(u8, &self.k_s2c);
+        std.crypto.secureZero(u8, &self.chain);
+        self.k_c2s = next_c2s;
+        self.k_s2c = next_s2c;
+        self.chain = next_chain;
+        self.epoch = next_ep;
+        self.tx_seq = 0;
+        self.rx_seq = 0;
+    }
+};
+
+fn kdf3(label: []const u8, a: []const u8, b: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    h.update(a);
+    h.update(b);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn identity_kp(label: []const u8) Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("atun-static-id-v1|");
+    h.update(label);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn ephemeral_sk(label: []const u8, sess_id: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("atun-ephem-x25519-v1|");
+    h.update(label);
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, sess_id, .little);
+    h.update(&b);
+    var sk: [32]u8 = undefined;
+    h.final(&sk);
+    return sk;
+}
+
+fn transcript_hash(
+    ec_pk: [32]u8,
+    es_pk: [32]u8,
+    cli_id: [32]u8,
+    srv_id: [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("atun-th-v1|");
+    h.update(&ec_pk);
+    h.update(&es_pk);
+    h.update(&cli_id);
+    h.update(&srv_id);
+    var th: [32]u8 = undefined;
+    h.final(&th);
+    return th;
+}
+
+pub fn build_client_hello(
+    cli_kp: Ed25519.KeyPair,
+    srv_id_pk: [32]u8,
+    ec_pk: [32]u8,
+    out: *[hs_bytes]u8,
+) void {
+    @memcpy(out[0..4], hs_magic);
+    out[4] = 1;
+    @memcpy(out[5..37], &ec_pk);
+    var msg: [75]u8 = undefined;
+    @memcpy(msg[0..11], "atun-hs-c1|");
+    @memcpy(msg[11..43], &ec_pk);
+    @memcpy(msg[43..75], &srv_id_pk);
+    const sig = cli_kp.sign(&msg, null) catch unreachable;
+    @memcpy(out[37..101], &sig.toBytes());
+}
+
+pub fn verify_client_hello(
+    wire: []const u8,
+    cli_id_pk: Ed25519.PublicKey,
+    srv_id_pk: [32]u8,
+) TunnelError![32]u8 {
+    if (wire.len != hs_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], hs_magic) or wire[4] != 1) {
+        return error.BadMagic;
+    }
+    var ec_pk: [32]u8 = undefined;
+    @memcpy(&ec_pk, wire[5..37]);
+    var msg: [75]u8 = undefined;
+    @memcpy(msg[0..11], "atun-hs-c1|");
+    @memcpy(msg[11..43], &ec_pk);
+    @memcpy(msg[43..75], &srv_id_pk);
+    var sb: [64]u8 = undefined;
+    @memcpy(&sb, wire[37..101]);
+    const sig = Ed25519.Signature.fromBytes(sb);
+    sig.verify(&msg, cli_id_pk) catch return error.HandshakeAuthFailed;
+    return ec_pk;
+}
+
+pub fn build_server_hello(
+    srv_kp: Ed25519.KeyPair,
+    es_pk: [32]u8,
+    th: [32]u8,
+    out: *[hs_bytes]u8,
+) void {
+    @memcpy(out[0..4], hs_magic);
+    out[4] = 2;
+    @memcpy(out[5..37], &es_pk);
+    var msg: [43]u8 = undefined;
+    @memcpy(msg[0..11], "atun-hs-s2|");
+    @memcpy(msg[11..43], &th);
+    const sig = srv_kp.sign(&msg, null) catch unreachable;
+    @memcpy(out[37..101], &sig.toBytes());
+}
+
+pub fn verify_server_hello(
+    wire: []const u8,
+    ec_pk: [32]u8,
+    cli_id_pk: [32]u8,
+    srv_id_pk: Ed25519.PublicKey,
+) TunnelError!struct { es_pk: [32]u8, th: [32]u8 } {
+    if (wire.len != hs_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], hs_magic) or wire[4] != 2) {
+        return error.BadMagic;
+    }
+    var es_pk: [32]u8 = undefined;
+    @memcpy(&es_pk, wire[5..37]);
+    const th = transcript_hash(ec_pk, es_pk, cli_id_pk, srv_id_pk.toBytes());
+    var msg: [43]u8 = undefined;
+    @memcpy(msg[0..11], "atun-hs-s2|");
+    @memcpy(msg[11..43], &th);
+    var sb: [64]u8 = undefined;
+    @memcpy(&sb, wire[37..101]);
+    const sig = Ed25519.Signature.fromBytes(sb);
+    sig.verify(&msg, srv_id_pk) catch return error.HandshakeAuthFailed;
+    return .{ .es_pk = es_pk, .th = th };
+}
+
+pub fn derive_session_keys(
+    my_sk: [32]u8,
+    peer_pk: [32]u8,
+    th: [32]u8,
+) TunnelError!SessionKeys {
+    const shared = X25519.scalarmult(my_sk, peer_pk) catch {
+        return error.WeakPublicKey;
+    };
+    return .{
+        .k_c2s = kdf3("atun-kdf-c2s|", &shared, &th),
+        .k_s2c = kdf3("atun-kdf-s2c|", &shared, &th),
+        .chain = kdf3("atun-kdf-chain|", &shared, &th),
+        .epoch = 0,
+        .tx_seq = 0,
+        .rx_seq = 0,
+    };
+}
+
+fn make_nonce(epoch: u16, seq: u64) [12]u8 {
+    var n: [12]u8 = std.mem.zeroes([12]u8);
+    std.mem.writeInt(u32, n[0..4], @as(u32, epoch), .little);
+    std.mem.writeInt(u64, n[4..12], seq, .little);
+    return n;
+}
+
+pub fn seal_record(
+    key: [32]u8,
+    epoch: u16,
+    seq: u64,
+    plain: []const u8,
+    out: []u8,
+) TunnelError!usize {
+    if (plain.len == 0 or plain.len > max_pt_bytes) return error.BadLen;
+    const total = rec_hdr_bytes + plain.len;
+    if (out.len < total) return error.BadLen;
+    @memcpy(out[0..4], rec_magic);
+    std.mem.writeInt(u16, out[4..6], epoch, .little);
+    std.mem.writeInt(u16, out[6..8], @intCast(plain.len), .little);
+    std.mem.writeInt(u64, out[8..16], seq, .little);
+    const nonce = make_nonce(epoch, seq);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(
+        out[rec_hdr_bytes..total],
+        &tag,
+        plain,
+        out[0..16],
+        nonce,
+        key,
+    );
+    @memcpy(out[16..32], &tag);
+    return total;
+}
+
+pub fn open_record(
+    key: [32]u8,
+    want_epoch: u16,
+    want_seq: u64,
+    wire: []const u8,
+    plain_out: []u8,
+) TunnelError!usize {
+    if (wire.len < rec_hdr_bytes + 1) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], rec_magic)) return error.BadMagic;
+    const ep = std.mem.readInt(u16, wire[4..6], .little);
+    const plen = std.mem.readInt(u16, wire[6..8], .little);
+    const seq = std.mem.readInt(u64, wire[8..16], .little);
+    if (plen == 0 or plen > max_pt_bytes) return error.BadLen;
+    if (wire.len != rec_hdr_bytes + plen) return error.TruncatedEof;
+    if (ep != want_epoch) return error.EpochMismatch;
+    if (seq != want_seq) return error.ReplayDetected;
+    if (plain_out.len < plen) return error.BadLen;
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, wire[16..32]);
+    const nonce = make_nonce(ep, seq);
+    Aead.decrypt(
+        plain_out[0..plen],
+        wire[rec_hdr_bytes..wire.len],
+        tag,
+        wire[0..16],
+        nonce,
+        key,
+    ) catch return error.AuthFailed;
+    return plen;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn set_tcp_nodelay(fd: std.posix.fd_t) void {
+    const one: i32 = 1;
+    _ = linux.setsockopt(fd, 6, 1, std.mem.asBytes(&one).ptr, @sizeOf(i32));
+}
+
+fn open_tcp_listener() TunnelError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+    const ba = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&ba), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    var bound: linux.sockaddr.in = std.mem.zeroes(linux.sockaddr.in);
+    var blen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&bound), &blen)) !=
+        .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+}
+
+fn connect_tcp(port: u16) TunnelError!std.posix.fd_t {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    set_tcp_nodelay(fd);
+    const dst = loopback_addr(port);
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        const rc = linux.connect(
+            fd,
+            @ptrCast(&dst),
+            @sizeOf(linux.sockaddr.in),
+        );
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return fd;
+        if (e == .INTR) continue;
+        if (e == .CONNREFUSED) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+            _ = linux.nanosleep(&ts, null);
+            continue;
+        }
+        return error.SocketFailed;
+    }
+    return error.Timeout;
+}
+
+fn accept_poll(lfd: std.posix.fd_t, ms: i32) TunnelError!std.posix.fd_t {
+    while (true) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = lfd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, ms);
+        const pe = linux.errno(prc);
+        if (pe == .INTR) continue;
+        if (pe != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const arc = linux.accept(lfd, null, null);
+        const ae = linux.errno(arc);
+        if (ae == .INTR) continue;
+        if (ae != .SUCCESS) return error.SocketFailed;
+        const cfd: std.posix.fd_t = @intCast(arc);
+        set_tcp_nodelay(cfd);
+        return cfd;
+    }
+}
+
+fn write_all(fd: std.posix.fd_t, data: []const u8) TunnelError!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = linux.POLL.OUT,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, 5000);
+        if (linux.errno(prc) == .INTR) continue;
+        if (linux.errno(prc) != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const wrc = linux.sendto(
+            fd,
+            data.ptr + sent,
+            data.len - sent,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const we = linux.errno(wrc);
+        if (we == .INTR or we == .AGAIN) continue;
+        if (we == .PIPE or we == .CONNRESET) return error.PeerDisconnected;
+        if (we != .SUCCESS or wrc == 0) return error.SocketFailed;
+        sent += wrc;
+    }
+}
+
+fn read_exact_or_eof(fd: std.posix.fd_t, buf: []u8) TunnelError!usize {
+    var got: usize = 0;
+    while (got < buf.len) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, 5000);
+        if (linux.errno(prc) == .INTR) continue;
+        if (linux.errno(prc) != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const rrc = linux.recvfrom(
+            fd,
+            buf.ptr + got,
+            buf.len - got,
+            0,
+            null,
+            null,
+        );
+        const re = linux.errno(rrc);
+        if (re == .INTR or re == .AGAIN) continue;
+        if (re == .CONNRESET) return error.PeerDisconnected;
+        if (re != .SUCCESS) return error.SocketFailed;
+        if (rrc == 0) return got;
+        got += rrc;
+    }
+    return got;
+}
+
+fn recv_record(
+    fd: std.posix.fd_t,
+    key: [32]u8,
+    epoch: u16,
+    seq: u64,
+    plain_out: []u8,
+) TunnelError!?usize {
+    var wire: [max_rec_bytes]u8 = undefined;
+    const hg = try read_exact_or_eof(fd, wire[0..rec_hdr_bytes]);
+    if (hg == 0) return null;
+    if (hg < rec_hdr_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, wire[0..4], rec_magic)) return error.BadMagic;
+    const plen = std.mem.readInt(u16, wire[6..8], .little);
+    if (plen == 0 or plen > max_pt_bytes) return error.BadLen;
+    const bg = try read_exact_or_eof(
+        fd,
+        wire[rec_hdr_bytes .. rec_hdr_bytes + plen],
+    );
+    if (bg < plen) return error.TruncatedEof;
+    return try open_record(
+        key,
+        epoch,
+        seq,
+        wire[0 .. rec_hdr_bytes + plen],
+        plain_out,
+    );
+}
+
+fn make_payload(sess_id: u32, idx: u32, out: []u8) usize {
+    const plen: usize = 17 + ((sess_id * 11 + idx * 23) % 140);
+    out[0] = kind_data;
+    var i: usize = 1;
+    while (i < plen) : (i += 1) {
+        out[i] = @intCast(33 + ((sess_id * 19 + idx * 31 + i * 7) % 94));
+    }
+    return plen;
+}
+
+fn transform_echo(in_pt: []const u8, out_pt: []u8) usize {
+    out_pt[0] = kind_data;
+    var i: usize = 1;
+    while (i < in_pt.len) : (i += 1) {
+        out_pt[i] = in_pt[i] ^ 0x2A;
+    }
+    return in_pt.len;
+}
+
+fn serve_one_tunnel(
+    conn_fd: std.posix.fd_t,
+    srv_kp: Ed25519.KeyPair,
+    cli_pk: Ed25519.PublicKey,
+    sess_id: u32,
+) TunnelError!struct { frames: usize, rekeys: usize, digest: [32]u8 } {
+    defer _ = linux.close(conn_fd);
+
+    var ch: [hs_bytes]u8 = undefined;
+    if ((try read_exact_or_eof(conn_fd, &ch)) != hs_bytes) {
+        return error.TruncatedEof;
+    }
+    const srv_pk_b = srv_kp.public_key.toBytes();
+    const ec_pk = try verify_client_hello(&ch, cli_pk, srv_pk_b);
+    const es_sk = ephemeral_sk("srv", sess_id);
+    const es_pk = X25519.recoverPublicKey(es_sk);
+    const th = transcript_hash(
+        ec_pk,
+        es_pk,
+        cli_pk.toBytes(),
+        srv_kp.public_key.toBytes(),
+    );
+    var sh: [hs_bytes]u8 = undefined;
+    build_server_hello(srv_kp, es_pk, th, &sh);
+    try write_all(conn_fd, &sh);
+
+    var keys = try derive_session_keys(es_sk, ec_pk, th);
+    var pt: [max_pt_bytes]u8 = undefined;
+    var reply: [max_pt_bytes]u8 = undefined;
+    var wire: [max_rec_bytes]u8 = undefined;
+    var frames: usize = 0;
+    var rekeys: usize = 0;
+    var h = Sha3_256.init(.{});
+    h.update("atun-session-digest-v1|");
+
+    while (true) {
+        const maybe = try recv_record(
+            conn_fd,
+            keys.k_c2s,
+            keys.epoch,
+            keys.rx_seq,
+            &pt,
+        );
+        const n = maybe orelse break;
+        keys.rx_seq += 1;
+
+        if (pt[0] == kind_rekey and n == 1) {
+            const ack_pt = [_]u8{kind_rekey};
+            const wn = try seal_record(
+                keys.k_s2c,
+                keys.epoch,
+                keys.tx_seq,
+                &ack_pt,
+                &wire,
+            );
+            try write_all(conn_fd, wire[0..wn]);
+            keys.ratchet();
+            rekeys += 1;
+            continue;
+        }
+        h.update(pt[0..n]);
+        const rn = transform_echo(pt[0..n], &reply);
+        const wn = try seal_record(
+            keys.k_s2c,
+            keys.epoch,
+            keys.tx_seq,
+            reply[0..rn],
+            &wire,
+        );
+        keys.tx_seq += 1;
+        try write_all(conn_fd, wire[0..wn]);
+        frames += 1;
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return .{ .frames = frames, .rekeys = rekeys, .digest = dig };
+}
+
+fn run_client_mode(
+    port: u16,
+    sess_id: u32,
+    count: u32,
+    rogue: bool,
+) !void {
+    if (port == 0) return error.BadArgs;
+    const cli_kp = identity_kp("client");
+    const srv_kp = identity_kp("server");
+    const fd = try connect_tcp(port);
+    defer _ = linux.close(fd);
+
+    const ec_sk = ephemeral_sk("cli", sess_id);
+    const ec_pk = X25519.recoverPublicKey(ec_sk);
+    var ch: [hs_bytes]u8 = undefined;
+    build_client_hello(cli_kp, srv_kp.public_key.toBytes(), ec_pk, &ch);
+    if (rogue) {
+        ch[45] ^= 0xFF; // tamper Ed25519 signature -> MITM refusal!
+        try write_all(fd, &ch);
+        return;
+    }
+    try write_all(fd, &ch);
+
+    var sh: [hs_bytes]u8 = undefined;
+    if ((try read_exact_or_eof(fd, &sh)) != hs_bytes) {
+        return error.TruncatedEof;
+    }
+    const sv = try verify_server_hello(
+        &sh,
+        ec_pk,
+        cli_kp.public_key.toBytes(),
+        srv_kp.public_key,
+    );
+    var keys = try derive_session_keys(ec_sk, sv.es_pk, sv.th);
+
+    var pt: [max_pt_bytes]u8 = undefined;
+    var want_echo: [max_pt_bytes]u8 = undefined;
+    var got_echo: [max_pt_bytes]u8 = undefined;
+    var wire: [max_rec_bytes]u8 = undefined;
+    const half = count / 2;
+
+    for (0..count) |i| {
+        if (i == half) {
+            const rk = [_]u8{kind_rekey};
+            const wn = try seal_record(
+                keys.k_c2s,
+                keys.epoch,
+                keys.tx_seq,
+                &rk,
+                &wire,
+            );
+            try write_all(fd, wire[0..wn]);
+            const an = (try recv_record(
+                fd,
+                keys.k_s2c,
+                keys.epoch,
+                keys.rx_seq,
+                &got_echo,
+            )) orelse return error.PeerDisconnected;
+            if (an != 1 or got_echo[0] != kind_rekey) {
+                return error.ParityMismatch;
+            }
+            keys.ratchet();
+        }
+        const pn = make_payload(sess_id, @intCast(i), &pt);
+        const wn = try seal_record(
+            keys.k_c2s,
+            keys.epoch,
+            keys.tx_seq,
+            pt[0..pn],
+            &wire,
+        );
+        keys.tx_seq += 1;
+        try write_all(fd, wire[0..wn]);
+        const gn = (try recv_record(
+            fd,
+            keys.k_s2c,
+            keys.epoch,
+            keys.rx_seq,
+            &got_echo,
+        )) orelse return error.PeerDisconnected;
+        keys.rx_seq += 1;
+        const en = transform_echo(pt[0..pn], &want_echo);
+        if (gn != en or !std.mem.eql(u8, got_echo[0..gn], want_echo[0..en])) {
+            return error.ParityMismatch;
+        }
+    }
+}
+
+fn spawn_client(
+    io: std.Io,
+    exe: []const u8,
+    port: u16,
+    sess_id: u32,
+    count: u32,
+    mode: []const u8,
+) !std.process.Child {
+    var p_buf: [16]u8 = undefined;
+    var s_buf: [16]u8 = undefined;
+    var c_buf: [16]u8 = undefined;
+    const p_s = std.fmt.bufPrint(&p_buf, "{d}", .{port}) catch unreachable;
+    const s_s = std.fmt.bufPrint(&s_buf, "{d}", .{sess_id}) catch unreachable;
+    const c_s = std.fmt.bufPrint(&c_buf, "{d}", .{count}) catch unreachable;
+    const argv = [_][]const u8{ exe, "--client", p_s, s_s, c_s, mode };
+    return try std.process.spawn(io, .{ .argv = &argv });
+}
+
+fn run_full_tunnel(io: std.Io, exe: []const u8) !void {
+    const cli_kp = identity_kp("client");
+    const srv_kp = identity_kp("server");
+    const srv = try open_tcp_listener();
+    defer _ = linux.close(srv.fd);
+
+    // 1. Live MITM / rogue signature client refused cleanly over TCP!
+    var c_bad = try spawn_client(io, exe, srv.port, 99, 1, "rogue");
+    const fd_bad = try accept_poll(srv.fd, 5000);
+    var mitm_refused = false;
+    _ = serve_one_tunnel(fd_bad, srv_kp, cli_kp.public_key, 99) catch |e| {
+        if (e == error.HandshakeAuthFailed) mitm_refused = true;
+    };
+    assert(mitm_refused);
+    _ = try c_bad.wait(io);
+
+    // 2. Two real OS encrypted duplex sessions (64 frames + 1 rekey each)!
+    var total_frames: usize = 0;
+    var total_rekeys: usize = 0;
+    var h = Sha3_256.init(.{});
+    h.update("atun-multi-session-root-v1|");
+    for (0..2) |sid| {
+        var cli = try spawn_client(io, exe, srv.port, @intCast(sid), 64, "ok");
+        const cfd = try accept_poll(srv.fd, 5000);
+        const r = try serve_one_tunnel(
+            cfd,
+            srv_kp,
+            cli_kp.public_key,
+            @intCast(sid),
+        );
+        const term = try cli.wait(io);
+        if (term != .exited or term.exited != 0) return error.ChildFailed;
+        assert(r.frames == 64 and r.rekeys == 1);
+        total_frames += r.frames;
+        total_rekeys += r.rekeys;
+        h.update(&r.digest);
+    }
+
+    // Independent oracle verification!
+    var oh = Sha3_256.init(.{});
+    oh.update("atun-multi-session-root-v1|");
+    var pt: [max_pt_bytes]u8 = undefined;
+    for (0..2) |sid| {
+        var sh = Sha3_256.init(.{});
+        sh.update("atun-session-digest-v1|");
+        for (0..64) |i| {
+            const pn = make_payload(@intCast(sid), @intCast(i), &pt);
+            sh.update(pt[0..pn]);
+        }
+        var sd: [32]u8 = undefined;
+        sh.final(&sd);
+        oh.update(&sd);
+    }
+    var got_dig: [32]u8 = undefined;
+    var want_dig: [32]u8 = undefined;
+    h.final(&got_dig);
+    oh.final(&want_dig);
+    if (!std.mem.eql(u8, &got_dig, &want_dig)) return error.ParityMismatch;
+
+    const hex = std.fmt.bytesToHex(got_dig[0..8], .lower);
+    print(
+        "AEAD_TUNNEL_OK procs=4 sessions=2 frames={d} records={d} " ++
+            "rekeys={d} mitm_refused=1 sha3={s}{c}",
+        .{ total_frames, total_frames * 2, total_rekeys, hex, nl },
+    );
+}
+
+fn run_selftest() !void {
+    var refusals: usize = 0;
+    const cli_kp = identity_kp("client");
+    const srv_kp = identity_kp("server");
+    const ec_sk = ephemeral_sk("cli", 1);
+    const es_sk = ephemeral_sk("srv", 1);
+    const ec_pk = X25519.recoverPublicKey(ec_sk);
+    const es_pk = X25519.recoverPublicKey(es_sk);
+
+    var ch: [hs_bytes]u8 = undefined;
+    build_client_hello(cli_kp, srv_kp.public_key.toBytes(), ec_pk, &ch);
+    const v_ec = try verify_client_hello(
+        &ch,
+        cli_kp.public_key,
+        srv_kp.public_key.toBytes(),
+    );
+    assert(std.mem.eql(u8, &v_ec, &ec_pk));
+    const th = transcript_hash(
+        ec_pk,
+        es_pk,
+        cli_kp.public_key.toBytes(),
+        srv_kp.public_key.toBytes(),
+    );
+    var sh: [hs_bytes]u8 = undefined;
+    build_server_hello(srv_kp, es_pk, th, &sh);
+    const sv = try verify_server_hello(
+        &sh,
+        ec_pk,
+        cli_kp.public_key.toBytes(),
+        srv_kp.public_key,
+    );
+    assert(std.mem.eql(u8, &sv.th, &th));
+
+    var kc = try derive_session_keys(ec_sk, es_pk, th);
+    const ks = try derive_session_keys(es_sk, ec_pk, th);
+    assert(std.mem.eql(u8, &kc.k_c2s, &ks.k_c2s));
+    assert(std.mem.eql(u8, &kc.k_s2c, &ks.k_s2c));
+
+    var wire: [max_rec_bytes]u8 = undefined;
+    var plain: [max_pt_bytes]u8 = undefined;
+    const wn = try seal_record(kc.k_c2s, 0, 0, "grain-aead-tcp", &wire);
+    const pn = try open_record(ks.k_c2s, 0, 0, wire[0..wn], &plain);
+    assert(std.mem.eql(u8, plain[0..pn], "grain-aead-tcp"));
+
+    // Refusal 1: WeakPublicKey (all-zero low-order X25519 key)
+    const zero_pk = std.mem.zeroes([32]u8);
+    if (derive_session_keys(ec_sk, zero_pk, th)) |_| unreachable else |e| {
+        assert(e == error.WeakPublicKey);
+        refusals += 1;
+    }
+    // Refusal 2: HandshakeAuthFailed on tampered ClientHello signature
+    var bad_ch = ch;
+    bad_ch[50] ^= 0x01;
+    if (verify_client_hello(
+        &bad_ch,
+        cli_kp.public_key,
+        srv_kp.public_key.toBytes(),
+    )) |_| unreachable else |e| {
+        assert(e == error.HandshakeAuthFailed);
+        refusals += 1;
+    }
+    // Refusal 3: HandshakeAuthFailed on MITM wrong server identity
+    if (verify_server_hello(
+        &sh,
+        ec_pk,
+        cli_kp.public_key.toBytes(),
+        cli_kp.public_key,
+    )) |_| unreachable else |e| {
+        assert(e == error.HandshakeAuthFailed);
+        refusals += 1;
+    }
+    // Refusal 4: BadMagic on record
+    var bm = wire;
+    bm[0] = 'X';
+    if (open_record(ks.k_c2s, 0, 0, bm[0..wn], &plain)) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // Refusal 5: AuthFailed on ciphertext bitflip
+    var bt = wire;
+    bt[rec_hdr_bytes] ^= 0x40;
+    if (open_record(ks.k_c2s, 0, 0, bt[0..wn], &plain)) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    // Refusal 6: AuthFailed on wrong directional key (s2c instead of c2s)
+    if (open_record(ks.k_s2c, 0, 0, wire[0..wn], &plain)) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    // Refusal 7: ReplayDetected on duplicate seq
+    if (open_record(ks.k_c2s, 0, 1, wire[0..wn], &plain)) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == error.ReplayDetected);
+        refusals += 1;
+    }
+    // Refusal 8: EpochMismatch after ratchet
+    kc.ratchet();
+    if (open_record(kc.k_c2s, 1, 0, wire[0..wn], &plain)) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == error.EpochMismatch);
+        refusals += 1;
+    }
+    // Refusal 9: BadLen on empty plaintext
+    if (seal_record(kc.k_c2s, 1, 0, "", &wire)) |_| unreachable else |e| {
+        assert(e == error.BadLen);
+        refusals += 1;
+    }
+    // Refusal 10: TruncatedEof on short wire
+    if (open_record(ks.k_c2s, 0, 0, wire[0 .. wn - 3], &plain)) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == error.TruncatedEof);
+        refusals += 1;
+    }
+
+    print("AEAD_TUNNEL_SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+}
+
+fn parse_u32(s: []const u8) TunnelError!u32 {
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadArgs;
+}
+
+fn parse_u16(s: []const u8) TunnelError!u16 {
+    return std.fmt.parseInt(u16, s, 10) catch return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--tunnel")) {
+        if (args.len != 2) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_full_tunnel(init.io, args[0]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--client")) {
+        if (args.len != 6) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const port = parse_u16(args[2]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const sid = parse_u32(args[3]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const cnt = parse_u32(args[4]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        const rogue = std.mem.eql(u8, args[5], "rogue");
+        if (!rogue and !std.mem.eql(u8, args[5], "ok")) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        run_client_mode(port, sid, cnt, rogue) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

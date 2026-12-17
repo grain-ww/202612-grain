@@ -1,0 +1,545 @@
+//! image/width_profile.rye -- WIDTH PROFILE of a
+//! point set: full per-orientation width(theta)
+//! anisotropy signature, the shape's PERPENDICULAR
+//! extent flush with EVERY convex-hull edge (not
+//! only the narrowest), minimum exactly
+//! image/min_width.rye's breadth by SAME EXACT
+//! integer comparison, NO tolerance.
+//!
+//! Chapter G (Open Media Primitives) --
+//! image/min_width.rye reads the ONE narrowest
+//! slot. This rung reads the WHOLE function: one
+//! width sample per hull edge, in hull order.
+//! A 2x2 square and 2x8 bar both measure 2 thin,
+//! but the profile sees anisotropy 1 vs 4.
+//!
+//! ROTATING-CALIPERS: for each hull edge measure
+//! perpendicular extent via cross product range.
+//! Width squared is exact rational
+//! `cross_range^2 / edge_len_sq`. Min and max
+//! selected by EXACT i128 cross-multiplication.
+//!
+//! DECISIVE facts:
+//!   PROFILE SEES ELONGATION breadth is blind to.
+//!   MINIMUM SAMPLE IS THE BREADTH byte-for-byte.
+//!   MAXIMUM SAMPLE IS EDGE-FLUSH not diameter.
+//!
+//! `is_isotropic` by exact `max_num * min_den ==
+//! min_num * max_den`. `at_least_as_elongated` by
+//! exact `max_num * min_den >= ratio^2 * min_num
+//! * max_den`.
+//!
+//! Compose not braid. Owns per-edge caliper sweep
+//! and min/max selection only. Bounded: at most
+//! `convex_hull_max_points` samples, coords under
+//! 2^14, cross products under 2^30 in i64.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/width_profile.rye \
+//!     selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const contour = @import("contour.rye");
+const convex_hull = @import("convex_hull.rye");
+const min_width = @import("min_width.rye");
+const convex_diameter = @import("convex_diameter.rye");
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+
+pub const width_profile_version = "20260818.210717";
+
+/// Hull coord bound: cross product under 2^30
+/// in i64, i128 cross-multiply under ceiling.
+pub const width_profile_max_coord: u32 = min_width.min_width_max_coord;
+
+/// Max ratio for `at_least_as_elongated` --
+/// keeps ratio^2 * min_num * max_den under i128.
+pub const width_profile_max_ratio: u32 = 1 << 14;
+
+pub const WidthProfileError = error{
+    DegenerateHull,
+};
+
+/// One WIDTH SAMPLE -- perpendicular extent flush
+/// with a hull edge. Exact squared width is
+/// `width_sq_num / width_sq_den`; `width`/`angle`
+/// read in f64. `support_i`/`support_j` name the
+/// hull edge vertices.
+pub const WidthSample = struct {
+    support_i: u32,
+    support_j: u32,
+    width_sq_num: u64,
+    width_sq_den: u64,
+    width: f64,
+    angle: f64,
+};
+
+/// WIDTH PROFILE -- one `WidthSample` per hull
+/// edge; `min_index` = breadth, `max_index` =
+/// widest edge-normal, both by exact i128.
+pub const WidthProfile = struct {
+    samples: []WidthSample,
+    min_index: u32,
+    max_index: u32,
+};
+
+/// Squared edge length a->b, exact u64. Distinct
+/// vertices give positive; coords under max keep
+/// each squared diff under 2^28.
+fn edge_len_sq(a: contour.Point, b: contour.Point) u64 {
+    const dx: i64 = @as(i64, b.x) - @as(i64, a.x);
+    const dy: i64 = @as(i64, b.y) - @as(i64, a.y);
+    const s: i64 = dx * dx + dy * dy;
+    // invariant: squared length under i64 ceiling.
+    assert(s >= 0);
+    assert(s < (@as(i64, 1) << 30));
+    return @intCast(s);
+}
+
+/// TRUE when squared width `na/da` < `nb/db` by
+/// exact i128 cross-multiply (`na * db < nb * da`).
+fn width_less(na: u64, da: u64, nb: u64, db: u64) bool {
+    // invariant: denominators are positive.
+    assert(da >= 1);
+    assert(db >= 1);
+    const lhs: i128 = @as(i128, na) * @as(i128, db);
+    const rhs: i128 = @as(i128, nb) * @as(i128, da);
+    return lhs < rhs;
+}
+
+/// TRUE when squared width `na/da` > `nb/db` by
+/// exact i128 cross-multiply, mirror of less.
+fn width_greater(
+    na: u64,
+    da: u64,
+    nb: u64,
+    db: u64,
+) bool {
+    // invariant: denominators are positive.
+    assert(da >= 1);
+    assert(db >= 1);
+    const lhs: i128 = @as(i128, na) * @as(i128, db);
+    const rhs: i128 = @as(i128, nb) * @as(i128, da);
+    return lhs > rhs;
+}
+
+/// WIDTH PROFILE of any point set -- build hull,
+/// measure perpendicular extent per edge, track
+/// exact min/max. Refuses DegenerateHull if < 3.
+pub fn width_profile(
+    allocator: std.mem.Allocator,
+    points: []const contour.Point,
+) !WidthProfile {
+    const hull = try convex_hull.convex_hull(allocator, points);
+    // invariant: needs a real hull (triangle+).
+    if (hull.len < 3) return error.DegenerateHull;
+    // invariant: hull under point ceiling.
+    assert(hull.len <= convex_hull.convex_hull_max_points);
+
+    const samples = try allocator.alloc(WidthSample, hull.len);
+    var min_index: usize = 0;
+    var max_index: usize = 0;
+
+    var e: usize = 0;
+    while (e < hull.len) : (e += 1) {
+        const a = hull[e];
+        const b = hull[(e + 1) % hull.len];
+        const ex: i64 = @as(i64, b.x) - @as(i64, a.x);
+        const ey: i64 = @as(i64, b.y) - @as(i64, a.y);
+        // invariant: distinct hull vertices.
+        assert(ex != 0 or ey != 0);
+
+        var min_cross: i64 = 0;
+        var max_cross: i64 = 0;
+        var v: usize = 0;
+        while (v < hull.len) : (v += 1) {
+            const vx: i64 = @as(i64, hull[v].x) - @as(i64, a.x);
+            const vy: i64 = @as(i64, hull[v].y) - @as(i64, a.y);
+            const cr: i64 = ex * vy - ey * vx;
+            // invariant: cross product under i64 ceiling.
+            assert(cr < (@as(i64, 1) << 40));
+            assert(cr > -(@as(i64, 1) << 40));
+            if (v == 0) {
+                min_cross = cr;
+                max_cross = cr;
+            } else {
+                if (cr < min_cross) min_cross = cr;
+                if (cr > max_cross) max_cross = cr;
+            }
+        }
+
+        const cross_range: i64 = max_cross - min_cross;
+        // invariant: range never negative.
+        assert(cross_range >= 0);
+        const cr_u: u64 = @intCast(cross_range);
+        const num: u64 = cr_u * cr_u;
+        const den: u64 = edge_len_sq(a, b);
+        const edge_len: f64 = @sqrt(
+            @as(f64, @floatFromInt(den)),
+        );
+        // invariant: positive edge length.
+        assert(edge_len > 0.0);
+        const ang: f64 = std.math.atan2(
+            @as(f64, @floatFromInt(ey)),
+            @as(f64, @floatFromInt(ex)),
+        );
+
+        const w_f64 = @as(
+            f64,
+            @floatFromInt(cross_range),
+        ) / edge_len;
+        samples[e] = WidthSample{
+            .support_i = @intCast(e),
+            .support_j = @intCast(
+                (e + 1) % hull.len,
+            ),
+            .width_sq_num = num,
+            .width_sq_den = den,
+            .width = w_f64,
+            .angle = ang,
+        };
+
+        const mn = samples[min_index];
+        const mx = samples[max_index];
+        if (width_less(
+            num,
+            den,
+            mn.width_sq_num,
+            mn.width_sq_den,
+        )) min_index = e;
+        if (width_greater(
+            num,
+            den,
+            mx.width_sq_num,
+            mx.width_sq_den,
+        )) max_index = e;
+    }
+
+    // invariant: both extremes seat a real sample inside the profile.
+    assert(min_index < samples.len);
+    assert(max_index < samples.len);
+    // invariant: max >= min.
+    const fmin = samples[min_index];
+    const fmax = samples[max_index];
+    assert(!width_less(
+        fmax.width_sq_num,
+        fmax.width_sq_den,
+        fmin.width_sq_num,
+        fmin.width_sq_den,
+    ));
+
+    return WidthProfile{
+        .samples = samples,
+        .min_index = @intCast(min_index),
+        .max_index = @intCast(max_index),
+    };
+}
+
+/// The narrowest sample -- the shape's BREADTH.
+pub fn min_sample(
+    profile: WidthProfile,
+) WidthSample {
+    // invariant: valid min index.
+    assert(profile.samples.len >= 1);
+    assert(profile.min_index < profile.samples.len);
+    return profile.samples[@as(usize, profile.min_index)];
+}
+
+/// The widest edge-normal sample -- distinct
+/// from the true diameter.
+pub fn max_sample(
+    profile: WidthProfile,
+) WidthSample {
+    // invariant: valid max index.
+    assert(profile.samples.len >= 1);
+    assert(profile.max_index < profile.samples.len);
+    return profile.samples[@as(usize, profile.max_index)];
+}
+
+/// The ANISOTROPY -- widest edge-normal / breadth,
+/// dimensionless [1, inf). Square=1, 2x8 bar=4.
+/// Read in f64; extremes by exact integer arith.
+pub fn anisotropy(profile: WidthProfile) f64 {
+    const lo = min_sample(profile);
+    const hi = max_sample(profile);
+    // invariant: breadth is positive.
+    assert(lo.width > 0.0);
+    // invariant: widest >= breadth.
+    assert(hi.width >= lo.width);
+    return hi.width / lo.width;
+}
+
+/// TRUE when widest = breadth EXACTLY, by
+/// `max_num * min_den == min_num * max_den`.
+pub fn is_isotropic(profile: WidthProfile) bool {
+    const lo = min_sample(profile);
+    const hi = max_sample(profile);
+    // invariant: both denominators are positive squared edge lengths.
+    assert(lo.width_sq_den >= 1);
+    assert(hi.width_sq_den >= 1);
+    const lhs: i128 = @as(i128, hi.width_sq_num) * @as(i128, lo.width_sq_den);
+    const rhs: i128 = @as(i128, lo.width_sq_num) * @as(i128, hi.width_sq_den);
+    return lhs == rhs;
+}
+
+/// TRUE when widest >= `ratio` * breadth by exact
+/// `max_num * min_den >= ratio^2 * min_num *
+/// max_den`.
+pub fn at_least_as_elongated(
+    profile: WidthProfile,
+    ratio: u32,
+) bool {
+    const lo = min_sample(profile);
+    const hi = max_sample(profile);
+    // invariant: both denominators are positive squared edge lengths.
+    assert(lo.width_sq_den >= 1);
+    assert(hi.width_sq_den >= 1);
+    // invariant: ratio in coordinate range.
+    assert(ratio <= width_profile_max_ratio);
+    const lhs: i128 = @as(i128, hi.width_sq_num) * @as(i128, lo.width_sq_den);
+    const r: i128 = @as(i128, ratio);
+    const rhs: i128 = r * r *
+        @as(i128, lo.width_sq_num) *
+        @as(i128, hi.width_sq_den);
+    return lhs >= rhs;
+}
+
+// --- selftest: profile sees elongation, min
+// sample is breadth, max is edge-flush not
+// diameter, is_isotropic, elongated, refusals,
+// determinism.
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: canvas within pixel ceiling.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid `bw` x `bh` block at (x, y).
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+fn approx(a: f64, b: f64, tol: f64) bool {
+    const d = if (a >= b) a - b else b - a;
+    return d <= tol;
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // --- PROFILE SEES ELONGATION -- 2x2 square
+    // and 2x8 bar share min width 2, but square is
+    // isotropic (1) while bar is anisotropic (4).
+    var square_pts = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 2, .y = 0 },
+        .{ .x = 2, .y = 2 },
+        .{ .x = 0, .y = 2 },
+    };
+    const square = try width_profile(
+        garden,
+        square_pts[0..],
+    );
+    if (!approx(min_sample(square).width, 2.0, 1e-9))
+        return error.SquareBreadthNotTwo;
+    if (!approx(max_sample(square).width, 2.0, 1e-9))
+        return error.SquareMaxNotTwo;
+    if (!is_isotropic(square))
+        return error.SquareNotIsotropic;
+    if (!approx(anisotropy(square), 1.0, 1e-9))
+        return error.SquareAnisotropyNotOne;
+
+    var bar_pts = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 2, .y = 0 },
+        .{ .x = 2, .y = 8 },
+        .{ .x = 0, .y = 8 },
+    };
+    const bar = try width_profile(garden, bar_pts[0..]);
+    if (!approx(min_sample(bar).width, 2.0, 1e-9))
+        return error.BarBreadthNotTwo;
+    if (!approx(max_sample(bar).width, 8.0, 1e-9)) return error.BarMaxNotEight;
+    if (is_isotropic(bar)) return error.BarFalselyIsotropic;
+    if (!approx(anisotropy(bar), 4.0, 1e-9)) return error.BarAnisotropyNotFour;
+    // shared breadth: exact squared widths 4/1.
+    const sq_min = min_sample(square);
+    const bar_min = min_sample(bar);
+    if (sq_min.width_sq_num * bar_min.width_sq_den !=
+        bar_min.width_sq_num * sq_min.width_sq_den)
+        return error.SharedBreadthDiffers;
+
+    // --- MIN SAMPLE IS THE BREADTH -- byte-for-byte
+    // match with min_width.rye's result.
+    const bar_breadth = try min_width.min_width(
+        garden,
+        bar_pts[0..],
+    );
+    if (bar_min.width_sq_num != bar_breadth.width_sq_num
+        or bar_min.width_sq_den != bar_breadth.width_sq_den)
+        return error.ProfileFloorDiffersFromMinWidth;
+
+    // --- MAX SAMPLE IS EDGE-FLUSH, NOT DIAMETER --
+    // bar widest is 8, below sqrt(68) ~ 8.25.
+    const bar_hull = try convex_hull.convex_hull(
+        garden,
+        bar_pts[0..],
+    );
+    const bar_diam = try convex_diameter.convex_diameter(
+        bar_hull,
+    );
+    if (!approx(bar_diam.dist, @sqrt(68.0), 1e-6))
+        return error.BarDiameterWrong;
+    if (max_sample(bar).width >= bar_diam.dist)
+        return error.MaxNotBelowDiameter;
+
+    // --- is_isotropic BOTH WAYS -- 6x2 rect is not.
+    var rect_pts = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 6, .y = 0 },
+        .{ .x = 6, .y = 2 },
+        .{ .x = 0, .y = 2 },
+    };
+    const rect = try width_profile(garden, rect_pts[0..]);
+    if (is_isotropic(rect)) return error.RectFalselyIsotropic;
+    if (!approx(anisotropy(rect), 3.0, 1e-9))
+        return error.RectAnisotropyNotThree;
+
+    // --- at_least_as_elongated -- bar 4x not 5x;
+    // square 1x not 2x.
+    if (!at_least_as_elongated(bar, 4)) return error.BarNotFourElongated;
+    if (at_least_as_elongated(bar, 5)) return error.BarFalselyFiveElongated;
+    if (at_least_as_elongated(square, 2))
+        return error.SquareFalselyTwoElongated;
+    if (!at_least_as_elongated(square, 1))
+        return error.SquareNotOneElongated;
+
+    // --- RASTER CRUX -- 5x5 block is ISOTROPIC.
+    var big = try make_canvas(garden, 7, 7, 0);
+    set_block(&big, 1, 1, 5, 5);
+    const bmap = try label.label_components(garden, &big);
+    const bring = try contour.trace_contour(garden, &bmap, 1);
+    const block = try width_profile(garden, bring.points);
+    if (!approx(min_sample(block).width, 4.0, 1e-9))
+        return error.BlockBreadthNotFour;
+    if (!is_isotropic(block)) return error.BlockNotIsotropic;
+    if (!approx(anisotropy(block), 1.0, 1e-9))
+        return error.BlockAnisotropyNotOne;
+
+    // --- DEGENERATE hulls refuse DegenerateHull.
+    var one = [_]contour.Point{.{ .x = 4, .y = 7 }};
+    if (width_profile(garden, one[0..])) |_|
+        return error.OnePointNotRefused
+    else |err| {
+        if (err != error.DegenerateHull) return error.WrongOnePointError;
+    }
+    var colinear = [_]contour.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 3, .y = 0 },
+        .{ .x = 6, .y = 0 },
+    };
+    if (width_profile(garden, colinear[0..])) |_|
+        return error.CollinearNotRefused
+    else |err| {
+        if (err != error.DegenerateHull) return error.WrongCollinearError;
+    }
+
+    // --- REFUSALS through hull: empty = EmptySource.
+    const empty: []const contour.Point = &[_]contour.Point{};
+    if (width_profile(garden, empty)) |_|
+        return error.EmptyNotRefused
+    else |err| {
+        if (err != error.EmptySource) return error.WrongEmptyError;
+    }
+
+    // --- DETERMINISM -- same input, same profile.
+    const p1 = try width_profile(
+        garden,
+        bar_pts[0..],
+    );
+    const p2 = try width_profile(
+        garden,
+        bar_pts[0..],
+    );
+    if (p1.min_index != p2.min_index or
+        p1.max_index != p2.max_index or
+        p1.samples.len != p2.samples.len)
+        return error.ProfileNotDeterministic;
+
+    print(
+        "GREEN image-width-profile: " ++
+            "WIDTH PROFILE anisotropy" ++
+            " signature -- DECISIVE: 2x2" ++
+            " square and 2x8 bar share" ++
+            " min width 2, square" ++
+            " isotropic (1) bar" ++
+            " anisotropic (4); min" ++
+            " sample IS breadth; max is" ++
+            " edge-flush not diameter;" ++
+            " is_isotropic exact;" ++
+            " at_least_as_elongated" ++
+            " exact; raster crux;" ++
+            " refusals by name;" ++
+            " deterministic.\n",
+        .{},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: width_profile selftest\n", .{});
+    return 1;
+}

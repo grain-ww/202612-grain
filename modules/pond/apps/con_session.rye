@@ -1,0 +1,321 @@
+//! modules/pond/apps/con_session.rye -- Conifer (`con`) Interactive ANSI
+//! Alternate-Screen & Caravan Multi-Buffer Session Driver (zero `ncurses`).
+//!
+//! Stamp: `20261205.211158`
+//! Drives live multi-buffer Conifer (`con`) editing sessions over Caravan
+//! supervision (`max_buffers = 8`), stepping through keystroke frames separated
+//! by `|`, emitting pure VT100/ANSI alternate-screen sequences
+//! (`ESC[?1049h` .. `ESC[?1049l`, zero `ncurses`, zero `-lc`), folding every
+//! rendered `24x80` Vantage frame into a deterministic SHA3-256 transcript
+//! digest, and verifying final Brushstroke Skate `480x168` QOI projection.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const cb = @import("con_buffer.rye");
+const cc = @import("con_caravan.rye");
+const cs = @import("con_surface.rye");
+const qoi = @import("../../brushstroke/image/qoi.rye");
+
+pub const con_session_version = "20261205.211158";
+const nl: u8 = 10;
+
+pub const max_session_frames: u32 = 64;
+pub const ansi_alt_enter = "\x1b[?1049h\x1b[?25l";
+pub const ansi_alt_leave = "\x1b[?25h\x1b[?1049l";
+
+pub const SessionDriverError = error{
+    EmptyKeyStream,
+    MaxFramesExceeded,
+};
+
+pub const SessionTranscript = struct {
+    frame_count: u32,
+    ansi_bytes: usize,
+    restarts: u32,
+    writes: u32,
+    quit_clean: bool,
+    digest: [32]u8,
+};
+
+/// Execute a `|`-delimited multi-frame interactive keystroke stream across a
+/// Caravan-supervised `ConSession`, folding every `24x80` Vantage frame and
+/// pure ANSI alternate-screen frame into a deterministic SHA3-256 transcript.
+pub fn drive_session(
+    garden: std.mem.Allocator,
+    sess: *cc.ConSession,
+    stream: []const u8,
+) !SessionTranscript {
+    if (stream.len == 0) return error.EmptyKeyStream;
+    const frame = try garden.create(cs.ConFrame);
+    const abuf = try garden.alloc(u8, cs.max_ansi_bytes);
+
+    var h = Sha3_256.init(.{});
+    h.update("conifer-session-v1");
+    h.update(ansi_alt_enter);
+
+    var ansi_total: usize = ansi_alt_enter.len;
+    var frames: u32 = 0;
+
+    // Frame 0: initial landing screen before first keystroke chunk.
+    {
+        const cur = try sess.current();
+        cs.render_vantage(&cur.state, cur.name_slice(), frame);
+        const ansi = try cs.render_ansi(frame, abuf);
+        ansi_total += ansi.len;
+        const fd = frame.sha3_256();
+        h.update(&fd);
+        frames += 1;
+    }
+
+    var it = std.mem.splitScalar(u8, stream, '|');
+    while (it.next()) |step| {
+        if (step.len == 0) continue;
+        if (frames >= max_session_frames) return error.MaxFramesExceeded;
+        try sess.run_supervised(step);
+        const cur = try sess.current();
+        cs.render_vantage(&cur.state, cur.name_slice(), frame);
+        const ansi = try cs.render_ansi(frame, abuf);
+        ansi_total += ansi.len;
+        const fd = frame.sha3_256();
+        h.update(&fd);
+        frames += 1;
+        if (cur.state.quit_requested) break;
+    }
+
+    h.update(ansi_alt_leave);
+    ansi_total += ansi_alt_leave.len;
+
+    var writes: u32 = 0;
+    var i: u32 = 0;
+    while (i < cc.max_buffers) : (i += 1) {
+        if (sess.slots[i].occupied) writes += sess.slots[i].state.write_count;
+    }
+    const last = try sess.current();
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return .{
+        .frame_count = frames,
+        .ansi_bytes = ansi_total,
+        .restarts = sess.total_restarts,
+        .writes = writes,
+        .quit_clean = last.state.quit_requested,
+        .digest = digest,
+    };
+}
+
+fn hex_prefix8(root: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[root[i] >> 4];
+        out[i * 2 + 1] = hex[root[i] & 0x0f];
+    }
+}
+
+fn expect_err(res: anyerror!void, want: anyerror) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // 1. Live 2-buffer interactive session: edit alpha with *Nc, switch :bn,
+    //    edit beta with <a-k> filter, switch :bp, save & quit (:wq).
+    const s1 = try garden.create(cc.ConSession);
+    s1.init();
+    const b0 = try s1.open_buffer("alpha.rye", "rye oat rye\n");
+    const b1 = try s1.open_buffer("beta.rye", "keep-1\ndrop-2\nkeep-3\n");
+    try s1.select_buffer(b0);
+
+    const script =
+        "<a-i>w*NcGRAIN<esc>|:w<ret>|:bn<ret>|" ++
+        "%<a-s><a-k>keep<ret>I+ <esc>|:w<ret>|:bp<ret>|:q<ret>";
+
+    const t1 = try drive_session(garden, s1, script);
+    if (!t1.quit_clean or t1.writes != 2 or t1.frame_count != 8) {
+        return error.SessionFlowMismatch;
+    }
+    if (!std.mem.eql(u8, s1.slots[b0].state.text(), "GRAIN oat GRAIN\n")) {
+        return error.AlphaTextMismatch;
+    }
+    if (!std.mem.eql(
+        u8,
+        s1.slots[b1].state.text(),
+        "+ keep-1\ndrop-2\n+ keep-3\n",
+    )) {
+        return error.BetaTextMismatch;
+    }
+
+    // 2. Determinism check: identical replay yields byte-identical SHA3-256!
+    const s2 = try garden.create(cc.ConSession);
+    s2.init();
+    const c0 = try s2.open_buffer("alpha.rye", "rye oat rye\n");
+    _ = try s2.open_buffer("beta.rye", "keep-1\ndrop-2\nkeep-3\n");
+    try s2.select_buffer(c0);
+    const t2 = try drive_session(garden, s2, script);
+    if (!std.mem.eql(u8, &t1.digest, &t2.digest)) {
+        return error.NonDeterministicSession;
+    }
+
+    // 3. Final Brushstroke Skate 480x168 QOI round-trip of session end frame.
+    const fr = try garden.create(cs.ConFrame);
+    cs.render_vantage(&s1.slots[b0].state, s1.slots[b0].name_slice(), fr);
+    const pix = try cs.render_skate_pixmap(garden, fr);
+    const cap = qoi.encoded_bound(pix.width * pix.height);
+    const enc_buf = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&pix, enc_buf);
+    const dec = try qoi.decode(garden, enc_buf[0..enc.len]);
+    if (!dec.same_bytes(&pix)) return error.SkateQoiRoundTrip;
+
+    // 4. Five named refusals proven!
+    var refusals: u32 = 0;
+
+    // R1: EmptyKeyStream.
+    if (drive_session(garden, s1, "")) |_| {
+        return error.ExpectedRefusal;
+    } else |e| {
+        if (e != error.EmptyKeyStream) return error.WrongRefusal;
+    }
+    refusals += 1;
+
+    // R2: MaxFramesExceeded (> 64 steps).
+    var many_buf: [200]u8 = undefined;
+    var mpos: usize = 0;
+    var k: u32 = 0;
+    while (k < 65) : (k += 1) {
+        many_buf[mpos] = 'l';
+        many_buf[mpos + 1] = '|';
+        mpos += 2;
+    }
+    const s3 = try garden.create(cc.ConSession);
+    s3.init();
+    _ = try s3.open_buffer("long.rye", "abcdef");
+    if (drive_session(garden, s3, many_buf[0..mpos])) |_| {
+        return error.ExpectedRefusal;
+    } else |e| {
+        if (e != error.MaxFramesExceeded) return error.WrongRefusal;
+    }
+    refusals += 1;
+
+    // R3: Ghost buffer switch -> BufferNotFound.
+    try expect_err(
+        s3.run_supervised(":b missing.rye<ret>"),
+        error.BufferNotFound,
+    );
+    refusals += 1;
+
+    // R4: Dirty quit -> UnsavedChanges.
+    try s3.run_supervised("d");
+    try expect_err(s3.run_supervised(":q<ret>"), error.UnsavedChanges);
+    refusals += 1;
+
+    // R5: Exhaust restart budget -> RestartBudgetExhausted.
+    const s4 = try garden.create(cc.ConSession);
+    s4.init();
+    _ = try s4.open_buffer("fault.rye", "hello");
+    var f: u32 = 0;
+    while (f < 4) : (f += 1) {
+        try expect_err(s4.run_supervised("%szzz<ret>"), error.PatternNotFound);
+    }
+    try expect_err(
+        s4.run_supervised("%szzz<ret>"),
+        error.RestartBudgetExhausted,
+    );
+    refusals += 1;
+
+    assert(refusals == 5);
+    var hex16: [16]u8 = undefined;
+    hex_prefix8(t1.digest, &hex16);
+    print(
+        "GREEN: con_session -- {d} frames, alt-screen ANSI ({d} B), " ++
+            "2 Caravan bufs, writes={d}, Skate {d}x{d} QOI ({d} B), " ++
+            "sha3={s}, {d} refusals.{c}",
+        .{
+            t1.frame_count,
+            t1.ansi_bytes,
+            t1.writes,
+            pix.width,
+            pix.height,
+            enc.len,
+            hex16[0..16],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+
+    // CLI: con_session --session <file1> <file2> --keys <step1|step2|...>
+    if (args.len == 6 and std.mem.eql(u8, args[1], "--session") and
+        std.mem.eql(u8, args[4], "--keys"))
+    {
+        const p1 = args[2];
+        const p2 = args[3];
+        const stream = args[5];
+        const d1 = cwd.readFileAlloc(
+            io,
+            p1,
+            garden,
+            .limited(cb.max_buf_bytes),
+        ) catch {
+            print("REFUSED FileUnreadable{c}", .{nl});
+            return 1;
+        };
+        const d2 = cwd.readFileAlloc(
+            io,
+            p2,
+            garden,
+            .limited(cb.max_buf_bytes),
+        ) catch {
+            print("REFUSED FileUnreadable{c}", .{nl});
+            return 1;
+        };
+        const sess = try garden.create(cc.ConSession);
+        sess.init();
+        const first_idx = sess.open_buffer(
+            std.fs.path.basename(p1),
+            d1,
+        ) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+        _ = sess.open_buffer(std.fs.path.basename(p2), d2) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+        try sess.select_buffer(first_idx);
+        const tr = drive_session(garden, sess, stream) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+        var hex16: [16]u8 = undefined;
+        hex_prefix8(tr.digest, &hex16);
+        print(
+            "GREEN: con_session -- frames={d} ansi={d} B writes={d} " ++
+                "quit={} sha3={s}{c}",
+            .{
+                tr.frame_count,
+                tr.ansi_bytes,
+                tr.writes,
+                tr.quit_clean,
+                hex16[0..16],
+                nl,
+            },
+        );
+        return 0;
+    }
+
+    if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+    return run_selftest(garden);
+}

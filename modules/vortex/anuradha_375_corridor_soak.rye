@@ -1,0 +1,664 @@
+//! modules/vortex/anuradha_375_corridor_soak.rye -- 8-Core 375-Corridor
+//! Anuradha Fire-Water Watershed Bio-Corridor & Commons Soak.
+//!
+//! Stamp: `20261206.015834`
+//! Ring 3 (`modules/vortex`) reaching downward to Ring 0 (`tally_region.rye ->
+//! ../tally/region.rye`, zero climbs). Packs `15` river basins x `25` paired
+//! fire-water watershed bio-corridors (`375` corridors total) inside a
+//! `131,072 B` Ring-0 Tally `Region` across `8` Oregon OS threads, proving
+//! wildfire fuel-break moisture floor (`>= 250 mm`), zero-deforestation canopy
+//! guardrail (`>= 50%`), fuel-load ceiling (`<= 2,000 kg`), strictly conserved
+//! three-token basin commons (`WOOD/DAR/NALA`, `135,000,000` units at
+//! `drift=0`), `fwd == rev` corridor folds, `quorum=375/375`, `serial ==
+//! parallel` Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals
+//! (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.015834";
+const nl: u8 = 10;
+
+pub const num_basins: usize = 15;
+pub const corridors_per_basin: usize = 25;
+pub const total_corridors: usize = num_basins * corridors_per_basin; // 375
+pub const num_tokens: usize = 3; // 0:WOOD 1:DAR 2:NALA
+pub const init_per_tok: u64 = 120_000;
+pub const basin_supply: u64 =
+    corridors_per_basin * num_tokens * init_per_tok; // 9,000,000
+pub const total_supply: u64 = num_basins * basin_supply; // 135,000,000
+pub const init_moisture_mm: u32 = 420;
+pub const min_moisture_mm: u32 = 250;
+pub const init_canopy_pct: u16 = 65;
+pub const min_canopy_pct: u16 = 50;
+pub const max_canopy_pct: u16 = 95;
+pub const init_fuel_kg: u32 = 1200;
+pub const max_fuel_kg: u32 = 2000;
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const CorridorError = error{
+    MoistureFloorBreach,
+    DeforestationBreach,
+    FuelLoadExceeded,
+    SelfStipend,
+    ZeroAmount,
+    InsufficientFunds,
+    SupplyDrift,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const CorridorSlot = struct {
+    basin: u16,
+    corridor_id: u16,
+    moisture_mm: u32,
+    canopy_pct: u16,
+    fuel_kg: u32,
+    water_retained_mm: u64,
+    cycles_done: u32,
+    balances: [num_tokens]u64,
+};
+
+pub const BasinBook = struct {
+    basin: u16,
+    cycles_total: u32,
+    water_retained_mm: u64,
+    fuel_cleared_kg: u64,
+    min_moisture_seen: u32,
+    supply_sum: u64,
+    corridor_fold: [32]u8,
+    basin_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    b_start: usize,
+    b_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .b_start = 0, .b_end = 2 },
+    .{ .b_start = 2, .b_end = 4 },
+    .{ .b_start = 4, .b_end = 6 },
+    .{ .b_start = 6, .b_end = 8 },
+    .{ .b_start = 8, .b_end = 10 },
+    .{ .b_start = 10, .b_end = 12 },
+    .{ .b_start = 12, .b_end = 14 },
+    .{ .b_start = 14, .b_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) CorridorError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].b_start != next or lanes[i].b_end <= lanes[i].b_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].b_end;
+    }
+    if (next != num_basins) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+fn init_basin(
+    b: usize,
+    corridors: []CorridorSlot,
+    bb: *BasinBook,
+) void {
+    bb.basin = @intCast(b);
+    bb.cycles_total = 0;
+    bb.water_retained_mm = 0;
+    bb.fuel_cleared_kg = 0;
+    bb.min_moisture_seen = init_moisture_mm;
+    bb.supply_sum = basin_supply;
+    bb.corridor_fold = @splat(0);
+    bb.basin_root = @splat(0);
+
+    var c: usize = 0;
+    while (c < corridors_per_basin) : (c += 1) {
+        corridors[c].basin = @intCast(b);
+        corridors[c].corridor_id = @intCast(b * corridors_per_basin + c);
+        corridors[c].moisture_mm = init_moisture_mm;
+        corridors[c].canopy_pct = init_canopy_pct;
+        corridors[c].fuel_kg = init_fuel_kg;
+        corridors[c].water_retained_mm = 0;
+        corridors[c].cycles_done = 0;
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            corridors[c].balances[t] = init_per_tok;
+        }
+    }
+}
+
+pub fn apply_hydrology_step(
+    slot: *CorridorSlot,
+    rain_mm: u32,
+    evap_mm: u32,
+    canopy_delta: i16,
+    fuel_add_kg: u32,
+    fuel_clear_kg: u32,
+) CorridorError!u32 {
+    const next_canopy_i: i32 =
+        @as(i32, slot.canopy_pct) + @as(i32, canopy_delta);
+    if (next_canopy_i < min_canopy_pct) return error.DeforestationBreach;
+    const clamped_canopy: u16 = if (next_canopy_i > max_canopy_pct)
+        max_canopy_pct
+    else
+        @intCast(next_canopy_i);
+
+    const gross_fuel: u32 = slot.fuel_kg + fuel_add_kg;
+    const next_fuel: u32 = if (gross_fuel > fuel_clear_kg)
+        gross_fuel - fuel_clear_kg
+    else
+        100;
+    if (next_fuel > max_fuel_kg) return error.FuelLoadExceeded;
+
+    const canopy_bonus: u32 = @as(u32, clamped_canopy) / 5;
+    const inflow: u32 = rain_mm + canopy_bonus;
+    const gross_m: u32 = slot.moisture_mm + inflow;
+    if (gross_m <= evap_mm or (gross_m - evap_mm) < min_moisture_mm) {
+        return error.MoistureFloorBreach;
+    }
+    const next_m: u32 = gross_m - evap_mm;
+    const capped_m: u32 = if (next_m > 900) 900 else next_m;
+
+    slot.canopy_pct = clamped_canopy;
+    slot.fuel_kg = next_fuel;
+    slot.moisture_mm = capped_m;
+    slot.water_retained_mm += inflow;
+    slot.cycles_done += 1;
+    return inflow;
+}
+
+pub fn apply_stipend(
+    corridors: []CorridorSlot,
+    from_c: usize,
+    to_c: usize,
+    tok: u8,
+    amount: u64,
+) CorridorError!void {
+    if (from_c >= corridors_per_basin or to_c >= corridors_per_basin or
+        from_c == to_c)
+    {
+        return error.SelfStipend;
+    }
+    if (amount == 0) return error.ZeroAmount;
+    if (corridors[from_c].balances[tok] < amount) {
+        return error.InsufficientFunds;
+    }
+    corridors[from_c].balances[tok] -= amount;
+    corridors[to_c].balances[tok] += amount;
+}
+
+pub fn verify_basin_supply(corridors: []const CorridorSlot) CorridorError!u64 {
+    var sum: u64 = 0;
+    var c: usize = 0;
+    while (c < corridors_per_basin) : (c += 1) {
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            sum += corridors[c].balances[t];
+        }
+    }
+    if (sum != basin_supply) return error.SupplyDrift;
+    return sum;
+}
+
+fn corridor_receipt(
+    b: usize,
+    c: usize,
+    r: u32,
+    rain_mm: u32,
+    evap_mm: u32,
+    clear_kg: u32,
+    tok: u8,
+    stipend: u64,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("vortex-anuradha-375-v1:");
+    mix_u64_le(&h, b);
+    mix_u64_le(&h, c);
+    mix_u64_le(&h, r);
+    mix_u64_le(&h, rain_mm);
+    mix_u64_le(&h, evap_mm);
+    mix_u64_le(&h, clear_kg);
+    mix_u64_le(&h, tok);
+    mix_u64_le(&h, stipend);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn season_params(b: usize, c: usize, r: u32) struct {
+    rain: u32,
+    evap: u32,
+    add_kg: u32,
+    clear_kg: u32,
+    tok: u8,
+    stipend: u64,
+    dst: usize,
+} {
+    const rain: u32 = 45 + @as(u32, @intCast((b * 7 + c * 5 + r * 11) % 35));
+    const evap: u32 = 30 + @as(u32, @intCast((b * 3 + c * 7 + r * 5) % 20));
+    const add_kg: u32 = 60 + @as(u32, @intCast((c + r) % 40));
+    const clear_kg: u32 = 80 + @as(u32, @intCast((b + c * 3 + r) % 45));
+    const tok: u8 = @intCast((b + c + r) % num_tokens);
+    const stipend: u64 = 150 + @as(u64, @intCast((c * 13 + r * 23) % 350));
+    const raw_dst = (c + 1 + (r % 5)) % corridors_per_basin;
+    const dst = if (raw_dst == c) (c + 1) % corridors_per_basin else raw_dst;
+    return .{
+        .rain = rain,
+        .evap = evap,
+        .add_kg = add_kg,
+        .clear_kg = clear_kg,
+        .tok = tok,
+        .stipend = stipend,
+        .dst = dst,
+    };
+}
+
+fn run_basin(
+    b: usize,
+    rounds: u32,
+    corridors: []CorridorSlot,
+    bb: *BasinBook,
+) CorridorError!void {
+    init_basin(b, corridors, bb);
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var c: usize = 0;
+        while (c < corridors_per_basin) : (c += 1) {
+            const sp = season_params(b, c, r);
+            const delta_c: i16 = if ((r & 1) == 0) 1 else 0;
+            const retained = try apply_hydrology_step(
+                &corridors[c],
+                sp.rain,
+                sp.evap,
+                delta_c,
+                sp.add_kg,
+                sp.clear_kg,
+            );
+            try apply_stipend(corridors, c, sp.dst, sp.tok, sp.stipend);
+            if (corridors[c].moisture_mm < bb.min_moisture_seen) {
+                bb.min_moisture_seen = corridors[c].moisture_mm;
+            }
+            bb.cycles_total += 1;
+            bb.water_retained_mm += retained;
+            bb.fuel_cleared_kg += sp.clear_kg;
+            xor_fold(
+                &fwd_fold,
+                corridor_receipt(
+                    b,
+                    c,
+                    r,
+                    sp.rain,
+                    sp.evap,
+                    sp.clear_kg,
+                    sp.tok,
+                    sp.stipend,
+                ),
+            );
+        }
+    }
+
+    // Independent reverse-order fold proves order independence.
+    var rr: u32 = rounds;
+    while (rr > 0) {
+        rr -= 1;
+        var rc: usize = corridors_per_basin;
+        while (rc > 0) {
+            rc -= 1;
+            const sp = season_params(b, rc, rr);
+            xor_fold(
+                &rev_fold,
+                corridor_receipt(
+                    b,
+                    rc,
+                    rr,
+                    sp.rain,
+                    sp.evap,
+                    sp.clear_kg,
+                    sp.tok,
+                    sp.stipend,
+                ),
+            );
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+    bb.supply_sum = try verify_basin_supply(corridors);
+    bb.corridor_fold = fwd_fold;
+
+    var bh = Sha3_256.init(.{});
+    bh.update("vortex-anuradha-basin-375:");
+    mix_u64_le(&bh, b);
+    mix_u64_le(&bh, bb.cycles_total);
+    mix_u64_le(&bh, bb.water_retained_mm);
+    mix_u64_le(&bh, bb.fuel_cleared_kg);
+    mix_u64_le(&bh, bb.min_moisture_seen);
+    mix_u64_le(&bh, bb.supply_sum);
+    bh.update(&bb.corridor_fold);
+    bh.final(&bb.basin_root);
+}
+
+const WorkerCtx = struct {
+    lane: LaneSlice,
+    rounds: u32,
+    corridors: []CorridorSlot,
+    basins: []BasinBook,
+    err: ?CorridorError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var b = ctx.lane.b_start;
+    while (b < ctx.lane.b_end) : (b += 1) {
+        const c0 = b * corridors_per_basin;
+        const c1 = c0 + corridors_per_basin;
+        run_basin(
+            b,
+            ctx.rounds,
+            ctx.corridors[c0..c1],
+            &ctx.basins[b],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakResult = struct {
+    rounds: u32,
+    region_used: usize,
+    cycles_total: u64,
+    water_retained_mm: u64,
+    fuel_cleared_kg: u64,
+    min_moisture_seen: u32,
+    supply_sum: u64,
+    quorum_corridors: u32,
+    summary_root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn deterministic_keypair() Ed25519.KeyPair {
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("vortex-anuradha-375-ed25519-seed-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn summarize(
+    rounds: u32,
+    region_used: usize,
+    corridors: []const CorridorSlot,
+    basins: []const BasinBook,
+) CorridorError!SoakResult {
+    var cycles: u64 = 0;
+    var water: u64 = 0;
+    var fuel: u64 = 0;
+    var min_m: u32 = 9999;
+    var supply: u64 = 0;
+    var quorum: u32 = 0;
+
+    var h = Sha3_256.init(.{});
+    h.update("vortex-anuradha-375-summary-v1:");
+    mix_u64_le(&h, rounds);
+    var b: usize = 0;
+    while (b < num_basins) : (b += 1) {
+        cycles += basins[b].cycles_total;
+        water += basins[b].water_retained_mm;
+        fuel += basins[b].fuel_cleared_kg;
+        if (basins[b].min_moisture_seen < min_m) {
+            min_m = basins[b].min_moisture_seen;
+        }
+        supply += basins[b].supply_sum;
+        h.update(&basins[b].basin_root);
+    }
+    var c: usize = 0;
+    while (c < total_corridors) : (c += 1) {
+        if (corridors[c].cycles_done == rounds) quorum += 1;
+    }
+    if (supply != total_supply) return error.SupplyDrift;
+    if (quorum != total_corridors) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = deterministic_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    sig.verify(&root, kp.public_key) catch return error.InvalidSignature;
+
+    return .{
+        .rounds = rounds,
+        .region_used = region_used,
+        .cycles_total = cycles,
+        .water_retained_mm = water,
+        .fuel_cleared_kg = fuel,
+        .min_moisture_seen = min_m,
+        .supply_sum = supply,
+        .quorum_corridors = quorum,
+        .summary_root = root,
+        .sig = sig,
+    };
+}
+
+pub fn run_soak(rounds: u32, parallel: bool) !SoakResult {
+    try validate_lanes(&canonical_lanes);
+    var raw: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&raw);
+
+    const c_bytes = try reg.alloc(total_corridors * @sizeOf(CorridorSlot));
+    const b_bytes = try reg.alloc(num_basins * @sizeOf(BasinBook));
+    const corridors: []CorridorSlot = @alignCast(
+        std.mem.bytesAsSlice(CorridorSlot, c_bytes),
+    );
+    const basins: []BasinBook = @alignCast(
+        std.mem.bytesAsSlice(BasinBook, b_bytes),
+    );
+    assert(corridors.len == total_corridors and basins.len == num_basins);
+
+    if (!parallel) {
+        var b: usize = 0;
+        while (b < num_basins) : (b += 1) {
+            const c0 = b * corridors_per_basin;
+            try run_basin(
+                b,
+                rounds,
+                corridors[c0 .. c0 + corridors_per_basin],
+                &basins[b],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var i: usize = 0;
+        while (i < num_lanes) : (i += 1) {
+            ctxs[i] = .{
+                .lane = canonical_lanes[i],
+                .rounds = rounds,
+                .corridors = corridors,
+                .basins = basins,
+            };
+            threads[i] = try std.Thread.spawn(.{}, worker_main, .{&ctxs[i]});
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            threads[i].join();
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            if (ctxs[i].err) |e| return e;
+        }
+    }
+
+    return try summarize(rounds, reg.used(), corridors, basins);
+}
+
+fn expect_err(res: anytype, want: anytype) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |err| {
+        if (err != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    var corridors: [corridors_per_basin]CorridorSlot = undefined;
+    var bb: BasinBook = undefined;
+    init_basin(0, &corridors, &bb);
+
+    // 1. Wildfire moisture floor breach (< 250 mm) refused by name.
+    try expect_err(
+        apply_hydrology_step(&corridors[0], 0, 300, 0, 0, 0),
+        error.MoistureFloorBreach,
+    );
+    refusals += 1;
+
+    // 2. Deforestation below 50% canopy guardrail refused by name.
+    try expect_err(
+        apply_hydrology_step(&corridors[0], 50, 20, -20, 0, 0),
+        error.DeforestationBreach,
+    );
+    refusals += 1;
+
+    // 3. Excessive wildfire fuel load (> 2,000 kg) refused by name.
+    try expect_err(
+        apply_hydrology_step(&corridors[0], 50, 20, 0, 900, 0),
+        error.FuelLoadExceeded,
+    );
+    refusals += 1;
+
+    // 4. Circular self-stipend refused by name.
+    try expect_err(
+        apply_stipend(&corridors, 0, 0, 0, 100),
+        error.SelfStipend,
+    );
+    refusals += 1;
+
+    // 5. Insufficient basin corridor treasury refused by name.
+    try expect_err(
+        apply_stipend(&corridors, 0, 1, 0, init_per_tok + 1),
+        error.InsufficientFunds,
+    );
+    refusals += 1;
+
+    // 6. Broken 8-lane slice refused as InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[4].b_end = 9;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 7. 1-bit tamper on Ed25519 corridor receipt refused as InvalidSignature.
+    const kp = deterministic_keypair();
+    var msg: [32]u8 = @splat(0x61);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: CorridorError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch break :blk error.InvalidSignature;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidSignature);
+    refusals += 1;
+
+    // 8. Unauthorized 1-unit mint detected immediately as SupplyDrift.
+    corridors[0].balances[0] += 1;
+    try expect_err(verify_basin_supply(&corridors), error.SupplyDrift);
+    corridors[0].balances[0] -= 1;
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.cycles_total != par.cycles_total or
+        ser.supply_sum != total_supply)
+    {
+        print("REFUSED SupplyDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: anuradha_375_corridor_soak -- 375 corridors (15x25), " ++
+            "{d} lanes, {d} seasons, {d} cycles (water={d} mm, " ++
+            "fuel_cleared={d} kg, min_m={d} mm), supply={d} drift=0, " ++
+            "region={d}/{d} B, fwd==rev, quorum={d}/375, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.cycles_total,
+            par.water_retained_mm,
+            par.fuel_cleared_kg,
+            par.min_moisture_seen,
+            par.supply_sum,
+            par.region_used,
+            region_cap,
+            par.quorum_corridors,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

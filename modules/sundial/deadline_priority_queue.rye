@@ -1,0 +1,970 @@
+//! Sundial Zero-`-lc` Linux `epoll` + `eventfd` + `timerfd` Priority Queue!
+//!
+//! Stamp: `20261207.065430` | Aquarius 1361 | Orbit 41 | Bion #559
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux `CLOCK_MONOTONIC` `timerfd` + `eventfd` + `epoll` Earliest-
+//! Deadline-First (EDF) scheduler proving:
+//!   1. Bounded static `64`-slot binary min-heap ordered by `(deadline_ms,
+//!      eff_prio, seq)` with Priority Inheritance Protocol (`boost_holder`
+//!      elevating a lower-priority resource holder before competing peers,
+//!      `pip=1`).
+//!   2. Real `eventfd` + `epoll_wait` wakeups (`efd_wakes=3`) admitting `13`
+//!      jobs (`12` admitted + `1` refused late via `DeadlineAlreadyPassed`).
+//!   3. Live kernel `CLOCK_MONOTONIC` `timerfd` ticks (`4` ticks @ `12 ms`)
+//!      preempting expired queued jobs (`shed=4`) ahead of dispatch (`ok=8`,
+//!      exact `8 + 4 == 12` conservation, urgent preemption `preempt=1`,
+//!      monotonic clock advance `mono=1`).
+//!   4. Byte-identical atomic Ed25519 `.kyri` receipt + `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const sched_version = "20261207.065430";
+pub const max_path_len: usize = 200;
+pub const max_jobs: usize = 64;
+pub const max_prio: u8 = 3;
+pub const max_res_id: u8 = 8;
+pub const default_ticks: u32 = 4;
+pub const max_ticks: u32 = 16;
+pub const default_period_ms: u32 = 12;
+pub const min_period_ms: u32 = 5;
+pub const max_period_ms: u32 = 250;
+
+const tag_wake: u64 = 1;
+const tag_timer: u64 = 2;
+
+pub const SchedError = error{
+    BadArgs,
+    BadPath,
+    BadTickCount,
+    BadPeriodMs,
+    QueueFull,
+    QueueEmpty,
+    ZeroJobId,
+    DuplicateJobId,
+    BadPriority,
+    ZeroCost,
+    BadResourceId,
+    DeadlineAlreadyPassed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const SchedConfig = struct {
+    ticks: u32,
+    period_ms: u32,
+
+    pub fn canonical() SchedConfig {
+        return .{
+            .ticks = default_ticks,
+            .period_ms = default_period_ms,
+        };
+    }
+
+    pub fn validate(self: *const SchedConfig) SchedError!void {
+        if (self.ticks == 0 or self.ticks > max_ticks) {
+            return error.BadTickCount;
+        }
+        if (self.period_ms < min_period_ms or
+            self.period_ms > max_period_ms)
+        {
+            return error.BadPeriodMs;
+        }
+    }
+};
+
+pub const Job = struct {
+    id: u32,
+    deadline_ms: u64,
+    base_prio: u8,
+    eff_prio: u8,
+    resource_id: u8,
+    cost_us: u32,
+    seq: u32,
+};
+
+pub fn job_less(a: Job, b: Job) bool {
+    if (a.deadline_ms != b.deadline_ms) return a.deadline_ms < b.deadline_ms;
+    if (a.eff_prio != b.eff_prio) return a.eff_prio < b.eff_prio;
+    return a.seq < b.seq;
+}
+
+pub const DeadlineHeap = struct {
+    items: [max_jobs]Job,
+    len: usize,
+    next_seq: u32,
+
+    pub fn init() DeadlineHeap {
+        return .{
+            .items = undefined,
+            .len = 0,
+            .next_seq = 1,
+        };
+    }
+
+    fn swap(self: *DeadlineHeap, a: usize, b: usize) void {
+        const tmp = self.items[a];
+        self.items[a] = self.items[b];
+        self.items[b] = tmp;
+    }
+
+    fn sift_up(self: *DeadlineHeap, start: usize) void {
+        var idx = start;
+        while (idx > 0) {
+            const parent = (idx - 1) / 2;
+            if (job_less(self.items[idx], self.items[parent])) {
+                self.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down(self: *DeadlineHeap, start: usize) void {
+        var idx = start;
+        while (true) {
+            const left = idx * 2 + 1;
+            const right = left + 1;
+            var best = idx;
+            if (left < self.len and
+                job_less(self.items[left], self.items[best]))
+            {
+                best = left;
+            }
+            if (right < self.len and
+                job_less(self.items[right], self.items[best]))
+            {
+                best = right;
+            }
+            if (best == idx) break;
+            self.swap(idx, best);
+            idx = best;
+        }
+    }
+
+    pub fn contains_id(self: *const DeadlineHeap, id: u32) bool {
+        var idx: usize = 0;
+        while (idx < self.len) : (idx += 1) {
+            if (self.items[idx].id == id) return true;
+        }
+        return false;
+    }
+
+    pub fn admit(
+        self: *DeadlineHeap,
+        id: u32,
+        deadline_ms: u64,
+        prio: u8,
+        resource_id: u8,
+        cost_us: u32,
+        now_ms: u64,
+    ) SchedError!void {
+        if (id == 0) return error.ZeroJobId;
+        if (prio > max_prio) return error.BadPriority;
+        if (cost_us == 0) return error.ZeroCost;
+        if (resource_id > max_res_id) return error.BadResourceId;
+        if (deadline_ms <= now_ms) return error.DeadlineAlreadyPassed;
+        if (self.len >= max_jobs) return error.QueueFull;
+        if (self.contains_id(id)) return error.DuplicateJobId;
+
+        const pos = self.len;
+        self.items[pos] = .{
+            .id = id,
+            .deadline_ms = deadline_ms,
+            .base_prio = prio,
+            .eff_prio = prio,
+            .resource_id = resource_id,
+            .cost_us = cost_us,
+            .seq = self.next_seq,
+        };
+        self.next_seq += 1;
+        self.len += 1;
+        self.sift_up(pos);
+    }
+
+    pub fn boost_holder(
+        self: *DeadlineHeap,
+        resource_id: u8,
+        new_prio: u8,
+    ) SchedError!u32 {
+        if (resource_id == 0 or resource_id > max_res_id) {
+            return error.BadResourceId;
+        }
+        if (new_prio > max_prio) return error.BadPriority;
+        var boosted: u32 = 0;
+        var idx: usize = 0;
+        while (idx < self.len) : (idx += 1) {
+            if (self.items[idx].resource_id == resource_id and
+                self.items[idx].eff_prio > new_prio)
+            {
+                self.items[idx].eff_prio = new_prio;
+                self.sift_up(idx);
+                boosted += 1;
+            }
+        }
+        return boosted;
+    }
+
+    pub fn peek(self: *const DeadlineHeap) SchedError!Job {
+        if (self.len == 0) return error.QueueEmpty;
+        return self.items[0];
+    }
+
+    pub fn pop(self: *DeadlineHeap) SchedError!Job {
+        if (self.len == 0) return error.QueueEmpty;
+        const top = self.items[0];
+        self.len -= 1;
+        if (self.len > 0) {
+            self.items[0] = self.items[self.len];
+            self.sift_down(0);
+        }
+        return top;
+    }
+
+    pub fn shed_expired(
+        self: *DeadlineHeap,
+        now_ms: u64,
+        h: *Sha3_256,
+    ) u32 {
+        var shed: u32 = 0;
+        while (self.len > 0 and self.items[0].deadline_ms <= now_ms) {
+            const job = self.pop() catch unreachable;
+            record_event(h, 2, job.id, job.deadline_ms, job.eff_prio);
+            shed += 1;
+        }
+        return shed;
+    }
+};
+
+pub const SchedReport = struct {
+    ticks: u32,
+    efd_wakes: u32,
+    submitted: u32,
+    dispatched: u32,
+    shed: u32,
+    late_refused: u32,
+    pip: u32,
+    preempt: u32,
+    mono: u32,
+    sched_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) SchedError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) SchedError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) SchedError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) SchedError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() SchedError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("DEADLINE-QUEUE-559-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const SchedReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("DEADLINE-QUEUE-559-ROOT|");
+    h.update(sched_version);
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.ticks, .little);
+    std.mem.writeInt(u32, buf[4..8], r.efd_wakes, .little);
+    std.mem.writeInt(u32, buf[8..12], r.submitted, .little);
+    std.mem.writeInt(u32, buf[12..16], r.dispatched, .little);
+    std.mem.writeInt(u32, buf[16..20], r.shed, .little);
+    std.mem.writeInt(u32, buf[20..24], r.late_refused, .little);
+    std.mem.writeInt(u32, buf[24..28], r.pip, .little);
+    std.mem.writeInt(u32, buf[28..32], r.preempt, .little);
+    std.mem.writeInt(u32, buf[32..36], r.mono, .little);
+    h.update(&buf);
+    h.update(&r.sched_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *SchedReport) SchedError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const SchedReport) SchedError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const SchedReport, out: []u8) SchedError![]u8 {
+    var sh_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.sched_root, &sh_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.deadline_priority_queue 1\n" ++
+            "version {s}\n" ++
+            "ticks {d}\n" ++
+            "efd_wakes {d}\n" ++
+            "submitted {d}\n" ++
+            "dispatched {d}\n" ++
+            "shed {d}\n" ++
+            "late_refused {d}\n" ++
+            "pip {d}\n" ++
+            "preempt {d}\n" ++
+            "mono {d}\n" ++
+            "sched_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            sched_version,
+            r.ticks,
+            r.efd_wakes,
+            r.submitted,
+            r.dispatched,
+            r.shed,
+            r.late_refused,
+            r.pip,
+            r.preempt,
+            r.mono,
+            sh_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) SchedError!SchedReport {
+    var r: SchedReport = std.mem.zeroes(SchedReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.deadline_priority_queue")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, sched_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "ticks")) {
+            r.ticks = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "efd_wakes")) {
+            r.efd_wakes = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "submitted")) {
+            r.submitted = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "dispatched")) {
+            r.dispatched = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "shed")) {
+            r.shed = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "late_refused")) {
+            r.late_refused = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pip")) {
+            r.pip = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "preempt")) {
+            r.preempt = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "mono")) {
+            r.mono = try parse_u32(v);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "sched_root")) {
+            try decode_hex(v, &r.sched_root);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 12;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 13) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) SchedError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) SchedError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const SchedReport,
+) SchedError!void {
+    try validate_path(path);
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) SchedError!SchedReport {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn mono_now_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(ts.sec);
+    const n: u64 = @intCast(ts.nsec);
+    return s * 1_000_000 + n / 1_000;
+}
+
+fn ring_eventfd(efd: i32) SchedError!void {
+    var val: u64 = 1;
+    const rc = linux.write(efd, @ptrCast(&val), 8);
+    if (linux.errno(rc) != .SUCCESS or rc != 8) return error.KernelFailed;
+}
+
+fn drain_u64_fd(fd: i32) SchedError!u64 {
+    var val: u64 = 0;
+    const rc = linux.read(fd, @ptrCast(&val), 8);
+    if (linux.errno(rc) != .SUCCESS or rc != 8 or val == 0) {
+        return error.KernelFailed;
+    }
+    return val;
+}
+
+fn record_event(
+    h: *Sha3_256,
+    kind: u8,
+    job_id: u32,
+    deadline_ms: u64,
+    eff_prio: u8,
+) void {
+    var rec: [16]u8 = undefined;
+    rec[0] = kind;
+    rec[1] = eff_prio;
+    rec[2] = 0;
+    rec[3] = 0;
+    std.mem.writeInt(u32, rec[4..8], job_id, .little);
+    std.mem.writeInt(u64, rec[8..16], deadline_ms, .little);
+    h.update(&rec);
+}
+
+fn wait_for_tag(epfd: i32, want_tag: u64) SchedError!void {
+    var evs: [4]linux.epoll_event = undefined;
+    var tries: u32 = 0;
+    while (tries < 16) : (tries += 1) {
+        const n_rc = linux.epoll_wait(epfd, &evs, 4, 1000);
+        const err = linux.errno(n_rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or n_rc == 0) return error.KernelFailed;
+        const n: usize = @intCast(n_rc);
+        var idx: usize = 0;
+        while (idx < n) : (idx += 1) {
+            if (evs[idx].data.u64 == want_tag) return;
+        }
+    }
+    return error.KernelFailed;
+}
+
+pub fn run_live_scheduler(cfg: SchedConfig) SchedError!SchedReport {
+    try cfg.validate();
+    if (cfg.ticks != default_ticks) return error.BadTickCount;
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const e_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(e_rc) != .SUCCESS) return error.KernelFailed;
+    const efd: i32 = @intCast(e_rc);
+    defer _ = linux.close(efd);
+
+    const t_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(t_rc);
+    defer _ = linux.close(tfd);
+
+    var ev_wake = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_wake },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        efd,
+        &ev_wake,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    var ev_tmr = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_timer },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &ev_tmr,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    var heap = DeadlineHeap.init();
+    var sh = Sha3_256.init(.{});
+    sh.update("DEADLINE-QUEUE-559-LOG|");
+
+    const t0_us = mono_now_us();
+    var efd_wakes: u32 = 0;
+    var submitted: u32 = 0;
+    var dispatched: u32 = 0;
+    var shed: u32 = 0;
+    var late_refused: u32 = 0;
+    var pip_ok: u32 = 0;
+    var preempt_ok: u32 = 0;
+
+    // Wave 0: eventfd wakeup admits 6 jobs with PIP boost & urgent preemption!
+    try ring_eventfd(efd);
+    try wait_for_tag(epfd, tag_wake);
+    _ = try drain_u64_fd(efd);
+    efd_wakes += 1;
+
+    try heap.admit(101, 24, 3, 1, 250, 0);
+    try heap.admit(102, 12, 2, 0, 150, 0);
+    try heap.admit(103, 36, 1, 0, 200, 0);
+    try heap.admit(104, 12, 0, 0, 120, 0);
+    try heap.admit(106, 24, 1, 0, 180, 0);
+    // Job 105 (prio 0) awaits lock 1 held by Job 101 (prio 3) -> PIP boost!
+    const boosted = try heap.boost_holder(1, 0);
+    if (boosted != 1) return error.VerifyFailed;
+    record_event(&sh, 3, 101, 24, 0);
+    try heap.admit(105, 24, 0, 1, 160, 0);
+    submitted += 6;
+
+    // Dispatch urgent job: 104 (deadline 12, prio 0) MUST preempt 102 (prio 2)!
+    const j0 = try heap.pop();
+    if (j0.id != 104) return error.VerifyFailed;
+    preempt_ok = 1;
+    record_event(&sh, 1, j0.id, j0.deadline_ms, j0.eff_prio);
+    dispatched += 1;
+
+    // Arm live CLOCK_MONOTONIC periodic timerfd (12 ms x 4 ticks).
+    const nsecs: isize = @intCast(@as(u64, cfg.period_ms) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = nsecs },
+        .it_value = .{ .sec = 0, .nsec = nsecs },
+    };
+    if (linux.errno(linux.timerfd_settime(tfd, .{}, &spec, null)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    var tick: u32 = 1;
+    while (tick <= cfg.ticks) : (tick += 1) {
+        try wait_for_tag(epfd, tag_timer);
+        _ = try drain_u64_fd(tfd);
+        const now_ms: u64 = @as(u64, tick) * @as(u64, cfg.period_ms);
+
+        // Preempt & shed every queued job whose deadline <= now_ms!
+        shed += heap.shed_expired(now_ms, &sh);
+
+        if (tick == 1) {
+            try ring_eventfd(efd);
+            try wait_for_tag(epfd, tag_wake);
+            _ = try drain_u64_fd(efd);
+            efd_wakes += 1;
+
+            try heap.admit(107, 24, 2, 0, 140, now_ms);
+            try heap.admit(108, 36, 0, 0, 110, now_ms);
+            try heap.admit(109, 48, 1, 0, 130, now_ms);
+            submitted += 4;
+            if (heap.admit(110, 10, 0, 0, 100, now_ms)) |_| {
+                return error.VerifyFailed;
+            } else |err| {
+                if (err != error.DeadlineAlreadyPassed) return err;
+                late_refused += 1;
+                record_event(&sh, 4, 110, 10, 0);
+            }
+
+            // PIP check: boosted 101 (eff_prio=0) dispatches ahead of 106!
+            const a1 = try heap.pop();
+            const a2 = try heap.pop();
+            if (a1.id != 101 or a2.id != 105) return error.VerifyFailed;
+            pip_ok = 1;
+            record_event(&sh, 1, a1.id, a1.deadline_ms, a1.eff_prio);
+            record_event(&sh, 1, a2.id, a2.deadline_ms, a2.eff_prio);
+            dispatched += 2;
+        } else if (tick == 2) {
+            try ring_eventfd(efd);
+            try wait_for_tag(epfd, tag_wake);
+            _ = try drain_u64_fd(efd);
+            efd_wakes += 1;
+
+            try heap.admit(111, 36, 2, 0, 150, now_ms);
+            try heap.admit(112, 48, 0, 0, 100, now_ms);
+            try heap.admit(113, 60, 1, 0, 170, now_ms);
+            submitted += 3;
+
+            const b1 = try heap.pop();
+            const b2 = try heap.pop();
+            if (b1.id != 108 or b2.id != 103) return error.VerifyFailed;
+            record_event(&sh, 1, b1.id, b1.deadline_ms, b1.eff_prio);
+            record_event(&sh, 1, b2.id, b2.deadline_ms, b2.eff_prio);
+            dispatched += 2;
+        } else if (tick == 3) {
+            const c1 = try heap.pop();
+            const c2 = try heap.pop();
+            if (c1.id != 112 or c2.id != 109) return error.VerifyFailed;
+            record_event(&sh, 1, c1.id, c1.deadline_ms, c1.eff_prio);
+            record_event(&sh, 1, c2.id, c2.deadline_ms, c2.eff_prio);
+            dispatched += 2;
+        } else if (tick == 4) {
+            const d1 = try heap.pop();
+            if (d1.id != 113) return error.VerifyFailed;
+            record_event(&sh, 1, d1.id, d1.deadline_ms, d1.eff_prio);
+            dispatched += 1;
+        }
+    }
+
+    const t1_us = mono_now_us();
+    const mono_ok: u32 = if (t1_us > t0_us) 1 else 0;
+    if (heap.len != 0 or mono_ok != 1) return error.VerifyFailed;
+    if (submitted != 13 or dispatched != 8 or shed != 4 or late_refused != 1) {
+        return error.VerifyFailed;
+    }
+
+    var sched_root: [32]u8 = undefined;
+    sh.final(&sched_root);
+
+    var rep = SchedReport{
+        .ticks = cfg.ticks,
+        .efd_wakes = efd_wakes,
+        .submitted = submitted,
+        .dispatched = dispatched,
+        .shed = shed,
+        .late_refused = late_refused,
+        .pip = pip_ok,
+        .preempt = preempt_ok,
+        .mono = mono_ok,
+        .sched_root = sched_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: SchedError) SchedError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() SchedError!void {
+    const rep = try run_live_scheduler(SchedConfig.canonical());
+
+    var buf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &buf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+
+    // 1..3 Config & path refusals
+    const bad_t = SchedConfig{ .ticks = 0, .period_ms = 12 };
+    try expect_err(bad_t.validate(), error.BadTickCount);
+    refusals += 1;
+    const bad_p = SchedConfig{ .ticks = 4, .period_ms = 2 };
+    try expect_err(bad_p.validate(), error.BadPeriodMs);
+    refusals += 1;
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // 4..10 Heap admission, PIP, & empty/full refusals
+    var h = DeadlineHeap.init();
+    try expect_err(h.pop(), error.QueueEmpty);
+    refusals += 1;
+    try expect_err(h.admit(0, 20, 1, 0, 50, 0), error.ZeroJobId);
+    refusals += 1;
+    try expect_err(h.admit(1, 20, 9, 0, 50, 0), error.BadPriority);
+    refusals += 1;
+    try expect_err(h.admit(1, 20, 1, 0, 0, 0), error.ZeroCost);
+    refusals += 1;
+    try expect_err(h.admit(1, 20, 1, 9, 50, 0), error.BadResourceId);
+    refusals += 1;
+    try expect_err(h.admit(1, 10, 1, 0, 50, 10), error.DeadlineAlreadyPassed);
+    refusals += 1;
+    try h.admit(7, 50, 2, 1, 50, 0);
+    try expect_err(h.admit(7, 60, 1, 0, 50, 0), error.DuplicateJobId);
+    refusals += 1;
+
+    // 11 QueueFull refusal across all 64 bounded slots
+    var fill_id: u32 = 100;
+    while (h.len < max_jobs) : (fill_id += 1) {
+        try h.admit(fill_id, 500, 3, 0, 10, 0);
+    }
+    try expect_err(h.admit(999, 500, 0, 0, 10, 0), error.QueueFull);
+    refusals += 1;
+
+    // 12..13 Receipt format & hex refusals
+    try expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    // 14..15 Tampered receipt & bad Ed25519 signature refusals
+    var tamp = rep;
+    tamp.shed += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "DEADLINE_QUEUE_SELFTEST_OK ticks={d} efd={d} sub={d} ok={d} " ++
+            "shed={d} late={d} pip={d} pre={d} mono={d} refusals={d} " ++
+            "root={s}\n",
+        .{
+            rep.ticks,
+            rep.efd_wakes,
+            rep.submitted,
+            rep.dispatched,
+            rep.shed,
+            rep.late_refused,
+            rep.pip,
+            rep.preempt,
+            rep.mono,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: deadline_priority_queue selftest | --demo <receipt.kyri> " ++
+            "| --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) SchedError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_scheduler(SchedConfig.canonical());
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "DEADLINE_QUEUE_OK ticks={d} efd={d} sub={d} ok={d} shed={d} " ++
+                "late={d} pip={d} pre={d} mono={d} atomic=1 root={s}\n",
+            .{
+                rep.ticks,
+                rep.efd_wakes,
+                rep.submitted,
+                rep.dispatched,
+                rep.shed,
+                rep.late_refused,
+                rep.pip,
+                rep.preempt,
+                rep.mono,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "DEADLINE_QUEUE_VERIFY_OK ticks={d} ok={d} shed={d} pip={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ rep.ticks, rep.dispatched, rep.shed, rep.pip, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

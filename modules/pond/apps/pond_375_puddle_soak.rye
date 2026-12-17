@@ -1,0 +1,644 @@
+//! modules/pond/apps/pond_375_puddle_soak.rye -- 8-Core 375-Peer Pond Wire &
+//! Puddle CRDT Monotonic Inbox Delivery Soak.
+//!
+//! Stamp: `20261206.020425`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../../tally/region.rye`, zero climbs). Packs `15` Ponds x `25` Puddle
+//! CRDT peers (`375` peers total) inside a `131,072 B` Ring-0 Tally `Region`
+//! across `8` Oregon OS threads, proving length-prefixed SHA3-256 Pond wire
+//! datagrams (`1..=512 B`), monotonic Puddle CRDT sequence delivery (zero
+//! replays, zero corrupt deliveries), bounded `16`-slot inbox conservation
+//! (`received == accepted + rejected`), `fwd == rev` delivery folds,
+//! `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts, and
+//! `8 + 3` named refusals (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const version = "20261206.020425";
+const nl: u8 = 10;
+
+pub const num_ponds: usize = 15;
+pub const peers_per_pond: usize = 25;
+pub const total_peers: usize = num_ponds * peers_per_pond; // 375
+pub const max_payload_bytes: usize = 512;
+pub const wire_header_bytes: usize = 12; // 4 magic + 2 sender + 4 seq + 2 len
+pub const wire_digest_bytes: usize = 32;
+pub const max_wire_bytes: usize =
+    wire_header_bytes + max_payload_bytes + wire_digest_bytes;
+pub const inbox_cap: usize = 16;
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const PondError = error{
+    BadWireMagic,
+    EmptyPayload,
+    FrameTooLarge,
+    CorruptFrameChecksum,
+    ReplaySequenceRefused,
+    InboxFull,
+    AccountingDrift,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const WireFrame = struct {
+    sender: u16,
+    seq: u32,
+    payload_len: u16,
+    digest: [32]u8,
+};
+
+pub const PuddlePeer = struct {
+    pond: u16,
+    peer_id: u16,
+    last_seq: u32,
+    inbox_head: u8,
+    inbox_tail: u8,
+    pending: u32,
+    received: u32,
+    accepted: u32,
+    rejected: u32,
+    bytes_delivered: u64,
+    inbox_seqs: [inbox_cap]u32,
+};
+
+pub const PondBook = struct {
+    pond: u16,
+    received_total: u32,
+    accepted_total: u32,
+    rejected_total: u32,
+    bytes_total: u64,
+    delivery_fold: [32]u8,
+    pond_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    p_start: usize,
+    p_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .p_start = 0, .p_end = 2 },
+    .{ .p_start = 2, .p_end = 4 },
+    .{ .p_start = 4, .p_end = 6 },
+    .{ .p_start = 6, .p_end = 8 },
+    .{ .p_start = 8, .p_end = 10 },
+    .{ .p_start = 10, .p_end = 12 },
+    .{ .p_start = 12, .p_end = 14 },
+    .{ .p_start = 14, .p_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) PondError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].p_start != next or lanes[i].p_end <= lanes[i].p_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].p_end;
+    }
+    if (next != num_ponds) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+pub fn encode_wire_frame(
+    sender: u16,
+    seq: u32,
+    payload: []const u8,
+    out: *[max_wire_bytes]u8,
+) PondError!usize {
+    if (payload.len == 0) return error.EmptyPayload;
+    if (payload.len > max_payload_bytes) return error.FrameTooLarge;
+
+    @memcpy(out[0..4], "POND");
+    std.mem.writeInt(u16, out[4..6], sender, .little);
+    std.mem.writeInt(u32, out[6..10], seq, .little);
+    std.mem.writeInt(u16, out[10..12], @intCast(payload.len), .little);
+    @memcpy(out[12 .. 12 + payload.len], payload);
+
+    var h = Sha3_256.init(.{});
+    h.update("pond-wire-frame-v1:");
+    h.update(out[0 .. 12 + payload.len]);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    const d0 = 12 + payload.len;
+    @memcpy(out[d0 .. d0 + 32], &dig);
+    return d0 + 32;
+}
+
+pub fn verify_wire_frame(raw: []const u8) PondError!WireFrame {
+    if (raw.len < wire_header_bytes + wire_digest_bytes) {
+        return error.BadWireMagic;
+    }
+    if (!std.mem.eql(u8, raw[0..4], "POND")) return error.BadWireMagic;
+    const sender = std.mem.readInt(u16, raw[4..6], .little);
+    const seq = std.mem.readInt(u32, raw[6..10], .little);
+    const plen = std.mem.readInt(u16, raw[10..12], .little);
+    if (plen == 0) return error.EmptyPayload;
+    if (plen > max_payload_bytes) return error.FrameTooLarge;
+    const want_len: usize = wire_header_bytes + plen + wire_digest_bytes;
+    if (raw.len != want_len) return error.CorruptFrameChecksum;
+
+    var h = Sha3_256.init(.{});
+    h.update("pond-wire-frame-v1:");
+    h.update(raw[0 .. wire_header_bytes + plen]);
+    var got: [32]u8 = undefined;
+    h.final(&got);
+    const want_dig = raw[wire_header_bytes + plen .. want_len];
+    if (!std.mem.eql(u8, &got, want_dig)) return error.CorruptFrameChecksum;
+
+    return .{
+        .sender = sender,
+        .seq = seq,
+        .payload_len = plen,
+        .digest = got,
+    };
+}
+
+fn init_pond(
+    pond: usize,
+    peers: []PuddlePeer,
+    pb: *PondBook,
+) void {
+    pb.pond = @intCast(pond);
+    pb.received_total = 0;
+    pb.accepted_total = 0;
+    pb.rejected_total = 0;
+    pb.bytes_total = 0;
+    pb.delivery_fold = @splat(0);
+    pb.pond_root = @splat(0);
+
+    var i: usize = 0;
+    while (i < peers_per_pond) : (i += 1) {
+        peers[i].pond = @intCast(pond);
+        peers[i].peer_id = @intCast(pond * peers_per_pond + i);
+        peers[i].last_seq = 0;
+        peers[i].inbox_head = 0;
+        peers[i].inbox_tail = 0;
+        peers[i].pending = 0;
+        peers[i].received = 0;
+        peers[i].accepted = 0;
+        peers[i].rejected = 0;
+        peers[i].bytes_delivered = 0;
+        peers[i].inbox_seqs = @splat(0);
+    }
+}
+
+pub fn ingest_puddle_frame(
+    peer: *PuddlePeer,
+    raw: []const u8,
+) PondError!WireFrame {
+    peer.received += 1;
+    const f = verify_wire_frame(raw) catch |e| {
+        peer.rejected += 1;
+        return e;
+    };
+    if (f.seq <= peer.last_seq) {
+        peer.rejected += 1;
+        return error.ReplaySequenceRefused;
+    }
+    if (peer.pending >= inbox_cap) {
+        peer.rejected += 1;
+        return error.InboxFull;
+    }
+    peer.last_seq = f.seq;
+    peer.inbox_seqs[peer.inbox_tail] = f.seq;
+    peer.inbox_tail = @intCast((@as(usize, peer.inbox_tail) + 1) % inbox_cap);
+    peer.pending += 1;
+    peer.accepted += 1;
+    peer.bytes_delivered += f.payload_len;
+    return f;
+}
+
+pub fn drain_inbox_one(peer: *PuddlePeer) ?u32 {
+    if (peer.pending == 0) return null;
+    const seq = peer.inbox_seqs[peer.inbox_head];
+    peer.inbox_head = @intCast((@as(usize, peer.inbox_head) + 1) % inbox_cap);
+    peer.pending -= 1;
+    return seq;
+}
+
+fn fill_payload(pond: usize, idx: usize, r: u32, buf: *[64]u8) []const u8 {
+    const plen: usize = 24 + ((pond + idx * 3 + r * 5) % 32);
+    var k: usize = 0;
+    while (k < plen) : (k += 1) {
+        buf[k] = @intCast(33 + ((pond * 7 + idx * 11 + r * 13 + k) % 90));
+    }
+    return buf[0..plen];
+}
+
+fn delivery_receipt(
+    pond: usize,
+    idx: usize,
+    seq: u32,
+    dig: [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("puddle-delivery-375-v1:");
+    mix_u64_le(&h, pond);
+    mix_u64_le(&h, idx);
+    mix_u64_le(&h, seq);
+    h.update(&dig);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn run_pond(
+    pond: usize,
+    rounds: u32,
+    peers: []PuddlePeer,
+    pb: *PondBook,
+) PondError!void {
+    init_pond(pond, peers, pb);
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+    var wire: [max_wire_bytes]u8 = undefined;
+    var pbuf: [64]u8 = undefined;
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var i: usize = 0;
+        while (i < peers_per_pond) : (i += 1) {
+            const seq: u32 = r + 1;
+            const payload = fill_payload(pond, i, r, &pbuf);
+            const wlen = try encode_wire_frame(
+                peers[i].peer_id,
+                seq,
+                payload,
+                &wire,
+            );
+            const wf = try ingest_puddle_frame(&peers[i], wire[0..wlen]);
+            const got = drain_inbox_one(&peers[i]) orelse {
+                return error.AccountingDrift;
+            };
+            if (got != seq) return error.AccountingDrift;
+            xor_fold(&fwd_fold, delivery_receipt(pond, i, seq, wf.digest));
+
+            // Every 5th peer exercises a live replay probe and rejects it.
+            if ((i % 5) == 0) {
+                if (ingest_puddle_frame(&peers[i], wire[0..wlen])) |_| {
+                    return error.AccountingDrift;
+                } else |err| {
+                    if (err != error.ReplaySequenceRefused) return err;
+                }
+            }
+        }
+    }
+
+    // Reverse-order delivery fold proves order independence.
+    var rr: u32 = rounds;
+    while (rr > 0) {
+        rr -= 1;
+        var ri: usize = peers_per_pond;
+        while (ri > 0) {
+            ri -= 1;
+            const seq: u32 = rr + 1;
+            const payload = fill_payload(pond, ri, rr, &pbuf);
+            const wlen = try encode_wire_frame(
+                peers[ri].peer_id,
+                seq,
+                payload,
+                &wire,
+            );
+            const wf = try verify_wire_frame(wire[0..wlen]);
+            xor_fold(&rev_fold, delivery_receipt(pond, ri, seq, wf.digest));
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+
+    var i: usize = 0;
+    while (i < peers_per_pond) : (i += 1) {
+        if (peers[i].received != peers[i].accepted + peers[i].rejected) {
+            return error.AccountingDrift;
+        }
+        if (peers[i].pending != 0) return error.AccountingDrift;
+        pb.received_total += peers[i].received;
+        pb.accepted_total += peers[i].accepted;
+        pb.rejected_total += peers[i].rejected;
+        pb.bytes_total += peers[i].bytes_delivered;
+    }
+
+    pb.delivery_fold = fwd_fold;
+    var ph = Sha3_256.init(.{});
+    ph.update("pond-book-375:");
+    mix_u64_le(&ph, pond);
+    mix_u64_le(&ph, pb.received_total);
+    mix_u64_le(&ph, pb.accepted_total);
+    mix_u64_le(&ph, pb.rejected_total);
+    mix_u64_le(&ph, pb.bytes_total);
+    ph.update(&pb.delivery_fold);
+    ph.final(&pb.pond_root);
+}
+
+const WorkerCtx = struct {
+    lane: LaneSlice,
+    rounds: u32,
+    peers: []PuddlePeer,
+    ponds: []PondBook,
+    err: ?PondError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var p = ctx.lane.p_start;
+    while (p < ctx.lane.p_end) : (p += 1) {
+        const s0 = p * peers_per_pond;
+        const s1 = s0 + peers_per_pond;
+        run_pond(p, ctx.rounds, ctx.peers[s0..s1], &ctx.ponds[p]) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakResult = struct {
+    rounds: u32,
+    region_used: usize,
+    received_total: u64,
+    accepted_total: u64,
+    rejected_total: u64,
+    bytes_total: u64,
+    quorum_peers: u32,
+    summary_root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn deterministic_keypair() Ed25519.KeyPair {
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("pond-375-puddle-ed25519-seed-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn summarize(
+    rounds: u32,
+    region_used: usize,
+    peers: []const PuddlePeer,
+    ponds: []const PondBook,
+) PondError!SoakResult {
+    var recv: u64 = 0;
+    var acc: u64 = 0;
+    var rej: u64 = 0;
+    var bytes: u64 = 0;
+    var quorum: u32 = 0;
+
+    var h = Sha3_256.init(.{});
+    h.update("pond-375-puddle-summary-v1:");
+    mix_u64_le(&h, rounds);
+    var p: usize = 0;
+    while (p < num_ponds) : (p += 1) {
+        recv += ponds[p].received_total;
+        acc += ponds[p].accepted_total;
+        rej += ponds[p].rejected_total;
+        bytes += ponds[p].bytes_total;
+        h.update(&ponds[p].pond_root);
+    }
+    var i: usize = 0;
+    while (i < total_peers) : (i += 1) {
+        if (peers[i].accepted == rounds and peers[i].pending == 0) quorum += 1;
+    }
+    if (recv != acc + rej) return error.AccountingDrift;
+    if (quorum != total_peers) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = deterministic_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    sig.verify(&root, kp.public_key) catch return error.InvalidSignature;
+
+    return .{
+        .rounds = rounds,
+        .region_used = region_used,
+        .received_total = recv,
+        .accepted_total = acc,
+        .rejected_total = rej,
+        .bytes_total = bytes,
+        .quorum_peers = quorum,
+        .summary_root = root,
+        .sig = sig,
+    };
+}
+
+pub fn run_soak(rounds: u32, parallel: bool) !SoakResult {
+    try validate_lanes(&canonical_lanes);
+    var raw: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&raw);
+
+    const peer_bytes = try reg.alloc(total_peers * @sizeOf(PuddlePeer));
+    const pond_bytes = try reg.alloc(num_ponds * @sizeOf(PondBook));
+    const peers: []PuddlePeer = @alignCast(
+        std.mem.bytesAsSlice(PuddlePeer, peer_bytes),
+    );
+    const ponds: []PondBook = @alignCast(
+        std.mem.bytesAsSlice(PondBook, pond_bytes),
+    );
+    assert(peers.len == total_peers and ponds.len == num_ponds);
+
+    if (!parallel) {
+        var p: usize = 0;
+        while (p < num_ponds) : (p += 1) {
+            const s0 = p * peers_per_pond;
+            try run_pond(
+                p,
+                rounds,
+                peers[s0 .. s0 + peers_per_pond],
+                &ponds[p],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var i: usize = 0;
+        while (i < num_lanes) : (i += 1) {
+            ctxs[i] = .{
+                .lane = canonical_lanes[i],
+                .rounds = rounds,
+                .peers = peers,
+                .ponds = ponds,
+            };
+            threads[i] = try std.Thread.spawn(.{}, worker_main, .{&ctxs[i]});
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            threads[i].join();
+        }
+        i = 0;
+        while (i < num_lanes) : (i += 1) {
+            if (ctxs[i].err) |e| return e;
+        }
+    }
+
+    return try summarize(rounds, reg.used(), peers, ponds);
+}
+
+fn expect_err(res: anytype, want: anytype) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |err| {
+        if (err != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    var wire: [max_wire_bytes]u8 = undefined;
+    var peers: [peers_per_pond]PuddlePeer = undefined;
+    var pb: PondBook = undefined;
+    init_pond(0, &peers, &pb);
+
+    // 1. Corrupted wire magic header refused as BadWireMagic.
+    const wlen = try encode_wire_frame(1, 1, "grain-pond", &wire);
+    wire[0] = 'X';
+    try expect_err(verify_wire_frame(wire[0..wlen]), error.BadWireMagic);
+    refusals += 1;
+
+    // 2. Empty payload refused as EmptyPayload.
+    try expect_err(encode_wire_frame(1, 1, "", &wire), error.EmptyPayload);
+    refusals += 1;
+
+    // 3. Oversized payload (513 B > 512 B) refused as FrameTooLarge.
+    var big: [max_payload_bytes + 1]u8 = @splat('a');
+    try expect_err(encode_wire_frame(1, 1, &big, &wire), error.FrameTooLarge);
+    refusals += 1;
+
+    // 4. 1-bit wire payload flip refused as CorruptFrameChecksum.
+    const w2 = try encode_wire_frame(1, 1, "grain-pond", &wire);
+    wire[12] ^= 0x01;
+    try expect_err(verify_wire_frame(wire[0..w2]), error.CorruptFrameChecksum);
+    refusals += 1;
+
+    // 5. Stale/replayed sequence refused as ReplaySequenceRefused.
+    const w3 = try encode_wire_frame(1, 5, "hello", &wire);
+    _ = try ingest_puddle_frame(&peers[0], wire[0..w3]);
+    try expect_err(
+        ingest_puddle_frame(&peers[0], wire[0..w3]),
+        error.ReplaySequenceRefused,
+    );
+    refusals += 1;
+
+    // 6. 17th undrained frame into 16-slot inbox refused as InboxFull.
+    var s: u32 = 1;
+    while (s <= inbox_cap) : (s += 1) {
+        const wl = try encode_wire_frame(2, s, "msg", &wire);
+        _ = try ingest_puddle_frame(&peers[1], wire[0..wl]);
+    }
+    const w17 = try encode_wire_frame(2, inbox_cap + 1, "msg", &wire);
+    try expect_err(
+        ingest_puddle_frame(&peers[1], wire[0..w17]),
+        error.InboxFull,
+    );
+    refusals += 1;
+
+    // 7. Broken 8-lane partition refused as InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].p_end = 1;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. 1-bit tamper on Ed25519 delivery receipt refused as InvalidSignature.
+    const kp = deterministic_keypair();
+    var msg: [32]u8 = @splat(0x29);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: PondError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch break :blk error.InvalidSignature;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidSignature);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.accepted_total != par.accepted_total or
+        ser.rejected_total != par.rejected_total)
+    {
+        print("REFUSED AccountingDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: pond_375_puddle_soak -- 375 peers (15x25), {d} lanes, " ++
+            "{d} rounds, {d} frames ({d} ok/{d} replay-rej, {d} B), " ++
+            "region={d}/{d} B, fwd==rev, quorum={d}/375, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.received_total,
+            par.accepted_total,
+            par.rejected_total,
+            par.bytes_total,
+            par.region_used,
+            region_cap,
+            par.quorum_peers,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

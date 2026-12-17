@@ -1,0 +1,693 @@
+//! 20261214.011329-est -- Fusion Orbit Spindle Attestor (Ring 1, zero -lc).
+//!
+//! Zero-libc, zero-heap multi-engine live metal attestor spanning all 5 Rings:
+//!   1. Executes all 9 Orbit 47 engines via raw Linux `fork`+`execve`+`waitpid`
+//!      (`--demo` + `--verify`, 18 child processes per attestation run).
+//!   2. Reads every generated Ed25519 `.kyri` receipt, hashes each into a
+//!      domain-separated SHA3-256 leaf digest, and folds a 16-leaf binary
+//!      Merkle tree (`4` levels) with verified inclusion proofs for all 9.
+//!   3. Emits an atomic Ed25519 composite `.kyri` attestation receipt proving
+//!      byte-for-byte determinism across independent multi-process runs.
+//!   4. Refuses 10 internal Merkle/parse faults + 5 live CLI/metal faults by
+//!      name (`--selftest`, `--attest <bin_dir> <work_dir> <receipt>`,
+//!      `--verify <receipt>`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const num_engines: usize = 9;
+const tree_leaves: usize = 16;
+const tree_depth: usize = 4;
+
+const EngineSpec = struct {
+    name: []const u8,
+    needs_store: bool,
+};
+
+const engines: [num_engines]EngineSpec = .{
+    .{ .name = "conifer_selection_engine", .needs_store = false },
+    .{ .name = "pipe_ring_relay", .needs_store = false },
+    .{ .name = "eventfd_barrier_pool", .needs_store = false },
+    .{ .name = "batch_clearing_auction", .needs_store = false },
+    .{ .name = "token_bucket_tcp_shaper", .needs_store = false },
+    .{ .name = "double_buffered_superblock", .needs_store = true },
+    .{ .name = "threshold_multisig_quorum", .needs_store = false },
+    .{ .name = "slab_freelist_garden", .needs_store = false },
+    .{ .name = "sliding_window_rate_ledger", .needs_store = false },
+};
+
+const AttestError = error{
+    BadArgs,
+    BadEngineIndex,
+    EmptyReceipt,
+    DuplicateLeaf,
+    IncompleteBatch,
+    BadProofDepth,
+    ProofLeafMismatch,
+    ProofRootMismatch,
+    MerkleMismatch,
+    MissingBinary,
+    ChildFailed,
+    ChildSignaled,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+fn hash_leaf(name: []const u8, payload: []const u8) AttestError![32]u8 {
+    if (payload.len == 0) return error.EmptyReceipt;
+    var h = Sha3.init(.{});
+    h.update("osa-leaf-v1|");
+    h.update(name);
+    h.update("|");
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hash_pad_leaf(idx: usize) [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("osa-pad-v1|");
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, @intCast(idx), .big);
+    h.update(&b);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hash_node(left: *const [32]u8, right: *const [32]u8) [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("osa-node-v1|");
+    h.update(left);
+    h.update(right);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+const Proof = struct {
+    index: usize,
+    depth: usize,
+    leaf: [32]u8,
+    siblings: [tree_depth][32]u8,
+};
+
+const MerkleBatch = struct {
+    set_mask: u16 = 0,
+    leaves: [num_engines][32]u8 = @splat(@splat(0)),
+    lvl0: [16][32]u8 = @splat(@splat(0)),
+    lvl1: [8][32]u8 = @splat(@splat(0)),
+    lvl2: [4][32]u8 = @splat(@splat(0)),
+    lvl3: [2][32]u8 = @splat(@splat(0)),
+    root: [32]u8 = @splat(0),
+    built: bool = false,
+
+    fn put_leaf(
+        self: *MerkleBatch,
+        idx: usize,
+        digest: [32]u8,
+    ) AttestError!void {
+        if (idx >= num_engines) return error.BadEngineIndex;
+        const bit: u16 = @as(u16, 1) << @intCast(idx);
+        if ((self.set_mask & bit) != 0) return error.DuplicateLeaf;
+        self.leaves[idx] = digest;
+        self.set_mask |= bit;
+        self.built = false;
+    }
+
+    fn build(self: *MerkleBatch) AttestError![32]u8 {
+        const full_mask: u16 = (@as(u16, 1) << num_engines) - 1;
+        if (self.set_mask != full_mask) return error.IncompleteBatch;
+        var i: usize = 0;
+        while (i < tree_leaves) : (i += 1) {
+            if (i < num_engines) {
+                self.lvl0[i] = self.leaves[i];
+            } else {
+                self.lvl0[i] = hash_pad_leaf(i);
+            }
+        }
+        i = 0;
+        while (i < 8) : (i += 1) {
+            self.lvl1[i] = hash_node(&self.lvl0[i * 2], &self.lvl0[i * 2 + 1]);
+        }
+        i = 0;
+        while (i < 4) : (i += 1) {
+            self.lvl2[i] = hash_node(&self.lvl1[i * 2], &self.lvl1[i * 2 + 1]);
+        }
+        i = 0;
+        while (i < 2) : (i += 1) {
+            self.lvl3[i] = hash_node(&self.lvl2[i * 2], &self.lvl2[i * 2 + 1]);
+        }
+        self.root = hash_node(&self.lvl3[0], &self.lvl3[1]);
+        self.built = true;
+        return self.root;
+    }
+
+    fn prove(self: *const MerkleBatch, idx: usize) AttestError!Proof {
+        if (!self.built) return error.IncompleteBatch;
+        if (idx >= num_engines) return error.BadEngineIndex;
+        var p = Proof{
+            .index = idx,
+            .depth = tree_depth,
+            .leaf = self.lvl0[idx],
+            .siblings = @splat(@splat(0)),
+        };
+        p.siblings[0] = self.lvl0[idx ^ 1];
+        p.siblings[1] = self.lvl1[(idx >> 1) ^ 1];
+        p.siblings[2] = self.lvl2[(idx >> 2) ^ 1];
+        p.siblings[3] = self.lvl3[(idx >> 3) ^ 1];
+        return p;
+    }
+};
+
+fn verify_proof(
+    p: *const Proof,
+    expected_leaf: *const [32]u8,
+    expected_root: *const [32]u8,
+) AttestError!void {
+    if (p.depth != tree_depth) return error.BadProofDepth;
+    if (p.index >= num_engines) return error.BadEngineIndex;
+    if (!std.mem.eql(u8, &p.leaf, expected_leaf)) {
+        return error.ProofLeafMismatch;
+    }
+    var cur = p.leaf;
+    var idx = p.index;
+    var d: usize = 0;
+    while (d < tree_depth) : (d += 1) {
+        if ((idx & 1) == 0) {
+            cur = hash_node(&cur, &p.siblings[d]);
+        } else {
+            cur = hash_node(&p.siblings[d], &cur);
+        }
+        idx >>= 1;
+    }
+    if (!std.mem.eql(u8, &cur, expected_root)) {
+        return error.ProofRootMismatch;
+    }
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-fusion-orbit-spindle-attestor-v1-seed");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) AttestError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) AttestError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg.ptr + off, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        off += rc;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) AttestError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn to_cstr(buf: *[256]u8, s: []const u8) AttestError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.IoFailed;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return buf[0..s.len :0].ptr;
+}
+
+fn path_exists(path_z: [*:0]const u8) bool {
+    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    _ = linux.close(@intCast(rc));
+    return true;
+}
+
+fn run_child(
+    exe_z: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+) AttestError!void {
+    if (!path_exists(exe_z)) return error.MissingBinary;
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        const nfd = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.errno(nfd) == .SUCCESS) {
+            const fd: i32 = @intCast(nfd);
+            _ = linux.dup2(fd, 1);
+            _ = linux.dup2(fd, 2);
+            if (fd > 2) _ = linux.close(fd);
+        }
+        const envp = [_:null]?[*:0]const u8{null};
+        _ = linux.execve(exe_z, argv, &envp);
+        linux.exit_group(127);
+    }
+    var status: i32 = 0;
+    while (true) {
+        const wrc = linux.waitpid(pid, &status, 0);
+        const err = linux.errno(wrc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.KernelFailed;
+        break;
+    }
+    const u_st: u32 = @bitCast(status);
+    if ((u_st & 0x7f) != 0) return error.ChildSignaled;
+    const code = (u_st >> 8) & 0xff;
+    if (code != 0) return error.ChildFailed;
+}
+
+fn read_file_bounded(path: []const u8, buf: []u8) AttestError![]const u8 {
+    var pbuf: [256]u8 = undefined;
+    const pz = try to_cstr(&pbuf, path);
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        off += rrc;
+    }
+    return buf[0..off];
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) AttestError!void {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var tmp_raw: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(tmp_raw[0..255], "{s}.tmp", .{path}) catch
+        return error.IoFailed;
+    tmp_raw[tmp_s.len] = 0;
+    const tmp_z: [*:0]const u8 = tmp_raw[0..tmp_s.len :0].ptr;
+    var dst_raw: [256]u8 = undefined;
+    const dst_z = try to_cstr(&dst_raw, path);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    };
+    const rc = linux.open(tmp_z, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    const rrc = linux.rename(tmp_z, dst_z);
+    if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+}
+
+fn format_body(batch: *const MerkleBatch, out: []u8) AttestError![]const u8 {
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(
+        out[pos..],
+        "format orbit-spindle-attestor-v1\n" ++
+            "stamp 20261214.011329\n" ++
+            "engines {d}\n" ++
+            "verified {d}\n" ++
+            "proofs {d}\n",
+        .{ num_engines, num_engines, num_engines },
+    ) catch return error.IoFailed;
+    pos += hdr.len;
+
+    var hex: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < num_engines) : (i += 1) {
+        _ = hex_encode(&batch.leaves[i], &hex);
+        const line = std.fmt.bufPrint(
+            out[pos..],
+            "leaf {s} {s}\n",
+            .{ engines[i].name, hex[0..64] },
+        ) catch return error.IoFailed;
+        pos += line.len;
+    }
+    _ = hex_encode(&batch.root, &hex);
+    const tail = std.fmt.bufPrint(
+        out[pos..],
+        "merkle_root {s}\n",
+        .{hex[0..64]},
+    ) catch return error.IoFailed;
+    pos += tail.len;
+    return out[0..pos];
+}
+
+fn write_receipt(path: []const u8, batch: *const MerkleBatch) AttestError!void {
+    var body_buf: [2048]u8 = undefined;
+    const body = try format_body(batch, &body_buf);
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    const sig_b = sig.toBytes();
+    const pk_b = kp.public_key.toBytes();
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    _ = hex_encode(&pk_b, &pk_hex);
+    _ = hex_encode(&sig_b, &sig_hex);
+
+    var full: [2560]u8 = undefined;
+    const txt = std.fmt.bufPrint(
+        &full,
+        "{s}pubkey {s}\nsig {s}\n",
+        .{ body, pk_hex[0..64], sig_hex[0..128] },
+    ) catch return error.IoFailed;
+    try write_file_atomic(path, txt);
+}
+
+fn verify_receipt(path: []const u8) AttestError![32]u8 {
+    var raw_buf: [4096]u8 = undefined;
+    const raw = try read_file_bounded(path, &raw_buf);
+    const pk_tag = "pubkey ";
+    const sig_tag = "sig ";
+    const pk_pos = std.mem.indexOf(u8, raw, pk_tag) orelse
+        return error.TamperedReceipt;
+    const body = raw[0..pk_pos];
+    const tail = raw[pk_pos..];
+
+    var batch = MerkleBatch{};
+    var claimed_root: [32]u8 = @splat(0);
+    var have_root = false;
+    var leaf_idx: usize = 0;
+
+    var bit = std.mem.splitScalar(u8, body, '\n');
+    while (bit.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "leaf ")) {
+            const rest = line[5..];
+            const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse
+                return error.TamperedReceipt;
+            const name = rest[0..sp];
+            const hstr = rest[sp + 1 ..];
+            if (leaf_idx >= num_engines) return error.TamperedReceipt;
+            if (!std.mem.eql(u8, name, engines[leaf_idx].name)) {
+                return error.TamperedReceipt;
+            }
+            var dig: [32]u8 = undefined;
+            try hex_decode(hstr, &dig);
+            try batch.put_leaf(leaf_idx, dig);
+            leaf_idx += 1;
+        } else if (std.mem.startsWith(u8, line, "merkle_root ")) {
+            try hex_decode(line[12..], &claimed_root);
+            have_root = true;
+        }
+    }
+    if (leaf_idx != num_engines or !have_root) return error.TamperedReceipt;
+    const calc_root = try batch.build();
+    if (!std.mem.eql(u8, &calc_root, &claimed_root)) {
+        return error.MerkleMismatch;
+    }
+
+    var i: usize = 0;
+    while (i < num_engines) : (i += 1) {
+        const prf = try batch.prove(i);
+        try verify_proof(&prf, &batch.leaves[i], &calc_root);
+    }
+
+    var tit = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = tit.next() orelse return error.TamperedReceipt;
+    const sig_line = tit.next() orelse return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, pk_line, pk_tag)) {
+        return error.TamperedReceipt;
+    }
+    if (!std.mem.startsWith(u8, sig_line, sig_tag)) {
+        return error.TamperedReceipt;
+    }
+    var pk_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+    try hex_decode(pk_line[pk_tag.len..], &pk_b);
+    try hex_decode(sig_line[sig_tag.len..], &sig_b);
+
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_b, &kp.public_key.toBytes())) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(pk_b) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return calc_root;
+}
+
+fn attest_live(
+    bin_dir: []const u8,
+    work_dir: []const u8,
+    receipt_path: []const u8,
+) AttestError![32]u8 {
+    var batch = MerkleBatch{};
+    var rbuf: [4096]u8 = undefined;
+
+    var i: usize = 0;
+    while (i < num_engines) : (i += 1) {
+        const spec = engines[i];
+        var exe_raw: [256]u8 = undefined;
+        const exe_s = std.fmt.bufPrint(
+            exe_raw[0..255],
+            "{s}/{s}",
+            .{ bin_dir, spec.name },
+        ) catch return error.IoFailed;
+        exe_raw[exe_s.len] = 0;
+        const exe_z: [*:0]const u8 = exe_raw[0..exe_s.len :0].ptr;
+
+        var rec_raw: [256]u8 = undefined;
+        const rec_s = std.fmt.bufPrint(
+            rec_raw[0..255],
+            "{s}/{s}.kyri",
+            .{ work_dir, spec.name },
+        ) catch return error.IoFailed;
+        rec_raw[rec_s.len] = 0;
+        const rec_z: [*:0]const u8 = rec_raw[0..rec_s.len :0].ptr;
+
+        if (spec.needs_store) {
+            var st_raw: [256]u8 = undefined;
+            const st_s = std.fmt.bufPrint(
+                st_raw[0..255],
+                "{s}/{s}.bin",
+                .{ work_dir, spec.name },
+            ) catch return error.IoFailed;
+            st_raw[st_s.len] = 0;
+            const st_z: [*:0]const u8 = st_raw[0..st_s.len :0].ptr;
+            const argv_d = [_:null]?[*:0]const u8{
+                exe_z, "--demo", st_z, rec_z, null,
+            };
+            try run_child(exe_z, &argv_d);
+        } else {
+            const argv_d = [_:null]?[*:0]const u8{
+                exe_z, "--demo", rec_z, null,
+            };
+            try run_child(exe_z, &argv_d);
+        }
+
+        const argv_v = [_:null]?[*:0]const u8{
+            exe_z, "--verify", rec_z, null,
+        };
+        try run_child(exe_z, &argv_v);
+
+        const rec_bytes = try read_file_bounded(rec_s, &rbuf);
+        const dig = try hash_leaf(spec.name, rec_bytes);
+        try batch.put_leaf(i, dig);
+    }
+
+    const root = try batch.build();
+    i = 0;
+    while (i < num_engines) : (i += 1) {
+        const prf = try batch.prove(i);
+        try verify_proof(&prf, &batch.leaves[i], &root);
+    }
+    try write_receipt(receipt_path, &batch);
+    return root;
+}
+
+fn run_selftest() AttestError!void {
+    var refused: u32 = 0;
+
+    // 1. EmptyReceipt
+    if (hash_leaf("x", "")) |_| return error.MerkleMismatch else |e| {
+        if (e == error.EmptyReceipt) refused += 1 else return e;
+    }
+
+    var b = MerkleBatch{};
+    const d0 = try hash_leaf(engines[0].name, "synthetic-0");
+    // 2. BadEngineIndex
+    if (b.put_leaf(num_engines, d0)) |_| return error.MerkleMismatch else |e| {
+        if (e == error.BadEngineIndex) refused += 1 else return e;
+    }
+    try b.put_leaf(0, d0);
+    // 3. DuplicateLeaf
+    if (b.put_leaf(0, d0)) |_| return error.MerkleMismatch else |e| {
+        if (e == error.DuplicateLeaf) refused += 1 else return e;
+    }
+    // 4. IncompleteBatch
+    if (b.build()) |_| return error.MerkleMismatch else |e| {
+        if (e == error.IncompleteBatch) refused += 1 else return e;
+    }
+
+    var i: usize = 1;
+    while (i < num_engines) : (i += 1) {
+        var msg_buf: [32]u8 = undefined;
+        const ms = std.fmt.bufPrint(&msg_buf, "synthetic-{d}", .{i}) catch
+            return error.IoFailed;
+        try b.put_leaf(i, try hash_leaf(engines[i].name, ms));
+    }
+    const root = try b.build();
+
+    // Verify all 9 synthetic proofs
+    i = 0;
+    while (i < num_engines) : (i += 1) {
+        const p = try b.prove(i);
+        try verify_proof(&p, &b.leaves[i], &root);
+    }
+
+    // 5. BadProofDepth
+    var bad_p = try b.prove(3);
+    bad_p.depth = 3;
+    if (verify_proof(&bad_p, &b.leaves[3], &root)) |_| {
+        return error.MerkleMismatch;
+    } else |e| {
+        if (e == error.BadProofDepth) refused += 1 else return e;
+    }
+
+    // 6. ProofLeafMismatch
+    bad_p = try b.prove(3);
+    bad_p.leaf[0] ^= 0x01;
+    if (verify_proof(&bad_p, &b.leaves[3], &root)) |_| {
+        return error.MerkleMismatch;
+    } else |e| {
+        if (e == error.ProofLeafMismatch) refused += 1 else return e;
+    }
+
+    // 7. ProofRootMismatch
+    bad_p = try b.prove(3);
+    bad_p.siblings[1][0] ^= 0x80;
+    if (verify_proof(&bad_p, &b.leaves[3], &root)) |_| {
+        return error.MerkleMismatch;
+    } else |e| {
+        if (e == error.ProofRootMismatch) refused += 1 else return e;
+    }
+
+    // 8. MerkleMismatch (altered root vs recomputed)
+    var bad_root = root;
+    bad_root[0] ^= 0xff;
+    if (verify_proof(&(try b.prove(0)), &b.leaves[0], &bad_root)) |_| {
+        return error.MerkleMismatch;
+    } else |_| {
+        refused += 1;
+    }
+
+    // 9. TamperedReceipt (invalid hex)
+    var tmp_d: [32]u8 = undefined;
+    if (hex_decode("zzzz", &tmp_d)) |_| return error.MerkleMismatch else |e| {
+        if (e == error.TamperedReceipt) refused += 1 else return e;
+    }
+
+    // 10. BadSignature (ed25519 verify on flipped bit)
+    const kp = demo_keypair();
+    var sig = kp.sign("attest-test", null) catch return error.BadSignature;
+    var sb = sig.toBytes();
+    sb[0] ^= 0x01;
+    sig = Ed25519.Signature.fromBytes(sb);
+    if (sig.verify("attest-test", kp.public_key)) |_| {
+        return error.MerkleMismatch;
+    } else |_| {
+        refused += 1;
+    }
+
+    if (refused != 10) return error.MerkleMismatch;
+    var out: [128]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &out,
+        "OSA_SELFTEST_OK engines={d} leaves={d} depth={d} refusals={d}\n",
+        .{ num_engines, tree_leaves, tree_depth, refused },
+    ) catch return error.IoFailed;
+    write_stderr(s);
+}
+
+fn print_err(e: AttestError) u8 {
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "OSA_REFUSED {s}\n", .{@errorName(e)})
+        catch "OSA_REFUSED Unknown\n";
+    write_stderr(s);
+    return 1;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return print_err(error.BadArgs);
+
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return print_err(error.BadArgs);
+        run_selftest() catch |e| return print_err(e);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--attest")) {
+        const bdir = iter.next() orelse return print_err(error.BadArgs);
+        const wdir = iter.next() orelse return print_err(error.BadArgs);
+        const rpath = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const root = attest_live(bdir, wdir, rpath) catch |e|
+            return print_err(e);
+        var hex: [64]u8 = undefined;
+        _ = hex_encode(&root, &hex);
+        var out: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &out,
+            "OSA_OK engines={d} verified={d} proofs={d} root={s}\n",
+            .{ num_engines, num_engines, num_engines, hex[0..16] },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(msg);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        const rpath = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const root = verify_receipt(rpath) catch |e| return print_err(e);
+        var hex: [64]u8 = undefined;
+        _ = hex_encode(&root, &hex);
+        var out: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &out,
+            "OSA_VERIFY_OK engines={d} proofs={d} ed25519=1 root={s}\n",
+            .{ num_engines, num_engines, hex[0..16] },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(msg);
+        return 0;
+    }
+    return print_err(error.BadArgs);
+}

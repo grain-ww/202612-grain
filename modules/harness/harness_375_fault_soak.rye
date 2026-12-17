@@ -1,0 +1,605 @@
+//! modules/harness/harness_375_fault_soak.rye -- MILESTONE 550 PROOFS!
+//! BION #374: 8-Core 375-Target Ring-3 Harness Fault-Injector Soak!
+//!
+//! Stamp: `20261206.061015`
+//! Ring 3 (`modules/harness`, walled `80`-col room) reaching downward to
+//! Ring 0 (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs
+//! `15` Fault Suites x `25` Targets (`375` targets total) inside a
+//! `131,072 B` Ring-0 Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Fault-kind bounds (`1..5`), severity tier (`1..4`), bounded recovery
+//!     SLA (`1..500 ms`), suite-boundary isolation, monotonic trial epoch, &
+//!     SHA3-256 trial seals,
+//!   - Exact per-suite budget conservation across run pool (`52,500,000`) +
+//!     recovery reserve (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.061015";
+const nl: u8 = 10;
+
+pub const num_suites: usize = 15;
+pub const tgts_per_suite: usize = 25;
+pub const total_tgts: usize = num_suites * tgts_per_suite; // 375
+pub const init_suite_run: u64 = 1_000_000;
+pub const init_suite_rec: u64 = 500_000;
+pub const init_tgt_run: u64 = 100_000;
+pub const init_tgt_rec: u64 = 50_000;
+pub const expected_run: u64 = 52_500_000;
+pub const expected_rec: u64 = 26_250_000;
+pub const total_supply: u64 = expected_run + expected_rec; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const HarnessFaultError = error{
+    SuiteBoundaryViolation,
+    UnknownFaultKind,
+    SeverityOutOfBounds,
+    RecoveryMsOutOfBounds,
+    TrialEpochRegression,
+    InsufficientRecoveryBudget,
+    FaultSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const FaultTrial = struct {
+    suite_id: u16,
+    tgt_id: u16,
+    fault_kind: u16,
+    severity: u16,
+    trial_epoch: u32,
+    recover_ms: u32,
+    run_grant: u64,
+    recover_dues: u64,
+    trial_seal: [32]u8,
+};
+
+pub const FaultSuiteDesk = struct {
+    suite_id: u16,
+    pad: [2]u8,
+    trials_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_rec_ms: u64,
+    run_pool: u64,
+    rec_reserve: u64,
+    suite_fold: [32]u8,
+    suite_root: [32]u8,
+};
+
+pub const FaultTargetState = struct {
+    run_bal: u64,
+    rec_bal: u64,
+    last_epoch: u32,
+    trials_ok: u32,
+    guard_hits: u32,
+    suite_id: u16,
+    tgt_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) HarnessFaultError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].s_start != next or
+            slices[idx].s_end <= slices[idx].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].s_end;
+    }
+    if (next != num_suites) return error.InvalidLanePartition;
+}
+
+fn compute_trial_seal(t: *const FaultTrial) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], t.suite_id, .little);
+    std.mem.writeInt(u16, buf[2..4], t.tgt_id, .little);
+    std.mem.writeInt(u16, buf[4..6], t.fault_kind, .little);
+    std.mem.writeInt(u16, buf[6..8], t.severity, .little);
+    std.mem.writeInt(u32, buf[8..12], t.trial_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], t.recover_ms, .little);
+    std.mem.writeInt(u64, buf[16..24], t.run_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], t.recover_dues, .little);
+    h.update("HARNESS375.FAULT.TRIAL.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_fault_trial(
+    suite_idx: usize,
+    tgt_idx: usize,
+    round: u32,
+) FaultTrial {
+    const kind: u16 = @intCast(1 + ((suite_idx + tgt_idx + round) % 5));
+    const sev: u16 = @intCast(1 + ((suite_idx * 3 + tgt_idx + round) % 4));
+    const rms: u32 = @intCast(
+        10 + ((suite_idx * 23 + tgt_idx * 17 + round * 11) % 240),
+    );
+    const grant: u64 = 160 +
+        ((suite_idx * 13 + tgt_idx * 7 + round * 5) % 341);
+    const dues: u64 = 80 +
+        ((suite_idx * 7 + tgt_idx * 5 + round * 3) % 171);
+    var t: FaultTrial = .{
+        .suite_id = @intCast(suite_idx),
+        .tgt_id = @intCast(tgt_idx),
+        .fault_kind = kind,
+        .severity = sev,
+        .trial_epoch = round + 1,
+        .recover_ms = rms,
+        .run_grant = grant,
+        .recover_dues = dues,
+        .trial_seal = @splat(0),
+    };
+    t.trial_seal = compute_trial_seal(&t);
+    return t;
+}
+
+pub fn admit_fault_trial(
+    desk: *FaultSuiteDesk,
+    tgt: *FaultTargetState,
+    t: *const FaultTrial,
+) HarnessFaultError!void {
+    if (t.suite_id != desk.suite_id or t.suite_id != tgt.suite_id) {
+        return error.SuiteBoundaryViolation;
+    }
+    if (t.fault_kind == 0 or t.fault_kind > 5) {
+        return error.UnknownFaultKind;
+    }
+    if (t.severity == 0 or t.severity > 4) {
+        return error.SeverityOutOfBounds;
+    }
+    if (t.recover_ms == 0 or t.recover_ms > 500) {
+        return error.RecoveryMsOutOfBounds;
+    }
+    if (t.trial_epoch <= tgt.last_epoch) {
+        return error.TrialEpochRegression;
+    }
+    if (desk.run_pool < t.run_grant or tgt.rec_bal < t.recover_dues) {
+        return error.InsufficientRecoveryBudget;
+    }
+
+    const expected = compute_trial_seal(t);
+    if (!std.mem.eql(u8, &expected, &t.trial_seal)) {
+        return error.FaultSealMismatch;
+    }
+
+    desk.run_pool -= t.run_grant;
+    tgt.run_bal += t.run_grant;
+    tgt.rec_bal -= t.recover_dues;
+    desk.rec_reserve += t.recover_dues;
+
+    // Commutative XOR-of-SHA3-256 suite fold into FaultSuiteDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], t.suite_id, .little);
+    std.mem.writeInt(u16, meta[2..4], t.tgt_id, .little);
+    std.mem.writeInt(u32, meta[4..8], t.trial_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], t.recover_ms, .little);
+    h.update("HARNESS375.FAULT.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.suite_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    tgt.last_epoch = t.trial_epoch;
+    tgt.trials_ok += 1;
+    tgt.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.trials_ok += 1;
+    desk.total_rec_ms += t.recover_ms;
+}
+
+pub fn run_suite(
+    desk: *FaultSuiteDesk,
+    tgts: []FaultTargetState,
+    suite_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < tgts_per_suite) : (step += 1) {
+            const k = if (reverse) tgts_per_suite - 1 - step else step;
+            const trial = make_fault_trial(suite_idx, k, r);
+            if ((k + r) % 5 == 0) {
+                var bad = trial;
+                const mode = (suite_idx + k + r) % 4;
+                if (mode == 0) {
+                    bad.fault_kind = 9;
+                } else if (mode == 1) {
+                    bad.severity = 8;
+                } else if (mode == 2) {
+                    bad.recover_ms = 999;
+                } else {
+                    bad.trial_seal[0] ^= 0x2a;
+                }
+                const res = admit_fault_trial(desk, &tgts[k], &bad);
+                assert(res == error.UnknownFaultKind or
+                    res == error.SeverityOutOfBounds or
+                    res == error.RecoveryMsOutOfBounds or
+                    res == error.FaultSealMismatch);
+                desk.guard_refusals += 1;
+                tgts[k].guard_hits += 1;
+            }
+            admit_fault_trial(desk, &tgts[k], &trial) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.suite_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.trials_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_rec_ms, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.run_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.rec_reserve, .little);
+    h.update("HARNESS375.FAULT.SUITE.V1:");
+    h.update(&buf);
+    h.update(&desk.suite_fold);
+    h.final(&desk.suite_root);
+}
+
+const WorkerCtx = struct {
+    desks: []FaultSuiteDesk,
+    tgts: []FaultTargetState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var su = ctx.slice.s_start;
+    while (su < ctx.slice.s_end) : (su += 1) {
+        const base = su * tgts_per_suite;
+        run_suite(
+            &ctx.desks[su],
+            ctx.tgts[base .. base + tgts_per_suite],
+            su,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    trials_ok: u64,
+    guard_refusals: u64,
+    total_rec_ms: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []FaultSuiteDesk, tgts: []FaultTargetState } {
+    const d_bytes = region.alloc(
+        @intCast(num_suites * @sizeOf(FaultSuiteDesk)),
+    ) catch unreachable;
+    const t_bytes = region.alloc(
+        @intCast(total_tgts * @sizeOf(FaultTargetState)),
+    ) catch unreachable;
+    const desks: []FaultSuiteDesk = @alignCast(
+        std.mem.bytesAsSlice(FaultSuiteDesk, d_bytes),
+    );
+    const tgts: []FaultTargetState = @alignCast(
+        std.mem.bytesAsSlice(FaultTargetState, t_bytes),
+    );
+
+    var su: usize = 0;
+    while (su < num_suites) : (su += 1) {
+        desks[su] = .{
+            .suite_id = @intCast(su),
+            .pad = .{ 0, 0 },
+            .trials_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_rec_ms = 0,
+            .run_pool = init_suite_run,
+            .rec_reserve = init_suite_rec,
+            .suite_fold = @splat(0),
+            .suite_root = @splat(0),
+        };
+        var k: usize = 0;
+        while (k < tgts_per_suite) : (k += 1) {
+            tgts[su * tgts_per_suite + k] = .{
+                .run_bal = init_tgt_run,
+                .rec_bal = init_tgt_rec,
+                .last_epoch = 0,
+                .trials_ok = 0,
+                .guard_hits = 0,
+                .suite_id = @intCast(su),
+                .tgt_id = @intCast(k),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .tgts = tgts };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) HarnessFaultError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .tgts = world.tgts,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var su: usize = 0;
+        while (su < num_suites) : (su += 1) {
+            const base = su * tgts_per_suite;
+            run_suite(
+                &world.desks[su],
+                world.tgts[base .. base + tgts_per_suite],
+                su,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var trials_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var rec_ms_sum: u64 = 0;
+    var run_sum: u64 = 0;
+    var rec_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("HARNESS375.FAULT.ROOT.V1:");
+    for (world.desks) |d| {
+        trials_ok += d.trials_ok;
+        guard_ref += d.guard_refusals;
+        rec_ms_sum += d.total_rec_ms;
+        run_sum += d.run_pool;
+        rec_sum += d.rec_reserve;
+        gh.update(&d.suite_root);
+    }
+    for (world.tgts) |tg| {
+        if (tg.trials_ok == rounds) quorum += 1;
+        run_sum += tg.run_bal;
+        rec_sum += tg.rec_bal;
+    }
+
+    if (quorum != total_tgts) return error.QuorumShortfall;
+    const supply_sum = run_sum + rec_sum;
+    if (run_sum != expected_run or rec_sum != expected_rec or
+        supply_sum != total_supply or trials_ok != total_tgts * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .trials_ok = trials_ok,
+        .guard_refusals = guard_ref,
+        .total_rec_ms = rec_ms_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: HarnessFaultError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. SuiteBoundaryViolation
+    var t1 = make_fault_trial(0, 0, 0);
+    t1.suite_id = 8;
+    expect_err(
+        admit_fault_trial(&world.desks[0], &world.tgts[0], &t1),
+        error.SuiteBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. UnknownFaultKind
+    var t2 = make_fault_trial(0, 0, 0);
+    t2.fault_kind = 0;
+    expect_err(
+        admit_fault_trial(&world.desks[0], &world.tgts[0], &t2),
+        error.UnknownFaultKind,
+    );
+    ref += 1;
+
+    // 3. SeverityOutOfBounds
+    var t3 = make_fault_trial(0, 0, 0);
+    t3.severity = 7;
+    expect_err(
+        admit_fault_trial(&world.desks[0], &world.tgts[0], &t3),
+        error.SeverityOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientRecoveryBudget
+    var t4 = make_fault_trial(0, 0, 0);
+    t4.run_grant = init_suite_run + 1;
+    expect_err(
+        admit_fault_trial(&world.desks[0], &world.tgts[0], &t4),
+        error.InsufficientRecoveryBudget,
+    );
+    ref += 1;
+
+    // 5. FaultSealMismatch
+    var t5 = make_fault_trial(0, 0, 0);
+    t5.trial_seal[0] ^= 0xff;
+    expect_err(
+        admit_fault_trial(&world.desks[0], &world.tgts[0], &t5),
+        error.FaultSealMismatch,
+    );
+    ref += 1;
+
+    // 6. TrialEpochRegression
+    const t6 = make_fault_trial(0, 0, 0);
+    admit_fault_trial(&world.desks[0], &world.tgts[0], &t6) catch unreachable;
+    expect_err(
+        admit_fault_trial(&world.desks[0], &world.tgts[0], &t6),
+        error.TrialEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].s_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "HARNESS375.FAULT.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: HarnessFaultError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("HARNESS375.FAULT.SUITE.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: harness_375_fault_soak -- 375 targets (15x25), 8 workers, " ++
+            "{d} rounds, {d} trials (rec_ms={d}, supply={d} drift=0, {d} " ++
+            "guard-ref), fwd==rev, quorum={d}/375, Tally Region {d}/{d} " ++
+            "B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.trials_ok,
+            par_fwd.total_rec_ms,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

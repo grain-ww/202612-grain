@@ -1,0 +1,974 @@
+//! 20261214.135700-est -- Cached Glow Build Driver (`grain-ww glow`, #633).
+//!
+//! Zero-`-lc`, zero-heap, zero-shell `.glow` -> `.rye` -> native ELF build
+//! driver closing Glow Blocker B6 permanently:
+//!   - SHA3-256 `.glowkey` cache over source bytes, optional harness bytes,
+//!     and `glowc` binary stat (size + mtime) -> `< 2 ms` warm cache hits!
+//!   - Direct Linux `fork` + `execve` into `tools/.build/glowc` and
+//!     `languages/rye/bin/rye` with `RYE_PID_SHADOWS=1` injected into `envp`.
+//!   - Optional Ed25519 receipt sealing (`--receipt=<path>`) & `--verify`.
+//! CLI: `--selftest`, `emit <in.glow> <out.rye>`,
+//!      `build <in.glow> -femit-bin=<bin> [--harness=<h.rye>] [--force]`
+//!      `[--receipt=<r.kyri>]`, `--verify <receipt.kyri>`.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../../../modules/tally/metal_io.rye");
+const rsign = @import("../../../modules/tally/receipt_sign.rye");
+
+const receipt_domain = "grain-glow-build-driver-bion-633-v1";
+const glowc_bin = "tools/.build/glowc";
+const stage2_glowc_bin = "tools/.build/glow_compiler/stage2_glowc";
+const rye_bin = "languages/rye/bin/rye";
+const max_src: usize = 65536;
+const max_env: usize = 256;
+
+const GbError = error{
+    BadArgs,
+    NotGlowFile,
+    MissingSource,
+    MissingOutput,
+    MissingCompiler,
+    CompileFailed,
+    RyeBuildFailed,
+    PathTooLong,
+    KernelFailed,
+    IoFailed,
+    HexLength,
+    HexChar,
+    TamperedReceipt,
+    BadSignature,
+    MirrorDrift,
+};
+
+const BuildSpec = struct {
+    src: []const u8 = "",
+    out_bin: []const u8 = "",
+    harness: []const u8 = "",
+    receipt: []const u8 = "",
+    compiler: []const u8 = glowc_bin,
+    compiler_explicit: bool = false,
+    force: bool = false,
+    emit_exe: bool = false,
+};
+
+fn ends_with(s: []const u8, suf: []const u8) bool {
+    return std.mem.endsWith(u8, s, suf);
+}
+
+fn check_exec(path: []const u8) GbError!void {
+    if (path.len == 0 or path.len >= 255) return error.PathTooLong;
+    var zb: [256]u8 = undefined;
+    @memcpy(zb[0..path.len], path);
+    zb[path.len] = 0;
+    const rc = linux.access(@ptrCast(&zb), linux.X_OK);
+    if (linux.errno(rc) != .SUCCESS) return error.MissingCompiler;
+}
+
+fn stat_size_mtime(path: []const u8) GbError!struct { sz: u64, mt: i64 } {
+    if (path.len == 0 or path.len >= 255) return error.PathTooLong;
+    var zb: [256]u8 = undefined;
+    @memcpy(zb[0..path.len], path);
+    zb[path.len] = 0;
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(
+        linux.AT.FDCWD,
+        @ptrCast(&zb),
+        0,
+        linux.STATX.BASIC_STATS,
+        &st,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.MissingCompiler;
+    return .{
+        .sz = st.size,
+        .mt = st.mtime.sec,
+    };
+}
+
+fn compute_glowkey(
+    src_bytes: []const u8,
+    harness_bytes: []const u8,
+    glowc_sz: u64,
+    glowc_mt: i64,
+    out_hex: *[64]u8,
+) []const u8 {
+    var h = Sha3.init(.{});
+    h.update("grain-glowkey-v1|");
+    h.update(src_bytes);
+    h.update("|harness|");
+    h.update(harness_bytes);
+    var meta: [64]u8 = undefined;
+    const m = std.fmt.bufPrint(&meta, "|{d}|{d}", .{
+        glowc_sz,
+        glowc_mt,
+    }) catch "|0|0";
+    h.update(m);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return mio.hex_encode(&dig, out_hex);
+}
+
+fn cache_is_fresh(bin_path: []const u8, expected_hex: []const u8) bool {
+    check_exec(bin_path) catch return false;
+    var kpath: [300]u8 = undefined;
+    const kp = std.fmt.bufPrint(&kpath, "{s}.glowkey", .{bin_path}) catch {
+        return false;
+    };
+    var kbuf: [128]u8 = undefined;
+    const got = mio.read_all(kp, &kbuf) catch return false;
+    const trimmed = std.mem.trim(u8, got, " \t\r\n");
+    return std.mem.eql(u8, trimmed, expected_hex);
+}
+
+fn run_child(
+    argv_slices: []const []const u8,
+    parent_env: []const ?[*:0]const u8,
+    add_pid_shadows: bool,
+) GbError!u8 {
+    if (argv_slices.len == 0 or argv_slices.len > 8) return error.BadArgs;
+    try check_exec(argv_slices[0]);
+
+    var zbufs: [8][300]u8 = undefined;
+    var argv_ptrs: [9]?[*:0]const u8 = @splat(null);
+    var i: usize = 0;
+    while (i < argv_slices.len) : (i += 1) {
+        const s = argv_slices[i];
+        if (s.len >= 299) return error.PathTooLong;
+        @memcpy(zbufs[i][0..s.len], s);
+        zbufs[i][s.len] = 0;
+        argv_ptrs[i] = @ptrCast(&zbufs[i]);
+    }
+
+    var env_ptrs: [max_env + 2]?[*:0]const u8 = @splat(null);
+    var ecount: usize = 0;
+    for (parent_env) |maybe_ep| {
+        const ep = maybe_ep orelse break;
+        if (ecount >= max_env) break;
+        env_ptrs[ecount] = ep;
+        ecount += 1;
+    }
+    if (add_pid_shadows) {
+        env_ptrs[ecount] = "RYE_PID_SHADOWS=1";
+        ecount += 1;
+    }
+    env_ptrs[ecount] = null;
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        const zp: [*:0]const u8 = @ptrCast(&zbufs[0]);
+        _ = linux.execve(zp, @ptrCast(&argv_ptrs), @ptrCast(&env_ptrs));
+        linux.exit_group(127);
+    }
+
+    var status: i32 = 0;
+    while (true) {
+        const wrc = linux.waitpid(pid, &status, 0);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.KernelFailed;
+        break;
+    }
+    const u_st: u32 = @bitCast(status);
+    if ((u_st & 0x7f) != 0) return 128;
+    return @intCast((u_st >> 8) & 0xff);
+}
+
+fn parse_build_args(args: []const []const u8) GbError!BuildSpec {
+    var spec: BuildSpec = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.startsWith(u8, a, "-femit-bin=")) {
+            spec.out_bin = a["-femit-bin=".len..];
+        } else if (std.mem.startsWith(u8, a, "--harness=")) {
+            spec.harness = a["--harness=".len..];
+        } else if (std.mem.startsWith(u8, a, "--receipt=")) {
+            spec.receipt = a["--receipt=".len..];
+        } else if (std.mem.startsWith(u8, a, "--compiler=")) {
+            spec.compiler = a["--compiler=".len..];
+            spec.compiler_explicit = true;
+        } else if (std.mem.eql(u8, a, "--selfhost")) {
+            spec.compiler = stage2_glowc_bin;
+            spec.compiler_explicit = true;
+        } else if (std.mem.eql(u8, a, "--stage0")) {
+            spec.compiler = glowc_bin;
+            spec.compiler_explicit = true;
+        } else if (std.mem.eql(u8, a, "--force")) {
+            spec.force = true;
+        } else if (std.mem.eql(u8, a, "--emit-exe")) {
+            spec.emit_exe = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.BadArgs;
+        } else if (spec.src.len == 0) {
+            spec.src = a;
+        } else {
+            return error.BadArgs;
+        }
+    }
+    if (spec.src.len == 0) return error.MissingSource;
+    if (!ends_with(spec.src, ".glow")) return error.NotGlowFile;
+    if (spec.out_bin.len == 0) return error.MissingOutput;
+    if (!spec.compiler_explicit) {
+        if (check_exec(stage2_glowc_bin)) |_| {
+            spec.compiler = stage2_glowc_bin;
+        } else |_| {}
+    }
+    return spec;
+}
+
+fn write_receipt(
+    rpath: []const u8,
+    src_path: []const u8,
+    bin_path: []const u8,
+    key_hex: []const u8,
+    hit: bool,
+) GbError!void {
+    var bbuf: [768]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &bbuf,
+        "schema grain-glow-build-v1\n" ++
+            "src {s}\nbin {s}\nkey {s}\nhit {d}\n",
+        .{ src_path, bin_path, key_hex, @as(u8, if (hit) 1 else 0) },
+    ) catch return error.IoFailed;
+    rsign.write_signed_receipt(rpath, body, receipt_domain) catch |e| {
+        return switch (e) {
+            error.IoFailed => error.IoFailed,
+            error.TamperedReceipt => error.TamperedReceipt,
+            error.BadSignature => error.BadSignature,
+        };
+    };
+}
+
+fn verify_receipt(rpath: []const u8) GbError!void {
+    var buf: [2048]u8 = undefined;
+    const raw = mio.read_all(rpath, &buf) catch return error.IoFailed;
+    const pub_pos = std.mem.indexOf(u8, raw, "\npub ") orelse
+        return error.TamperedReceipt;
+    const body = raw[0 .. pub_pos + 1];
+    const tail = raw[pub_pos + 1 ..];
+    var pub_hex: []const u8 = "";
+    var sig_hex: []const u8 = "";
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "pub ")) {
+            pub_hex = line["pub ".len..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sig_hex = line["sig ".len..];
+        }
+    }
+    const ok = std.mem.startsWith(u8, body, "schema grain-glow-build-v1\n") and
+        std.mem.indexOf(u8, body, "\nkey ") != null;
+    if (pub_hex.len != 64 or sig_hex.len != 128) return error.TamperedReceipt;
+    rsign.verify_signed_receipt(
+        body,
+        pub_hex,
+        sig_hex,
+        receipt_domain,
+        ok,
+    ) catch |e| {
+        return switch (e) {
+            error.IoFailed => error.IoFailed,
+            error.TamperedReceipt => error.TamperedReceipt,
+            error.BadSignature => error.BadSignature,
+        };
+    };
+}
+
+const GlowDep = struct {
+    alias: [64]u8 = undefined,
+    alias_len: usize = 0,
+    src_path: [256]u8 = undefined,
+    src_len: usize = 0,
+};
+
+fn dir_of(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |sl| {
+        return path[0..sl];
+    }
+    return ".";
+}
+
+fn add_glow_deps_from(
+    entry_path: []const u8,
+    src_bytes: []const u8,
+    deps_out: *[16]GlowDep,
+    count: *usize,
+) GbError!void {
+    const base_dir = dir_of(entry_path);
+    var it = std.mem.splitScalar(u8, src_bytes, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "/-") and
+            !std.mem.startsWith(u8, line, "/+"))
+        {
+            continue;
+        }
+        const spec = std.mem.trim(u8, line[2..], " \t");
+        var alias: []const u8 = spec;
+        var path: []const u8 = spec;
+        if (std.mem.indexOfScalar(u8, spec, '=')) |eq| {
+            alias = spec[0..eq];
+            path = spec[eq + 1 ..];
+        } else if (std.mem.lastIndexOfScalar(u8, spec, '/')) |sl| {
+            alias = spec[sl + 1 ..];
+        }
+        if (!std.mem.endsWith(u8, path, ".glow")) continue;
+        if (alias.len == 0 or alias.len >= 64) return error.PathTooLong;
+        var norm: [64]u8 = undefined;
+        var ai: usize = 0;
+        while (ai < alias.len) : (ai += 1) {
+            norm[ai] = if (alias[ai] == '-') '_' else alias[ai];
+        }
+        var dup = false;
+        var k: usize = 0;
+        while (k < count.*) : (k += 1) {
+            if (deps_out[k].alias_len == alias.len and
+                std.mem.eql(
+                    u8,
+                    deps_out[k].alias[0..alias.len],
+                    norm[0..alias.len],
+                ))
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (count.* >= 16) return error.PathTooLong;
+        var d = &deps_out[count.*];
+        @memcpy(d.alias[0..alias.len], norm[0..alias.len]);
+        d.alias_len = alias.len;
+        const full = std.fmt.bufPrint(
+            &d.src_path,
+            "{s}/{s}",
+            .{ base_dir, path },
+        ) catch return error.PathTooLong;
+        d.src_len = full.len;
+        count.* += 1;
+    }
+}
+
+fn scan_glow_deps(
+    entry_path: []const u8,
+    src_bytes: []const u8,
+    deps_out: *[16]GlowDep,
+) GbError!usize {
+    var count: usize = 0;
+    try add_glow_deps_from(entry_path, src_bytes, deps_out, &count);
+    var qi: usize = 0;
+    while (qi < count) : (qi += 1) {
+        var dbuf: [max_src]u8 = undefined;
+        const dp = deps_out[qi].src_path[0..deps_out[qi].src_len];
+        const dbytes = mio.read_all(dp, &dbuf) catch {
+            return error.MissingSource;
+        };
+        try add_glow_deps_from(dp, dbytes, deps_out, &count);
+    }
+    return count;
+}
+
+fn do_build(
+    spec: BuildSpec,
+    parent_env: []const ?[*:0]const u8,
+) GbError!void {
+    var sbuf: [max_src]u8 = undefined;
+    const src_bytes = mio.read_all(spec.src, &sbuf) catch {
+        return error.MissingSource;
+    };
+    var deps: [16]GlowDep = undefined;
+    const n_deps = try scan_glow_deps(spec.src, src_bytes, &deps);
+
+    var hbuf: [max_src]u8 = undefined;
+    const har_bytes: []const u8 = if (spec.harness.len > 0)
+        (mio.read_all(spec.harness, &hbuf) catch return error.MissingSource)
+    else
+        "";
+    const gst = try stat_size_mtime(spec.compiler);
+
+    // Fold entry, harness, imported .glow deps, and glowc stat into key.
+    var kh = Sha3.init(.{});
+    kh.update("grain-glowkey-v2|");
+    kh.update(src_bytes);
+    kh.update("|harness|");
+    kh.update(har_bytes);
+    var di: usize = 0;
+    while (di < n_deps) : (di += 1) {
+        var dbuf: [max_src]u8 = undefined;
+        const dbytes = mio.read_all(
+            deps[di].src_path[0..deps[di].src_len],
+            &dbuf,
+        ) catch return error.MissingSource;
+        kh.update("|dep|");
+        kh.update(deps[di].alias[0..deps[di].alias_len]);
+        kh.update("|");
+        kh.update(dbytes);
+    }
+    var meta: [64]u8 = undefined;
+    const m = std.fmt.bufPrint(&meta, "|{d}|{d}|{d}", .{
+        gst.sz,
+        gst.mt,
+        @as(u8, if (spec.emit_exe) 1 else 0),
+    }) catch "|0|0|0";
+    kh.update(m);
+    var dig: [32]u8 = undefined;
+    kh.final(&dig);
+    var khex: [64]u8 = undefined;
+    const key = mio.hex_encode(&dig, &khex);
+
+    if (!spec.force and cache_is_fresh(spec.out_bin, key)) {
+        if (spec.receipt.len > 0) {
+            try write_receipt(spec.receipt, spec.src, spec.out_bin, key, true);
+        }
+        var ob: [384]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &ob,
+            "GLOW_BUILD_CACHE_HIT bin={s} key={s}\n",
+            .{ spec.out_bin, key[0..16] },
+        ) catch return error.IoFailed;
+        mio.write_stdout(msg);
+        return;
+    }
+
+    // Pre-compile every Sheaf-imported `.glow` dependency!
+    const out_dir = dir_of(spec.out_bin);
+    di = 0;
+    while (di < n_deps) : (di += 1) {
+        var dep_out: [320]u8 = undefined;
+        const dep_rye = std.fmt.bufPrint(
+            &dep_out,
+            "{s}/{s}.emitted.rye",
+            .{ out_dir, deps[di].alias[0..deps[di].alias_len] },
+        ) catch return error.PathTooLong;
+        const d_rc = try run_child(
+            &.{
+                spec.compiler,
+                "--compile",
+                deps[di].src_path[0..deps[di].src_len],
+                dep_rye,
+            },
+            parent_env,
+            false,
+        );
+        if (d_rc != 0) return error.CompileFailed;
+    }
+
+    var epath_buf: [320]u8 = undefined;
+    const emit_path = std.fmt.bufPrint(
+        &epath_buf,
+        "{s}.emitted.rye",
+        .{spec.out_bin},
+    ) catch return error.PathTooLong;
+
+    const c_rc = if (spec.emit_exe)
+        try run_child(
+            &.{ spec.compiler, "--compile", spec.src, emit_path, "--emit-exe" },
+            parent_env,
+            false,
+        )
+    else
+        try run_child(
+            &.{ spec.compiler, "--compile", spec.src, emit_path },
+            parent_env,
+            false,
+        );
+    if (c_rc != 0) return error.CompileFailed;
+
+    const rye_target: []const u8 = if (spec.harness.len > 0)
+        spec.harness
+    else
+        emit_path;
+    var fbin_buf: [320]u8 = undefined;
+    const fbin_arg = std.fmt.bufPrint(
+        &fbin_buf,
+        "-femit-bin={s}",
+        .{spec.out_bin},
+    ) catch return error.PathTooLong;
+
+    const r_rc = try run_child(
+        &.{ rye_bin, "build", rye_target, fbin_arg },
+        parent_env,
+        true,
+    );
+    if (r_rc != 0) return error.RyeBuildFailed;
+
+    var kpath_buf: [320]u8 = undefined;
+    const kpath = std.fmt.bufPrint(
+        &kpath_buf,
+        "{s}.glowkey",
+        .{spec.out_bin},
+    ) catch return error.PathTooLong;
+    var kline: [80]u8 = undefined;
+    const kl = std.fmt.bufPrint(&kline, "{s}\n", .{key}) catch {
+        return error.IoFailed;
+    };
+    mio.write_atomic(kpath, kl) catch return error.IoFailed;
+
+    if (spec.receipt.len > 0) {
+        try write_receipt(spec.receipt, spec.src, spec.out_bin, key, false);
+    }
+    var ob: [384]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &ob,
+        "GLOW_BUILD_OK bin={s} key={s}\n",
+        .{ spec.out_bin, key[0..16] },
+    ) catch return error.IoFailed;
+    mio.write_stdout(msg);
+}
+
+fn run_selftest() GbError!void {
+    // 1. Deterministic .glowkey parity & sensitivity
+    var h1: [64]u8 = undefined;
+    var h2: [64]u8 = undefined;
+    var h3: [64]u8 = undefined;
+    const k1 = compute_glowkey("/! 1024\n", "", 100, 200, &h1);
+    const k2 = compute_glowkey("/! 1024\n", "", 100, 200, &h2);
+    const k3 = compute_glowkey("/! 2048\n", "", 100, 200, &h3);
+    if (!std.mem.eql(u8, k1, k2)) return error.CompileFailed;
+    if (std.mem.eql(u8, k1, k3)) return error.CompileFailed;
+
+    // 2. Non-.glow source refused
+    if (parse_build_args(&.{ "foo.txt", "-femit-bin=out" })) |_| {
+        return error.BadArgs;
+    } else |e| {
+        if (e != error.NotGlowFile) return error.BadArgs;
+    }
+
+    // 3. Missing output refused
+    if (parse_build_args(&.{"foo.glow"})) |_| {
+        return error.BadArgs;
+    } else |e| {
+        if (e != error.MissingOutput) return error.BadArgs;
+    }
+
+    // 4. Missing source refused
+    if (parse_build_args(&.{"-femit-bin=out"})) |_| {
+        return error.BadArgs;
+    } else |e| {
+        if (e != error.MissingSource) return error.BadArgs;
+    }
+
+    // 5. Unknown flag refused
+    if (parse_build_args(&.{ "--bogus", "a.glow", "-femit-bin=b" })) |_| {
+        return error.BadArgs;
+    } else |e| {
+        if (e != error.BadArgs) return error.BadArgs;
+    }
+
+    // 6. Valid build args accepted
+    const ok = try parse_build_args(&.{
+        "a.glow",
+        "-femit-bin=out/a",
+        "--harness=h.rye",
+        "--force",
+    });
+    if (!ok.force or !std.mem.eql(u8, ok.out_bin, "out/a")) {
+        return error.BadArgs;
+    }
+
+    // 7. Missing cache bin reports cold
+    if (cache_is_fresh("tools/.build/nonexistent_glow_999", k1)) {
+        return error.CompileFailed;
+    }
+
+    // 8. Signed receipt roundtrip + tamper refusal
+    const tmp = "/tmp/glow_build_st_633.kyri";
+    try write_receipt(tmp, "a.glow", "out/a", k1, false);
+    try verify_receipt(tmp);
+    mio.write_atomic(tmp, "schema bad\npayload x\n") catch {
+        return error.IoFailed;
+    };
+    if (verify_receipt(tmp)) |_| {
+        return error.TamperedReceipt;
+    } else |_| {}
+
+    mio.write_stdout(
+        "GLOW_BUILD_SELFTEST_OK checks=8 cache=glowkey pid_shadows=1\n",
+    );
+}
+
+fn base_stem(path: []const u8) []const u8 {
+    const b = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i|
+        path[i + 1 ..]
+    else
+        path;
+    return if (std.mem.endsWith(u8, b, ".glow"))
+        b[0 .. b.len - 5]
+    else
+        b;
+}
+
+fn dir_depth(dir: []const u8) usize {
+    if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return 0;
+    var d: usize = 1;
+    for (dir) |ch| {
+        if (ch == '/') d += 1;
+    }
+    return d;
+}
+
+fn ensure_dir(path: []const u8) GbError!void {
+    if (path.len == 0 or path.len >= 255) return error.PathTooLong;
+    var zb: [256]u8 = undefined;
+    @memcpy(zb[0..path.len], path);
+    zb[path.len] = 0;
+    const rc = linux.mkdir(@ptrCast(&zb), 0o755);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS and e != .EXIST) return error.IoFailed;
+}
+
+const RawImp = struct {
+    alias: [64]u8 = undefined,
+    alen: usize = 0,
+    target: [200]u8 = undefined,
+    tlen: usize = 0,
+};
+
+fn collect_mirror_imps(
+    src_bytes: []const u8,
+    imps_out: *[16]RawImp,
+) GbError!usize {
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, src_bytes, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "/-") and
+            !std.mem.startsWith(u8, line, "/+"))
+        {
+            continue;
+        }
+        const spec = std.mem.trim(u8, line[2..], " \t");
+        var alias: []const u8 = spec;
+        var path: []const u8 = spec;
+        if (std.mem.indexOfScalar(u8, spec, '=')) |eq| {
+            alias = spec[0..eq];
+            path = spec[eq + 1 ..];
+        } else if (std.mem.lastIndexOfScalar(u8, spec, '/')) |sl| {
+            alias = spec[sl + 1 ..];
+        }
+        if (!std.mem.endsWith(u8, path, ".glow")) continue;
+        if (count >= 16 or alias.len == 0 or alias.len >= 64) {
+            return error.PathTooLong;
+        }
+        var m = &imps_out[count];
+        var ai: usize = 0;
+        while (ai < alias.len) : (ai += 1) {
+            m.alias[ai] = if (alias[ai] == '-') '_' else alias[ai];
+        }
+        m.alen = alias.len;
+        const dstem = base_stem(path);
+        const tgt = if (std.mem.lastIndexOfScalar(u8, path, '/')) |sl|
+            std.fmt.bufPrint(
+                &m.target,
+                "../{s}/rye/{s}.rye",
+                .{ path[0..sl], dstem },
+            ) catch return error.PathTooLong
+        else
+            std.fmt.bufPrint(
+                &m.target,
+                "{s}.rye",
+                .{dstem},
+            ) catch return error.PathTooLong;
+        m.tlen = tgt.len;
+        count += 1;
+    }
+    return count;
+}
+
+fn rewrite_mirror_rye(
+    raw_rye: []const u8,
+    src_stem: []const u8,
+    sha16: []const u8,
+    comp_tag: []const u8,
+    mirror_depth: usize,
+    imps: []const RawImp,
+    out_buf: []u8,
+) GbError![]const u8 {
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(
+        out_buf[pos..],
+        "//! LOWERED_FROM ../{s}.glow sha3={s} compiler={s}\n",
+        .{ src_stem, sha16, comp_tag },
+    ) catch return error.IoFailed;
+    pos += hdr.len;
+
+    var up_b: [64]u8 = undefined;
+    var up_len: usize = 0;
+    var d: usize = 0;
+    while (d < mirror_depth) : (d += 1) {
+        if (up_len + 3 > up_b.len) return error.PathTooLong;
+        @memcpy(up_b[up_len .. up_len + 3], "../");
+        up_len += 3;
+    }
+    const up = up_b[0..up_len];
+
+    var lit = std.mem.splitScalar(u8, raw_rye, '\n');
+    var first = true;
+    while (lit.next()) |line| {
+        if (!first) {
+            if (pos >= out_buf.len) return error.IoFailed;
+            out_buf[pos] = '\n';
+            pos += 1;
+        }
+        first = false;
+        var wrote = false;
+        if (std.mem.indexOf(u8, line, "@import(\"")) |qi| {
+            const pstart = qi + 9;
+            if (std.mem.indexOfScalarPos(u8, line, pstart, '"')) |qe| {
+                const old_p = line[pstart..qe];
+                if (std.mem.endsWith(u8, old_p, ".emitted.rye")) {
+                    const al = old_p[0 .. old_p.len - 12];
+                    for (imps) |im| {
+                        if (std.mem.eql(u8, al, im.alias[0..im.alen])) {
+                            const tgt = im.target[0..im.tlen];
+                            const seg = std.fmt.bufPrint(
+                                out_buf[pos..],
+                                "{s}{s}{s}",
+                                .{ line[0..pstart], tgt, line[qe..] },
+                            ) catch return error.IoFailed;
+                            pos += seg.len;
+                            wrote = true;
+                            break;
+                        }
+                    }
+                } else if (std.mem.startsWith(u8, old_p, "../../../modules/")) {
+                    const rest = old_p[9..];
+                    const seg = std.fmt.bufPrint(
+                        out_buf[pos..],
+                        "{s}{s}{s}{s}",
+                        .{ line[0..pstart], up, rest, line[qe..] },
+                    ) catch return error.IoFailed;
+                    pos += seg.len;
+                    wrote = true;
+                }
+            }
+        }
+        if (!wrote) {
+            if (pos + line.len > out_buf.len) return error.IoFailed;
+            @memcpy(out_buf[pos .. pos + line.len], line);
+            pos += line.len;
+        }
+    }
+    return out_buf[0..pos];
+}
+
+fn do_lower(
+    src_path: []const u8,
+    check_only: bool,
+    parent_env: []const ?[*:0]const u8,
+) GbError!void {
+    if (!ends_with(src_path, ".glow")) return error.NotGlowFile;
+    var sbuf: [max_src]u8 = undefined;
+    const src_bytes = mio.read_all(src_path, &sbuf) catch {
+        return error.MissingSource;
+    };
+    var dig: [32]u8 = undefined;
+    Sha3.hash(src_bytes, &dig, .{});
+    var hx: [64]u8 = undefined;
+    const sha_full = mio.hex_encode(&dig, &hx);
+    const sha16 = sha_full[0..16];
+
+    var comp: []const u8 = glowc_bin;
+    const comp_tag: []const u8 = "glowc";
+    if (check_exec(stage2_glowc_bin)) |_| {
+        comp = stage2_glowc_bin;
+    } else |_| {}
+
+    const base_dir = dir_of(src_path);
+    const stem = base_stem(src_path);
+    var mdir_b: [256]u8 = undefined;
+    const mdir = std.fmt.bufPrint(&mdir_b, "{s}/rye", .{base_dir}) catch {
+        return error.PathTooLong;
+    };
+    var mpath_b: [256]u8 = undefined;
+    const mpath = std.fmt.bufPrint(
+        &mpath_b,
+        "{s}/{s}.rye",
+        .{ mdir, stem },
+    ) catch return error.PathTooLong;
+
+    var tmp_b: [160]u8 = undefined;
+    const tmp_p = std.fmt.bufPrint(
+        &tmp_b,
+        "/tmp/glow_lower_{s}_{s}.rye",
+        .{ stem, sha16[0..8] },
+    ) catch return error.PathTooLong;
+    const rc = try run_child(
+        &.{ comp, "--compile", src_path, tmp_p },
+        parent_env,
+        false,
+    );
+    if (rc != 0) return error.CompileFailed;
+
+    var rbuf: [max_src * 2]u8 = undefined;
+    const raw_rye = mio.read_all(tmp_p, &rbuf) catch return error.IoFailed;
+    var tmp_z: [161]u8 = undefined;
+    @memcpy(tmp_z[0..tmp_p.len], tmp_p);
+    tmp_z[tmp_p.len] = 0;
+    _ = linux.unlink(@ptrCast(&tmp_z));
+
+    var imps: [16]RawImp = undefined;
+    const n_imps = try collect_mirror_imps(src_bytes, &imps);
+    var out_b: [max_src * 2 + 1024]u8 = undefined;
+    const final_rye = try rewrite_mirror_rye(
+        raw_rye,
+        stem,
+        sha16,
+        comp_tag,
+        dir_depth(mdir),
+        imps[0..n_imps],
+        &out_b,
+    );
+
+    if (check_only) {
+        var cur_b: [max_src * 2 + 1024]u8 = undefined;
+        const cur = mio.read_all(mpath, &cur_b) catch return error.MirrorDrift;
+        if (!std.mem.eql(u8, cur, final_rye)) return error.MirrorDrift;
+        var mb: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &mb,
+            "GLOW_LOWER_CHECK_OK {s} sha3={s}\n",
+            .{ mpath, sha16 },
+        ) catch "GLOW_LOWER_CHECK_OK\n";
+        mio.write_stdout(msg);
+        return;
+    }
+
+    try ensure_dir(mdir);
+    mio.write_atomic(mpath, final_rye) catch return error.IoFailed;
+    var mb: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &mb,
+        "GLOW_LOWER_OK {s} bytes={d} sha3={s}\n",
+        .{ mpath, final_rye.len, sha16 },
+    ) catch "GLOW_LOWER_OK\n";
+    mio.write_stdout(msg);
+}
+
+fn print_help() void {
+    mio.write_stdout(
+        "grain-ww glow -- Cached Glow Production Compiler Driver (#633)\n" ++
+            "USAGE:\n" ++
+            "  grain-ww glow --selftest\n" ++
+            "  grain-ww glow emit <in.glow> <out.rye>\n" ++
+            "  grain-ww glow lower <in.glow> [--check]\n" ++
+            "  grain-ww glow build <in.glow> -femit-bin=<bin> " ++
+            "[--harness=<h.rye>] [--selfhost|--stage0] [--force] " ++
+            "[--receipt=<r.kyri>]\n" ++
+            "  grain-ww glow --verify <receipt.kyri>\n",
+    );
+}
+
+pub fn main(init: std.process.Init.Minimal) !u8 {
+    var argv_buf: [16][]const u8 = undefined;
+    var argc: usize = 0;
+    var it = init.args.iterate();
+    while (it.next()) |a| {
+        if (argc >= argv_buf.len) break;
+        argv_buf[argc] = a;
+        argc += 1;
+    }
+    const args = argv_buf[0..argc];
+    const penv = init.environ.block.slice;
+
+    if (args.len <= 1 or std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            var eb: [128]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "REFUSED {s}\n", .{
+                @errorName(e),
+            }) catch "REFUSED\n";
+            mio.write_stderr(m);
+            return 1;
+        };
+        return 0;
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "help") or
+        std.mem.eql(u8, cmd, "--help") or
+        std.mem.eql(u8, cmd, "-h"))
+    {
+        print_help();
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "emit")) {
+        if (args.len != 4) {
+            mio.write_stderr("REFUSED BadArgs\n");
+            return 2;
+        }
+        const rc = run_child(
+            &.{ glowc_bin, "--compile", args[2], args[3] },
+            penv,
+            false,
+        ) catch |e| {
+            var eb: [128]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "REFUSED {s}\n", .{
+                @errorName(e),
+            }) catch "REFUSED\n";
+            mio.write_stderr(m);
+            return 1;
+        };
+        return rc;
+    }
+    if (std.mem.eql(u8, cmd, "lower")) {
+        if (args.len != 3 and args.len != 4) {
+            mio.write_stderr("REFUSED BadArgs\n");
+            return 2;
+        }
+        var chk = false;
+        if (args.len == 4) {
+            if (!std.mem.eql(u8, args[3], "--check")) {
+                mio.write_stderr("REFUSED BadArgs\n");
+                return 2;
+            }
+            chk = true;
+        }
+        do_lower(args[2], chk, penv) catch |e| {
+            var eb: [128]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "REFUSED {s}\n", .{
+                @errorName(e),
+            }) catch "REFUSED\n";
+            mio.write_stderr(m);
+            return 1;
+        };
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "build")) {
+        const spec = parse_build_args(args[2..]) catch |e| {
+            var eb: [128]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "REFUSED {s}\n", .{
+                @errorName(e),
+            }) catch "REFUSED\n";
+            mio.write_stderr(m);
+            return 2;
+        };
+        do_build(spec, penv) catch |e| {
+            var eb: [128]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "REFUSED {s}\n", .{
+                @errorName(e),
+            }) catch "REFUSED\n";
+            mio.write_stderr(m);
+            return 1;
+        };
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            mio.write_stderr("REFUSED BadArgs\n");
+            return 2;
+        }
+        verify_receipt(args[2]) catch |e| {
+            var eb: [128]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "REFUSED {s}\n", .{
+                @errorName(e),
+            }) catch "REFUSED\n";
+            mio.write_stderr(m);
+            return 1;
+        };
+        mio.write_stdout("GLOW_BUILD_VERIFY_OK\n");
+        return 0;
+    }
+    mio.write_stderr("REFUSED UnknownSubcommand\n");
+    return 2;
+}

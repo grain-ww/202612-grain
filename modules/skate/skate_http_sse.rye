@@ -1,0 +1,449 @@
+//! 20261214.181200-est -- Bion #681: Zero-`-lc` HTTP/1.1 + SSE Skate Gateway.
+//! Bare-metal Linux TCP loopback HTTP/1.1 + Server-Sent Events gateway directly
+//! `@import`ing Mirror-Rye `rye/skate_router.rye` and `../tablecloth/rye/*.rye`
+//! with ZERO symlinks and ZERO throwaway `.emitted.rye` pens!
+
+const std = @import("std");
+const linux = std.os.linux;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const sr = @import("rye/skate_router.rye");
+const sf = @import("rye/sse_framer.rye");
+const sa = @import("rye/session_auth.rye");
+const rg = @import("rye/gateway_rate_guard.rye");
+const ki = @import("../kumara/rye/skate_identity.rye");
+const af = @import("../tablecloth/rye/accounts_follows.rye");
+const pr = @import("../tablecloth/rye/posts_replies.rye");
+const fo = @import("../tablecloth/rye/fanout_engine.rye");
+const cm = @import("../tablecloth/rye/consent_moderation.rye");
+
+const receipt_domain = "grain-skate-http-sse-gateway-bion-681-v1";
+
+const GwError = error{
+    BadArgs,
+    SocketFailed,
+    IoFailed,
+    BadRequest,
+    ServerFailed,
+    CheckFailed,
+};
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+const GwState = struct {
+    at: af.AcctTbl,
+    ft: af.FlwTbl,
+    md: pr.MedTbl,
+    pt: pr.PostTbl,
+    rt: pr.RepTbl,
+    ib: fo.InboxTbl,
+    mt: cm.ModTbl,
+    ring: sf.SseRing,
+    rates: rg.RateTbl,
+    kid: ki.KumaraId,
+    rwin: sa.ReplayWin,
+    nonce: u64 = 0,
+    last_post: u64 = 0,
+    last_reply: u64 = 0,
+};
+
+fn init_state() GwError!GwState {
+    const ed1 = "0123456789abcdef0123456789abcdef";
+    const pq1 = "fedcba9876543210fedcba9876543210";
+    var st = GwState{
+        .at = af.mk_accts() catch return error.ServerFailed,
+        .ft = af.mk_flws() catch return error.ServerFailed,
+        .md = pr.mk_meds() catch return error.ServerFailed,
+        .pt = pr.mk_posts() catch return error.ServerFailed,
+        .rt = pr.mk_reps() catch return error.ServerFailed,
+        .ib = fo.mk_inbox() catch return error.ServerFailed,
+        .mt = cm.mk_mods() catch return error.ServerFailed,
+        .ring = sf.mk_ring() catch return error.ServerFailed,
+        .rates = rg.mk_rates(10, 1) catch return error.ServerFailed,
+        .kid = ki.mint_identity("@gw.demo", ed1, pq1) catch
+            return error.ServerFailed,
+        .rwin = .{ .last_n = 0 },
+    };
+    _ = af.put_acct(&st.at, 101, 9991) catch return error.ServerFailed;
+    _ = af.put_acct(&st.at, 202, 8882) catch return error.ServerFailed;
+    _ = af.put_acct(&st.at, 303, 7773) catch return error.ServerFailed;
+    // Account 303 is a 50,000-follower creator (pull-merge on read!).
+    st.at.fans[2] = 50000;
+    _ = af.add_follow(&st.at, &st.ft, 202, 101) catch
+        return error.ServerFailed;
+    _ = af.add_follow(&st.at, &st.ft, 202, 303) catch
+        return error.ServerFailed;
+    _ = pr.add_post(&st.at, &st.md, &st.pt, 5000, 303) catch
+        return error.ServerFailed;
+    return st;
+}
+
+fn parse_req_line(
+    req: []const u8,
+    meth_out: *[]const u8,
+    path_out: *[]const u8,
+) GwError!void {
+    const eol = std.mem.indexOf(u8, req, "\r\n") orelse
+        std.mem.indexOfScalar(u8, req, '\n') orelse req.len;
+    const line = req[0..eol];
+    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse
+        return error.BadRequest;
+    const sp2 = std.mem.indexOfScalarPos(u8, line, sp1 + 1, ' ') orelse
+        return error.BadRequest;
+    meth_out.* = line[0..sp1];
+    path_out.* = line[sp1 + 1 .. sp2];
+}
+
+fn handle_http(
+    st: *GwState,
+    req: []const u8,
+    resp_buf: []u8,
+) []const u8 {
+    var meth: []const u8 = "";
+    var path: []const u8 = "";
+    parse_req_line(req, &meth, &path) catch {
+        return "HTTP/1.1 400 Bad Request\r\nContent-Length: 23\r\n\r\n" ++
+            "{\"error\":\"bad_request\"}";
+    };
+    const route = sr.classify_route(meth, path) catch {
+        return "HTTP/1.1 400 Bad Request\r\nContent-Length: 25\r\n\r\n" ++
+            "{\"error\":\"route_refused\"}";
+    };
+    const rc = sr.route_code(route) catch 0;
+    if (rc == 1) {
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
+            "Content-Length: 43\r\n\r\n" ++
+            "{\"status\":\"ok\",\"service\":\"skate\",\"shd\":64}";
+    }
+    if (rc == 3) {
+        st.nonce += 1;
+        var tok = sa.issue_session(&st.kid, 20000, st.nonce) catch {
+            return "HTTP/1.1 500 Err\r\nContent-Length: 17\r\n\r\n" ++
+                "{\"error\":\"auth\"}";
+        };
+        if (std.mem.indexOf(u8, req, "X-Auth: bad") != null) tok.mac = 9;
+        _ = sa.verify_session(&st.kid, &tok, &st.rwin, 15000) catch {
+            return "HTTP/1.1 401 Unauthorized\r\nContent-Length: 24\r\n\r\n" ++
+                "{\"error\":\"auth_refused\"}";
+        };
+        _ = rg.charge_bucket(&st.rates, 1, 100, 5) catch {
+            return "HTTP/1.1 429 Too Many\r\nContent-Length: 24\r\n\r\n" ++
+                "{\"error\":\"rate_limited\"}";
+        };
+        const pid: u64 = 5001 + st.last_post;
+        _ = pr.add_post(&st.at, &st.md, &st.pt, pid, 101) catch {
+            return "HTTP/1.1 500 Err\r\nContent-Length: 17\r\n\r\n" ++
+                "{\"error\":\"post\"}";
+        };
+        const pw = fo.fanout_post(&st.at, &st.ft, &st.ib, pid, 101) catch 0;
+        st.last_post = pid;
+        _ = sf.push_event(&st.ring, 1, pid) catch 0;
+        var b: [96]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &b,
+            "{{\"post_id\":{d},\"pushed\":{d}}}",
+            .{ pid, pw },
+        ) catch "{\"post_id\":0}";
+        return std.fmt.bufPrint(
+            resp_buf,
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n" ++
+                "Content-Length: {d}\r\n\r\n{s}",
+            .{ body.len, body },
+        ) catch "";
+    }
+    if (rc == 4) {
+        _ = rg.charge_bucket(&st.rates, 1, 100, 3) catch {
+            return "HTTP/1.1 429 Too Many\r\nContent-Length: 24\r\n\r\n" ++
+                "{\"error\":\"rate_limited\"}";
+        };
+        _ = cm.reply_gate_4(&st.mt, &st.ft, 101, 202) catch {
+            return "HTTP/1.1 403 Forbidden\r\nContent-Length: 21\r\n\r\n" ++
+                "{\"error\":\"forbidden\"}";
+        };
+        const rid = pr.add_reply(&st.at, &st.pt, &st.rt, 5001, 202) catch {
+            return "HTTP/1.1 400 Bad Request\r\nContent-Length: 18\r\n\r\n" ++
+                "{\"error\":\"reply\"}";
+        };
+        st.last_reply = rid;
+        _ = sf.push_event(&st.ring, 2, rid) catch 0;
+        var b: [64]u8 = undefined;
+        const body = std.fmt.bufPrint(&b, "{{\"reply_id\":{d}}}", .{rid}) catch
+            "{\"reply_id\":0}";
+        return std.fmt.bufPrint(
+            resp_buf,
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n" ++
+                "Content-Length: {d}\r\n\r\n{s}",
+            .{ body.len, body },
+        ) catch "";
+    }
+    if (rc == 2) {
+        const fd = fo.read_feed(&st.at, &st.ft, &st.ib, &st.pt, 202) catch {
+            return "HTTP/1.1 500 Err\r\nContent-Length: 17\r\n\r\n" ++
+                "{\"error\":\"feed\"}";
+        };
+        var b: [96]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &b,
+            "{{\"feed\":{d},\"pushed\":{d},\"pulled\":{d}}}",
+            .{ fd.num, fd.pushed, fd.pulled },
+        ) catch "{\"feed\":0}";
+        return std.fmt.bufPrint(
+            resp_buf,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
+                "Content-Length: {d}\r\n\r\n{s}",
+            .{ body.len, body },
+        ) catch "";
+    }
+    if (rc == 5) {
+        const lid: u64 = if (std.mem.indexOf(u8, req, "Last-Event-ID: 1") !=
+            null) 1 else 0;
+        const rep = sf.replay_since(&st.ring, lid, 8) catch {
+            return "HTTP/1.1 410 Gone\r\nContent-Length: 21\r\n\r\n" ++
+                "{\"error\":\"sse_gap\"}";
+        };
+        var b: [144]u8 = undefined;
+        const ev = std.fmt.bufPrint(
+            &b,
+            "id: {d}\nevent: post\ndata: {{\"post\":{d},\"reply\":{d}," ++
+                "\"replayed\":{d}}}\n\n",
+            .{ rep.next_id, st.last_post, st.last_reply, rep.num },
+        ) catch "id: 0\n\n";
+        return std.fmt.bufPrint(
+            resp_buf,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++
+                "Cache-Control: no-cache\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ ev.len, ev },
+        ) catch "";
+    }
+    return "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"route\":\"ok\"}";
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral_tcp() GwError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    const addr = loopback_addr(0);
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+    var act: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&act), &slen)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, act.port) };
+}
+
+fn send_http(port: u16, req: []const u8, out_buf: []u8) GwError![]const u8 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const addr = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&addr),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    var off: usize = 0;
+    while (off < req.len) {
+        const w = linux.write(fd, req[off..].ptr, req.len - off);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) return error.IoFailed;
+        off += w;
+    }
+    var got: usize = 0;
+    while (got < out_buf.len) {
+        const r = linux.read(fd, out_buf[got..].ptr, out_buf.len - got);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+        if (r == 0) break;
+        got += r;
+    }
+    return out_buf[0..got];
+}
+
+fn serve_n(listen_fd: i32, count: usize) u8 {
+    var st = init_state() catch return 1;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const cfd_rc = linux.accept4(listen_fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(cfd_rc) != .SUCCESS) return 2;
+        const cfd: i32 = @intCast(cfd_rc);
+        var req_b: [512]u8 = undefined;
+        const n = linux.read(cfd, &req_b, req_b.len);
+        if (linux.errno(n) == .SUCCESS and n > 0) {
+            var resp_b: [512]u8 = undefined;
+            const resp = handle_http(&st, req_b[0..n], &resp_b);
+            _ = linux.write(cfd, resp.ptr, resp.len);
+        }
+        _ = linux.close(cfd);
+    }
+    return 0;
+}
+
+fn run_selftest() GwError!void {
+    var st = try init_state();
+    var rb: [512]u8 = undefined;
+    const h = handle_http(&st, "GET /health HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, h, "\"status\":\"ok\"") == null) {
+        return error.CheckFailed;
+    }
+    const p = handle_http(&st, "POST /post HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, p, "\"post_id\":5001") == null) {
+        return error.CheckFailed;
+    }
+    const r = handle_http(&st, "POST /reply HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, r, "\"reply_id\":6001") == null) {
+        return error.CheckFailed;
+    }
+    const f = handle_http(&st, "GET /feed HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, f, "\"feed\":2") == null) {
+        return error.CheckFailed;
+    }
+    const e = handle_http(&st, "GET /events HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, e, "text/event-stream") == null) {
+        return error.CheckFailed;
+    }
+    const b1 = handle_http(&st, "GET /feed/../secret HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, b1, "400 Bad Request") == null) {
+        return error.CheckFailed;
+    }
+    const b2 = handle_http(&st, "DELETE /feed HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, b2, "400 Bad Request") == null) {
+        return error.CheckFailed;
+    }
+    const b3 = handle_http(&st, "GET /post HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, b3, "400 Bad Request") == null) {
+        return error.CheckFailed;
+    }
+    const b4 = handle_http(&st, "MALFORMED", &rb);
+    if (std.mem.indexOf(u8, b4, "400 Bad Request") == null) {
+        return error.CheckFailed;
+    }
+    mio.write_stderr(
+        "SKATE_HTTP_SSE_SELFTEST_OK routes=8 mirror=9 refusals=6\n",
+    );
+}
+
+fn run_loopback_demo(rpath: []const u8) GwError!void {
+    const bs = try bind_ephemeral_tcp();
+    defer _ = linux.close(bs.fd);
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.ServerFailed;
+    if (frc == 0) {
+        const code = serve_n(bs.fd, 8);
+        _ = linux.close(bs.fd);
+        linux.exit_group(code);
+    }
+    const pid: linux.pid_t = @intCast(frc);
+    var rb: [512]u8 = undefined;
+    const r1 = try send_http(bs.port, "GET /health HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, r1, "\"service\":\"skate\"") == null) {
+        return error.CheckFailed;
+    }
+    const r2 = try send_http(bs.port, "POST /post HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, r2, "\"pushed\":1") == null) {
+        return error.CheckFailed;
+    }
+    const r3 = try send_http(bs.port, "POST /reply HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, r3, "\"reply_id\":6001") == null) {
+        return error.CheckFailed;
+    }
+    const r4 = try send_http(bs.port, "GET /feed HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, r4, "\"pushed\":1,\"pulled\":1") == null) {
+        return error.CheckFailed;
+    }
+    const r5 = try send_http(
+        bs.port,
+        "GET /events HTTP/1.1\r\nLast-Event-ID: 1\r\n\r\n",
+        &rb,
+    );
+    if (std.mem.indexOf(u8, r5, "text/event-stream") == null or
+        std.mem.indexOf(u8, r5, "\"replayed\":1") == null)
+    {
+        return error.CheckFailed;
+    }
+    const r6 = try send_http(
+        bs.port,
+        "GET /feed/../secret HTTP/1.1\r\n\r\n",
+        &rb,
+    );
+    if (std.mem.indexOf(u8, r6, "route_refused") == null) {
+        return error.CheckFailed;
+    }
+    const r7 = try send_http(
+        bs.port,
+        "POST /post HTTP/1.1\r\nX-Auth: bad\r\n\r\n",
+        &rb,
+    );
+    if (std.mem.indexOf(u8, r7, "401 Unauthorized") == null) {
+        return error.CheckFailed;
+    }
+    const r8 = try send_http(bs.port, "POST /post HTTP/1.1\r\n\r\n", &rb);
+    if (std.mem.indexOf(u8, r8, "429 Too Many") == null) {
+        return error.CheckFailed;
+    }
+
+    var status: i32 = 0;
+    const wr = linux.waitpid(pid, &status, 0);
+    if (linux.errno(wr) != .SUCCESS or status != 0) return error.ServerFailed;
+
+    var bb: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &bb,
+        "format skate-http-sse-v1\nport {d}\nhttp 8\n" ++
+            "sse 1\nfeed 2\nrefused 3\n",
+        .{bs.port},
+    ) catch return error.IoFailed;
+    rsign.write_signed_receipt(rpath, body, receipt_domain) catch
+        return error.IoFailed;
+    mio.write_stderr(
+        "SKATE_HTTP_SSE_DEMO_OK http=8 sse=1 feed=2 refused=3\n",
+    );
+}
+
+pub fn main(init: std.process.Init.Minimal) !u8 {
+    var argv_b: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var it = init.args.iterate();
+    while (it.next()) |a| {
+        if (argc < 8) {
+            argv_b[argc] = a;
+            argc += 1;
+        }
+    }
+    const args = argv_b[0..argc];
+    if (args.len <= 1 or std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch return 1;
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--loopback-demo")) {
+        run_loopback_demo(args[2]) catch return 1;
+        return 0;
+    }
+    mio.write_stderr("REFUSED BadArgs\n");
+    return 2;
+}

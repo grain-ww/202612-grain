@@ -1,0 +1,2759 @@
+//! husk/husk_template.rye -- .husk template -> markdown lowering.
+//!
+//! Parses {{ expr }} interpolations in markdown text and
+//! evaluates them against a binding map. Lowers .husk to .md.
+//!
+//! `expand` composes a page from records (`husk_records.rye`, the form
+//! `husk-records-v1`) with four blocks beside {{ }} and {# #}:
+//!
+//!   {% each KIND [if FIELD] %} ... {% end %}
+//!       once per record of KIND, in source order, under the innermost
+//!       record around it whose kind holds KIND; with `if`, only the
+//!       records that hold FIELD
+//!   {% each LIST %} ... {% end %}
+//!       once per item of a list field of the record around it
+//!   {% if FIELD %} ... {% end %}
+//!       when the record around it holds FIELD (a flag set, a prose value
+//!       present, a list with an item)
+//!   {% wrap W H %} ... {% end %}
+//!       the body filled greedily to W columns, every later line opened by
+//!       H spaces
+//!
+//! A name reads the innermost record that declares it (a record's own name
+//! is bound under its kind, so {{ term }} is the term), then the outer
+//! records, then the source header (stamp, voice), then the binding map.
+//! A value is copied as written and never read again for tags. A block tag
+//! alone on its line, with only spaces around it, takes its newline. A wrap
+//! never breaks inside a code span, and never opens a later line with a
+//! word that Markdown reads as a block or as a change to the paragraph
+//! above it: a bullet (`-`, `*`, `+`), a quote (`>`), a heading (`#`), an
+//! ordered item (digits and `.` or `)`), a word made only of `-`, `=`, `*`,
+//! `_`, `:`, and `|` (a setext underline, a thematic break, a table's
+//! delimiter row), a fence (three backticks or tildes), or an HTML block
+//! (`<` and a letter, `/`, `!`, or `?`). It moves that break one word
+//! earlier, and refuses by name when it cannot.
+//!
+//! The audit reads the whole template before a byte is written: it pairs
+//! every tag on an explicit stack, counts the blocks, checks every tag and
+//! every name, and measures the deepest nesting, which must stay within the
+//! depth the page states. A refusal of the audit leaves zero steps, zero
+//! lines, and the out slice untouched. The expansion then runs on an
+//! explicit stack of frames, with zero recursion. Its steps count every
+//! template byte it visits, every output byte a wrap reads back to find the
+//! column it opened at, and every record and value a walk or a lookup
+//! visits. The work left between two steps stays small: a record's chain
+//! of parents (16 links at most), or one search of the 64 field names for
+//! each {{ name }}, whose own bytes are steps. Its statistics name, for
+//! each output line, the record whose frame wrote the line's first byte,
+//! or the page's own mark.
+//!
+//! Bounds (all static; each refuses by name past it):
+//!
+//!   template              32,768 B  TemplateTooLarge
+//!   output            the out slice  OutputOverflow (65,536 B for a page)
+//!   bindings                    64  BindingOverflow
+//!   binding key, value  64 B, 256 B  KeyTooLong, ValTooLong
+//!   frames                       8  DepthExceeded (the page's own stated
+//!                                   depth, at most 8, bounds it first)
+//!   blocks of one template     256  TooManyBlocks
+//!   steps                4,194,304  StepsExhausted (template bytes visited
+//!                                   by the audit and by every pass, output
+//!                                   bytes a wrap reads back, and records
+//!                                   and values the walks visit)
+//!   read back by one wrap    241 B  (one past the widest wrap: a column
+//!                                   past every width refuses all the same)
+//!   origin lines             4,096  OriginsFull
+//!   one wrap body          4,096 B  WrapBodyTooLong
+//!   wrap width            8 to 240  BadWrap (and a hang below the width)
+//!   words of one tag             4  UnknownTag
+
+const std = @import("std");
+const rec = @import("husk_records.rye");
+const assert = std.debug.assert;
+
+pub const max_template_bytes: u32 = 32768;
+pub const max_output_bytes: u32 = 65536;
+pub const max_bindings: u32 = 64;
+pub const max_key_len: u32 = 64;
+pub const max_val_len: u32 = 256;
+/// The explicit frame stack: blocks nest at most this deep.
+pub const max_depth: u32 = 8;
+/// The blocks one template may open.
+pub const max_blocks: u32 = 256;
+/// The steps one expansion may take, across every pass: template bytes,
+/// output bytes read back, and records and values visited.
+pub const max_steps: u32 = 4194304;
+/// The output lines whose origins one expansion records.
+pub const max_origin_lines: u32 = 4096;
+/// The rendered body of one wrap block.
+pub const max_wrap_bytes: u32 = 4096;
+pub const min_wrap_width: u32 = 8;
+pub const max_wrap_width: u32 = 240;
+/// The output bytes a wrap reads back to find the column it opened at.
+pub const max_read_back: u32 = max_wrap_width + 1;
+const max_tags: u32 = max_blocks * 2;
+const max_tag_words: u32 = 4;
+/// The index that stands for nothing (no record, no field).
+pub const none: u32 = rec.none;
+
+comptime {
+    // invariant: the depth a page states fits the frame stack exactly
+    assert(rec.max_page_depth == max_depth);
+    // invariant: one whole template fits the step bound 128 times over
+    assert(max_template_bytes * 128 == max_steps);
+}
+
+pub const TemplateError = error{
+    TemplateTooLarge,
+    OutputOverflow,
+    UnclosedExpr,
+    UnclosedComment,
+    UnknownBinding,
+    BindingOverflow,
+    DuplicateKey,
+    KeyTooLong,
+    ValTooLong,
+};
+
+pub const Binding = struct {
+    key: [max_key_len]u8 = @splat(0),
+    key_len: u32 = 0,
+    val: [max_val_len]u8 = @splat(0),
+    val_len: u32 = 0,
+};
+
+pub const BindingMap = struct {
+    items: [max_bindings]Binding = undefined,
+    count: u32 = 0,
+
+    // A key binds once: a second put of one key is refused by name, so a
+    // lookup can never answer with a value that a later put meant to hide.
+    pub fn put(
+        self: *BindingMap,
+        key: []const u8,
+        val: []const u8,
+    ) TemplateError!void {
+        // invariant: count <= max_bindings
+        assert(self.count <= max_bindings);
+        if (key.len > max_key_len)
+            return error.KeyTooLong;
+        if (val.len > max_val_len)
+            return error.ValTooLong;
+        if (self.get(key) != null)
+            return error.DuplicateKey;
+        if (self.count >= max_bindings)
+            return error.BindingOverflow;
+        var b = &self.items[self.count];
+        @memcpy(b.key[0..key.len], key);
+        b.key_len = @intCast(key.len);
+        @memcpy(b.val[0..val.len], val);
+        b.val_len = @intCast(val.len);
+        self.count += 1;
+        // invariant: the count stays inside its bound, and the key now
+        // answers with the value just bound
+        const held = self.get(key);
+        assert(self.count <= max_bindings and held != null and
+            std.mem.eql(u8, held.?, val));
+    }
+
+    pub fn get(self: *const BindingMap, key: []const u8) ?[]const u8 {
+        // invariant: linear scan bounded by max_bindings
+        assert(self.count <= max_bindings);
+        // bound: at most max_bindings turns
+        for (0..self.count) |i| {
+            const b = &self.items[i];
+            // invariant: every held key fits its bound
+            assert(b.key_len <= max_key_len);
+            const k = b.key[0..b.key_len];
+            if (std.mem.eql(u8, k, key)) {
+                return b.val[0..b.val_len];
+            }
+        }
+        return null;
+    }
+};
+
+pub fn lower(
+    template: []const u8,
+    bindings: *const BindingMap,
+    out: []u8,
+) TemplateError![]const u8 {
+    // A template past its bound is refused by name.
+    if (template.len > max_template_bytes)
+        return error.TemplateTooLarge;
+    // invariant: the caller gives room for at least one byte
+    assert(out.len >= 1);
+
+    var pos: u32 = 0;
+    var wpos: u32 = 0;
+    const src = template;
+    const slen: u32 = @intCast(src.len);
+
+    while (pos < slen) {
+        if (pos + 1 < slen and
+            src[pos] == '{' and src[pos + 1] == '{')
+        {
+            // The close is found by a bounded search from the open; a
+            // template that ends before it is refused by name.
+            const expr_start = pos + 2;
+            const found = std.mem.indexOfPos(u8, src, expr_start, "}}");
+            const expr_end: u32 = @intCast(found orelse
+                return error.UnclosedExpr);
+            const raw_key = src[expr_start..expr_end];
+            const key = std.mem.trim(u8, raw_key, " \t");
+            if (bindings.get(key)) |val| {
+                if (wpos + val.len > out.len)
+                    return error.OutputOverflow;
+                @memcpy(out[wpos..][0..val.len], val);
+                wpos += @intCast(val.len);
+            } else {
+                return error.UnknownBinding;
+            }
+            pos = expr_end + 2;
+        } else if (pos + 1 < slen and
+            src[pos] == '{' and src[pos + 1] == '#')
+        {
+            // A comment closes at its first #}. One that meets the end
+            // of the page, or a second {# ahead of its close, is refused
+            // by name, so a comment removes its own body alone.
+            const found = std.mem.indexOfPos(u8, src, pos + 2, "#}");
+            const cend: u32 = @intCast(found orelse
+                return error.UnclosedComment);
+            const body = src[pos + 2 .. cend];
+            if (std.mem.indexOf(u8, body, "{#") != null)
+                return error.UnclosedComment;
+            pos = cend + 2;
+        } else {
+            if (wpos >= out.len)
+                return error.OutputOverflow;
+            out[wpos] = src[pos];
+            wpos += 1;
+            pos += 1;
+        }
+    }
+    // invariant: the whole template was read, and every byte written fits
+    assert(pos == slen and wpos <= out.len);
+    return out[0..wpos];
+}
+
+// ---------------------------------------------------------------------------
+// Blocks over records: the audit, then the expansion on a frame stack.
+// ---------------------------------------------------------------------------
+
+pub const ExpandError = error{
+    TemplateTooLarge,
+    OutputOverflow,
+    UnclosedExpr,
+    UnclosedComment,
+    UnclosedTag,
+    UnknownTag,
+    UnclosedBlock,
+    EndWithoutBlock,
+    DepthExceeded,
+    TooManyBlocks,
+    RecordsAbsent,
+    UnknownField,
+    ShapeMismatch,
+    MissingField,
+    ListNotSingle,
+    BadWrap,
+    WrapTokenTooWide,
+    WrapBodyTooLong,
+    WrapMarkerAtLineStart,
+    OriginsFull,
+    StepsExhausted,
+};
+
+/// The frame that wrote the first byte of one output line: a record, or
+/// the page's own mark (kind and record both none) for text that stands
+/// outside every record frame.
+pub const Origin = struct {
+    kind: u32 = none,
+    record: u32 = none,
+};
+
+pub const ExpandStats = struct {
+    /// The deepest nesting the audit measured.
+    depth: u32 = 0,
+    /// The template bytes visited, by the audit and by every pass, the
+    /// output bytes read back, and the records and values visited.
+    steps: u32 = 0,
+    /// The blocks the template opens.
+    blocks: u32 = 0,
+    /// The output lines written; each has its origin below.
+    lines: u32 = 0,
+    origins: [max_origin_lines]Origin = @splat(.{}),
+};
+
+const TagWord = enum(u8) { each_kind, each_list, cond, wrap, end };
+
+/// One block tag, read by the audit.
+const Tag = struct {
+    word: TagWord = .end,
+    /// Where the tag's bytes open: its line's start when it stands alone.
+    begin: u32 = 0,
+    /// Where the bytes after it open: past its newline when it stands alone.
+    after: u32 = 0,
+    /// The paired tag: an opener's end, or an end's opener.
+    mate: u32 = 0,
+    /// each_kind: the kind walked; each_list and cond: the field read.
+    target: u32 = 0,
+    /// each_kind: the field a record must hold to be kept, or none.
+    filter: u32 = none,
+    width: u32 = 0,
+    hang: u32 = 0,
+};
+
+/// Every block tag of one template, in template order, each paired.
+const Audit = struct {
+    tags: [max_tags]Tag = undefined,
+    count: u32 = 0,
+    blocks: u32 = 0,
+    deepest: u32 = 0,
+};
+
+/// The blocks the audit holds open, innermost last.
+const Walk = struct {
+    open: [max_depth]u32 = @splat(0),
+    depth: u32 = 0,
+};
+
+fn opens(src: []const u8, pos: u32, a: u8, b: u8) bool {
+    return pos + 1 < src.len and src[pos] == a and src[pos + 1] == b;
+}
+
+/// The place of the next `pair` at or after `from`, by a bounded search.
+fn close_of(src: []const u8, from: u32, pair: []const u8) ?u32 {
+    // invariant: the search starts inside the template or at its end
+    assert(from <= src.len and pair.len == 2);
+    const found = std.mem.indexOfPos(u8, src, from, pair) orelse return null;
+    // invariant: a close lies at or after the place the search began
+    assert(found >= from and found + 2 <= src.len);
+    return @intCast(found);
+}
+
+const TagSpan = struct { begin: u32, after: u32 };
+
+/// The bytes a block tag takes: its own, and the whole line with its
+/// newline when only spaces stand around it.
+fn tag_span(src: []const u8, at: u32, end: u32) TagSpan {
+    // invariant: the tag's bytes lie inside the template
+    assert(at < end and end <= src.len);
+    var b: u32 = at;
+    // bound: at most `at` turns, back to the line's start
+    while (b > 0 and src[b - 1] == ' ') b -= 1;
+    var a: u32 = end;
+    // bound: at most the bytes left in the template
+    while (a < src.len and src[a] == ' ') a += 1;
+    const alone_left = b == 0 or src[b - 1] == '\n';
+    const alone_right = a == src.len or src[a] == '\n';
+    if (!alone_left or !alone_right) return .{ .begin = at, .after = end };
+    const after: u32 = if (a < src.len) a + 1 else a;
+    // invariant: a lone tag takes its whole line, newline and all
+    assert(b <= at and after >= end);
+    return .{ .begin = b, .after = after };
+}
+
+/// True when an open block of the audit has `word` and, for a block that
+/// walks or tests, `target`.
+fn scope_holds(
+    au: *const Audit,
+    walk: *const Walk,
+    word: TagWord,
+    target: u32,
+) bool {
+    // invariant: the open blocks fit the frame stack
+    assert(walk.depth <= max_depth and word != .end);
+    var i: u32 = 0;
+    // bound: at most max_depth turns
+    while (i < walk.depth) : (i += 1) {
+        const t = au.tags[walk.open[i]];
+        if (t.word != word) continue;
+        if (word == .wrap or t.target == target) return true;
+    }
+    // invariant: every open block was read
+    assert(i == walk.depth);
+    return false;
+}
+
+/// A {{ name }} resolves where it stands: in an open block's record or
+/// item, in the source header, or in the binding map.
+fn check_expr(
+    name: []const u8,
+    au: *const Audit,
+    walk: *const Walk,
+    bindings: *const BindingMap,
+    rs: ?*const rec.Records,
+) ExpandError!void {
+    // invariant: the open blocks fit the frame stack
+    assert(walk.depth <= max_depth);
+    // the field the name declares, read once: at most max_field_decls names
+    const field: ?u32 = if (rs) |r| r.decl_index(name) else null;
+    var i: u32 = walk.depth;
+    // bound: at most max_depth turns
+    while (i > 0) {
+        i -= 1;
+        const t = au.tags[walk.open[i]];
+        if (t.word != .each_kind and t.word != .each_list) continue;
+        // invariant: a block that walks records was opened with records
+        assert(rs != null);
+        const r = rs.?;
+        if (t.word == .each_list) {
+            if (std.mem.eql(u8, name, r.decl_name(t.target))) return;
+            continue;
+        }
+        if (std.mem.eql(u8, name, r.kind_name(t.target))) return;
+        const d = field orelse continue;
+        if (r.decls[d].kind != t.target) continue;
+        if (r.decls[d].shape == .flag) return error.ShapeMismatch;
+        return;
+    }
+    // invariant: every open block was read, innermost first
+    assert(i == 0);
+    if (rs) |r| {
+        if (r.header(name) != null) return;
+    }
+    if (bindings.get(name) != null) return;
+    return error.UnknownField;
+}
+
+/// Reads an opening tag (`each`, `if`, or `wrap`) and checks its names
+/// against the records and the blocks open around it.
+fn read_opener(
+    t: *Tag,
+    w: []const []const u8,
+    rs: ?*const rec.Records,
+    au: *const Audit,
+    walk: *const Walk,
+) ExpandError!void {
+    // invariant: an opener carries one to max_tag_words words
+    assert(w.len >= 1 and w.len <= max_tag_words);
+    const n = w.len;
+    const is_each = std.mem.eql(u8, w[0], "each") and
+        (n == 2 or (n == 4 and std.mem.eql(u8, w[2], "if")));
+    if (is_each) {
+        const r = rs orelse return error.RecordsAbsent;
+        if (r.kind_index(w[1])) |k| {
+            t.word = .each_kind;
+            t.target = k;
+            if (n == 4) {
+                const f = r.decl_index(w[3]) orelse return error.UnknownField;
+                if (r.decls[f].kind != k) return error.UnknownField;
+                t.filter = f;
+            }
+        } else {
+            const d = r.decl_index(w[1]) orelse return error.UnknownField;
+            if (r.decls[d].shape != .list) return error.ShapeMismatch;
+            if (n == 4) return error.UnknownTag;
+            if (!scope_holds(au, walk, .each_kind, r.decls[d].kind))
+                return error.UnknownField;
+            t.word = .each_list;
+            t.target = d;
+        }
+    } else if (std.mem.eql(u8, w[0], "if") and n == 2) {
+        const r = rs orelse return error.RecordsAbsent;
+        if (r.kind_index(w[1]) != null) return error.ShapeMismatch;
+        const d = r.decl_index(w[1]) orelse return error.UnknownField;
+        const seated = scope_holds(au, walk, .each_kind, r.decls[d].kind) or
+            scope_holds(au, walk, .each_list, d);
+        if (!seated) return error.UnknownField;
+        t.word = .cond;
+        t.target = d;
+    } else if (std.mem.eql(u8, w[0], "wrap") and n == 3) {
+        const width = rec.parse_number(w[1]) orelse return error.BadWrap;
+        const hang = rec.parse_number(w[2]) orelse return error.BadWrap;
+        if (width < min_wrap_width or width > max_wrap_width)
+            return error.BadWrap;
+        if (hang >= width) return error.BadWrap;
+        if (scope_holds(au, walk, .wrap, none)) return error.BadWrap;
+        t.word = .wrap;
+        t.width = width;
+        t.hang = hang;
+    } else return error.UnknownTag;
+    // invariant: an opener is never an end, and a walk or a test has records
+    assert(t.word != .end);
+    assert(t.word == .wrap or rs != null);
+}
+
+/// Reads one `{% ... %}` (from `at` to `end`), pairs it on the audit's
+/// stack, and appends it to the table.
+fn audit_tag(
+    src: []const u8,
+    at: u32,
+    end: u32,
+    rs: ?*const rec.Records,
+    stated: u32,
+    au: *Audit,
+    walk: *Walk,
+    stats: *ExpandStats,
+) ExpandError!void {
+    // invariant: a tag lies inside the template, and ends never outnumber
+    // openers
+    assert(at + 4 <= end and end <= src.len);
+    assert(au.count <= au.blocks * 2);
+    var words: [max_tag_words][]const u8 = undefined;
+    var n: u32 = 0;
+    var it = std.mem.tokenizeScalar(u8, src[at + 2 .. end - 2], ' ');
+    // bound: at most max_tag_words + 1 turns
+    while (it.next()) |word| {
+        if (n >= max_tag_words) return error.UnknownTag;
+        words[n] = word;
+        n += 1;
+    }
+    if (n == 0) return error.UnknownTag;
+    const span = tag_span(src, at, end);
+    var t = Tag{ .begin = span.begin, .after = span.after };
+    if (n == 1 and std.mem.eql(u8, words[0], "end")) {
+        if (walk.depth == 0) return error.EndWithoutBlock;
+        walk.depth -= 1;
+        const opener = walk.open[walk.depth];
+        t.word = .end;
+        t.mate = opener;
+        au.tags[opener].mate = au.count;
+    } else {
+        try read_opener(&t, words[0..n], rs, au, walk);
+        if (au.blocks >= max_blocks) return error.TooManyBlocks;
+        if (walk.depth >= stated) {
+            stats.depth = walk.depth + 1;
+            return error.DepthExceeded;
+        }
+        walk.open[walk.depth] = au.count;
+        walk.depth += 1;
+        au.blocks += 1;
+        if (walk.depth > au.deepest) au.deepest = walk.depth;
+    }
+    // invariant: the table holds every tag, inside the stated depth
+    assert(au.count < max_tags and walk.depth <= stated);
+    au.tags[au.count] = t;
+    au.count += 1;
+}
+
+/// Reads the whole template before a byte is written: pairs every tag,
+/// counts the blocks, checks every name, and measures the deepest nesting.
+fn audit(
+    src: []const u8,
+    bindings: *const BindingMap,
+    rs: ?*const rec.Records,
+    stated: u32,
+    au: *Audit,
+    stats: *ExpandStats,
+) ExpandError!void {
+    // invariant: the template fits its bound and the stated depth the stack
+    assert(src.len <= max_template_bytes and stated <= max_depth);
+    assert(au.count == 0 and au.blocks == 0);
+    var walk: Walk = .{};
+    var pos: u32 = 0;
+    const slen: u32 = @intCast(src.len);
+    // bound: every turn moves pos forward by at least one byte, so the walk
+    // takes at most max_template_bytes turns
+    while (pos < slen) {
+        if (opens(src, pos, '{', '{')) {
+            const e = close_of(src, pos + 2, "}}") orelse
+                return error.UnclosedExpr;
+            const name = std.mem.trim(u8, src[pos + 2 .. e], " \t");
+            try check_expr(name, au, &walk, bindings, rs);
+            pos = e + 2;
+        } else if (opens(src, pos, '{', '#')) {
+            const e = close_of(src, pos + 2, "#}") orelse
+                return error.UnclosedComment;
+            if (std.mem.indexOf(u8, src[pos + 2 .. e], "{#") != null)
+                return error.UnclosedComment;
+            pos = e + 2;
+        } else if (opens(src, pos, '{', '%')) {
+            const e = close_of(src, pos + 2, "%}") orelse
+                return error.UnclosedTag;
+            try audit_tag(src, pos, e + 2, rs, stated, au, &walk, stats);
+            pos = e + 2;
+        } else {
+            pos += 1;
+        }
+    }
+    if (walk.depth != 0) return error.UnclosedBlock;
+    stats.depth = au.deepest;
+    stats.blocks = au.blocks;
+    // invariant: every opener met its end, within the stated depth
+    assert(au.count == au.blocks * 2);
+    assert(au.deepest <= stated);
+}
+
+const FrameWord = enum(u8) { each_kind, each_list, cond, wrap };
+
+/// One frame of the explicit stack.
+const Frame = struct {
+    word: FrameWord = .cond,
+    /// The opening tag of the block.
+    tag: u32 = 0,
+    /// each_kind: the record of this pass; each_list: the list's record.
+    record: u32 = none,
+    /// each_kind: the record the walk stays under, or none.
+    anchor: u32 = none,
+    /// each_list: the value of this pass.
+    item: u32 = none,
+    /// wrap: where the body opened in the output, and the origin count
+    /// at that moment.
+    out_start: u32 = 0,
+    origin_mark: u32 = 0,
+};
+
+/// One expansion in flight.
+const Run = struct {
+    src: []const u8,
+    au: *const Audit,
+    bindings: *const BindingMap,
+    rs: ?*const rec.Records,
+    out: []u8,
+    stats: *ExpandStats,
+    frames: [max_depth]Frame = @splat(.{}),
+    depth: u32 = 0,
+    pos: u32 = 0,
+    next_tag: u32 = 0,
+    wpos: u32 = 0,
+
+    fn step(self: *Run, n: u32) ExpandError!void {
+        // invariant: a step visits at least one byte
+        assert(n >= 1);
+        // invariant: the steps taken so far hold inside their bound
+        assert(self.stats.steps <= max_steps);
+        if (n > max_steps - self.stats.steps) return error.StepsExhausted;
+        self.stats.steps += n;
+    }
+
+    fn emit(self: *Run, bytes: []const u8) ExpandError!void {
+        // invariant: the output never passes its buffer
+        assert(self.wpos <= self.out.len);
+        if (bytes.len > self.out.len - self.wpos) return error.OutputOverflow;
+        // bound: one turn per byte given
+        for (bytes) |b| {
+            if (self.wpos == 0 or self.out[self.wpos - 1] == '\n')
+                try self.push_origin();
+            self.out[self.wpos] = b;
+            self.wpos += 1;
+        }
+        // invariant: every byte fit
+        assert(self.wpos <= self.out.len);
+    }
+
+    /// Names the frame that opens the output line about to be written.
+    fn push_origin(self: *Run) ExpandError!void {
+        // invariant: the table holds inside its bound
+        assert(self.stats.lines <= max_origin_lines);
+        if (self.stats.lines >= max_origin_lines) return error.OriginsFull;
+        const r = self.innermost_record();
+        var o: Origin = .{};
+        if (r != none) o = .{ .kind = self.rs.?.records[r].kind, .record = r };
+        self.stats.origins[self.stats.lines] = o;
+        self.stats.lines += 1;
+        // invariant: a record origin names a record read
+        assert(o.record == none or o.record < self.rs.?.record_count);
+    }
+
+    fn innermost_record(self: *const Run) u32 {
+        // invariant: the stack holds inside its bound
+        assert(self.depth <= max_depth);
+        var i: u32 = self.depth;
+        // bound: at most max_depth turns
+        while (i > 0) {
+            i -= 1;
+            const f = self.frames[i];
+            if (f.word == .each_kind) return f.record;
+        }
+        // invariant: no record frame is open
+        assert(i == 0);
+        return none;
+    }
+
+    /// The innermost record frame whose record has kind `k`, or none.
+    fn record_of_kind(self: *const Run, k: u32) u32 {
+        // invariant: a record frame runs with records
+        assert(self.rs != null and self.depth <= max_depth);
+        const r = self.rs.?;
+        var i: u32 = self.depth;
+        // bound: at most max_depth turns
+        while (i > 0) {
+            i -= 1;
+            const f = self.frames[i];
+            if (f.word != .each_kind) continue;
+            if (r.records[f.record].kind == k) return f.record;
+        }
+        // invariant: every frame was read
+        assert(i == 0);
+        return none;
+    }
+
+    /// The innermost record around a walk of kind `k` whose kind holds
+    /// `k`, or none, which walks every record of `k`.
+    fn anchor_for(self: *const Run, k: u32) u32 {
+        // invariant: a walk of records runs with records
+        assert(self.rs != null and self.depth <= max_depth);
+        const r = self.rs.?;
+        var i: u32 = self.depth;
+        // bound: at most max_depth turns
+        while (i > 0) {
+            i -= 1;
+            const f = self.frames[i];
+            if (f.word != .each_kind) continue;
+            if (r.kind_under(k, r.records[f.record].kind)) return f.record;
+        }
+        // invariant: every frame was read
+        assert(i == 0);
+        return none;
+    }
+
+    /// Opens a frame and moves the walk to the block's first byte.
+    fn push(self: *Run, f: Frame) void {
+        // invariant: the audit measured every nesting, so the stack holds
+        assert(self.depth < self.au.deepest);
+        // invariant: the deepest nesting fits the frame stack
+        assert(self.au.deepest <= max_depth);
+        self.frames[self.depth] = f;
+        self.depth += 1;
+        self.pos = self.au.tags[f.tag].after;
+        self.next_tag = f.tag + 1;
+    }
+
+    /// Moves the walk past a block that runs zero times.
+    fn skip_block(self: *Run, ti: u32) void {
+        // invariant: an opener's mate stands later in the template
+        const mate = self.au.tags[ti].mate;
+        assert(mate > ti and mate < self.au.count);
+        // invariant: the mate of an opener is an end
+        assert(self.au.tags[mate].word == .end);
+        self.pos = self.au.tags[mate].after;
+        self.next_tag = mate + 1;
+    }
+
+    fn take_tag(self: *Run) ExpandError!void {
+        const ti = self.next_tag;
+        // invariant: the next tag is one the audit read
+        assert(ti < self.au.count);
+        const t = self.au.tags[ti];
+        // invariant: the expansion meets each tag at its own begin
+        assert(self.pos == t.begin and t.after > t.begin);
+        try self.step(t.after - t.begin);
+        switch (t.word) {
+            .each_kind => try self.open_each_kind(ti),
+            .each_list => try self.open_each_list(ti),
+            .cond => try self.open_cond(ti),
+            .wrap => self.push(.{
+                .word = .wrap,
+                .tag = ti,
+                .out_start = self.wpos,
+                .origin_mark = self.stats.lines,
+            }),
+            .end => try self.close_block(ti),
+        }
+    }
+
+    /// The next record of a walk, as `next_record` finds it, with every
+    /// record the search visits counted as a step.
+    fn walk_records(
+        self: *Run,
+        k: u32,
+        anchor: u32,
+        filter: u32,
+        after: u32,
+    ) ExpandError!?u32 {
+        const r = self.rs.?;
+        // invariant: a walk resumes inside the table it walks
+        assert(after == none or after < r.record_count);
+        const start: u32 = if (after == none) 0 else after + 1;
+        const found = r.next_record(k, anchor, filter, after);
+        const end: u32 = if (found) |i| i + 1 else r.record_count;
+        // invariant: the search visited the records from its start to the
+        // one it found, or to the end of the table
+        assert(end >= start and end <= r.record_count);
+        if (end > start) try self.step(end - start);
+        return found;
+    }
+
+    /// The next value of field `d` in record `ri`, as `next_item` finds it,
+    /// with every value the search visits counted as a step.
+    fn walk_items(self: *Run, ri: u32, d: u32, after: u32) ExpandError!?u32 {
+        const r = self.rs.?;
+        // invariant: the walk reads a record read, through its own values
+        assert(ri < r.record_count);
+        const rr = r.records[ri];
+        const start: u32 = if (after == none) rr.first else after + 1;
+        const found = r.next_item(ri, d, after);
+        const end: u32 = if (found) |v| v + 1 else rr.first + rr.count;
+        // invariant: the search visited the values from its start to the
+        // one it found, or to the record's last value
+        assert(end >= start and end <= rr.first + rr.count);
+        if (end > start) try self.step(end - start);
+        return found;
+    }
+
+    fn open_each_kind(self: *Run, ti: u32) ExpandError!void {
+        const t = self.au.tags[ti];
+        // invariant: a walk of records runs with records
+        assert(t.word == .each_kind and self.rs != null);
+        const anchor = self.anchor_for(t.target);
+        const first = try self.walk_records(t.target, anchor, t.filter, none);
+        if (first) |found| {
+            self.push(.{
+                .word = .each_kind,
+                .tag = ti,
+                .record = found,
+                .anchor = anchor,
+            });
+        } else self.skip_block(ti);
+        // invariant: the walk moved forward into the block or past it
+        assert(self.pos >= t.after);
+    }
+
+    fn open_each_list(self: *Run, ti: u32) ExpandError!void {
+        const t = self.au.tags[ti];
+        // invariant: a walk of a list runs with records
+        assert(t.word == .each_list and self.rs != null);
+        const r = self.rs.?;
+        const owner = self.record_of_kind(r.decls[t.target].kind);
+        // invariant: the audit seated the list inside a frame of its kind
+        assert(owner != none);
+        const first = try self.walk_items(owner, t.target, none);
+        if (first) |v| {
+            self.push(.{
+                .word = .each_list,
+                .tag = ti,
+                .record = owner,
+                .item = v,
+            });
+        } else self.skip_block(ti);
+    }
+
+    fn open_cond(self: *Run, ti: u32) ExpandError!void {
+        const t = self.au.tags[ti];
+        // invariant: a test runs with records
+        assert(t.word == .cond and self.rs != null);
+        // invariant: a test reads a declared field
+        assert(t.target < self.rs.?.decl_count);
+        if (self.holds(t.target)) {
+            self.push(.{ .word = .cond, .tag = ti });
+        } else self.skip_block(ti);
+    }
+
+    /// True when the innermost item or record that declares field `d`
+    /// holds it.
+    fn holds(self: *const Run, d: u32) bool {
+        // invariant: a test runs with records, inside the stack's bound
+        assert(self.rs != null and self.depth <= max_depth);
+        const r = self.rs.?;
+        var i: u32 = self.depth;
+        // bound: at most max_depth turns
+        while (i > 0) {
+            i -= 1;
+            const f = self.frames[i];
+            const target = self.au.tags[f.tag].target;
+            if (f.word == .each_list and target == d) return true;
+            if (f.word != .each_kind) continue;
+            if (r.records[f.record].kind == r.decls[d].kind)
+                return r.has_field(f.record, d);
+        }
+        // invariant: the audit seated every test inside a frame that
+        // declares its field, so the walk never runs out of frames
+        unreachable;
+    }
+
+    fn close_block(self: *Run, ti: u32) ExpandError!void {
+        // invariant: an end closes the frame its audit paired it with
+        assert(self.depth >= 1);
+        const f = &self.frames[self.depth - 1];
+        assert(self.au.tags[ti].mate == f.tag);
+        const opener = self.au.tags[f.tag];
+        switch (f.word) {
+            .each_kind => {
+                const nx = try self.walk_records(
+                    opener.target,
+                    f.anchor,
+                    opener.filter,
+                    f.record,
+                );
+                if (nx) |found| {
+                    f.record = found;
+                    self.pos = opener.after;
+                    self.next_tag = f.tag + 1;
+                    return;
+                }
+            },
+            .each_list => {
+                const nx = try self.walk_items(f.record, opener.target, f.item);
+                if (nx) |v| {
+                    f.item = v;
+                    self.pos = opener.after;
+                    self.next_tag = f.tag + 1;
+                    return;
+                }
+            },
+            .cond => {},
+            .wrap => try self.reflow(f.*),
+        }
+        self.depth -= 1;
+        self.pos = self.au.tags[ti].after;
+        self.next_tag = ti + 1;
+        // invariant: the block closed, and the walk moves past its end
+        assert(self.next_tag <= self.au.count);
+    }
+
+    /// What a name reads where it stands: the innermost item or record
+    /// that declares it, then the source header, then the bindings.
+    fn resolve(self: *Run, name: []const u8) ExpandError![]const u8 {
+        // invariant: the stack holds inside its bound
+        assert(self.depth <= max_depth);
+        // the field the name declares, read once: at most max_field_decls
+        const field: ?u32 = if (self.rs) |r| r.decl_index(name) else null;
+        var i: u32 = self.depth;
+        // bound: at most max_depth turns
+        while (i > 0) {
+            i -= 1;
+            const f = self.frames[i];
+            if (f.word != .each_kind and f.word != .each_list) continue;
+            const r = self.rs.?;
+            const target = self.au.tags[f.tag].target;
+            if (f.word == .each_list) {
+                if (std.mem.eql(u8, name, r.decl_name(target)))
+                    return r.text(f.item);
+                continue;
+            }
+            const k = r.records[f.record].kind;
+            if (std.mem.eql(u8, name, r.kind_name(k)))
+                return r.name_of(f.record);
+            const d = field orelse continue;
+            if (r.decls[d].kind != k) continue;
+            // invariant: the audit refused a flag printed as text
+            assert(r.decls[d].shape != .flag);
+            if (!r.has_field(f.record, d)) return error.MissingField;
+            if (r.has_many(f.record, d)) return error.ListNotSingle;
+            const v = try self.walk_items(f.record, d, none);
+            // invariant: a field the record holds has a value to walk to
+            assert(v != null);
+            return r.text(v.?);
+        }
+        if (self.rs) |r| {
+            if (r.header(name)) |h| return h;
+        }
+        if (self.bindings.get(name)) |v| return v;
+        // the audit resolved every name before this walk began
+        return error.UnknownField;
+    }
+
+    fn take_expr(self: *Run) ExpandError!void {
+        // invariant: an expression opens at the walk's place
+        assert(opens(self.src, self.pos, '{', '{'));
+        const e = close_of(self.src, self.pos + 2, "}}") orelse
+            return error.UnclosedExpr;
+        try self.step(e + 2 - self.pos);
+        const name = std.mem.trim(u8, self.src[self.pos + 2 .. e], " \t");
+        try self.emit(try self.resolve(name));
+        self.pos = e + 2;
+        // invariant: the walk moved past the expression
+        assert(self.pos <= self.src.len);
+    }
+
+    fn take_comment(self: *Run) ExpandError!void {
+        // invariant: a comment opens at the walk's place
+        assert(opens(self.src, self.pos, '{', '#'));
+        const e = close_of(self.src, self.pos + 2, "#}") orelse
+            return error.UnclosedComment;
+        try self.step(e + 2 - self.pos);
+        self.pos = e + 2;
+        // invariant: the walk moved past the comment
+        assert(self.pos <= self.src.len);
+    }
+
+    /// Refills the body a wrap block wrote since it opened.
+    fn reflow(self: *Run, f: Frame) ExpandError!void {
+        // invariant: the body is the output written since the wrap opened
+        assert(f.word == .wrap and f.out_start <= self.wpos);
+        // invariant: the lines the body opened come after the wrap's mark
+        assert(f.origin_mark <= self.stats.lines);
+        const t = self.au.tags[f.tag];
+        const body_len = self.wpos - f.out_start;
+        if (body_len > max_wrap_bytes) return error.WrapBodyTooLong;
+        var body: [max_wrap_bytes]u8 = undefined;
+        @memcpy(body[0..body_len], self.out[f.out_start..][0..body_len]);
+        var text: []const u8 = body[0..body_len];
+        const tail = text.len > 0 and text[text.len - 1] == '\n';
+        if (tail) text = text[0 .. text.len - 1];
+        if (std.mem.indexOfScalar(u8, text, '\n') != null)
+            return error.BadWrap;
+        // The column the wrap opened at, read back at most max_read_back
+        // bytes: a column past every width refuses the first word all the
+        // same, and an empty body never reads it. The bytes read are steps.
+        const col0 = column_at(self.out, f.out_start, max_read_back);
+        if (col0 > 0) try self.step(col0);
+        self.wpos = f.out_start;
+        self.stats.lines = f.origin_mark;
+        try self.fill(text, col0, t.width, t.hang);
+        if (tail) try self.emit("\n");
+    }
+
+    /// Fills `text` greedily from column `col0` to `width` columns, each
+    /// later line opened by `hang` spaces. A code span never breaks, and a
+    /// block marker never opens a later line.
+    fn fill(
+        self: *Run,
+        text: []const u8,
+        col0: u32,
+        width: u32,
+        hang: u32,
+    ) ExpandError!void {
+        // invariant: the text is one line, and a hang leaves room on a line
+        assert(std.mem.indexOfScalar(u8, text, '\n') == null);
+        assert(hang < width and width <= max_wrap_width);
+        var col: u32 = col0;
+        var on_line: u32 = 0;
+        var placed: u32 = 0;
+        var prev: []const u8 = text[0..0];
+        var i: u32 = 0;
+        const n: u32 = @intCast(text.len);
+        // bound: every turn takes a space or a whole word of at least one
+        // byte, so the walk takes at most n turns
+        while (i < n) {
+            if (text[i] == ' ') {
+                i += 1;
+                continue;
+            }
+            const j = word_end(text, i);
+            const w = text[i..j];
+            const wl: u32 = @intCast(w.len);
+            if (placed == 0) {
+                if (col + wl > width) return error.WrapTokenTooWide;
+                try self.emit(w);
+                col += wl;
+                on_line = 1;
+            } else if (col + 1 + wl <= width) {
+                try self.emit(" ");
+                try self.emit(w);
+                col += 1 + wl;
+                on_line += 1;
+            } else if (hang + wl > width) {
+                return error.WrapTokenTooWide;
+            } else if (!is_marker(w)) {
+                try self.break_line(hang);
+                try self.emit(w);
+                col = hang + wl;
+                on_line = 1;
+            } else {
+                // A marker may not open a line, so the break moves one word
+                // earlier and the word before it opens the line instead.
+                const pl: u32 = @intCast(prev.len);
+                if (on_line < 2 or is_marker(prev))
+                    return error.WrapMarkerAtLineStart;
+                if (hang + pl + 1 + wl > width)
+                    return error.WrapMarkerAtLineStart;
+                self.unplace(prev);
+                try self.break_line(hang);
+                try self.emit(prev);
+                try self.emit(" ");
+                try self.emit(w);
+                col = hang + pl + 1 + wl;
+                on_line = 2;
+            }
+            placed += 1;
+            prev = w;
+            i = j;
+        }
+        // invariant: every placed line stays inside the width
+        assert(placed == 0 or col <= width);
+        assert(i == n);
+    }
+
+    /// Opens a later line of a wrap: a newline, then the hang.
+    fn break_line(self: *Run, hang: u32) ExpandError!void {
+        // invariant: a hang stays below the widest wrap
+        assert(hang < max_wrap_width);
+        try self.emit("\n");
+        var h: u32 = 0;
+        // bound: at most hang turns, below max_wrap_width
+        while (h < hang) : (h += 1) try self.emit(" ");
+        // invariant: the new line holds exactly the hang
+        assert(column_at(self.out, self.wpos, max_read_back) == hang);
+    }
+
+    /// Takes back the last word placed on the line, with its space.
+    fn unplace(self: *Run, word: []const u8) void {
+        const n: u32 = @intCast(word.len + 1);
+        // invariant: a space opens the word's place on its line
+        assert(self.wpos >= n and self.out[self.wpos - n] == ' ');
+        // invariant: the word itself ends the output
+        assert(std.mem.eql(u8, self.out[self.wpos - n + 1 .. self.wpos], word));
+        self.wpos -= n;
+    }
+};
+
+/// The column of place `at` in the output: the bytes since its line began,
+/// read back at most `cap` bytes, so a longer line reads as `cap`.
+fn column_at(out: []const u8, at: u32, cap: u32) u32 {
+    // invariant: the place lies inside the output, and the cap reads a byte
+    assert(at <= out.len and cap >= 1);
+    var b: u32 = at;
+    // bound: at most `cap` turns
+    while (b > 0 and at - b < cap and out[b - 1] != '\n') b -= 1;
+    // invariant: the walk stayed inside the cap, at or before the place
+    assert(b <= at and at - b <= cap);
+    return at - b;
+}
+
+/// The length of the run of backticks at `at`.
+fn tick_run(text: []const u8, at: u32) u32 {
+    // invariant: a run opens on a backtick
+    assert(at < text.len and text[at] == '`');
+    var k: u32 = at;
+    // bound: at most the bytes left in the text
+    while (k < text.len and text[k] == '`') k += 1;
+    // invariant: the run holds at least one backtick
+    assert(k > at);
+    return k - at;
+}
+
+/// The place of the next run of exactly `run` backticks at or after
+/// `from`, which closes a code span, or null.
+fn close_tick(text: []const u8, from: u32, run: u32) ?u32 {
+    // invariant: a span opens with a run of at least one backtick
+    assert(run >= 1 and from <= text.len);
+    var k: u32 = from;
+    // bound: every turn moves k forward by at least one byte
+    while (k < text.len) {
+        if (text[k] != '`') {
+            k += 1;
+            continue;
+        }
+        const r = tick_run(text, k);
+        if (r == run) return k;
+        k += r;
+    }
+    // invariant: the search read the text to its end
+    assert(k == text.len);
+    return null;
+}
+
+/// The end of the word that opens at `start`: the next space outside a
+/// code span. A backtick run with no closing run is plain text.
+fn word_end(text: []const u8, start: u32) u32 {
+    // invariant: a word opens on a byte that is not a space
+    assert(start < text.len and text[start] != ' ');
+    const n: u32 = @intCast(text.len);
+    var j: u32 = start;
+    // bound: every turn moves j forward by at least one byte
+    while (j < n and text[j] != ' ') {
+        if (text[j] != '`') {
+            j += 1;
+            continue;
+        }
+        const run = tick_run(text, j);
+        if (close_tick(text, j + run, run)) |c| {
+            j = c + run;
+        } else j += run;
+    }
+    // invariant: the word holds at least one byte, inside the text
+    assert(j > start and j <= n);
+    return j;
+}
+
+/// True when a word opening a later Markdown line would open a block or
+/// change the paragraph above it: a bullet (`+`; a lone `-` or `*` is made
+/// of rule bytes), a quote (`>`), a heading (`#`), a word made only of rule
+/// bytes (a setext underline, a thematic break, a table's delimiter row), a
+/// fence (three backticks or tildes), an HTML block (`<` and a letter, `/`,
+/// `!`, or `?`), or an ordered item (digits, then `.` or `)`).
+fn is_marker(w: []const u8) bool {
+    // invariant: a word holds at least one byte, and opens on a byte that
+    // is not a space
+    assert(w.len >= 1);
+    assert(w[0] != ' ');
+    if (w.len == 1 and w[0] == '+') return true;
+    if (w[0] == '>' or w[0] == '#') return true;
+    if (rule_bytes_only(w)) return true;
+    if (std.mem.startsWith(u8, w, "```")) return true;
+    if (std.mem.startsWith(u8, w, "~~~")) return true;
+    if (w[0] == '<' and w.len >= 2 and opens_html(w[1])) return true;
+    var k: u32 = 0;
+    // bound: at most the word's bytes
+    while (k < w.len and w[k] >= '0' and w[k] <= '9') k += 1;
+    if (k == 0 or k > 9 or k + 1 != w.len) return false;
+    // invariant: digits fill the word up to its last byte
+    assert(k + 1 == w.len);
+    return w[k] == '.' or w[k] == ')';
+}
+
+/// The bytes a setext underline, a thematic break, or a table's delimiter
+/// row is made of (a lone `-` or `*` is a bullet as well).
+const rule_bytes = "-=*_:|";
+
+/// True when every byte of `w` is a rule byte.
+fn rule_bytes_only(w: []const u8) bool {
+    // invariant: a word holds at least one byte
+    assert(w.len >= 1);
+    // invariant: the rule bytes are six, none of them a space
+    comptime assert(rule_bytes.len == 6);
+    // bound: at most the word's bytes
+    for (w) |c| {
+        if (std.mem.indexOfScalar(u8, rule_bytes, c) == null) return false;
+    }
+    return true;
+}
+
+/// True when `c`, after a `<` at a line's start, may open an HTML block:
+/// a letter (a tag), `/` (a closing tag), `!` (a comment or declaration),
+/// or `?` (an instruction). An autolink opens with a letter as well, so it
+/// moves the break too, which is safe.
+fn opens_html(c: u8) bool {
+    const letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+    return letter or c == '/' or c == '!' or c == '?';
+}
+
+/// Expands a template against its bindings and, when given, a record
+/// source that was read whole. `stated_depth` is the frame budget the page
+/// states; the audit refuses a template that nests past it.
+pub fn expand(
+    template: []const u8,
+    bindings: *const BindingMap,
+    records: ?*const rec.Records,
+    stated_depth: u32,
+    out: []u8,
+    stats: *ExpandStats,
+) ExpandError![]const u8 {
+    stats.depth = 0;
+    stats.steps = 0;
+    stats.blocks = 0;
+    stats.lines = 0;
+    if (template.len > max_template_bytes) return error.TemplateTooLarge;
+    if (stated_depth > max_depth) return error.DepthExceeded;
+    // invariant: the caller gives room for at least one byte
+    assert(out.len >= 1);
+    var rs: ?*const rec.Records = null;
+    if (records) |r| {
+        if (r.read_ok) rs = r;
+    }
+    var au: Audit = .{};
+    try audit(template, bindings, rs, stated_depth, &au, stats);
+    stats.steps = @intCast(template.len);
+    var run = Run{
+        .src = template,
+        .au = &au,
+        .bindings = bindings,
+        .rs = rs,
+        .out = out,
+        .stats = stats,
+    };
+    const slen: u32 = @intCast(template.len);
+    // bound: every turn visits at least one template byte and counts it as
+    // a step, and the step bound refuses past max_steps
+    while (run.pos < slen) {
+        const at_tag = run.next_tag < au.count and
+            run.pos == au.tags[run.next_tag].begin;
+        if (at_tag) {
+            try run.take_tag();
+        } else if (opens(template, run.pos, '{', '{')) {
+            try run.take_expr();
+        } else if (opens(template, run.pos, '{', '#')) {
+            try run.take_comment();
+        } else {
+            // invariant: a block tag is always met at its own begin
+            assert(!opens(template, run.pos, '{', '%'));
+            try run.step(1);
+            try run.emit(template[run.pos .. run.pos + 1]);
+            run.pos += 1;
+        }
+    }
+    // invariant: every frame closed, and the walk read every tag
+    assert(run.depth == 0 and run.next_tag == au.count);
+    assert(run.wpos <= out.len and stats.lines <= max_origin_lines);
+    return out[0..run.wpos];
+}
+
+// ---------------------------------------------------------------------------
+// The selftest: the elder lowering, one welcome page, and every refusal of
+// `expand` and of the record reader, each named.
+// ---------------------------------------------------------------------------
+
+const print = std.debug.print;
+const nl: u8 = '\n';
+
+fn selftest_lower() bool {
+    // invariant: the elder cases run on their own binding map
+    const c: u8 = '\n';
+    var bindings: BindingMap = .{};
+    bindings.put("myofascia", "57.078") catch unreachable;
+    bindings.put("commit-count", "149") catch unreachable;
+    bindings.put("version", "20261120.114754") catch unreachable;
+    assert(bindings.count == 3);
+
+    const t1 = "Myofascia: {{ myofascia }}";
+    var buf1: [256]u8 = undefined;
+    const r1 = lower(t1, &bindings, &buf1) catch {
+        print("FAIL: basic interpolation{c}", .{c});
+        return false;
+    };
+    assert(std.mem.eql(u8, r1, "Myofascia: 57.078"));
+
+    const t2 = "v{{ version }} ({{ commit-count }} commits)";
+    var buf2: [256]u8 = undefined;
+    const r2 = lower(t2, &bindings, &buf2) catch {
+        print("FAIL: multi interpolation{c}", .{c});
+        return false;
+    };
+    assert(std.mem.eql(
+        u8,
+        r2,
+        "v20261120.114754 (149 commits)",
+    ));
+
+    const t3 = "plain text no expressions";
+    var buf3: [256]u8 = undefined;
+    const r3 = lower(t3, &bindings, &buf3) catch {
+        print("FAIL: passthrough{c}", .{c});
+        return false;
+    };
+    assert(std.mem.eql(u8, r3, t3));
+
+    const t4 = "before {# this is stripped #} after";
+    var buf4: [256]u8 = undefined;
+    const r4 = lower(t4, &bindings, &buf4) catch {
+        print("FAIL: comment strip{c}", .{c});
+        return false;
+    };
+    assert(std.mem.eql(u8, r4, "before  after"));
+
+    const t5 = "{{ unknown-key }}";
+    var buf5: [256]u8 = undefined;
+    if (lower(t5, &bindings, &buf5)) |_| {
+        print("FAIL: should reject unknown binding{c}", .{c});
+        return false;
+    } else |e| {
+        assert(e == error.UnknownBinding);
+    }
+
+    const t6 = "{{ myofascia";
+    var buf6: [256]u8 = undefined;
+    if (lower(t6, &bindings, &buf6)) |_| {
+        print("FAIL: should reject unclosed expr{c}", .{c});
+        return false;
+    } else |e| {
+        assert(e == error.UnclosedExpr);
+    }
+
+    // A template that ends after one brace of the close, and one that
+    // ends at the open, are refused by name inside their own bytes.
+    const shorts = [_][]const u8{ "a {{ x }", "abc {{" };
+    // bound: two short templates
+    for (shorts) |t| {
+        var bufs: [256]u8 = undefined;
+        if (lower(t, &bindings, &bufs)) |_| {
+            print("FAIL: should reject a short close{c}", .{c});
+            return false;
+        } else |e| {
+            assert(e == error.UnclosedExpr);
+        }
+    }
+
+    const t9 = "a {# open";
+    var buf9: [256]u8 = undefined;
+    if (lower(t9, &bindings, &buf9)) |_| {
+        print("FAIL: should reject an open comment{c}", .{c});
+        return false;
+    } else |e| {
+        assert(e == error.UnclosedComment);
+    }
+
+    // A stray {# ahead of a later comment once ate the text between
+    // them; it reads as a comment left open.
+    const t10 = "## Terms {#terms}\nBody\n{# note #}\nTail\n";
+    var buf10: [256]u8 = undefined;
+    if (lower(t10, &bindings, &buf10)) |_| {
+        print("FAIL: should reject a comment opened twice{c}", .{c});
+        return false;
+    } else |e| {
+        assert(e == error.UnclosedComment);
+    }
+
+    if (bindings.put("myofascia", "99.999")) |_| {
+        print("FAIL: should reject a repeated key{c}", .{c});
+        return false;
+    } else |e| {
+        assert(e == error.DuplicateKey);
+    }
+    assert(std.mem.eql(u8, bindings.get("myofascia").?, "57.078"));
+
+    // With no records, `expand` reads {{ }} and {# #} as `lower` does.
+    const plain = [_][]const u8{ t1, t2, t3, t4 };
+    // bound: the four elder welcome templates
+    for (plain) |t| {
+        var ba: [256]u8 = undefined;
+        var bb: [256]u8 = undefined;
+        const a = lower(t, &bindings, &ba) catch unreachable;
+        const b = expand(t, &bindings, null, 0, &bb, &page_stats) catch {
+            print("FAIL: expand refused an elder template{c}", .{c});
+            return false;
+        };
+        if (!std.mem.eql(u8, a, b)) {
+            print("FAIL: expand and lower differ on an elder template{c}", .{
+                c,
+            });
+            return false;
+        }
+    }
+    // invariant: the map held its first value through the refusal
+    assert(bindings.count == 3);
+    return true;
+}
+
+const welcome_source =
+    \\format husk-records-v1
+    \\stamp 20261204.031500
+    \\voice Kyri
+    \\# The welcome source: two sections, four terms, a list, and a flag.
+    \\kind section count 2
+    \\kind term in section count 4
+    \\field heading prose in section
+    \\field rule flag in section
+    \\field meaning prose in term
+    \\field door list in term
+    \\page welcome.husk WELCOME.md depth 3 literal 0
+    \\
+    \\section craft
+    \\heading Craft Words
+    \\rule
+    \\
+    \\term Rye
+    \\meaning The thin metal crust of Grain, a Zig dialect where every loop
+    \\meaning states its bound - and each refusal carries its name.
+    \\door languages/rye/README.md
+    \\door modules/fusion/gate_runner.rye
+    \\
+    \\term Husk
+    \\meaning The page language keeps `{{ name }}` in a value as written.
+    \\door modules/flare/husk/
+    \\+husk_template.rye
+    \\
+    \\section garden
+    \\heading Garden Words
+    \\
+    \\term Sprig
+    \\meaning The words of a dated file name between its stamp
+    \\meaning and its extension.
+    \\
+    \\term Cord
+    \\door languages/glow/front/cord_interp.rye
+    \\
+;
+
+const welcome_template =
+    \\# Welcome ({{ voice }}, {{ stamp }}){# composed from records #}
+    \\
+    \\{% each section %}
+    \\## {{ heading }}
+    \\
+    \\{% each term if meaning %}
+    \\{% wrap 48 2 %}- **{{ term }}** -- {{ meaning }}{% end %}
+    \\  {% each door %}
+    \\  Door: `{{ door }}`
+    \\  {% end %}
+    \\{% end %}
+    \\
+    \\{% if rule %}
+    \\---
+    \\
+    \\{% end %}
+    \\{% end %}
+    \\Kept by {{ keeper }}.
+    \\
+;
+
+const welcome_page =
+    \\# Welcome (Kyri, 20261204.031500)
+    \\
+    \\## Craft Words
+    \\
+    \\- **Rye** -- The thin metal crust of Grain, a
+    \\  Zig dialect where every loop states its
+    \\  bound - and each refusal carries its name.
+    \\  Door: `languages/rye/README.md`
+    \\  Door: `modules/fusion/gate_runner.rye`
+    \\- **Husk** -- The page language keeps
+    \\  `{{ name }}` in a value as written.
+    \\  Door: `modules/flare/husk/husk_template.rye`
+    \\
+    \\---
+    \\
+    \\## Garden Words
+    \\
+    \\- **Sprig** -- The words of a dated file name
+    \\  between its stamp and its extension.
+    \\
+    \\Kept by the stewards.
+    \\
+;
+
+fn origin_of(k: u32, r: u32) Origin {
+    return .{ .kind = k, .record = r };
+}
+
+const page_mark: Origin = .{};
+
+/// The record that wrote each line of the welcome page. Records in source
+/// order: craft 0, Rye 1, Husk 2, garden 3, Sprig 4, Cord 5; kinds:
+/// section 0, term 1.
+const welcome_origins = [_]Origin{
+    page_mark,        page_mark,        origin_of(0, 0), origin_of(0, 0),
+    origin_of(1, 1),  origin_of(1, 1),  origin_of(1, 1), origin_of(1, 1),
+    origin_of(1, 1),  origin_of(1, 2),  origin_of(1, 2), origin_of(1, 2),
+    origin_of(0, 0),  origin_of(0, 0),  origin_of(0, 0), origin_of(0, 3),
+    origin_of(0, 3),  origin_of(1, 4),  origin_of(1, 4), origin_of(0, 3),
+    page_mark,
+};
+
+/// One generated input: a source one byte past its bound fits, with room.
+const gen_cap: u32 = rec.max_source_bytes + 4096;
+var gen_buf: [gen_cap]u8 = @splat(0);
+var page_out: [max_output_bytes]u8 = @splat(0);
+var page_stats: ExpandStats = .{};
+var page_bindings: BindingMap = .{};
+/// The welcome source, read once and kept for the refusals of `expand`.
+var page_records: rec.Records = .{};
+/// The sources the refusals of the reader read, one after another.
+var case_records: rec.Records = .{};
+
+const expand_names = @typeInfo(ExpandError).error_set.error_names.?;
+const reader_names = @typeInfo(rec.RecordError).error_set.error_names.?;
+var seen_expand: [expand_names.len]bool = @splat(false);
+var seen_reader: [reader_names.len]bool = @splat(false);
+
+/// The welcome page's own readings, for the closing line.
+var welcome_lines: u32 = 0;
+var welcome_steps: u32 = 0;
+var welcome_blocks: u32 = 0;
+var welcome_depth: u32 = 0;
+
+/// Writes one generated input into the static buffer.
+const Gen = struct {
+    len: u32 = 0,
+
+    fn put(self: *Gen, s: []const u8) void {
+        // invariant: the generated input fits its static buffer
+        assert(s.len <= gen_cap - self.len);
+        @memcpy(gen_buf[self.len..][0..s.len], s);
+        self.len += @intCast(s.len);
+        // invariant: the input grew by the bytes given
+        assert(self.len <= gen_cap);
+    }
+
+    fn fill(self: *Gen, c: u8, n: u32) void {
+        // invariant: the run fits the static buffer
+        assert(n <= gen_cap - self.len);
+        @memset(gen_buf[self.len..][0..n], c);
+        self.len += n;
+        // invariant: the input grew by the run
+        assert(self.len <= gen_cap);
+    }
+
+    fn num(self: *Gen, v: u32) void {
+        var b: [10]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "{d}", .{v}) catch unreachable;
+        self.put(s);
+    }
+
+    fn text(self: *const Gen) []const u8 {
+        return gen_buf[0..self.len];
+    }
+};
+
+fn name_at(names: []const [:0]const u8, name: []const u8) u32 {
+    // invariant: a set of refusals holds at least one name
+    assert(names.len >= 1);
+    // invariant: a name proven is never empty
+    assert(name.len >= 1);
+    var i: u32 = 0;
+    // bound: at most names.len turns
+    while (i < names.len) : (i += 1) {
+        if (std.mem.eql(u8, names[i], name)) return i;
+    }
+    unreachable;
+}
+
+/// The byte the out slice holds before a case, which no page writes.
+const untouched: u8 = 0xA5;
+
+/// Where a refusal owes to come from: the audit, before a byte is written,
+/// or the expansion, after the audit passed.
+const From = enum(u8) { audit, expansion };
+
+/// Expands `template` and holds the refusal to the name it owes and to the
+/// place it owes to come from. A refusal of the audit leaves zero steps,
+/// zero lines, and every byte of `out` as it was; a refusal of the
+/// expansion comes after the audit counted the template's bytes.
+fn expect_expand(
+    want: ExpandError,
+    from: From,
+    template: []const u8,
+    records: ?*const rec.Records,
+    stated: u32,
+    out: []u8,
+) bool {
+    // invariant: a case writes into room of its own, under a page's bound
+    assert(out.len >= 1 and out.len <= max_output_bytes);
+    // invariant: a case states at most one frame past the stack
+    assert(stated <= max_depth + 1);
+    @memset(out, untouched);
+    const got = expand(template, &page_bindings, records, stated, out,
+        &page_stats);
+    if (got) |_| {
+        print("FAIL: expand took a page that owes {s}{c}", .{
+            @errorName(want),
+            nl,
+        });
+        return false;
+    } else |e| {
+        if (e != want) {
+            print("FAIL: expand refused {s}, owed {s}{c}", .{
+                @errorName(e),
+                @errorName(want),
+                nl,
+            });
+            return false;
+        }
+    }
+    const kept = std.mem.allEqual(u8, out, untouched);
+    const before = page_stats.steps == 0 and page_stats.lines == 0 and kept;
+    const after = page_stats.steps >= template.len and template.len >= 1;
+    if ((from == .audit and !before) or (from == .expansion and !after)) {
+        print("FAIL: {s} owed the {s}, and came after {d} steps, " ++
+            "{d} lines, the out slice {s}{c}", .{
+            @errorName(want),
+            @tagName(from),
+            page_stats.steps,
+            page_stats.lines,
+            if (kept) "kept" else "written",
+            nl,
+        });
+        return false;
+    }
+    seen_expand[name_at(expand_names, @errorName(want))] = true;
+    return true;
+}
+
+/// Reads `src` and holds the refusal to its name and to the line it names
+/// (zero for a refusal that comes ahead of every line).
+fn expect_reader(want: rec.RecordError, src: []const u8, line: u32) bool {
+    // invariant: a case reads into the case table, never the welcome one
+    assert(&case_records != &page_records);
+    // invariant: a case fits the static buffer it was written in
+    assert(src.len <= gen_cap);
+    if (case_records.read(src)) |_| {
+        print("FAIL: the reader took a source that owes {s}{c}", .{
+            @errorName(want),
+            nl,
+        });
+        return false;
+    } else |e| {
+        if (e != want) {
+            print("FAIL: the reader refused {s} at line {d}, owed {s}{c}", .{
+                @errorName(e),
+                case_records.bad_line,
+                @errorName(want),
+                nl,
+            });
+            return false;
+        }
+    }
+    if (case_records.bad_line != line) {
+        print("FAIL: {s} named line {d}, owed line {d}{c}", .{
+            @errorName(want),
+            case_records.bad_line,
+            line,
+            nl,
+        });
+        return false;
+    }
+    seen_reader[name_at(reader_names, @errorName(want))] = true;
+    return true;
+}
+
+/// The welcome page: one source read whole, one template expanded to the
+/// exact bytes, at the depth the page states, with every line's origin.
+fn selftest_welcome() bool {
+    // invariant: the welcome reads into its own table, with one binding
+    assert(page_bindings.count == 0);
+    page_bindings.put("keeper", "the stewards") catch unreachable;
+    page_records.read(welcome_source) catch |e| {
+        print("FAIL: the welcome source read {s} at line {d}{c}", .{
+            @errorName(e),
+            page_records.bad_line,
+            nl,
+        });
+        return false;
+    };
+    const rs = &page_records;
+    assert(rs.read_ok and rs.record_count == 6 and rs.value_count == 16);
+    assert(rs.kind_count == 2 and rs.decl_count == 4 and rs.page_count == 1);
+    const meaning = rs.decl_index("meaning").?;
+    const door = rs.decl_index("door").?;
+    // A repeated key joins with one space, and a plus with zero space.
+    const rye_meaning = rs.text(rs.next_item(1, meaning, none).?);
+    assert(std.mem.eql(u8, rye_meaning, "The thin metal crust of Grain, " ++
+        "a Zig dialect where every loop states its bound - and each " ++
+        "refusal carries its name."));
+    const husk_door = rs.text(rs.next_item(2, door, none).?);
+    assert(std.mem.eql(u8, husk_door, "modules/flare/husk/husk_template.rye"));
+    const page = rs.pages[0];
+    assert(std.mem.eql(u8, rs.span_text(page.template), "welcome.husk"));
+    assert(std.mem.eql(u8, rs.span_text(page.out), "WELCOME.md"));
+    assert(page.depth == 3 and page.literal == 0 and page.bytes == 0);
+    assert(std.mem.eql(u8, rs.header("stamp").?, "20261204.031500"));
+
+    const got = expand(welcome_template, &page_bindings, rs, page.depth,
+        &page_out, &page_stats) catch |e|
+    {
+        print("FAIL: the welcome page refused {s}{c}", .{ @errorName(e), nl });
+        return false;
+    };
+    if (!std.mem.eql(u8, got, welcome_page)) {
+        print("FAIL: the welcome page differs; it read:{c}{s}", .{ nl, got });
+        return false;
+    }
+    if (page_stats.depth != page.depth) {
+        print("FAIL: the welcome page measured depth {d}, stated {d}{c}", .{
+            page_stats.depth,
+            page.depth,
+            nl,
+        });
+        return false;
+    }
+    if (page_stats.lines != welcome_origins.len) {
+        print("FAIL: the welcome page wrote {d} lines{c}", .{
+            page_stats.lines,
+            nl,
+        });
+        return false;
+    }
+    var i: u32 = 0;
+    // bound: at most welcome_origins.len turns
+    while (i < welcome_origins.len) : (i += 1) {
+        const o = page_stats.origins[i];
+        const w = welcome_origins[i];
+        if (o.kind != w.kind or o.record != w.record) {
+            print("FAIL: line {d} came from {d}/{d}, owed {d}/{d}{c}", .{
+                i + 1, o.kind, o.record, w.kind, w.record, nl,
+            });
+            return false;
+        }
+    }
+    assert(std.mem.count(u8, got, "\n") == page_stats.lines);
+    // The steps, counted by hand: the audit reads the 310 template bytes
+    // once; the expansion visits 65 page bytes, the section tag (19), the
+    // craft pass (356: Rye 152, Husk 119, the rule and its close 40, and
+    // 45 of heading and tags), the garden pass (156), and the last line
+    // (22): 928 template bytes. The walks visit 18 records (sections 1 + 3
+    // + 2, craft's terms 2 + 1 + 3, garden's terms 5 + 1) and 19 values
+    // (the headings 2 + 2; Rye's meaning 2 and doors 3 + 1; Husk's meaning
+    // 2 and door 3; Sprig's meaning 2 and doors 2). 928 + 18 + 19 = 965.
+    assert(welcome_template.len == 310);
+    if (page_stats.steps != 965 or page_stats.blocks != 5) {
+        print("FAIL: the welcome page took {d} steps over {d} blocks{c}", .{
+            page_stats.steps,
+            page_stats.blocks,
+            nl,
+        });
+        return false;
+    }
+    welcome_lines = page_stats.lines;
+    welcome_steps = page_stats.steps;
+    welcome_blocks = page_stats.blocks;
+    welcome_depth = page_stats.depth;
+    // invariant: the page stated exactly the depth it measured
+    assert(page_stats.depth == page.depth and welcome_lines == 21);
+    return selftest_shapes();
+}
+
+const ShapeCase = struct {
+    template: []const u8,
+    want: []const u8,
+    stated: u32,
+};
+
+/// Small pages over the welcome records, each to its exact bytes: a walk
+/// of a nested kind with no record around it reads every record, a walk
+/// inside its parent reads that parent's records, `if` reads a list, a
+/// lone tag takes its spaces and newline on both sides, a wrap keeps a
+/// trailing newline and a span of two backticks, and an ordered marker or
+/// a heading marker moves the break one word earlier.
+const shape_cases = [_]ShapeCase{
+    .{
+        .template = "{% each term %}{{ term }} {% end %}",
+        .want = "Rye Husk Sprig Cord ",
+        .stated = 1,
+    },
+    .{
+        .template = "{% each section %}{{ section }}:" ++
+            "{% each term %} {{ term }}{% end %};{% end %}",
+        .want = "craft: Rye Husk;garden: Sprig Cord;",
+        .stated = 2,
+    },
+    .{
+        .template = "{% each term %}{% if door %}{{ term }} " ++
+            "{% end %}{% end %}",
+        .want = "Rye Husk Cord ",
+        .stated = 2,
+    },
+    .{
+        .template = "{% each term %}{% each door %}" ++
+            "{% if door %}+{% end %}{% end %}{% end %}",
+        .want = "++++",
+        .stated = 3,
+    },
+    .{
+        .template = "a\n  {% wrap 20 2 %}  \nb  c\n{% end %}  \nd\n",
+        .want = "a\nb c\nd\n",
+        .stated = 1,
+    },
+    .{
+        .template = "{% wrap 12 2 %}ab ``c ` d`` e{% end %}",
+        .want = "ab ``c ` d``\n  e",
+        .stated = 1,
+    },
+    .{
+        .template = "{% wrap 10 2 %}abcd efg 2. h{% end %}",
+        .want = "abcd\n  efg 2. h",
+        .stated = 1,
+    },
+    .{
+        .template = "{% wrap 10 2 %}abcd efg #5{% end %}",
+        .want = "abcd\n  efg #5",
+        .stated = 1,
+    },
+    .{
+        .template = "{{ voice }}/{{ keeper }}",
+        .want = "Kyri/the stewards",
+        .stated = 0,
+    },
+    .{
+        .template = "- {% wrap 12 2 %}aaa bbb ccc ddd{% end %}",
+        .want = "- aaa bbb\n  ccc ddd",
+        .stated = 1,
+    },
+};
+
+/// Three kinds deep: a walk of `c` inside a walk of `a`, with no `b`
+/// frame between, keeps the records of `c` whose grandparent is that `a`.
+const nest_source =
+    \\format husk-records-v1
+    \\kind a count 2
+    \\kind b in a count 2
+    \\kind c in b count 3
+    \\a x
+    \\b x1
+    \\c p
+    \\c q
+    \\a y
+    \\b y1
+    \\c r
+    \\
+;
+
+fn selftest_shapes() bool {
+    // invariant: the shapes read the welcome records and its one binding
+    assert(page_records.read_ok and page_bindings.count == 1);
+    var n: u32 = 0;
+    // bound: one turn per shape case
+    for (shape_cases) |cs| {
+        const got = expand(cs.template, &page_bindings, &page_records,
+            cs.stated, &page_out, &page_stats) catch |e|
+        {
+            print("FAIL: a shape page refused {s}: {s}{c}", .{
+                @errorName(e),
+                cs.template,
+                nl,
+            });
+            return false;
+        };
+        if (!std.mem.eql(u8, got, cs.want)) {
+            print("FAIL: a shape page read [{s}], owed [{s}]{c}", .{
+                got,
+                cs.want,
+                nl,
+            });
+            return false;
+        }
+        n += 1;
+    }
+    // invariant: every shape was read
+    assert(n == shape_cases.len);
+    case_records.read(nest_source) catch unreachable;
+    const nest = "{% each a %}{{ a }}[{% each c %}{{ c }}{% end %}]{% end %}";
+    const got = expand(nest, &page_bindings, &case_records, 2, &page_out,
+        &page_stats) catch unreachable;
+    if (!std.mem.eql(u8, got, "x[pq]y[r]")) {
+        print("FAIL: a walk under a grandparent read [{s}]{c}", .{ got, nl });
+        return false;
+    }
+    // invariant: the nested source read whole, three kinds deep
+    assert(case_records.kind_count == 3 and case_records.record_count == 7);
+    return true;
+}
+
+/// A map that binds only names the header holds, and one that binds every
+/// name the welcome page reads, each to a word no record holds.
+var lone_bindings: BindingMap = .{};
+var shadow_bindings: BindingMap = .{};
+
+/// A walk of terms inside sections: each term reads its section's name,
+/// heading, and rule from the frame around it, then the header's voice and
+/// stamp, at the depth it states.
+const outer_template = "{% each section %}{% each term %}{{ section }}/" ++
+    "{{ heading }}/{{ term }}{% if rule %}!{% end %} {% end %}{% end %}" ++
+    "{{ voice }} {{ stamp }}";
+const outer_page = "craft/Craft Words/Rye! craft/Craft Words/Husk! " ++
+    "garden/Garden Words/Sprig garden/Garden Words/Cord Kyri 20261204.031500";
+
+/// The order a name is read in: the innermost record that declares it,
+/// then the outer records, then the source header, then the binding map.
+/// Without a binding for them, the outer names resolve in the audit and in
+/// the expansion; with a binding for every one, no binding answers ahead
+/// of a record or the header, so the welcome page keeps its exact bytes.
+fn selftest_lookup() bool {
+    // invariant: the lookups read the welcome records, read whole
+    assert(page_records.read_ok);
+    // invariant: both maps start empty, and the page's own map holds one
+    assert(lone_bindings.count == 0 and shadow_bindings.count == 0);
+    assert(page_bindings.count == 1);
+    lone_bindings.put("voice", "shadowed") catch unreachable;
+    lone_bindings.put("stamp", "shadowed") catch unreachable;
+    shadow_bindings.put("keeper", "the stewards") catch unreachable;
+    const names = [_][]const u8{
+        "stamp", "voice", "section", "heading", "rule", "term", "meaning",
+        "door",
+    };
+    // bound: the eight names the welcome page reads, beside keeper
+    for (names) |k| shadow_bindings.put(k, "shadowed") catch unreachable;
+    const maps = [_]*const BindingMap{ &lone_bindings, &shadow_bindings };
+    // bound: two maps
+    for (maps) |m| {
+        const got = expand(outer_template, m, &page_records, 3, &page_out,
+            &page_stats) catch |e|
+        {
+            print("FAIL: an outer lookup refused {s}{c}", .{
+                @errorName(e),
+                nl,
+            });
+            return false;
+        };
+        if (!std.mem.eql(u8, got, outer_page) or page_stats.depth != 3) {
+            print("FAIL: an outer lookup read [{s}]{c}", .{ got, nl });
+            return false;
+        }
+    }
+    const page = expand(welcome_template, &shadow_bindings, &page_records,
+        3, &page_out, &page_stats) catch |e|
+    {
+        print("FAIL: the shadowed welcome page refused {s}{c}", .{
+            @errorName(e),
+            nl,
+        });
+        return false;
+    };
+    if (!std.mem.eql(u8, page, welcome_page)) {
+        print("FAIL: a binding answered ahead of a record:{c}{s}", .{
+            nl,
+            page,
+        });
+        return false;
+    }
+    // invariant: the maps held every name they were given
+    assert(lone_bindings.count == 2 and shadow_bindings.count == 9);
+    return true;
+}
+
+/// Words that Markdown reads at a line's start as a block, or as a change
+/// to the paragraph above: a wrap that would open a later line with one
+/// moves the break one word earlier.
+const marker_words = [_][]const u8{
+    "--",    "===", "```", "~~~x", "***", "___", "|---|", ":--",
+    "<div>", "</p>", "<!--", "<?x",
+};
+
+/// Each marker word, placed where a break would open a line with it, moves
+/// that break one word earlier.
+fn selftest_markers() bool {
+    // invariant: the words are twelve, each short enough for one line
+    assert(marker_words.len == 12);
+    assert(page_bindings.count == 1);
+    const lead = "{% wrap 20 2 %}aaaa bbbb cccc ddd ";
+    const moved = "aaaa bbbb cccc\n  ddd ";
+    var want: [64]u8 = undefined;
+    var n: u32 = 0;
+    // bound: one turn per marker word
+    for (marker_words) |m| {
+        // invariant: each word overruns the first line of 20 after `ddd`,
+        // and fits the second line beside it
+        assert(m.len >= 2 and m.len <= 8);
+        var g: Gen = .{};
+        g.put(lead);
+        g.put(m);
+        g.put("{% end %}");
+        const w = std.fmt.bufPrint(&want, "{s}{s}", .{ moved, m }) catch
+            unreachable;
+        const got = expand(g.text(), &page_bindings, null, 1, &page_out,
+            &page_stats) catch |e|
+        {
+            print("FAIL: the marker {s} refused {s}{c}", .{
+                m,
+                @errorName(e),
+                nl,
+            });
+            return false;
+        };
+        if (!std.mem.eql(u8, got, w)) {
+            print("FAIL: the marker {s} read [{s}]{c}", .{ m, got, nl });
+            return false;
+        }
+        n += 1;
+    }
+    // invariant: every marker word was read, and plain words are none
+    assert(n == marker_words.len);
+    assert(!is_marker("--x") and !is_marker("<->") and !is_marker("1.5"));
+    return true;
+}
+
+const ExpandCase = struct {
+    want: ExpandError,
+    template: []const u8,
+    stated: u32,
+    with_records: bool = true,
+    /// The audit owes every refusal of a template's shape and names; the
+    /// expansion owes the refusals that depend on what it writes: a field
+    /// missing or repeated, a wrap's body, and the bounds of the output,
+    /// its lines, and the steps.
+    from: From = .audit,
+};
+
+/// The refusals of `expand` that small written templates prove, each
+/// against the welcome records unless it says otherwise.
+const expand_cases = [_]ExpandCase{
+    .{
+        .want = error.UnclosedTag,
+        .template = "a {% each section",
+        .stated = 1,
+    },
+    .{
+        .want = error.UnknownTag,
+        .template = "{% repeat section %}{% end %}",
+        .stated = 1,
+    },
+    .{ .want = error.UnknownTag, .template = "{%%}", .stated = 1 },
+    .{
+        .want = error.UnknownTag,
+        .template = "{% each term %}{% each door if x %}{% end %}{% end %}",
+        .stated = 2,
+    },
+    .{
+        .want = error.UnclosedBlock,
+        .template = "{% each section %}x",
+        .stated = 1,
+    },
+    .{ .want = error.EndWithoutBlock, .template = "x{% end %}", .stated = 0 },
+    .{ .want = error.DepthExceeded, .template = welcome_template, .stated = 2 },
+    .{ .want = error.DepthExceeded, .template = "plain", .stated = 9 },
+    .{
+        .want = error.RecordsAbsent,
+        .template = "{% each section %}{% end %}",
+        .stated = 1,
+        .with_records = false,
+    },
+    .{ .want = error.UnknownField, .template = "{{ nosuch }}", .stated = 0 },
+    .{
+        // text ahead of the name is never written: the audit refuses first
+        .want = error.UnknownField,
+        .template = "Kept by {{ nosuch }}.\n",
+        .stated = 0,
+    },
+    .{ .want = error.UnknownField, .template = "{{ meaning }}", .stated = 0 },
+    .{
+        .want = error.UnknownField,
+        .template = "{% each term if nosuch %}{% end %}",
+        .stated = 1,
+    },
+    .{
+        .want = error.UnknownField,
+        .template = "{% each section %}{% each door %}{% end %}{% end %}",
+        .stated = 2,
+    },
+    .{
+        .want = error.ShapeMismatch,
+        .template = "{% each section %}{{ rule }}{% end %}",
+        .stated = 1,
+    },
+    .{
+        .want = error.ShapeMismatch,
+        .template = "{% each term %}{% each meaning %}{% end %}{% end %}",
+        .stated = 2,
+    },
+    .{
+        .want = error.ShapeMismatch,
+        .template = "{% each section %}{% if section %}{% end %}{% end %}",
+        .stated = 2,
+    },
+    .{
+        .want = error.MissingField,
+        .template = "{% each term %}{{ meaning }}{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        .want = error.ListNotSingle,
+        .template = "{% each term %}{{ door }}{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        .want = error.BadWrap,
+        .template = "{% wrap 4 2 %}x{% end %}",
+        .stated = 1,
+    },
+    .{
+        .want = error.BadWrap,
+        .template = "{% wrap 20 20 %}x{% end %}",
+        .stated = 1,
+    },
+    .{
+        .want = error.BadWrap,
+        .template = "{% wrap 20 2 %}a\nb{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        .want = error.BadWrap,
+        .template = "{% wrap 20 2 %}{% wrap 20 2 %}{% end %}{% end %}",
+        .stated = 2,
+    },
+    .{
+        .want = error.WrapTokenTooWide,
+        .template = "{% wrap 10 2 %}abc defghijklmn{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        .want = error.WrapTokenTooWide,
+        .template = "ninechars{% wrap 10 2 %}ab{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        .want = error.WrapMarkerAtLineStart,
+        .template = "{% wrap 10 2 %}abcdefghi -{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        .want = error.WrapMarkerAtLineStart,
+        .template = "{% wrap 10 2 %}abcdef - 12.{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        // a fence may not open a later line, and a line of one word cannot
+        // give its break back
+        .want = error.WrapMarkerAtLineStart,
+        .template = "{% wrap 10 2 %}abcdefghi ```{% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{
+        // a setext underline may not follow a dash that is a marker too
+        .want = error.WrapMarkerAtLineStart,
+        .template = "{% wrap 12 2 %}abcd efgh -- ==={% end %}",
+        .stated = 1,
+        .from = .expansion,
+    },
+    .{ .want = error.UnclosedExpr, .template = "{{ term", .stated = 0 },
+    .{ .want = error.UnclosedComment, .template = "{# open", .stated = 0 },
+    .{ .want = error.UnclosedComment, .template = "{# a {# b #}", .stated = 0 },
+};
+
+/// Every refusal of `expand`, each from its own input; the big bounds from
+/// inputs generated in the static buffer.
+fn selftest_expand_refusals() bool {
+    // invariant: the welcome records were read whole before these cases
+    assert(page_records.read_ok);
+    assert(page_bindings.count == 1);
+    // bound: one turn per written case
+    for (expand_cases) |cs| {
+        const r: ?*const rec.Records = if (cs.with_records) &page_records
+            else null;
+        if (!expect_expand(cs.want, cs.from, cs.template, r, cs.stated,
+            &page_out)) return false;
+    }
+    // a table that was never read reads as absent records
+    var unread: rec.Records = .{};
+    if (!expect_expand(error.RecordsAbsent, .audit, "{% if rule %}{% end %}",
+        &unread, 1, &page_out)) return false;
+    // the out slice bounds the output
+    if (!expect_expand(error.OutputOverflow, .expansion, welcome_template,
+        &page_records, 3, page_out[0..16])) return false;
+
+    var g: Gen = .{};
+    g.fill('a', max_template_bytes + 1);
+    if (!expect_expand(error.TemplateTooLarge, .audit, g.text(), null, 0,
+        &page_out)) return false;
+
+    g = .{};
+    var b: u32 = 0;
+    // bound: max_blocks + 1 turns
+    while (b <= max_blocks) : (b += 1) g.put("{% wrap 20 2 %}{% end %}");
+    if (!expect_expand(error.TooManyBlocks, .audit, g.text(), null, 1,
+        &page_out)) return false;
+
+    g = .{};
+    g.fill('\n', max_origin_lines + 1);
+    if (!expect_expand(error.OriginsFull, .expansion, g.text(), null, 0,
+        &page_out)) return false;
+
+    g = .{};
+    g.put("{% wrap 80 2 %}");
+    var w: u32 = 0;
+    // bound: max_wrap_bytes / 3 + 1 turns
+    while (w <= max_wrap_bytes / 3) : (w += 1) g.put("aa ");
+    g.put("{% end %}");
+    if (!expect_expand(error.WrapBodyTooLong, .expansion, g.text(), null, 1,
+        &page_out)) return false;
+
+    g = .{};
+    var d: u32 = 0;
+    // bound: max_depth + 1 turns each
+    while (d <= max_depth) : (d += 1) g.put("{% each section %}");
+    d = 0;
+    // bound: max_depth + 1 turns
+    while (d <= max_depth) : (d += 1) g.put("{% end %}");
+    if (!expect_expand(error.DepthExceeded, .audit, g.text(), &page_records,
+        max_depth, &page_out)) return false;
+
+    // StepsExhausted: 512 records, and a body of comment bytes visited on
+    // every pass, so the steps pass their bound with zero bytes written
+    g = .{};
+    g.put("format husk-records-v1\nkind note count 512\n");
+    var r: u32 = 0;
+    // bound: max_records turns
+    while (r < rec.max_records) : (r += 1) {
+        g.put("note n");
+        g.num(r);
+        g.put("\n");
+    }
+    case_records.read(g.text()) catch |e| {
+        print("FAIL: the step source read {s}{c}", .{ @errorName(e), nl });
+        return false;
+    };
+    g = .{};
+    g.put("{% each note %}{# ");
+    g.fill('x', max_steps / rec.max_records);
+    g.put(" #}{% end %}");
+    if (!expect_expand(error.StepsExhausted, .expansion, g.text(),
+        &case_records, 1, &page_out)) return false;
+    // invariant: the steps stopped at their bound, with nothing written
+    assert(page_stats.steps <= max_steps and page_stats.lines == 0);
+    return selftest_read_back();
+}
+
+/// A wrap reads back the line it opened on to find its column, at most
+/// max_read_back bytes, and counts them as steps. A page of four empty
+/// wraps that open at column 250, counted by hand: the audit reads the 298
+/// template bytes once; the expansion visits the each tag (15), then on
+/// each of four passes 250 bytes of x, the wrap tag (14), its end (9), the
+/// 241 bytes read back, the newline (1), and the closing end (9): 524 a
+/// pass. The walk of terms visits 6 records (2 + 1 + 2 + 1). 298 + 15 +
+/// 4 x 524 + 6 = 2,415. Read back whole, the walk would count 250 a pass
+/// (2,451); left out of the steps, 0 a pass (1,451). Then the page a
+/// review once timed at 17.8 s: a line of 32,697 bytes ahead of a wrap
+/// closed on every inner pass meets the step bound within moments.
+fn selftest_read_back() bool {
+    // invariant: the welcome records and the step source were read whole
+    assert(page_records.read_ok and case_records.read_ok);
+    // invariant: the step source holds one kind of 512 records
+    assert(case_records.record_count == rec.max_records);
+    var g: Gen = .{};
+    g.put("{% each term %}");
+    g.fill('x', 250);
+    g.put("{% wrap 8 0 %}{% end %}\n{% end %}");
+    assert(g.len == 298);
+    const got = expand(g.text(), &page_bindings, &page_records, 2,
+        &page_out, &page_stats) catch |e|
+    {
+        print("FAIL: the read-back page refused {s}{c}", .{
+            @errorName(e),
+            nl,
+        });
+        return false;
+    };
+    const terms = [_]u32{ 1, 2, 4, 5 };
+    var ok = got.len == 4 * 251 and page_stats.lines == 4;
+    var i: u32 = 0;
+    // bound: four lines, one per term
+    while (i < 4) : (i += 1) {
+        const o = page_stats.origins[i];
+        ok = ok and o.kind == 1 and o.record == terms[i];
+    }
+    if (!ok or page_stats.steps != 2415) {
+        print("FAIL: the read-back page took {d} steps over {d} lines{c}", .{
+            page_stats.steps,
+            page_stats.lines,
+            nl,
+        });
+        return false;
+    }
+    // a body that opens past the read-back still refuses its first word:
+    // a column of max_read_back is past every width
+    g = .{};
+    g.fill('x', 300);
+    g.put("{% wrap 240 0 %}a{% end %}");
+    if (!expect_expand(error.WrapTokenTooWide, .expansion, g.text(), null, 1,
+        &page_out)) return false;
+    g = .{};
+    const blocks = "{% each note %}{% each note %}{% wrap 8 0 %}" ++
+        "{% end %}{% end %}{% end %}";
+    g.fill('x', max_template_bytes - blocks.len);
+    g.put(blocks);
+    if (!expect_expand(error.StepsExhausted, .expansion, g.text(),
+        &case_records, 3, &page_out)) return false;
+    // invariant: the long line was written once, and the steps held
+    assert(page_stats.lines == 1 and page_stats.steps <= max_steps);
+    return true;
+}
+
+const ReaderCase = struct {
+    want: rec.RecordError,
+    src: []const u8,
+    line: u32,
+};
+
+/// Seven header lines; the records of a case start at line 8.
+const head =
+    "format husk-records-v1\n" ++
+    "kind section count 1\n" ++
+    "kind term in section count 1\n" ++
+    "field heading prose in section\n" ++
+    "field rule flag in section\n" ++
+    "field meaning prose in term\n" ++
+    "field door list in term\n";
+
+const fl = rec.format_line ++ "\n";
+
+/// The refusals of the reader that small written sources prove, each with
+/// the line it names.
+const reader_cases = [_]ReaderCase{
+    .{ .want = error.BadFormat, .src = "format husk-records-v2\n", .line = 1 },
+    .{ .want = error.BadFormat, .src = "# first\n" ++ fl, .line = 1 },
+    .{ .want = error.BadFormat, .src = "", .line = 1 },
+    .{ .want = error.BadFormat, .src = fl ++ fl, .line = 2 },
+    .{
+        // the joined row would spell the format line; the first line does not
+        .want = error.BadFormat,
+        .src = "format husk-\n+records-v1\nkind a count 0\n",
+        .line = 1,
+    },
+    .{
+        // a plus line may not continue the format line
+        .want = error.BadFormat,
+        .src = fl ++ "+x\n",
+        .line = 1,
+    },
+    .{
+        .want = error.NonAscii,
+        .src = head ++ "section caf\xc3\xa9\n",
+        .line = 8,
+    },
+    .{ .want = error.NonAscii, .src = head ++ "section a\x01b\n", .line = 8 },
+    .{ .want = error.NonAscii, .src = head ++ "section a\x7f\n", .line = 8 },
+    .{ .want = error.TabFound, .src = head ++ "section a\tb\n", .line = 8 },
+    .{
+        .want = error.CarriageReturn,
+        .src = rec.format_line ++ "\r\nkind a count 0\r\n",
+        .line = 1,
+    },
+    .{
+        .want = error.CarriageReturn,
+        .src = head ++ "section a\r\n",
+        .line = 8,
+    },
+    .{ .want = error.LeadingSpace, .src = " " ++ fl, .line = 1 },
+    .{
+        .want = error.LeadingSpace,
+        .src = fl ++ " kind a count 0\n",
+        .line = 2,
+    },
+    .{
+        // an indented plus line reads as a plus line once trimmed, so the
+        // space is refused ahead of the row reader
+        .want = error.LeadingSpace,
+        .src = fl ++ "kind a count 1\nfield n prose in a\na x\nn one\n +two\n",
+        .line = 6,
+    },
+    .{ .want = error.TrailingSpace, .src = head ++ "section a \n", .line = 8 },
+    .{
+        // a last line with no newline is held to the same rule
+        .want = error.TrailingSpace,
+        .src = head ++ "section a ",
+        .line = 8,
+    },
+    .{ .want = error.DoubleSpace, .src = head ++ "section a  b\n", .line = 8 },
+    .{
+        .want = error.ContinuationWithoutValue,
+        .src = head ++ "section a\nterm x\nmeaning one\n\n+two\n",
+        .line = 12,
+    },
+    .{
+        .want = error.EmptyContinuation,
+        .src = head ++ "section a\nterm x\nmeaning one\n+\n",
+        .line = 11,
+    },
+    .{
+        .want = error.UnknownKey,
+        .src = head ++ "section a\ncolour red\n",
+        .line = 9,
+    },
+    .{
+        .want = error.HeaderAfterRecord,
+        .src = head ++ "section a\nstamp 20261204.000000\n",
+        .line = 9,
+    },
+    .{ .want = error.BadDecl, .src = fl ++ "kind section\n", .line = 2 },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "kind Section count 1\n",
+        .line = 2,
+    },
+    .{ .want = error.BadDecl, .src = fl ++ "kind 1a count 0\n", .line = 2 },
+    .{ .want = error.BadDecl, .src = fl ++ "kind -a count 0\n", .line = 2 },
+    .{ .want = error.BadDecl, .src = fl ++ "kind stamp count 0\n", .line = 2 },
+    .{ .want = error.BadDecl, .src = fl ++ "kind a count 513\n", .line = 2 },
+    .{ .want = error.BadDecl, .src = fl ++ "kind a count 01\n", .line = 2 },
+    .{ .want = error.BadDecl, .src = fl ++ "kind a count 10000\n", .line = 2 },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth 1 literal 513\n",
+        .line = 2,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth 1 bytes 0\n",
+        .line = 2,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth 1 bytes 65537\n",
+        .line = 2,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth 1 bytes 100 literal 1\n",
+        .line = 2,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth 1 literal 1 bytes 010\n",
+        .line = 2,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth 1 literal 1 bytes 100000\n",
+        .line = 2,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "kind section count 1\nfield x colour in section\n",
+        .line = 3,
+    },
+    .{
+        .want = error.BadDecl,
+        .src = fl ++ "page a.husk a.md depth x\n",
+        .line = 2,
+    },
+    .{
+        .want = error.DuplicateDecl,
+        .src = fl ++ "kind section count 0\nkind section count 0\n",
+        .line = 3,
+    },
+    .{
+        .want = error.DuplicateDecl,
+        .src = fl ++ "kind section count 0\nfield section prose in section\n",
+        .line = 3,
+    },
+    .{
+        .want = error.DuplicateDecl,
+        .src = fl ++ "stamp a\nstamp b\n",
+        .line = 3,
+    },
+    .{
+        .want = error.DuplicateDecl,
+        .src = fl ++ "voice a\nvoice b\n",
+        .line = 3,
+    },
+    .{
+        .want = error.DuplicateDecl,
+        .src = fl ++ "page a.husk a.md depth 1\npage b.husk a.md depth 1\n",
+        .line = 3,
+    },
+    .{
+        .want = error.DepthExceeded,
+        .src = fl ++ "page a.husk a.md depth 9\n",
+        .line = 2,
+    },
+    .{
+        // a kind names its parent before the parent is declared
+        .want = error.KindParentMissing,
+        .src = fl ++ "kind term in section count 1\nkind section count 1\n",
+        .line = 2,
+    },
+    .{
+        .want = error.KindParentMissing,
+        .src = fl ++ "kind a in a count 0\n",
+        .line = 2,
+    },
+    .{ .want = error.KindParentMissing, .src = head ++ "term x\n", .line = 8 },
+    .{
+        // opening a section closes the term below the section before it
+        .want = error.KindParentMissing,
+        .src = fl ++ "kind section count 2\nkind term in section count 1\n" ++
+            "kind note in term count 1\nsection a\nterm x\nsection b\n" ++
+            "note n\n",
+        .line = 8,
+    },
+    .{
+        .want = error.FieldOutsideKind,
+        .src = head ++ "section a\nterm x\nheading Late\n",
+        .line = 10,
+    },
+    .{
+        .want = error.FieldOutsideKind,
+        .src = head ++ "heading Early\n",
+        .line = 8,
+    },
+    .{
+        .want = error.FieldRepeated,
+        .src = head ++ "section a\nterm x\nmeaning one\ndoor d\nmeaning two\n",
+        .line = 12,
+    },
+    .{
+        .want = error.FieldRepeated,
+        .src = head ++ "section a\nterm x\nmeaning one\n\nmeaning two\n",
+        .line = 12,
+    },
+    .{
+        // a flag is set once
+        .want = error.FieldRepeated,
+        .src = head ++ "section a\nrule\nrule\nterm x\n",
+        .line = 10,
+    },
+    .{
+        .want = error.FlagWithValue,
+        .src = head ++ "section a\nrule yes\n",
+        .line = 9,
+    },
+    .{
+        .want = error.EmptyValue,
+        .src = head ++ "section a\nterm x\nmeaning\n",
+        .line = 10,
+    },
+    .{ .want = error.EmptyValue, .src = head ++ "section\n", .line = 8 },
+    .{
+        .want = error.NameRepeated,
+        .src = head ++ "section a\nsection a\n",
+        .line = 9,
+    },
+    .{ .want = error.CountDrift, .src = head ++ "section a\n", .line = 3 },
+};
+
+/// Every refusal of the reader, each from its own input; the big bounds
+/// from inputs generated in the static buffer.
+fn selftest_reader_refusals() bool {
+    // invariant: the cases read into their own table
+    assert(reader_cases.len >= 30);
+    assert(head.len < 256);
+    // bound: one turn per written case
+    for (reader_cases) |cs| {
+        if (!expect_reader(cs.want, cs.src, cs.line)) return false;
+    }
+
+    var g: Gen = .{};
+    g.put(head ++ "section ");
+    g.fill('a', rec.max_line_cols - 7);
+    g.put("\n");
+    if (!expect_reader(error.LineTooWide, g.text(), 8)) return false;
+
+    g = .{};
+    g.put(fl ++ "kind ");
+    g.fill('a', rec.max_name_bytes + 1);
+    g.put(" count 0\n");
+    if (!expect_reader(error.NameTooLong, g.text(), 2)) return false;
+
+    // a row joined from plus lines past the RowReader's cap: the 13 bytes
+    // of `meaning start` and 12 plus lines of 79 hold 961, and the 13th
+    // plus line (line 23) passes the 1,024 of one row
+    g = .{};
+    g.put(head ++ "section a\nterm x\nmeaning start\n");
+    var p: u32 = 0;
+    // bound: 14 turns, 14 x 79 bytes past the 1,024 of one row
+    while (p < 14) : (p += 1) {
+        g.put("+");
+        g.fill('w', 79);
+        g.put("\n");
+    }
+    if (!expect_reader(error.RowTooLong, g.text(), 23)) return false;
+
+    // one prose value continued past its bound by its repeated key: 70
+    // bytes, and 71 for each line that continues it, pass 2,048 on the
+    // 28th continuation (line 38)
+    g = .{};
+    g.put(head ++ "section a\nterm x\n");
+    var v: u32 = 0;
+    // bound: 30 turns of 71 bytes, past the 2,048 of one value
+    while (v < 30) : (v += 1) {
+        g.put("meaning ");
+        g.fill('v', 70);
+        g.put("\n");
+    }
+    if (!expect_reader(error.ValueTooLong, g.text(), 38)) return false;
+
+    g = .{};
+    g.put(fl);
+    var k: u32 = 0;
+    // bound: max_kinds + 1 turns
+    while (k <= rec.max_kinds) : (k += 1) {
+        g.put("kind k");
+        g.fill(@intCast('a' + k), 1);
+        g.put(" count 0\n");
+    }
+    if (!expect_reader(error.TooManyKinds, g.text(), rec.max_kinds + 2))
+        return false;
+
+    g = .{};
+    g.put(fl ++ "kind k count 0\n");
+    var f: u32 = 0;
+    // bound: max_field_decls + 1 turns
+    while (f <= rec.max_field_decls) : (f += 1) {
+        g.put("field f");
+        g.num(f);
+        g.put(" prose in k\n");
+    }
+    if (!expect_reader(error.TooManyFieldDecls, g.text(),
+        rec.max_field_decls + 3)) return false;
+
+    g = .{};
+    g.put(fl);
+    var pg: u32 = 0;
+    // bound: max_pages + 1 turns
+    while (pg <= rec.max_pages) : (pg += 1) {
+        g.put("page t.husk o");
+        g.num(pg);
+        g.put(".md depth 0\n");
+    }
+    if (!expect_reader(error.TooManyPages, g.text(), rec.max_pages + 2))
+        return false;
+
+    g = .{};
+    g.put(fl ++ "kind note count 512\n");
+    var r: u32 = 0;
+    // bound: max_records + 1 turns
+    while (r <= rec.max_records) : (r += 1) {
+        g.put("note n");
+        g.num(r);
+        g.put("\n");
+    }
+    if (!expect_reader(error.TooManyRecords, g.text(), rec.max_records + 3))
+        return false;
+
+    g = .{};
+    g.put(fl ++ "kind note count 1\nfield door list in note\nnote big\n");
+    var i: u32 = 0;
+    // bound: max_values turns; with the record's name, one value too many
+    while (i < rec.max_values) : (i += 1) g.put("door d\n");
+    if (!expect_reader(error.TooManyValues, g.text(), rec.max_values + 4))
+        return false;
+
+    // the pool fills from the densest lines: a one-letter list key and 78
+    // value bytes, 81 B a line. The record's name holds 3 pool bytes, so the
+    // 788th item passes 61,440 (3 + 788 x 78 = 61,467) on line 792, inside
+    // the source bound and under the value count
+    g = .{};
+    g.put(fl ++ "kind n count 1\nfield d list in n\nn big\n");
+    i = 0;
+    // bound: 790 turns
+    while (i < 790) : (i += 1) {
+        g.put("d ");
+        g.fill('p', 78);
+        g.put("\n");
+    }
+    if (!expect_reader(error.PoolFull, g.text(), 792)) return false;
+    // invariant: the source stayed under its own bound
+    assert(g.len <= rec.max_source_bytes);
+
+    g = .{};
+    g.fill('a', rec.max_source_bytes + 1);
+    if (!expect_reader(error.SourceTooLarge, g.text(), 0)) return false;
+    // a page row accepts bytes alone or after literal, up to max_page_bytes
+    const bytes_ok = fl ++
+        "page a.husk a.md depth 1 bytes 65536\n" ++
+        "page b.husk b.md depth 2 literal 3 bytes 512\n";
+    case_records.read(bytes_ok) catch |e| {
+        print("FAIL: valid bytes rows refused {s}{c}", .{ @errorName(e), nl });
+        return false;
+    };
+    assert(case_records.page_count == 2);
+    assert(case_records.pages[0].literal == 0 and
+        case_records.pages[0].bytes == rec.max_page_bytes);
+    assert(case_records.pages[1].literal == 3 and
+        case_records.pages[1].bytes == 512);
+    // invariant: every generated case fit the static buffer
+    assert(g.len <= gen_cap);
+    return true;
+}
+
+/// The names of `names` that `seen` holds; a missing one prints by name.
+fn count_seen(names: []const [:0]const u8, seen: []const bool) u32 {
+    // invariant: one mark per name
+    assert(names.len == seen.len and names.len >= 1);
+    var n: u32 = 0;
+    var i: u32 = 0;
+    // bound: at most names.len turns
+    while (i < names.len) : (i += 1) {
+        if (seen[i]) {
+            n += 1;
+        } else print("FAIL: refusal {s} is unproven{c}", .{ names[i], nl });
+    }
+    // invariant: the count never passes the names
+    assert(n <= names.len);
+    return n;
+}
+
+fn run_selftest() u8 {
+    // invariant: every table starts empty
+    assert(page_bindings.count == 0 and !page_records.read_ok);
+    if (!selftest_lower()) return 1;
+    if (!selftest_welcome()) return 1;
+    if (!selftest_lookup()) return 1;
+    if (!selftest_markers()) return 1;
+    if (!selftest_expand_refusals()) return 1;
+    if (!selftest_reader_refusals()) return 1;
+    const ne = count_seen(expand_names, &seen_expand);
+    const nr = count_seen(reader_names, &seen_reader);
+    if (ne != expand_names.len or nr != reader_names.len) return 1;
+    // invariant: every refusal of both sets was proven by name
+    assert(ne == 21 and nr == 32);
+
+    print("GREEN: husk_template -- 4 welcome + " ++
+        "7 refusal, bounded template lowering " ++
+        "({{{{ expr }}}} -> value); expand: 1 welcome page " ++
+        "({d} lines, depth {d} of {d}, {d} blocks, {d} steps) + " ++
+        "{d} refusals; husk_records: {d} refusals; each named.{c}", .{
+        welcome_lines,
+        welcome_depth,
+        page_records.pages[0].depth,
+        welcome_blocks,
+        welcome_steps,
+        ne,
+        nr,
+        nl,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    _ = init;
+    return run_selftest();
+}

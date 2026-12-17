@@ -1,0 +1,618 @@
+//! 20261214.115700-est -- Journey 4 Capstone 5-Ring Merkle Attestor (Ring 1).
+//!
+//! Zero-`-lc`, zero-heap Ring-1 composite attestor for Journey 4 (`375/375`
+//! movements) and Quest 20 (`75/75` movements), executing `8` live binaries
+//! spanning ALL FIVE RINGS (`0, 1, 2, 3, 4` -> `rings=5`, `mask=31`) via raw
+//! Linux `fork(2)` + `pipe2(2)` + `dup2(2)` + `execve(2)` + `waitpid(2)`:
+//!   - Leaf 0 (Ring 0 `tally`):      `bump_watermark_garden --selftest`
+//!   - Leaf 1 (Ring 1 `caravan`):    `ladder_codec --selftest`
+//!   - Leaf 2 (Ring 1 `crypto`):     `hash_merkle_ots_signer --selftest`
+//!   - Leaf 3 (Ring 1 `whackatool`): `whackatool --fuzz 1497 2048`
+//!   - Leaf 4 (Ring 1 `fusion`):     `prefix_cache_governor --selftest`
+//!   - Leaf 5 (Ring 2 `amphora`):    `merkle_chunk_store --selftest`
+//!   - Leaf 6 (Ring 3 `loop`):       `supervisor_backoff_tree --selftest`
+//!   - Leaf 7 (Ring 4 `vantage`):    `con_editor --selftest`
+//! Folds all `8` verified child outputs into an `8`-leaf binary SHA3-256
+//! Merkle tree, proves all `8` inclusion paths, and emits/verifies an atomic
+//! Ed25519 `.kyri` receipt via shared Ring-0 `../tally/metal_io.rye` and
+//! `../tally/receipt_sign.rye` with zero symlinks!
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const key_domain = "grain-fusion-journey4-capstone-attestor-bion-631-v1";
+
+const tree_leaves: usize = 8;
+const tree_depth: usize = 3;
+
+const AttError = error{
+    BadArgs,
+    EmptyLeaf,
+    DuplicateLeaf,
+    IncompleteBatch,
+    BadProofDepth,
+    ProofLeafMismatch,
+    ProofRootMismatch,
+    MissingBinary,
+    BannerMissing,
+    ChildFailed,
+    KernelFailed,
+    HexLength,
+    HexChar,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const TargetSpec = struct {
+    tag: []const u8,
+    ring: u8,
+    bin: []const u8,
+    arg1: []const u8,
+    arg2: []const u8,
+    arg3: []const u8,
+    argc: usize,
+    banner: []const u8,
+};
+
+const targets = [tree_leaves]TargetSpec{
+    .{
+        .tag = "r0-tally-bwg",
+        .ring = 0,
+        .bin = "tools/.build/bump_watermark_garden",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "BWG_SELFTEST_OK",
+    },
+    .{
+        .tag = "r1-caravan-clc",
+        .ring = 1,
+        .bin = "tools/.build/ladder_codec",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "CLC_SELFTEST_OK",
+    },
+    .{
+        .tag = "r1-crypto-wots",
+        .ring = 1,
+        .bin = "tools/.build/hash_merkle_ots_signer",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "WOTS_SELFTEST_OK",
+    },
+    .{
+        .tag = "r1-whack-1497",
+        .ring = 1,
+        .bin = "tools/.build/whackatool",
+        .arg1 = "--fuzz",
+        .arg2 = "1497",
+        .arg3 = "2048",
+        .argc = 4,
+        .banner = "WHACKATOOL_OK seed=1497 ops=2048",
+    },
+    .{
+        .tag = "r1-fusion-pcg",
+        .ring = 1,
+        .bin = "tools/.build/prefix_cache_governor",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "PCG_SELFTEST_OK",
+    },
+    .{
+        .tag = "r2-amphora-mcs",
+        .ring = 2,
+        .bin = "tools/.build/merkle_chunk_store",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "MCS_SELFTEST_OK",
+    },
+    .{
+        .tag = "r3-loop-sbt",
+        .ring = 3,
+        .bin = "tools/.build/supervisor_backoff_tree",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "SBT_SELFTEST_OK",
+    },
+    .{
+        .tag = "r4-vantage-con",
+        .ring = 4,
+        .bin = "tools/.build/con_editor",
+        .arg1 = "--selftest",
+        .arg2 = "",
+        .arg3 = "",
+        .argc = 2,
+        .banner = "CON_SELFTEST_OK",
+    },
+};
+
+fn hash_leaf(tag: []const u8, payload: []const u8) AttError![32]u8 {
+    if (payload.len == 0) return error.EmptyLeaf;
+    var h = Sha3.init(.{});
+    h.update("j4cap-leaf-v1|");
+    h.update(tag);
+    h.update("|");
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hash_node(left: *const [32]u8, right: *const [32]u8) [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("j4cap-node-v1|");
+    h.update(left);
+    h.update(right);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+const Proof = struct {
+    leaf: [32]u8,
+    index: usize,
+    siblings: [tree_depth][32]u8,
+};
+
+const MerkleTree = struct {
+    leaves: [tree_leaves][32]u8,
+    lvl1: [4][32]u8,
+    lvl2: [2][32]u8,
+    root: [32]u8,
+
+    fn build(live: []const [32]u8) AttError!MerkleTree {
+        if (live.len != tree_leaves) return error.IncompleteBatch;
+        var i: usize = 0;
+        while (i < live.len) : (i += 1) {
+            var j: usize = i + 1;
+            while (j < live.len) : (j += 1) {
+                if (std.mem.eql(u8, &live[i], &live[j])) {
+                    return error.DuplicateLeaf;
+                }
+            }
+        }
+        var t: MerkleTree = undefined;
+        var k: usize = 0;
+        while (k < tree_leaves) : (k += 1) t.leaves[k] = live[k];
+        var a: usize = 0;
+        while (a < 4) : (a += 1) {
+            t.lvl1[a] = hash_node(&t.leaves[a * 2], &t.leaves[a * 2 + 1]);
+        }
+        var b: usize = 0;
+        while (b < 2) : (b += 1) {
+            t.lvl2[b] = hash_node(&t.lvl1[b * 2], &t.lvl1[b * 2 + 1]);
+        }
+        t.root = hash_node(&t.lvl2[0], &t.lvl2[1]);
+        return t;
+    }
+
+    fn prove(self: *const MerkleTree, idx: usize) AttError!Proof {
+        if (idx >= tree_leaves) return error.BadProofDepth;
+        var p: Proof = undefined;
+        p.leaf = self.leaves[idx];
+        p.index = idx;
+        p.siblings[0] = self.leaves[idx ^ 1];
+        p.siblings[1] = self.lvl1[(idx >> 1) ^ 1];
+        p.siblings[2] = self.lvl2[(idx >> 2) ^ 1];
+        return p;
+    }
+
+    fn verify_proof(
+        root: *const [32]u8,
+        expected_leaf: *const [32]u8,
+        p: *const Proof,
+    ) AttError!void {
+        if (p.index >= tree_leaves) return error.BadProofDepth;
+        if (!std.mem.eql(u8, &p.leaf, expected_leaf)) {
+            return error.ProofLeafMismatch;
+        }
+        var cur = p.leaf;
+        var idx = p.index;
+        var d: usize = 0;
+        while (d < tree_depth) : (d += 1) {
+            if ((idx & 1) == 0) {
+                cur = hash_node(&cur, &p.siblings[d]);
+            } else {
+                cur = hash_node(&p.siblings[d], &cur);
+            }
+            idx >>= 1;
+        }
+        if (!std.mem.eql(u8, &cur, root)) return error.ProofRootMismatch;
+    }
+};
+
+fn check_banner(out: []const u8, needle: []const u8) AttError!void {
+    if (std.mem.indexOf(u8, out, needle) == null) {
+        return error.BannerMissing;
+    }
+}
+
+fn check_exec_exists(path: []const u8) AttError!void {
+    if (path.len >= 255) return error.MissingBinary;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const rc = linux.access(zp, linux.X_OK);
+    if (linux.errno(rc) != .SUCCESS) return error.MissingBinary;
+}
+
+const ExecOut = struct {
+    exit_code: u8,
+    len: usize,
+};
+
+fn exec_capture(
+    argv_slices: []const []const u8,
+    cap_buf: []u8,
+) AttError!ExecOut {
+    if (argv_slices.len == 0 or argv_slices.len > 6) return error.BadArgs;
+    try check_exec_exists(argv_slices[0]);
+
+    var zbufs: [6][256]u8 = undefined;
+    var argv_ptrs: [7]?[*:0]const u8 = @splat(null);
+    var i: usize = 0;
+    while (i < argv_slices.len) : (i += 1) {
+        const s = argv_slices[i];
+        if (s.len >= 255) return error.IoFailed;
+        @memcpy(zbufs[i][0..s.len], s);
+        zbufs[i][s.len] = 0;
+        argv_ptrs[i] = @ptrCast(&zbufs[i]);
+    }
+    const envp = [_]?[*:0]const u8{null};
+
+    var pfd: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&pfd, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(pfd[0]);
+        if (pfd[1] >= 0) _ = linux.close(pfd[1]);
+    }
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        _ = linux.close(pfd[0]);
+        _ = linux.dup2(pfd[1], 1);
+        _ = linux.dup2(pfd[1], 2);
+        _ = linux.close(pfd[1]);
+        const zp: [*:0]const u8 = @ptrCast(&zbufs[0]);
+        _ = linux.execve(zp, @ptrCast(&argv_ptrs), @ptrCast(&envp));
+        linux.exit_group(127);
+    }
+    _ = linux.close(pfd[1]);
+    pfd[1] = -1;
+
+    var total: usize = 0;
+    while (total < cap_buf.len) {
+        const rem = cap_buf.len - total;
+        const rrc = linux.read(pfd[0], cap_buf[total..].ptr, rem);
+        const e = linux.errno(rrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rrc == 0) break;
+        total += rrc;
+    }
+
+    var status: i32 = 0;
+    while (true) {
+        const wrc = linux.waitpid(pid, &status, 0);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.KernelFailed;
+        break;
+    }
+    const u_st: u32 = @bitCast(status);
+    if ((u_st & 0x7f) != 0) return error.ChildFailed;
+    return .{ .exit_code = @truncate((u_st >> 8) & 0xff), .len = total };
+}
+
+const AttResult = struct {
+    children: u32,
+    rings: u32,
+    proofs: u32,
+    rings_mask: u32,
+    root: [32]u8,
+};
+
+fn run_attest() AttError!AttResult {
+    var leaves: [tree_leaves][32]u8 = undefined;
+    var ring_mask: u32 = 0;
+    var cap: [1024]u8 = undefined;
+
+    var idx: usize = 0;
+    while (idx < tree_leaves) : (idx += 1) {
+        const spec = targets[idx];
+        var argv_buf: [4][]const u8 = undefined;
+        argv_buf[0] = spec.bin;
+        argv_buf[1] = spec.arg1;
+        argv_buf[2] = spec.arg2;
+        argv_buf[3] = spec.arg3;
+        const ex = try exec_capture(argv_buf[0..spec.argc], &cap);
+        if (ex.exit_code != 0) return error.ChildFailed;
+        const out = cap[0..ex.len];
+        try check_banner(out, spec.banner);
+        leaves[idx] = try hash_leaf(spec.tag, out);
+        ring_mask |= (@as(u32, 1) << @intCast(spec.ring));
+    }
+
+    const tree = try MerkleTree.build(&leaves);
+    var proofs: u32 = 0;
+    var pi: usize = 0;
+    while (pi < tree_leaves) : (pi += 1) {
+        const pr = try tree.prove(pi);
+        try MerkleTree.verify_proof(&tree.root, &leaves[pi], &pr);
+        proofs += 1;
+    }
+
+    var rings: u32 = 0;
+    var bit: u5 = 0;
+    while (bit < 8) : (bit += 1) {
+        if ((ring_mask & (@as(u32, 1) << bit)) != 0) rings += 1;
+    }
+
+    return .{
+        .children = tree_leaves,
+        .rings = rings,
+        .proofs = proofs,
+        .rings_mask = ring_mask,
+        .root = tree.root,
+    };
+}
+
+fn receipt_body(
+    children: u32,
+    rings: u32,
+    proofs: u32,
+    rings_mask: u32,
+    root_hex: []const u8,
+    buf: []u8,
+) AttError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format fusion-journey4-capstone-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "root {s}\n",
+        .{ children, rings, proofs, rings_mask, root_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, res: *const AttResult) AttError!void {
+    var rh: [64]u8 = undefined;
+    const rs = mio.hex_encode(&res.root, &rh);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        res.children,
+        res.rings,
+        res.proofs,
+        res.rings_mask,
+        rs,
+        &bbuf,
+    );
+    try rsign.write_signed_receipt(path, body, key_domain);
+}
+
+fn verify_receipt(path: []const u8) AttError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try mio.read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var children: u32 = 0;
+    var rings: u32 = 0;
+    var proofs: u32 = 0;
+    var rings_mask: u32 = 0;
+    var rt_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format fusion-journey4-capstone-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            children = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            rings = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            proofs = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            rings_mask = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            rt_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or rt_s.len != 64) return error.TamperedReceipt;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        children,
+        rings,
+        proofs,
+        rings_mask,
+        rt_s,
+        &bbuf,
+    );
+    const ok_cnt = (children == 8 and rings == 5 and
+        proofs == 8 and rings_mask == 31);
+    try rsign.verify_signed_receipt(body, pk_s, sg_s, key_domain, ok_cnt);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "J4CAP_VERIFY_OK children={d} rings={d} proofs={d} " ++
+            "mask={d} ed25519=1\n",
+        .{ children, rings, proofs, rings_mask },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_selftest() AttError!void {
+    var refused: u32 = 0;
+
+    // 1. EmptyLeaf
+    if (hash_leaf("tag", "")) |_| return error.KernelFailed else |e| {
+        if (e != error.EmptyLeaf) return e;
+        refused += 1;
+    }
+
+    var leaves: [tree_leaves][32]u8 = undefined;
+    var i: usize = 0;
+    while (i < tree_leaves) : (i += 1) {
+        var b: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, "leaf-{d}", .{i}) catch unreachable;
+        leaves[i] = try hash_leaf("j4", s);
+    }
+
+    // 2. IncompleteBatch
+    if (MerkleTree.build(leaves[0..5])) |_| return error.KernelFailed else |e| {
+        if (e != error.IncompleteBatch) return e;
+        refused += 1;
+    }
+
+    // 3. DuplicateLeaf
+    var dup = leaves;
+    dup[7] = dup[0];
+    if (MerkleTree.build(&dup)) |_| return error.KernelFailed else |e| {
+        if (e != error.DuplicateLeaf) return e;
+        refused += 1;
+    }
+
+    const tree = try MerkleTree.build(&leaves);
+
+    // 4. BadProofDepth
+    if (tree.prove(8)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadProofDepth) return e;
+        refused += 1;
+    }
+
+    // 5. ProofLeafMismatch
+    var pr = try tree.prove(2);
+    var bad_leaf = leaves[2];
+    bad_leaf[0] ^= 0xff;
+    if (MerkleTree.verify_proof(&tree.root, &bad_leaf, &pr)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.ProofLeafMismatch) return e;
+        refused += 1;
+    }
+
+    // 6. ProofRootMismatch
+    var bad_root = tree.root;
+    bad_root[0] ^= 0x01;
+    if (MerkleTree.verify_proof(&bad_root, &leaves[2], &pr)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.ProofRootMismatch) return e;
+        refused += 1;
+    }
+
+    // 7. MissingBinary
+    if (check_exec_exists("/nonexistent/j4cap/bin")) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.MissingBinary) return e;
+        refused += 1;
+    }
+
+    // 8. BannerMissing
+    if (check_banner("HELLO", "MISSING")) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BannerMissing) return e;
+        refused += 1;
+    }
+
+    // 9. HexLength + 10. HexChar via shared metal_io
+    var hb: [2]u8 = undefined;
+    if (mio.hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    if (mio.hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    mio.write_stderr("J4CAP_SELFTEST_OK leaves=8 rings=5 refusals=10\n");
+}
+
+fn run_demo(rpath: []const u8) AttError!void {
+    const res = try run_attest();
+    if (res.children != 8 or res.rings != 5 or
+        res.proofs != 8 or res.rings_mask != 31)
+    {
+        return error.KernelFailed;
+    }
+    try write_receipt(rpath, &res);
+
+    var rh: [64]u8 = undefined;
+    const rs = mio.hex_encode(&res.root, &rh);
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "J4CAP_OK children={d} rings={d} proofs={d} mask={d} root={s}\n",
+        .{ res.children, res.rings, res.proofs, res.rings_mask, rs[0..16] },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) AttError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(rpath);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rpath);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "J4CAP_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "J4CAP_REFUSED Unknown\n";
+        mio.write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

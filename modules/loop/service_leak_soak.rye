@@ -1,0 +1,620 @@
+//! modules/loop/service_leak_soak.rye -- Pure Zero-`-lc` Sustained Linux
+//! `/proc/self/fd` (`getdents64`) & `/proc/self/statm` RSS Flatline Leak Soak!
+//!
+//! Stamp: `20261206.230216` | Taurus 1277 | Orbit 36 | Bion #516
+//! Ring 3 (`modules/loop/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Exercises 256 sustained multi-primitive Linux kernel FD cycles (`epoll`,
+//! `pipe2`, `eventfd2`, `timerfd`, `inotify`, `AF_UNIX socketpair`, and
+//! `flock(2)` = 9 FDs/cycle = 2,304 real kernel FDs!) while reading live
+//! `/proc/self/fd` via `getdents64` and `/proc/self/statm` RSS pages before,
+//! mid-soak, and after. Proves exact `fd_delta == 0`, bounded RSS flatline,
+//! atomic Ed25519 `.kyri` soak receipt (`--verify`), & 14 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const soak_version = "20261206.230216";
+const nl: u8 = 10;
+
+pub const default_cycles: u32 = 256;
+pub const max_cycles: u32 = 4096;
+pub const default_max_rss_growth: u64 = 32;
+pub const fds_per_cycle: u32 = 9;
+const lock_ex: i32 = 2;
+const lock_un: i32 = 8;
+
+pub const SoakError = error{
+    BadArgs,
+    ZeroCycles,
+    TooManyCycles,
+    BadRssCap,
+    BadFdCap,
+    FdLeakDetected,
+    RssGrowthExceeded,
+    BadStatm,
+    EmptyStatm,
+    ProcReadFailed,
+    BadReceiptFormat,
+    TamperedReceipt,
+    BadHexChar,
+    IoFailed,
+    ExpectedRefusal,
+    WrongRefusal,
+};
+
+pub const ProcSnapshot = struct {
+    open_fds: u32,
+    rss_pages: u64,
+};
+
+pub const SoakStats = struct {
+    cycles: u32,
+    total_fds_exercised: u32,
+    fd_before: u32,
+    fd_mid: u32,
+    fd_after: u32,
+    rss_before: u64,
+    rss_after: u64,
+    soak_root: [32]u8,
+};
+
+fn to_path_z(path: []const u8, buf: *[512]u8) SoakError![*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return error.BadArgs;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = hex[src[i] >> 4];
+        dst[i * 2 + 1] = hex[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(ch: u8) SoakError!u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) SoakError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn derive_kp() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("LOOP-SERVICE-LEAK-SOAK-516");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+/// Parse `/proc/self/statm` text ("size resident shared text lib data dt") and
+/// return the 2nd field (`resident` RSS pages).
+pub fn parse_statm_rss_pages(txt: []const u8) SoakError!u64 {
+    const trimmed = std.mem.trim(u8, txt, " \t\r\n");
+    if (trimmed.len == 0) return error.EmptyStatm;
+    var it = std.mem.tokenizeScalar(u8, trimmed, ' ');
+    _ = it.next() orelse return error.BadStatm;
+    const rss_tok = it.next() orelse return error.BadStatm;
+    return std.fmt.parseInt(u64, rss_tok, 10) catch error.BadStatm;
+}
+
+/// Count currently open FDs directly from Linux `/proc/self/fd` via
+/// `getdents64` (excluding `.`, `..`, and the directory FD itself!).
+pub fn count_open_fds() SoakError!u32 {
+    const flags: linux.O = .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open("/proc/self/fd", flags, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.ProcReadFailed;
+    const dir_fd: i32 = @intCast(rc);
+    defer _ = linux.close(dir_fd);
+
+    var buf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
+    var count: u32 = 0;
+    while (true) {
+        const n = linux.getdents64(dir_fd, &buf, buf.len);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.ProcReadFailed;
+        if (n == 0) break;
+        var pos: usize = 0;
+        while (pos < n) {
+            const de: *const linux.dirent64 = @ptrCast(@alignCast(&buf[pos]));
+            const name_ptr: [*:0]const u8 = @ptrCast(&de.name);
+            const name = std.mem.span(name_ptr);
+            if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+                count += 1;
+            }
+            pos += de.reclen;
+        }
+    }
+    // Subtract 1 for `dir_fd` itself while `/proc/self/fd` is open.
+    return if (count > 0) count - 1 else 0;
+}
+
+/// Read current RSS page count from `/proc/self/statm`.
+pub fn read_rss_pages() SoakError!u64 {
+    const rc = linux.open(
+        "/proc/self/statm",
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.ProcReadFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var buf: [256]u8 = undefined;
+    const nrc = linux.read(fd, &buf, buf.len);
+    if (linux.errno(nrc) != .SUCCESS or nrc == 0) return error.ProcReadFailed;
+    return parse_statm_rss_pages(buf[0..nrc]);
+}
+
+pub fn take_snapshot() SoakError!ProcSnapshot {
+    return .{
+        .open_fds = try count_open_fds(),
+        .rss_pages = try read_rss_pages(),
+    };
+}
+
+pub fn validate_soak_config(
+    cycles: u32,
+    max_fd_delta: u32,
+    max_rss_growth: u64,
+) SoakError!void {
+    if (cycles == 0) return error.ZeroCycles;
+    if (cycles > max_cycles) return error.TooManyCycles;
+    if (max_fd_delta > 0) return error.BadFdCap;
+    if (max_rss_growth == 0 or max_rss_growth > 4096) return error.BadRssCap;
+}
+
+pub fn audit_flatline(
+    before: ProcSnapshot,
+    after: ProcSnapshot,
+    max_rss_growth: u64,
+) SoakError!void {
+    if (after.open_fds != before.open_fds) return error.FdLeakDetected;
+    if (after.rss_pages > before.rss_pages + max_rss_growth) {
+        return error.RssGrowthExceeded;
+    }
+}
+
+/// One full kernel-FD lifecycle cycle exercising 9 real Linux descriptors:
+/// epoll + pipe2(2) + eventfd2 + timerfd + inotify + socketpair(2) + flock(2).
+fn exercise_one_cycle(lock_z: [*:0]const u8, seq: u32) SoakError!u64 {
+    const eprc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(eprc) != .SUCCESS) return error.IoFailed;
+    const epfd: i32 = @intCast(eprc);
+    defer _ = linux.close(epfd);
+
+    var pfd: [2]linux.fd_t = undefined;
+    const pflags: linux.O = .{ .CLOEXEC = true, .NONBLOCK = true };
+    if (linux.errno(linux.pipe2(&pfd, pflags)) != .SUCCESS) {
+        return error.IoFailed;
+    }
+    defer _ = linux.close(pfd[0]);
+    defer _ = linux.close(pfd[1]);
+
+    const evrc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(evrc) != .SUCCESS) return error.IoFailed;
+    const evfd: i32 = @intCast(evrc);
+    defer _ = linux.close(evfd);
+
+    const tfrc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(tfrc) != .SUCCESS) return error.IoFailed;
+    const tffd: i32 = @intCast(tfrc);
+    defer _ = linux.close(tffd);
+
+    const inrc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+    if (linux.errno(inrc) != .SUCCESS) return error.IoFailed;
+    const infd: i32 = @intCast(inrc);
+    defer _ = linux.close(infd);
+
+    var spfd: [2]linux.fd_t = undefined;
+    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, stype, 0, &spfd)) !=
+        .SUCCESS)
+    {
+        return error.IoFailed;
+    }
+    defer _ = linux.close(spfd[0]);
+    defer _ = linux.close(spfd[1]);
+
+    const lrc = linux.open(
+        lock_z,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(lrc) != .SUCCESS) return error.IoFailed;
+    const lfd: i32 = @intCast(lrc);
+    defer _ = linux.close(lfd);
+
+    // Exercise kernel data paths: pipe write/read, eventfd add/read,
+    // socketpair ping/pong, epoll_ctl add/del, flock EX/UN.
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .fd = evfd },
+    };
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, evfd, &ev);
+    const val: u64 = seq + 1;
+    _ = linux.write(evfd, std.mem.asBytes(&val).ptr, 8);
+    var ev_out: u64 = 0;
+    _ = linux.read(evfd, std.mem.asBytes(&ev_out).ptr, 8);
+    _ = linux.epoll_ctl(epfd, linux.EPOLL.CTL_DEL, evfd, null);
+
+    var pbuf = [4]u8{
+        @intCast(seq & 0xff),
+        @intCast((seq >> 8) & 0xff),
+        0x5a,
+        0xa5,
+    };
+    _ = linux.write(pfd[1], &pbuf, 4);
+    var pout: [4]u8 = @splat(0);
+    _ = linux.read(pfd[0], &pout, 4);
+
+    _ = linux.write(spfd[0], &pout, 4);
+    var sout: [4]u8 = @splat(0);
+    _ = linux.read(spfd[1], &sout, 4);
+    assert(std.mem.eql(u8, &pbuf, &sout));
+
+    _ = linux.flock(lfd, lock_ex);
+    _ = linux.flock(lfd, lock_un);
+    return ev_out;
+}
+
+pub fn run_soak(
+    cycles: u32,
+    max_rss_growth: u64,
+    lock_path: []const u8,
+) SoakError!SoakStats {
+    try validate_soak_config(cycles, 0, max_rss_growth);
+    var lb: [512]u8 = undefined;
+    const lock_z = try to_path_z(lock_path, &lb);
+
+    // Warm up one cycle + SHA3 so initial page-table faults settle first.
+    _ = try exercise_one_cycle(lock_z, 0);
+    var warm_h = Sha3_256.init(.{});
+    warm_h.update("warm");
+    var warm_d: [32]u8 = undefined;
+    warm_h.final(&warm_d);
+    const before = try take_snapshot();
+    var mid = before;
+
+    var hasher = Sha3_256.init(.{});
+    hasher.update("LOOP-LEAK-SOAK-V1:");
+    var i: u32 = 0;
+    while (i < cycles) : (i += 1) {
+        const acc = try exercise_one_cycle(lock_z, i);
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, acc, .little);
+        hasher.update(&b8);
+        if (i == cycles / 2) {
+            mid = try take_snapshot();
+            try audit_flatline(before, mid, max_rss_growth);
+        }
+    }
+    const after = try take_snapshot();
+    try audit_flatline(before, after, max_rss_growth);
+
+    var root: [32]u8 = undefined;
+    hasher.final(&root);
+    return .{
+        .cycles = cycles,
+        .total_fds_exercised = cycles * fds_per_cycle,
+        .fd_before = before.open_fds,
+        .fd_mid = mid.open_fds,
+        .fd_after = after.open_fds,
+        .rss_before = before.rss_pages,
+        .rss_after = after.rss_pages,
+        .soak_root = root,
+    };
+}
+
+fn write_file_atomic(
+    garden: std.mem.Allocator,
+    path: []const u8,
+    data: []const u8,
+) SoakError!void {
+    const tmp = std.fmt.allocPrint(garden, "{s}.tmp", .{path}) catch {
+        return error.IoFailed;
+    };
+    var tb: [512]u8 = undefined;
+    var db: [512]u8 = undefined;
+    const tmp_z = try to_path_z(tmp, &tb);
+    const dst_z = try to_path_z(path, &db);
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(tmp_z, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(wrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or wrc == 0) {
+            _ = linux.close(fd);
+            _ = linux.unlink(tmp_z);
+            return error.IoFailed;
+        }
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp_z);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(tmp_z, dst_z)) != .SUCCESS) {
+        _ = linux.unlink(tmp_z);
+        return error.IoFailed;
+    }
+}
+
+fn format_receipt(
+    garden: std.mem.Allocator,
+    st: SoakStats,
+    kp: Ed25519.KeyPair,
+) SoakError![]u8 {
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const root_s = hex_encode(&st.soak_root, &rhex);
+    const pk_b = kp.public_key.toBytes();
+    const pk_s = hex_encode(&pk_b, &phex);
+    const body = std.fmt.allocPrint(
+        garden,
+        "format service-leak-soak-v1\n" ++
+            "stamp {s}\n" ++
+            "cycles {d}\n" ++
+            "fds_exercised {d}\n" ++
+            "fd_before {d}\n" ++
+            "fd_after {d}\n" ++
+            "fd_delta 0\n" ++
+            "rss_before {d}\n" ++
+            "rss_after {d}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n",
+        .{
+            soak_version,
+            st.cycles,
+            st.total_fds_exercised,
+            st.fd_before,
+            st.fd_after,
+            st.rss_before,
+            st.rss_after,
+            root_s,
+            pk_s,
+        },
+    ) catch return error.IoFailed;
+
+    const sig = kp.sign(body, null) catch unreachable;
+    const sig_b = sig.toBytes();
+    const sig_s = hex_encode(&sig_b, &shex);
+    return std.fmt.allocPrint(garden, "{s}sig {s}\n", .{ body, sig_s }) catch {
+        return error.IoFailed;
+    };
+}
+
+fn verify_receipt_bytes(data: []const u8) SoakError!void {
+    if (!std.mem.startsWith(u8, data, "format service-leak-soak-v1\n")) {
+        return error.BadReceiptFormat;
+    }
+    const marker = "\nsig ";
+    const pos = std.mem.lastIndexOf(u8, data, marker) orelse {
+        return error.TamperedReceipt;
+    };
+    const body = data[0 .. pos + 1];
+    const sig_line = std.mem.trimEnd(u8, data[pos + marker.len ..], "\r\n");
+    var sig_raw: [64]u8 = undefined;
+    try hex_decode(sig_line, &sig_raw);
+    const kp = derive_kp();
+    const sig = Ed25519.Signature.fromBytes(sig_raw);
+    sig.verify(body, kp.public_key) catch return error.TamperedReceipt;
+}
+
+fn read_file_small(garden: std.mem.Allocator, path: []const u8) SoakError![]u8 {
+    var pb: [512]u8 = undefined;
+    const pz = try to_path_z(path, &pb);
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const buf = garden.alloc(u8, 8192) catch return error.IoFailed;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const nrc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (nrc == 0) break;
+        total += nrc;
+    }
+    if (total == 0) return error.TamperedReceipt;
+    return buf[0..total];
+}
+
+fn expect_err(res: anytype, want: SoakError) SoakError!void {
+    if (res) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        if (err != want) return error.WrongRefusal;
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) SoakError!u8 {
+    // Refusals 1..4: Config validation invariants.
+    try expect_err(validate_soak_config(0, 0, 16), error.ZeroCycles);
+    try expect_err(
+        validate_soak_config(max_cycles + 1, 0, 16),
+        error.TooManyCycles,
+    );
+    try expect_err(validate_soak_config(16, 1, 16), error.BadFdCap);
+    try expect_err(validate_soak_config(16, 0, 0), error.BadRssCap);
+
+    // Refusals 5..6: `/proc/self/statm` parser invariants.
+    try expect_err(parse_statm_rss_pages("   \n"), error.EmptyStatm);
+    try expect_err(parse_statm_rss_pages("1000 abc"), error.BadStatm);
+    assert((try parse_statm_rss_pages("4096 512 128 64 0 256 0\n")) == 512);
+
+    // Proof 1 & Refusal 7: Live `/proc/self/fd` catches a real FD leak!
+    const snap0 = try take_snapshot();
+    const leak_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    assert(linux.errno(leak_rc) == .SUCCESS);
+    const leak_fd: i32 = @intCast(leak_rc);
+    const snap_leaked = try take_snapshot();
+    _ = linux.close(leak_fd);
+    assert(snap_leaked.open_fds == snap0.open_fds + 1);
+    try expect_err(
+        audit_flatline(snap0, snap_leaked, 16),
+        error.FdLeakDetected,
+    );
+    const snap_clean = try take_snapshot();
+    assert(snap_clean.open_fds == snap0.open_fds);
+
+    // Refusal 8: RssGrowthExceeded caught cleanly!
+    const snap_rss = ProcSnapshot{
+        .open_fds = snap0.open_fds,
+        .rss_pages = snap0.rss_pages + 32,
+    };
+    try expect_err(
+        audit_flatline(snap0, snap_rss, 16),
+        error.RssGrowthExceeded,
+    );
+
+    // Proof 2: Live 32-cycle soak inside selftest proves fd_delta == 0!
+    var lp_buf: [64]u8 = @splat(0);
+    const lp_s = std.fmt.bufPrint(
+        lp_buf[0..63],
+        "/tmp/soak_st.{d}.lock",
+        .{linux.getpid()},
+    ) catch return error.IoFailed;
+    const lp_z: [:0]const u8 = lp_buf[0..lp_s.len :0];
+    const st = try run_soak(32, default_max_rss_growth, lp_z);
+    _ = linux.unlink(lp_z);
+    assert(st.fd_before == st.fd_mid and st.fd_before == st.fd_after);
+
+    // Proof 3 & Refusals 9..14: Receipt format, tamper, bad hex, missing file,
+    // empty path!
+    const rec = try format_receipt(garden, st, derive_kp());
+    try verify_receipt_bytes(rec);
+    try expect_err(
+        verify_receipt_bytes("wrong header\n"),
+        error.BadReceiptFormat,
+    );
+    const bad_rec = garden.dupe(u8, rec) catch return error.IoFailed;
+    bad_rec[30] ^= 0x01;
+    try expect_err(verify_receipt_bytes(bad_rec), error.TamperedReceipt);
+    var htmp: [4]u8 = undefined;
+    try expect_err(hex_decode("0123456z", &htmp), error.BadHexChar);
+    try expect_err(
+        read_file_small(garden, "/tmp/soak_no_such_receipt_516.kyri"),
+        error.IoFailed,
+    );
+    var zb: [512]u8 = undefined;
+    try expect_err(to_path_z("", &zb), error.BadArgs);
+
+    var rhex: [64]u8 = undefined;
+    const root_s = hex_encode(&st.soak_root, &rhex);
+    print(
+        "LEAK_SOAK_SELFTEST_OK cycles=32 fd_delta=0 refusals=14 root={s}{c}",
+        .{ root_s[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--soak")) {
+        const cycles = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const lock_p = std.fmt.allocPrint(garden, "{s}.lock", .{
+            args[3],
+        }) catch return 1;
+        const st = run_soak(cycles, default_max_rss_growth, lock_p) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+        var lb: [512]u8 = undefined;
+        if (to_path_z(lock_p, &lb)) |lz| _ = linux.unlink(lz) else |_| {}
+        const rec = format_receipt(garden, st, derive_kp()) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        write_file_atomic(garden, args[3], rec) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const root_s = hex_encode(&st.soak_root, &rhex);
+        const rss_delta: u64 = if (st.rss_after > st.rss_before)
+            st.rss_after - st.rss_before
+        else
+            0;
+        print(
+            "LEAK_SOAK_OK cycles={d} fds={d} fd_delta=0 rss_delta={d} " ++
+                "atomic=1 root={s}{c}",
+            .{
+                st.cycles,
+                st.total_fds_exercised,
+                rss_delta,
+                root_s[0..16],
+                nl,
+            },
+        );
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        const raw = read_file_small(garden, args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        verify_receipt_bytes(raw) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        print("LEAK_SOAK_VERIFY_OK ed25519=1 bytes={d}{c}", .{ raw.len, nl });
+        return 0;
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

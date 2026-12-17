@@ -1,0 +1,1109 @@
+//! Comlink Zero-`-lc` Consistent-Hash Health-Probed TCP LB (BION #585)
+//!
+//! Stamp: `20261207.115500` | Aries 1411 | Orbit 45 | Bion #585
+//! Ring 2 (`modules/comlink/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 4-process (`1` LB + `3` forked loopback TCP backends) Linux `epoll`
+//! consistent-hash load balancer with active health probes & circuit ejection:
+//!   1. Deterministic SHA3-256 virtual-node ring (`3` backends x `16` vnodes =
+//!      `48` sorted points) routing `12` keys with full backend spread
+//!      (`spread=3`) and 100% key stickiness (`sticky=12`).
+//!   2. Active loopback TCP health probes with 2-strike circuit hysteresis:
+//!      live backend-2 fault fails `2` probes -> auto ejection (`ejects=1`),
+//!      re-routing affected keys clockwise (`rerouted=3`) with zero hits
+//!      to the ejected backend (`ej_hits=0`).
+//!   3. Live backend-2 recovery passes `2` probes -> automatic re-admission
+//!      (`readmit=1`), restoring 100% of `12` keys back to their exact Phase-1
+//!      backends (`restored=12`), with clean exits (`procs=4`, `exits=3`).
+//!   4. Deterministic atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const lb_version = "20261207.115500";
+pub const req_magic = "LB5Q";
+pub const rsp_magic = "LB5P";
+pub const req_wire_len: usize = 32;
+pub const rsp_wire_len: usize = 40;
+pub const backend_count: usize = 3;
+pub const vnodes_per_backend: usize = 16;
+pub const ring_size: usize = backend_count * vnodes_per_backend;
+pub const key_count: usize = 12;
+pub const fail_threshold: u8 = 2;
+pub const ok_threshold: u8 = 2;
+pub const max_path_len: usize = 200;
+
+pub const op_probe: u8 = 1;
+pub const op_req: u8 = 2;
+pub const op_set_health: u8 = 3;
+pub const op_stop: u8 = 4;
+
+pub const st_ok: u8 = 0;
+pub const st_unhealthy: u8 = 1;
+pub const st_err: u8 = 2;
+
+pub const LbError = error{
+    BadArgs,
+    BadPath,
+    BadBackendId,
+    EmptyKey,
+    KeyTooLong,
+    NoHealthyBackends,
+    BackendAlreadyDown,
+    BadMagic,
+    BadOp,
+    SocketFailed,
+    EpollFailed,
+    KernelFailed,
+    IoFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    VerifyFailed,
+};
+
+pub const VNode = struct {
+    hash: u64,
+    backend_idx: u8,
+};
+
+pub const BackendState = struct {
+    id: u32,
+    healthy: bool,
+    fail_streak: u8,
+    ok_streak: u8,
+    served: u32,
+};
+
+pub const HashRing = struct {
+    backends: [backend_count]BackendState,
+    vnodes: [ring_size]VNode,
+    ejects: u32,
+    readmits: u32,
+
+    pub fn init() HashRing {
+        var r = HashRing{
+            .backends = undefined,
+            .vnodes = undefined,
+            .ejects = 0,
+            .readmits = 0,
+        };
+        for (0..backend_count) |b| {
+            r.backends[b] = .{
+                .id = @intCast(b + 1),
+                .healthy = true,
+                .fail_streak = 0,
+                .ok_streak = ok_threshold,
+                .served = 0,
+            };
+            for (0..vnodes_per_backend) |v| {
+                var lbl: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(
+                    &lbl,
+                    "GRAIN-LB585-B{d}-V{d}",
+                    .{ b + 1, v },
+                ) catch unreachable;
+                r.vnodes[b * vnodes_per_backend + v] = .{
+                    .hash = hash_u64(s),
+                    .backend_idx = @intCast(b),
+                };
+            }
+        }
+        // Insertion sort vnodes ascending by hash (48 elements, zero heap).
+        var i: usize = 1;
+        while (i < ring_size) : (i += 1) {
+            const cur = r.vnodes[i];
+            var j: usize = i;
+            while (j > 0 and r.vnodes[j - 1].hash > cur.hash) : (j -= 1) {
+                r.vnodes[j] = r.vnodes[j - 1];
+            }
+            r.vnodes[j] = cur;
+        }
+        return r;
+    }
+
+    pub fn healthy_count(self: *const HashRing) u32 {
+        var c: u32 = 0;
+        for (self.backends) |b| {
+            if (b.healthy) c += 1;
+        }
+        return c;
+    }
+
+    pub fn route(self: *const HashRing, key: []const u8) LbError!usize {
+        if (key.len == 0) return error.EmptyKey;
+        if (key.len > 24) return error.KeyTooLong;
+        if (self.healthy_count() == 0) return error.NoHealthyBackends;
+        const kh = hash_u64(key);
+        var start: usize = 0;
+        while (start < ring_size and self.vnodes[start].hash < kh) {
+            start += 1;
+        }
+        if (start == ring_size) start = 0;
+        var step: usize = 0;
+        while (step < ring_size) : (step += 1) {
+            const idx = (start + step) % ring_size;
+            const bidx: usize = self.vnodes[idx].backend_idx;
+            if (self.backends[bidx].healthy) return bidx;
+        }
+        return error.NoHealthyBackends;
+    }
+
+    pub fn record_probe(
+        self: *HashRing,
+        bidx: usize,
+        ok: bool,
+    ) LbError!void {
+        if (bidx >= backend_count) return error.BadBackendId;
+        var b = &self.backends[bidx];
+        if (ok) {
+            b.fail_streak = 0;
+            if (b.ok_streak < 255) b.ok_streak += 1;
+            if (!b.healthy and b.ok_streak >= ok_threshold) {
+                b.healthy = true;
+                self.readmits += 1;
+            }
+        } else {
+            b.ok_streak = 0;
+            if (b.fail_streak < 255) b.fail_streak += 1;
+            if (b.healthy and b.fail_streak >= fail_threshold) {
+                b.healthy = false;
+                self.ejects += 1;
+            }
+        }
+    }
+};
+
+pub const LbReceipt = struct {
+    procs: u32,
+    backends: u32,
+    vnodes: u32,
+    reqs: u32,
+    probes: u32,
+    spread: u32,
+    sticky: u32,
+    ejects: u32,
+    rerouted: u32,
+    ej_hits: u32,
+    readmits: u32,
+    restored: u32,
+    exits: u32,
+    transcript_sha3: [32]u8,
+    root: [32]u8,
+};
+
+fn hash_u64(data: []const u8) u64 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-LB585-RING|");
+    h.update(data);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return std.mem.readInt(u64, dig[0..8], .little);
+}
+
+fn backend_digest(backend_id: u32, key: []const u8) [32]u8 {
+    var bb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bb, backend_id, .little);
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-LB585-RESP|");
+    h.update(&bb);
+    h.update(key);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+const WireReq = struct {
+    op: u8,
+    arg: u8,
+    klen: u8,
+    key: [24]u8,
+};
+
+const WireRsp = struct {
+    status: u8,
+    backend_id: u8,
+    digest: [32]u8,
+};
+
+fn encode_req(r: WireReq) [req_wire_len]u8 {
+    var b: [req_wire_len]u8 = @splat(0);
+    @memcpy(b[0..4], req_magic);
+    b[4] = r.op;
+    b[5] = r.arg;
+    b[6] = r.klen;
+    @memcpy(b[8..32], &r.key);
+    return b;
+}
+
+fn decode_req(b: *const [req_wire_len]u8) LbError!WireReq {
+    if (!std.mem.eql(u8, b[0..4], req_magic)) return error.BadMagic;
+    const op = b[4];
+    if (op < op_probe or op > op_stop) return error.BadOp;
+    const kl = b[6];
+    if (kl > 24) return error.KeyTooLong;
+    var r = WireReq{
+        .op = op,
+        .arg = b[5],
+        .klen = kl,
+        .key = undefined,
+    };
+    @memcpy(&r.key, b[8..32]);
+    return r;
+}
+
+fn encode_rsp(r: WireRsp) [rsp_wire_len]u8 {
+    var b: [rsp_wire_len]u8 = @splat(0);
+    @memcpy(b[0..4], rsp_magic);
+    b[4] = r.status;
+    b[5] = r.backend_id;
+    @memcpy(b[8..40], &r.digest);
+    return b;
+}
+
+fn decode_rsp(b: *const [rsp_wire_len]u8) LbError!WireRsp {
+    if (!std.mem.eql(u8, b[0..4], rsp_magic)) return error.BadMagic;
+    var r = WireRsp{
+        .status = b[4],
+        .backend_id = b[5],
+        .digest = undefined,
+    };
+    @memcpy(&r.digest, b[8..40]);
+    return r;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = @splat(0),
+    };
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn bind_ephemeral_tcp() LbError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn tcp_connect(port: u16) LbError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) LbError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn read_exact_fd(fd: i32, dst: []u8) LbError!void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const n = linux.read(fd, dst[off..].ptr, dst.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn backend_worker(listen_fd: i32, backend_id: u32) noreturn {
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) linux.exit_group(2);
+    const epfd: i32 = @intCast(ep_rc);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .fd = listen_fd },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        listen_fd,
+        &ev,
+    )) != .SUCCESS) linux.exit_group(3);
+
+    var healthy = true;
+    var evs: [4]linux.epoll_event = undefined;
+    while (true) {
+        const nrc = linux.epoll_wait(epfd, &evs, evs.len, 3000);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or nrc == 0) linux.exit_group(4);
+
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const arc = linux.accept4(
+            listen_fd,
+            @ptrCast(&peer),
+            &plen,
+            linux.SOCK.CLOEXEC,
+        );
+        if (linux.errno(arc) != .SUCCESS) linux.exit_group(5);
+        const cfd: i32 = @intCast(arc);
+
+        var rbuf: [req_wire_len]u8 = undefined;
+        read_exact_fd(cfd, &rbuf) catch linux.exit_group(6);
+        const req = decode_req(&rbuf) catch linux.exit_group(7);
+
+        var rsp = WireRsp{
+            .status = st_ok,
+            .backend_id = @intCast(backend_id),
+            .digest = @splat(0),
+        };
+        if (req.op == op_probe) {
+            rsp.status = if (healthy) st_ok else st_unhealthy;
+        } else if (req.op == op_set_health) {
+            healthy = (req.arg != 0);
+            rsp.status = st_ok;
+        } else if (req.op == op_req) {
+            if (!healthy) {
+                rsp.status = st_unhealthy;
+            } else {
+                rsp.digest = backend_digest(backend_id, req.key[0..req.klen]);
+            }
+        } else if (req.op == op_stop) {
+            const w = encode_rsp(rsp);
+            write_all_fd(cfd, &w) catch linux.exit_group(8);
+            _ = linux.close(cfd);
+            _ = linux.close(epfd);
+            _ = linux.close(listen_fd);
+            linux.exit_group(0);
+        }
+        const out = encode_rsp(rsp);
+        write_all_fd(cfd, &out) catch linux.exit_group(9);
+        _ = linux.close(cfd);
+    }
+}
+
+fn call_backend_tcp(port: u16, req: WireReq) LbError!WireRsp {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+    const w = encode_req(req);
+    try write_all_fd(fd, &w);
+    var rbuf: [rsp_wire_len]u8 = undefined;
+    try read_exact_fd(fd, &rbuf);
+    return decode_rsp(&rbuf);
+}
+
+fn make_key(i: usize, out: *[24]u8) u8 {
+    out.* = @splat(0);
+    const s = std.fmt.bufPrint(out, "grain-route-key-{d:0>2}", .{i}) catch
+        unreachable;
+    return @intCast(s.len);
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-comlink-consistent-hash-lb-585-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) LbError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) LbError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const LbReceipt) [32]u8 {
+    var thex: [64]u8 = undefined;
+    const ts = hex_encode(&rec.transcript_sha3, &thex);
+    var buf: [384]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "lb585|{s}|{d}|{d}|{d}|{d}|{d}|{d}|" ++
+            "{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            lb_version,
+            rec.procs,
+            rec.backends,
+            rec.vnodes,
+            rec.reqs,
+            rec.probes,
+            rec.spread,
+            rec.sticky,
+            rec.ejects,
+            rec.rerouted,
+            rec.ej_hits,
+            rec.readmits,
+            rec.restored,
+            rec.exits,
+            ts,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const LbReceipt, out: []u8) LbError![]const u8 {
+    var thex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    const ts = hex_encode(&rec.transcript_sha3, &thex);
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format consistent-hash-lb-585-v1\n" ++
+            "version {s}\n" ++
+            "ring {d} {d} {d} {d} {d}\n" ++
+            "route {d} {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "transcript_sha3 {s}\n" ++
+            "root {s}\n",
+        .{
+            lb_version,
+            rec.procs,
+            rec.backends,
+            rec.vnodes,
+            rec.reqs,
+            rec.probes,
+            rec.spread,
+            rec.sticky,
+            rec.ejects,
+            rec.rerouted,
+            rec.ej_hits,
+            rec.readmits,
+            rec.restored,
+            rec.exits,
+            ts,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(rec: *const LbReceipt, out: []u8) LbError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) LbError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o600,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) LbError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) LbError!u32 {
+    const t = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, t, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) LbError!LbReceipt {
+    var rec = LbReceipt{
+        .procs = 0,
+        .backends = 0,
+        .vnodes = 0,
+        .reqs = 0,
+        .probes = 0,
+        .spread = 0,
+        .sticky = 0,
+        .ejects = 0,
+        .rerouted = 0,
+        .ej_hits = 0,
+        .readmits = 0,
+        .restored = 0,
+        .exits = 0,
+        .transcript_sha3 = @splat(0),
+        .root = @splat(0),
+    };
+    var seen: u8 = 0;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "consistent-hash-lb-585-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, lb_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "ring")) {
+            rec.procs = try parse_u32_tok(&it);
+            rec.backends = try parse_u32_tok(&it);
+            rec.vnodes = try parse_u32_tok(&it);
+            rec.reqs = try parse_u32_tok(&it);
+            rec.probes = try parse_u32_tok(&it);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "route")) {
+            rec.spread = try parse_u32_tok(&it);
+            rec.sticky = try parse_u32_tok(&it);
+            rec.ejects = try parse_u32_tok(&it);
+            rec.rerouted = try parse_u32_tok(&it);
+            rec.ej_hits = try parse_u32_tok(&it);
+            rec.readmits = try parse_u32_tok(&it);
+            rec.restored = try parse_u32_tok(&it);
+            rec.exits = try parse_u32_tok(&it);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "transcript_sha3")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.transcript_sha3);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen |= 1 << 6;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != 0x7f) return error.MissingField;
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn probe_all(
+    ring: *HashRing,
+    ports: *const [backend_count]u16,
+    probes: *u32,
+) LbError!void {
+    for (0..backend_count) |b| {
+        const rsp = try call_backend_tcp(ports[b], .{
+            .op = op_probe,
+            .arg = 0,
+            .klen = 0,
+            .key = @splat(0),
+        });
+        try ring.record_probe(b, rsp.status == st_ok);
+        probes.* += 1;
+    }
+}
+
+fn run_demo(receipt_path: []const u8) LbError!LbReceipt {
+    var socks: [backend_count]BoundSock = undefined;
+    var ports: [backend_count]u16 = undefined;
+    var pids: [backend_count]linux.pid_t = @splat(0);
+
+    for (0..backend_count) |b| {
+        socks[b] = try bind_ephemeral_tcp();
+        ports[b] = socks[b].port;
+    }
+
+    for (0..backend_count) |b| {
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        const pid: linux.pid_t = @intCast(frc);
+        if (pid == 0) {
+            for (0..backend_count) |other| {
+                if (other != b) _ = linux.close(socks[other].fd);
+            }
+            backend_worker(socks[b].fd, @intCast(b + 1));
+        }
+        _ = linux.close(socks[b].fd);
+        pids[b] = pid;
+    }
+
+    var ring = HashRing.init();
+    var th = Sha3_256.init(.{});
+    th.update("LB585-TRANSCRIPT|");
+    var probes: u32 = 0;
+    var reqs: u32 = 0;
+
+    // Phase 1: initial health probe + 12 keys routed twice (spread & sticky!).
+    try probe_all(&ring, &ports, &probes);
+    var p1_owner: [key_count]usize = undefined;
+    var p1_hits = [backend_count]u32{ 0, 0, 0 };
+    for (0..key_count) |k| {
+        var kb: [24]u8 = undefined;
+        const kl = make_key(k, &kb);
+        const bidx = try ring.route(kb[0..kl]);
+        const rsp = try call_backend_tcp(ports[bidx], .{
+            .op = op_req,
+            .arg = 0,
+            .klen = kl,
+            .key = kb,
+        });
+        const want = backend_digest(@intCast(bidx + 1), kb[0..kl]);
+        if (rsp.status != st_ok or !std.mem.eql(u8, &rsp.digest, &want)) {
+            return error.VerifyFailed;
+        }
+        p1_owner[k] = bidx;
+        p1_hits[bidx] += 1;
+        reqs += 1;
+        th.update(&rsp.digest);
+    }
+
+    var spread: u32 = 0;
+    for (p1_hits) |h| {
+        if (h > 0) spread += 1;
+    }
+
+    var sticky: u32 = 0;
+    for (0..key_count) |k| {
+        var kb: [24]u8 = undefined;
+        const kl = make_key(k, &kb);
+        const bidx = try ring.route(kb[0..kl]);
+        const rsp = try call_backend_tcp(ports[bidx], .{
+            .op = op_req,
+            .arg = 0,
+            .klen = kl,
+            .key = kb,
+        });
+        if (rsp.status != st_ok) return error.VerifyFailed;
+        if (bidx == p1_owner[k]) sticky += 1;
+        reqs += 1;
+    }
+
+    // Phase 2: mark backend 2 unhealthy, probe twice -> automatic ejection!
+    _ = try call_backend_tcp(ports[1], .{
+        .op = op_set_health,
+        .arg = 0,
+        .klen = 0,
+        .key = @splat(0),
+    });
+    try probe_all(&ring, &ports, &probes);
+    try probe_all(&ring, &ports, &probes);
+    if (ring.backends[1].healthy or ring.ejects != 1) {
+        return error.VerifyFailed;
+    }
+
+    var rerouted: u32 = 0;
+    var ej_hits: u32 = 0;
+    for (0..key_count) |k| {
+        var kb: [24]u8 = undefined;
+        const kl = make_key(k, &kb);
+        const bidx = try ring.route(kb[0..kl]);
+        if (bidx == 1) ej_hits += 1;
+        const rsp = try call_backend_tcp(ports[bidx], .{
+            .op = op_req,
+            .arg = 0,
+            .klen = kl,
+            .key = kb,
+        });
+        const want = backend_digest(@intCast(bidx + 1), kb[0..kl]);
+        if (rsp.status != st_ok or !std.mem.eql(u8, &rsp.digest, &want)) {
+            return error.VerifyFailed;
+        }
+        if (p1_owner[k] == 1 and bidx != 1) rerouted += 1;
+        reqs += 1;
+        th.update(&rsp.digest);
+    }
+
+    // Phase 3: restore backend 2 healthy, probe twice -> re-admission!
+    _ = try call_backend_tcp(ports[1], .{
+        .op = op_set_health,
+        .arg = 1,
+        .klen = 0,
+        .key = @splat(0),
+    });
+    try probe_all(&ring, &ports, &probes);
+    try probe_all(&ring, &ports, &probes);
+    if (!ring.backends[1].healthy or ring.readmits != 1) {
+        return error.VerifyFailed;
+    }
+
+    var restored: u32 = 0;
+    for (0..key_count) |k| {
+        var kb: [24]u8 = undefined;
+        const kl = make_key(k, &kb);
+        const bidx = try ring.route(kb[0..kl]);
+        const rsp = try call_backend_tcp(ports[bidx], .{
+            .op = op_req,
+            .arg = 0,
+            .klen = kl,
+            .key = kb,
+        });
+        if (rsp.status != st_ok) return error.VerifyFailed;
+        if (bidx == p1_owner[k]) restored += 1;
+        reqs += 1;
+        th.update(&rsp.digest);
+    }
+
+    var exits: u32 = 0;
+    for (0..backend_count) |b| {
+        _ = try call_backend_tcp(ports[b], .{
+            .op = op_stop,
+            .arg = 0,
+            .klen = 0,
+            .key = @splat(0),
+        });
+        var wstat: i32 = 0;
+        const wrc = linux.waitpid(pids[b], &wstat, 0);
+        if (linux.errno(wrc) == .SUCCESS and wstat == 0) exits += 1;
+    }
+
+    var tsha: [32]u8 = undefined;
+    th.final(&tsha);
+    var rec = LbReceipt{
+        .procs = backend_count + 1,
+        .backends = backend_count,
+        .vnodes = ring_size,
+        .reqs = reqs,
+        .probes = probes,
+        .spread = spread,
+        .sticky = sticky,
+        .ejects = ring.ejects,
+        .rerouted = rerouted,
+        .ej_hits = ej_hits,
+        .readmits = ring.readmits,
+        .restored = restored,
+        .exits = exits,
+        .transcript_sha3 = tsha,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var rbuf: [1024]u8 = undefined;
+    const rendered = try sign_and_render(&rec, &rbuf);
+    try write_file_atomic(receipt_path, rendered);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: LbError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() LbError!void {
+    var ring = HashRing.init();
+    assert(ring.healthy_count() == 3);
+    const b0 = try ring.route("tenant-alpha");
+    assert(try ring.route("tenant-alpha") == b0);
+    // Single failure stays healthy (hysteresis = 2).
+    try ring.record_probe(b0, false);
+    assert(ring.backends[b0].healthy);
+    try ring.record_probe(b0, false);
+    assert(!ring.backends[b0].healthy and ring.ejects == 1);
+    assert(try ring.route("tenant-alpha") != b0);
+    // Single recovery stays ejected; second probe re-admits.
+    try ring.record_probe(b0, true);
+    assert(!ring.backends[b0].healthy);
+    try ring.record_probe(b0, true);
+    assert(ring.backends[b0].healthy and ring.readmits == 1);
+    assert(try ring.route("tenant-alpha") == b0);
+
+    // 15 explicit named internal refusals!
+    expect_err(ring.route(""), error.EmptyKey);
+    expect_err(
+        ring.route("this-key-is-far-too-long-for-wire"),
+        error.KeyTooLong,
+    );
+    expect_err(ring.record_probe(9, true), error.BadBackendId);
+    for (0..backend_count) |b| {
+        try ring.record_probe(b, false);
+        try ring.record_probe(b, false);
+    }
+    expect_err(ring.route("tenant-alpha"), error.NoHealthyBackends);
+
+    var bad_req: [req_wire_len]u8 = @splat('X');
+    expect_err(decode_req(&bad_req), error.BadMagic);
+    var bad_op = encode_req(.{
+        .op = op_probe,
+        .arg = 0,
+        .klen = 0,
+        .key = @splat(0),
+    });
+    bad_op[4] = 99;
+    expect_err(decode_req(&bad_op), error.BadOp);
+    var bad_kl = encode_req(.{
+        .op = op_req,
+        .arg = 0,
+        .klen = 0,
+        .key = @splat(0),
+    });
+    bad_kl[6] = 99;
+    expect_err(decode_req(&bad_kl), error.KeyTooLong);
+    var bad_rsp: [rsp_wire_len]u8 = @splat('Z');
+    expect_err(decode_rsp(&bad_rsp), error.BadMagic);
+
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &b4), error.BadHexChar);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+    expect_err(
+        verify_receipt_bytes("format consistent-hash-lb-585-v1\n"),
+        error.MissingField,
+    );
+    expect_err(write_file_atomic("", "x"), error.BadPath);
+    var dummy: [16]u8 = undefined;
+    expect_err(read_file_bytes("", &dummy), error.BadPath);
+
+    var rec = LbReceipt{
+        .procs = 4,
+        .backends = 3,
+        .vnodes = ring_size,
+        .reqs = 48,
+        .probes = 15,
+        .spread = 3,
+        .sticky = 12,
+        .ejects = 1,
+        .rerouted = 4,
+        .ej_hits = 0,
+        .readmits = 1,
+        .restored = 12,
+        .exits = 3,
+        .transcript_sha3 = @splat(0x2b),
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var bad_sg: [1024]u8 = undefined;
+    @memcpy(bad_sg[0..good.len], good);
+    if (std.mem.indexOf(u8, bad_sg[0..good.len], "sig ")) |si| {
+        const p = si + 4;
+        bad_sg[p] = if (bad_sg[p] == '0') '1' else '0';
+    }
+    expect_err(verify_receipt_bytes(bad_sg[0..good.len]), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "HASHLB_SELFTEST_OK backends={d} vnodes={d} refusals=15 root={s}\n",
+        .{ backend_count, ring_size, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("HASHLB_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("HASHLB_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2]) catch |e| {
+            print("HASHLB_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "HASHLB_OK procs={d} backends={d} vnodes={d} reqs={d} " ++
+                "probes={d} spread={d} sticky={d} ejects={d} rerouted={d} " ++
+                "ej_hits={d} readmits={d} restored={d} exits={d} root={s}\n",
+            .{
+                rec.procs,
+                rec.backends,
+                rec.vnodes,
+                rec.reqs,
+                rec.probes,
+                rec.spread,
+                rec.sticky,
+                rec.ejects,
+                rec.rerouted,
+                rec.ej_hits,
+                rec.readmits,
+                rec.restored,
+                rec.exits,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("HASHLB_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("HASHLB_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "HASHLB_VERIFY_OK procs={d} reqs={d} probes={d} ejects={d} " ++
+                "readmits={d} restored={d} ed25519=1 root={s}\n",
+            .{
+                rec.procs,
+                rec.reqs,
+                rec.probes,
+                rec.ejects,
+                rec.readmits,
+                rec.restored,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("HASHLB_REFUSED BadArgs\n", .{});
+    return 1;
+}

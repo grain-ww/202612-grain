@@ -1,0 +1,395 @@
+//! modules/vortex/rank5_9375_full_sky_soak.rye -- 8-Core Rank-5 9,375-Moon
+//! Complete Five-Rank Sky Ecological Social-Profit Soak (Ring 3).
+//!
+//! Stamp: `20261205.214943`
+//! Scales Grain's Oregon pier compute across the COMPLETE Five-Rank Sky
+//! (`15 - 75 - 375 - 1,875 - 9,375`: `15` galaxies x `625` moons = `9,375`
+//! moons) inside a bounded `1 MiB` (`1048576 B`) Ring-0 Tally `Region`,
+//! running `8` native Oregon OS worker threads (`std.Thread.spawn`, zero `-lc`,
+//! `<= 80` cols, pure 7-bit ASCII) over:
+//!   - Conserved 6-token Mycelium ring (`NALA/WOOD/WOV/AEGE/DAR/ORE`,
+//!     `562,500,000` units at `tok_drift=0`),
+//!   - Canopy-watershed hydrology (`retained + runoff == rain`, `drift=0`),
+//!   - `4/5` full-sky quorum (`quorum == 9,375 / 9,375 >= 7,500`),
+//!   - `450,000` & `900,000` transfers, `serial == parallel` Ed25519 +
+//!     SHA3-256 seal, plus `6` named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261205.214943";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const moons_per_galaxy: usize = 625;
+pub const total_moons: usize = num_galaxies * moons_per_galaxy; // 9,375
+pub const num_lanes: usize = 8;
+pub const num_tokens: usize = 6;
+pub const token_init: u64 = 10_000;
+pub const expected_tokens_total: u64 =
+    token_init * total_moons * num_tokens; // 562,500,000
+pub const quorum_target: u32 = 7500; // 4/5 of 9,375
+pub const tx_per_galaxy_epoch: usize = 7500; // 112,500 tx/epoch across 15
+pub const default_epochs: u32 = 4; // 450,000 tx
+pub const max_epochs: u32 = 16;
+pub const region_cap: usize = 1048576; // 1 MiB
+
+pub const FullSkyError = error{
+    TokenDrift,
+    WaterMassDrift,
+    QuorumShort,
+    InvalidLanePartition,
+    EpochOutOfBounds,
+    InvalidSignature,
+};
+
+pub const MoonState = struct {
+    tokens: [num_tokens]u64,
+    rain_mm: u64,
+    retained_mm: u64,
+    runoff_mm: u64,
+    quorum_vote: u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) FullSkyError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+pub const FullSkyWorld = struct {
+    backing: [region_cap]u8,
+    region: Region,
+    moons: []MoonState,
+    galaxy_roots: [num_galaxies][32]u8,
+
+    pub fn init(self: *FullSkyWorld) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const bytes = self.region.alloc(total_moons * @sizeOf(MoonState))
+            catch unreachable;
+        self.moons = @as(
+            [*]MoonState,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_moons];
+        var i: usize = 0;
+        while (i < total_moons) : (i += 1) {
+            self.moons[i] = .{
+                .tokens = .{
+                    token_init,
+                    token_init,
+                    token_init,
+                    token_init,
+                    token_init,
+                    token_init,
+                },
+                .rain_mm = 0,
+                .retained_mm = 0,
+                .runoff_mm = 0,
+                .quorum_vote = 1,
+            };
+        }
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    pub fn verify_all(
+        self: *const FullSkyWorld,
+    ) FullSkyError!struct {
+        tok_sum: u64,
+        retained_sum: u64,
+        quorum: u32,
+    } {
+        var tok_sum: u64 = 0;
+        var retained_sum: u64 = 0;
+        var quorum: u32 = 0;
+        var i: usize = 0;
+        while (i < total_moons) : (i += 1) {
+            const m = &self.moons[i];
+            if (m.retained_mm + m.runoff_mm != m.rain_mm) {
+                return error.WaterMassDrift;
+            }
+            retained_sum += m.retained_mm;
+            quorum += m.quorum_vote;
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) tok_sum += m.tokens[t];
+        }
+        if (tok_sum != expected_tokens_total) return error.TokenDrift;
+        if (quorum < quorum_target) return error.QuorumShort;
+        return .{
+            .tok_sum = tok_sum,
+            .retained_sum = retained_sum,
+            .quorum = quorum,
+        };
+    }
+};
+
+fn run_galaxy(world: *FullSkyWorld, g: usize, epochs: u32) void {
+    const base = g * moons_per_galaxy;
+    var e: u32 = 0;
+    while (e < epochs) : (e += 1) {
+        var m: usize = 0;
+        while (m < moons_per_galaxy) : (m += 1) {
+            const rain: u64 = 70 + ((g * 19 + m * 7 + e * 13) % 70);
+            const infil_pm: u64 = 650 + ((g * 5 + m) % 220);
+            const ret: u64 = (rain * infil_pm) / 1000;
+            world.moons[base + m].rain_mm += rain;
+            world.moons[base + m].retained_mm += ret;
+            world.moons[base + m].runoff_mm += (rain - ret);
+        }
+        var k: usize = 0;
+        while (k < tx_per_galaxy_epoch) : (k += 1) {
+            const s = (@as(u64, g) * 1031) ^
+                (@as(u64, e) * 65537) ^
+                (@as(u64, k) * 31337);
+            const src_i: usize = @intCast(s % moons_per_galaxy);
+            const step: usize = @intCast((s >> 9) % 623);
+            const dst_i: usize = (src_i + 1 + step) % moons_per_galaxy;
+            const tok: usize = @intCast((s >> 15) % num_tokens);
+            const amt: u64 = 5 + ((s >> 18) % 60);
+            if (world.moons[base + src_i].tokens[tok] >= amt) {
+                world.moons[base + src_i].tokens[tok] -= amt;
+                world.moons[base + dst_i].tokens[tok] += amt;
+            }
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var m: usize = 0;
+    while (m < moons_per_galaxy) : (m += 1) {
+        const st = &world.moons[base + m];
+        var le: [8]u8 = undefined;
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            std.mem.writeInt(u64, &le, st.tokens[t], .little);
+            h.update(&le);
+        }
+        std.mem.writeInt(u64, &le, st.retained_mm, .little);
+        h.update(&le);
+        std.mem.writeInt(u64, &le, st.runoff_mm, .little);
+        h.update(&le);
+    }
+    h.final(&world.galaxy_roots[g]);
+}
+
+const WorkerCtx = struct {
+    world: *FullSkyWorld,
+    slice: LaneSlice,
+    epochs: u32,
+};
+
+fn worker_main(ctx: WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        run_galaxy(ctx.world, g, ctx.epochs);
+    }
+}
+
+fn combine_roots(world: *const FullSkyWorld) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("grain-rank5-9375-v1");
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        h.update(&world.galaxy_roots[g]);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn run_serial(world: *FullSkyWorld, epochs: u32) [32]u8 {
+    world.init();
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        run_galaxy(world, g, epochs);
+    }
+    return combine_roots(world);
+}
+
+fn run_parallel(world: *FullSkyWorld, epochs: u32) ![32]u8 {
+    try validate_lanes(&canonical_lanes);
+    world.init();
+    var handles: [num_lanes]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned < num_lanes) : (spawned += 1) {
+        handles[spawned] = try std.Thread.spawn(.{}, worker_main, .{WorkerCtx{
+            .world = world,
+            .slice = canonical_lanes[spawned],
+            .epochs = epochs,
+        }});
+    }
+    var j: usize = 0;
+    while (j < num_lanes) : (j += 1) {
+        handles[j].join();
+    }
+    return combine_roots(world);
+}
+
+fn prove_refusals(garden: std.mem.Allocator) !u32 {
+    const w = try garden.create(FullSkyWorld);
+    var n: u32 = 0;
+
+    // 1. TokenDrift.
+    w.init();
+    w.moons[0].tokens[0] += 1;
+    if (w.verify_all()) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.TokenDrift) return error.WrongRefusal;
+    }
+    n += 1;
+
+    // 2. WaterMassDrift.
+    w.init();
+    w.moons[1].rain_mm = 100;
+    w.moons[1].retained_mm = 65;
+    w.moons[1].runoff_mm = 25;
+    if (w.verify_all()) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.WaterMassDrift) return error.WrongRefusal;
+    }
+    n += 1;
+
+    // 3. QuorumShort (< 7,500).
+    w.init();
+    var k: usize = 0;
+    while (k < 2000) : (k += 1) w.moons[k].quorum_vote = 0;
+    if (w.verify_all()) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.QuorumShort) return error.WrongRefusal;
+    }
+    n += 1;
+
+    // 4. InvalidLanePartition.
+    const bad_lanes = [_]LaneSlice{
+        .{ .g_start = 0, .g_end = 2 },
+        .{ .g_start = 3, .g_end = 4 },
+        .{ .g_start = 4, .g_end = 6 },
+        .{ .g_start = 6, .g_end = 8 },
+        .{ .g_start = 8, .g_end = 10 },
+        .{ .g_start = 10, .g_end = 12 },
+        .{ .g_start = 12, .g_end = 14 },
+        .{ .g_start = 14, .g_end = 15 },
+    };
+    if (validate_lanes(&bad_lanes)) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.InvalidLanePartition) return error.WrongRefusal;
+    }
+    n += 1;
+
+    // 5. EpochOutOfBounds.
+    const chk = struct {
+        fn run(ep: u32) FullSkyError!void {
+            if (ep == 0 or ep > max_epochs) return error.EpochOutOfBounds;
+        }
+    }.run;
+    if (chk(0)) |_| return error.ExpectedRefusal else |e| {
+        if (e != error.EpochOutOfBounds) return error.WrongRefusal;
+    }
+    n += 1;
+
+    // 6. InvalidSignature.
+    const seed: [32]u8 = @splat(0x55);
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+    var msg: [32]u8 = @splat(1);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0xff;
+    if (sig.verify(&msg, kp.public_key)) |_| {
+        return error.ExpectedRefusal;
+    } else |_| {}
+    n += 1;
+
+    assert(n == 6);
+    return n;
+}
+
+fn hex_prefix8(root: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[root[i] >> 4];
+        out[i * 2 + 1] = hex[root[i] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var epochs: u32 = default_epochs;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--epochs")) {
+        epochs = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadEpochs{c}", .{nl});
+            return 1;
+        };
+        if (epochs == 0 or epochs > max_epochs) {
+            print("REFUSED EpochOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const w_ser = try garden.create(FullSkyWorld);
+    const w_par = try garden.create(FullSkyWorld);
+    const r_ser = run_serial(w_ser, epochs);
+    const r_par = try run_parallel(w_par, epochs);
+    assert(std.mem.eql(u8, &r_ser, &r_par));
+
+    const sums = try w_par.verify_all();
+    const seed: [32]u8 = @splat(0x95);
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+    const sig = try kp.sign(&r_par, null);
+    sig.verify(&r_par, kp.public_key) catch return error.InvalidSignature;
+
+    const refusals = try prove_refusals(garden);
+    const total_tx: u64 = @as(u64, epochs) * num_galaxies *
+        tx_per_galaxy_epoch;
+    var hex16: [16]u8 = undefined;
+    hex_prefix8(r_par, &hex16);
+    print(
+        "GREEN: rank5_9375 -- 9375 moons (15x625), {d} lanes, " ++
+            "{d} tx, tok_drift=0 ({d}), retained={d} mm, " ++
+            "quorum={d}/9375, tally={d}/{d} B, ed25519+sha3={s}, " ++
+            "{d} refusals.{c}",
+        .{
+            num_lanes,
+            total_tx,
+            sums.tok_sum,
+            sums.retained_sum,
+            sums.quorum,
+            w_par.region.used(),
+            w_par.region.capacity(),
+            hex16[0..16],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

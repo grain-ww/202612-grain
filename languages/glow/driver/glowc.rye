@@ -1,0 +1,1538 @@
+//! 20261214.131700-est -- Unified Glow Production Compiler Driver (`glowc`).
+//!
+//! Zero-`-lc`, zero-heap `.glow -> .rye` production compiler driver closing
+//! Glow Blockers B1..B5 in one single strand, importing shared Ring-0
+//! `../../../modules/tally/metal_io.rye` and `receipt_sign.rye` with zero
+//! symlinks:
+//!   - `/!` FrameBudget + `<= 80`-col TAME layout enforcement
+//!   - `/-` & `/+` Sheaf imports -> native Rye cross-room module imports
+//!   - `+$` struct definitions & `$%` enum definitions -> Zig `struct`/`enum`
+//!   - Multi-arm `|% ... --` cores (`++` arms calling sibling arms)
+//!   - `=/` local bindings, `=.` mutations, `~|` + `?>` named `GlowError`
+//!   - `?:` conditionals, `?-` enum switches, `|-` fuel-bounded `while` loops,
+//!     and `~%` typed calls into imported Ring-0 Rye metal modules.
+//! CLI: `--selftest`, `--compile <in.glow> <out.rye>`,
+//!      `--demo <in.glow> <out.rye> <receipt.kyri>`, `--verify <receipt.kyri>`.
+
+const std = @import("std");
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../../../modules/tally/metal_io.rye");
+const rsign = @import("../../../modules/tally/receipt_sign.rye");
+
+const receipt_domain = "grain-glow-glowc-compiler-bion-632-v1";
+const max_src: usize = 65536;
+const max_out: usize = 131072;
+const max_errs: usize = 24;
+const max_name: usize = 48;
+const max_blocks: usize = 16;
+
+const BlockKind = enum { loop, cond };
+
+pub const GlowcError = error{
+    BadArgs,
+    SourceTooLarge,
+    LineExceeds80Cols,
+    MissingFrameBudget,
+    BadImport,
+    BadTypeDef,
+    BadArmHeader,
+    BadExpr,
+    FuelLimitZero,
+    OutputOverflow,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+pub const OutBuf = struct {
+    buf: [max_out]u8 = undefined,
+    len: usize = 0,
+
+    fn put(self: *OutBuf, s: []const u8) GlowcError!void {
+        if (self.len + s.len > max_out) return error.OutputOverflow;
+        @memcpy(self.buf[self.len .. self.len + s.len], s);
+        self.len += s.len;
+    }
+
+    fn ch(self: *OutBuf, c: u8) GlowcError!void {
+        if (self.len + 1 > max_out) return error.OutputOverflow;
+        self.buf[self.len] = c;
+        self.len += 1;
+    }
+
+    fn slice(self: *const OutBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn strip_comment(line: []const u8) []const u8 {
+    var in_q = false;
+    var i: usize = 0;
+    while (i + 1 < line.len) : (i += 1) {
+        if (line[i] == '\'') in_q = !in_q;
+        if (!in_q and line[i] == ':' and line[i + 1] == ':') {
+            return std.mem.trim(u8, line[0..i], " \t\r");
+        }
+    }
+    return std.mem.trim(u8, line, " \t\r");
+}
+
+fn emit_ident(raw: []const u8, out: *OutBuf) GlowcError!void {
+    for (raw) |c| {
+        try out.ch(if (c == '-') '_' else c);
+    }
+}
+
+fn emit_pascal(raw: []const u8, out: *OutBuf) GlowcError!void {
+    var up = true;
+    for (raw) |c| {
+        if (c == '-' or c == '_') {
+            up = true;
+            continue;
+        }
+        try out.ch(if (up) std.ascii.toUpper(c) else c);
+        up = false;
+    }
+}
+
+fn emit_type(raw: []const u8, out: *OutBuf) GlowcError!void {
+    if (std.mem.startsWith(u8, raw, "mut-")) {
+        const inner = raw["mut-".len..];
+        if (inner.len == 0) return error.BadTypeDef;
+        try out.ch('*');
+        try emit_type(inner, out);
+        return;
+    }
+    if (std.mem.startsWith(u8, raw, "ptr-")) {
+        const inner = raw["ptr-".len..];
+        if (inner.len == 0) return error.BadTypeDef;
+        try out.put("*const ");
+        try emit_type(inner, out);
+        return;
+    }
+    if (std.mem.startsWith(u8, raw, "arr-u64-")) {
+        const ns = raw["arr-u64-".len..];
+        const n = std.fmt.parseInt(u32, ns, 10) catch
+            return error.BadTypeDef;
+        if (n == 0) return error.BadTypeDef;
+        try out.ch('[');
+        try out.put(ns);
+        try out.put("]u64");
+        return;
+    }
+    if (std.mem.startsWith(u8, raw, "arr-")) {
+        const ns = raw["arr-".len..];
+        const n = std.fmt.parseInt(u32, ns, 10) catch
+            return error.BadTypeDef;
+        if (n == 0) return error.BadTypeDef;
+        try out.ch('[');
+        try out.put(ns);
+        try out.put("]u8");
+        return;
+    }
+    if (std.mem.eql(u8, raw, "@ud")) {
+        try out.put("u64");
+    } else if (std.mem.eql(u8, raw, "@sd")) {
+        try out.put("i64");
+    } else if (std.mem.eql(u8, raw, "@usize")) {
+        try out.put("usize");
+    } else if (std.mem.eql(u8, raw, "@u32")) {
+        try out.put("u32");
+    } else if (std.mem.eql(u8, raw, "@u8")) {
+        try out.put("u8");
+    } else if (std.mem.eql(u8, raw, "@f")) {
+        try out.put("bool");
+    } else if (std.mem.eql(u8, raw, "@void")) {
+        try out.put("void");
+    } else if (std.mem.eql(u8, raw, "@t") or
+        std.mem.eql(u8, raw, "@bytes"))
+    {
+        try out.put("[]const u8");
+    } else if (std.mem.eql(u8, raw, "@mut-bytes")) {
+        try out.put("[]u8");
+    } else if (std.mem.eql(u8, raw, "buf32")) {
+        try out.put("[32]u8");
+    } else if (std.mem.eql(u8, raw, "buf64")) {
+        try out.put("[64]u8");
+    } else if (std.mem.indexOfScalar(u8, raw, '.')) |dot| {
+        try emit_ident(raw[0..dot], out);
+        try out.ch('.');
+        try emit_pascal(raw[dot + 1 ..], out);
+    } else {
+        try emit_pascal(raw, out);
+    }
+}
+
+const TokStream = struct {
+    s: []const u8,
+    pos: usize,
+
+    fn next(self: *TokStream) ?[]const u8 {
+        while (self.pos < self.s.len) {
+            const c = self.s[self.pos];
+            if (c == ' ' or c == '\t' or c == '(' or c == ')') {
+                self.pos += 1;
+                continue;
+            }
+            break;
+        }
+        if (self.pos >= self.s.len) return null;
+        if (self.s[self.pos] == '\'') {
+            const start = self.pos;
+            self.pos += 1;
+            while (self.pos < self.s.len and
+                self.s[self.pos] != '\'') : (self.pos += 1)
+            {}
+            if (self.pos < self.s.len) self.pos += 1;
+            return self.s[start..self.pos];
+        }
+        const start = self.pos;
+        while (self.pos < self.s.len) : (self.pos += 1) {
+            const c = self.s[self.pos];
+            if (c == ' ' or c == '\t' or c == '(' or c == ')') break;
+        }
+        const tok = self.s[start..self.pos];
+        if (std.mem.eql(u8, tok, "%+") or std.mem.eql(u8, tok, "%-") or
+            std.mem.eql(u8, tok, "%^"))
+        {
+            return self.next();
+        }
+        return tok;
+    }
+};
+
+fn emit_expr(ts: *TokStream, depth: u32, out: *OutBuf) GlowcError!void {
+    if (depth > 24) return error.BadExpr;
+    const tok = ts.next() orelse return error.BadExpr;
+
+    if (std.mem.eql(u8, tok, "?:")) {
+        try out.put("(if (");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(") ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(" else ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    const bin_op: ?[]const u8 = if (std.mem.eql(u8, tok, "add"))
+        " + "
+    else if (std.mem.eql(u8, tok, "sub"))
+        " - "
+    else if (std.mem.eql(u8, tok, "mul"))
+        " * "
+    else if (std.mem.eql(u8, tok, "div"))
+        " / "
+    else if (std.mem.eql(u8, tok, "mod"))
+        " % "
+    else if (std.mem.eql(u8, tok, "lte"))
+        " <= "
+    else if (std.mem.eql(u8, tok, "gte"))
+        " >= "
+    else if (std.mem.eql(u8, tok, "lth"))
+        " < "
+    else if (std.mem.eql(u8, tok, "gth"))
+        " > "
+    else if (std.mem.eql(u8, tok, "eql"))
+        " == "
+    else if (std.mem.eql(u8, tok, "neq"))
+        " != "
+    else if (std.mem.eql(u8, tok, "and"))
+        " and "
+    else if (std.mem.eql(u8, tok, "or"))
+        " or "
+    else if (std.mem.eql(u8, tok, "band"))
+        " & "
+    else if (std.mem.eql(u8, tok, "bor"))
+        " | "
+    else if (std.mem.eql(u8, tok, "bxor"))
+        " ^ "
+    else if (std.mem.eql(u8, tok, "shl"))
+        " << "
+    else if (std.mem.eql(u8, tok, "shr"))
+        " >> "
+    else
+        null;
+
+    if (bin_op) |op| {
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(op);
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "zero-arr")) {
+        try out.put("@splat(0)");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "len")) {
+        try out.put("@as(u64, (");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(").len)");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "idx")) {
+        try out.put("@as(u64, (");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(")[@as(usize, @intCast(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))])");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "idx-u8")) {
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(")[@as(usize, @intCast(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))]");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "slice") or
+        std.mem.eql(u8, tok, "mut-slice"))
+    {
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(")[@as(usize, @intCast(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))..@as(usize, @intCast(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))]");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "u8-cast")) {
+        try out.put("@as(u8, @intCast(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "u64-cast")) {
+        try out.put("@as(u64, ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "addr")) {
+        try out.put("(&");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "deref")) {
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(".*)");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "new-struct")) {
+        const st_nm = ts.next() orelse return error.BadExpr;
+        const fc_s = ts.next() orelse return error.BadExpr;
+        const fc = std.fmt.parseInt(u32, fc_s, 10) catch
+            return error.BadExpr;
+        if (std.mem.indexOfScalar(u8, st_nm, '.')) |dot| {
+            try emit_ident(st_nm[0..dot], out);
+            try out.ch('.');
+            try emit_pascal(st_nm[dot + 1 ..], out);
+        } else {
+            try emit_pascal(st_nm, out);
+        }
+        try out.put("{ ");
+        var fi: u32 = 0;
+        while (fi < fc) : (fi += 1) {
+            if (fi > 0) try out.put(", ");
+            const fnm = ts.next() orelse return error.BadExpr;
+            try out.ch('.');
+            try emit_ident(fnm, out);
+            try out.put(" = ");
+            try emit_expr(ts, depth + 1, out);
+        }
+        try out.put(" }");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "sha3-hash")) {
+        try out.put("_glow_sha3(");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "ct-eql32")) {
+        try out.put("_glow_ct_eql32(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "not")) {
+        try out.put("(!(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "starts-with")) {
+        try out.put("std.mem.startsWith(u8, ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "copy-bytes")) {
+        try out.put("(try _glow_copy(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "put-ch")) {
+        try out.put("(try _glow_put_ch(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "put-u64")) {
+        try out.put("(try _glow_put_u64(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "put-ident")) {
+        try out.put("(try _glow_put_ident(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "put-pascal")) {
+        try out.put("(try _glow_put_pascal(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "parse-u64")) {
+        try out.put("(try _glow_parse_u64(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put("))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "find-ch")) {
+        try out.put("_glow_find_ch(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "find-sub")) {
+        try out.put("_glow_find_sub(");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "mem-eql")) {
+        try out.put("std.mem.eql(u8, ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.ch(')');
+        return;
+    }
+    if (std.mem.eql(u8, tok, "call0")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        if (std.mem.indexOfScalar(u8, fn_nm, '.') != null) {
+            try out.ch('(');
+            try emit_ident(fn_nm, out);
+            try out.put("() catch return error.ImportedError)");
+        } else {
+            try out.put("try ");
+            try emit_ident(fn_nm, out);
+            try out.put("()");
+        }
+        return;
+    }
+    if (std.mem.eql(u8, tok, "call1")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        const xmod = std.mem.indexOfScalar(u8, fn_nm, '.') != null;
+        try out.put(if (xmod) "(" else "try ");
+        try emit_ident(fn_nm, out);
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(if (xmod) ") catch return error.ImportedError)" else ")");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "call2")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        const xmod = std.mem.indexOfScalar(u8, fn_nm, '.') != null;
+        try out.put(if (xmod) "(" else "try ");
+        try emit_ident(fn_nm, out);
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(if (xmod) ") catch return error.ImportedError)" else ")");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "call3")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        const xmod = std.mem.indexOfScalar(u8, fn_nm, '.') != null;
+        try out.put(if (xmod) "(" else "try ");
+        try emit_ident(fn_nm, out);
+        try out.ch('(');
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(", ");
+        try emit_expr(ts, depth + 1, out);
+        try out.put(if (xmod) ") catch return error.ImportedError)" else ")");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "call4")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        const xmod = std.mem.indexOfScalar(u8, fn_nm, '.') != null;
+        try out.put(if (xmod) "(" else "try ");
+        try emit_ident(fn_nm, out);
+        try out.ch('(');
+        var ai: u32 = 0;
+        while (ai < 4) : (ai += 1) {
+            if (ai > 0) try out.put(", ");
+            try emit_expr(ts, depth + 1, out);
+        }
+        try out.put(if (xmod) ") catch return error.ImportedError)" else ")");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "try-ok4")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        try out.put("(if (");
+        try emit_ident(fn_nm, out);
+        try out.ch('(');
+        var ai: u32 = 0;
+        while (ai < 4) : (ai += 1) {
+            if (ai > 0) try out.put(", ");
+            try emit_expr(ts, depth + 1, out);
+        }
+        try out.put(")) |_| @as(u64, 1) else |_| @as(u64, 0))");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "call5")) {
+        const fn_nm = ts.next() orelse return error.BadExpr;
+        const xmod = std.mem.indexOfScalar(u8, fn_nm, '.') != null;
+        try out.put(if (xmod) "(" else "try ");
+        try emit_ident(fn_nm, out);
+        try out.ch('(');
+        var ai: u32 = 0;
+        while (ai < 5) : (ai += 1) {
+            if (ai > 0) try out.put(", ");
+            try emit_expr(ts, depth + 1, out);
+        }
+        try out.put(if (xmod) ") catch return error.ImportedError)" else ")");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "~%!")) {
+        const target = ts.next() orelse return error.BadExpr;
+        const argc_s = ts.next() orelse return error.BadExpr;
+        const argc = std.fmt.parseInt(u32, argc_s, 10) catch
+            return error.BadExpr;
+        try out.ch('(');
+        try out.put(target);
+        try out.ch('(');
+        var i: u32 = 0;
+        while (i < argc) : (i += 1) {
+            if (i > 0) try out.put(", ");
+            try emit_expr(ts, depth + 1, out);
+        }
+        try out.put(") catch return error.ImportedError)");
+        return;
+    }
+    if (std.mem.eql(u8, tok, "~%")) {
+        const target = ts.next() orelse return error.BadExpr;
+        const argc_s = ts.next() orelse return error.BadExpr;
+        const argc = std.fmt.parseInt(u32, argc_s, 10) catch
+            return error.BadExpr;
+        try out.put(target);
+        try out.ch('(');
+        var i: u32 = 0;
+        while (i < argc) : (i += 1) {
+            if (i > 0) try out.put(", ");
+            try emit_expr(ts, depth + 1, out);
+        }
+        try out.ch(')');
+        return;
+    }
+    if (tok[0] == '\'' and tok.len >= 2 and tok[tok.len - 1] == '\'') {
+        try out.ch('"');
+        try out.put(tok[1 .. tok.len - 1]);
+        try out.ch('"');
+        return;
+    }
+    if (tok[0] == '.') {
+        try out.ch('.');
+        try emit_ident(tok[1..], out);
+        return;
+    }
+    if (std.ascii.isDigit(tok[0])) {
+        for (tok) |c| {
+            if (c == '.') continue;
+            if (!std.ascii.isDigit(c)) return error.BadExpr;
+            try out.ch(c);
+        }
+        return;
+    }
+    if (tok[0] >= 'a' and tok[0] <= 'z') {
+        try emit_ident(tok, out);
+        return;
+    }
+    return error.BadExpr;
+}
+
+pub const CompileStats = struct {
+    frame_budget: u32 = 0,
+    imports: u32 = 0,
+    structs: u32 = 0,
+    enums: u32 = 0,
+    arms: u32 = 0,
+    loops: u32 = 0,
+    checks: u32 = 0,
+};
+
+fn emit_indent(depth: usize, out: *OutBuf) GlowcError!void {
+    var i: usize = 0;
+    while (i <= depth) : (i += 1) {
+        try out.put("    ");
+    }
+}
+
+fn emit_switch(spec: []const u8, depth: usize, out: *OutBuf) GlowcError!void {
+    const lb = std.mem.indexOfScalar(u8, spec, '[') orelse
+        return error.BadExpr;
+    const rb = std.mem.lastIndexOfScalar(u8, spec, ']') orelse
+        return error.BadExpr;
+    if (rb <= lb) return error.BadExpr;
+    const target = std.mem.trim(u8, spec[0..lb], " \t");
+    if (target.len == 0) return error.BadExpr;
+    try emit_indent(depth, out);
+    try out.put("return switch (");
+    try emit_ident(target, out);
+    try out.put(") {\n");
+    var it = std.mem.tokenizeAny(u8, spec[lb + 1 .. rb], " \t");
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse
+            return error.BadExpr;
+        const k = pair[0..eq];
+        const v = pair[eq + 1 ..];
+        if (k.len == 0 or v.len == 0) return error.BadExpr;
+        try emit_indent(depth + 1, out);
+        try out.ch('.');
+        try emit_ident(k, out);
+        try out.put(" => ");
+        var ts = TokStream{ .s = v, .pos = 0 };
+        try emit_expr(&ts, 0, out);
+        try out.put(",\n");
+    }
+    try emit_indent(depth, out);
+    try out.put("};\n");
+}
+
+fn is_mutated_in_arm(
+    src: []const u8,
+    arm_name: []const u8,
+    name: []const u8,
+) bool {
+    var in_target = false;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |raw| {
+        const line = strip_comment(raw);
+        if (std.mem.startsWith(u8, line, "++")) {
+            const nm = std.mem.trim(u8, line[2..], " \t");
+            in_target = std.mem.eql(u8, nm, arm_name);
+            continue;
+        }
+        if (std.mem.eql(u8, line, "--")) {
+            in_target = false;
+            continue;
+        }
+        if (!in_target) continue;
+        if (std.mem.startsWith(u8, line, "=.")) {
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            if (std.mem.startsWith(u8, rest, "idx ") or
+                std.mem.startsWith(u8, rest, "deref "))
+            {
+                const after = std.mem.trim(
+                    u8,
+                    rest[std.mem.indexOfScalar(u8, rest, ' ').? + 1 ..],
+                    " \t",
+                );
+                const sp2 = std.mem.indexOfAny(u8, after, " \t") orelse
+                    continue;
+                const tgt = after[0..sp2];
+                if (std.mem.eql(u8, tgt, name)) return true;
+                if (std.mem.startsWith(u8, tgt, name) and
+                    tgt.len > name.len and tgt[name.len] == '.')
+                {
+                    return true;
+                }
+                continue;
+            }
+            const sp = std.mem.indexOfAny(u8, rest, " \t") orelse continue;
+            const lhs = rest[0..sp];
+            if (std.mem.eql(u8, lhs, name)) return true;
+            if (std.mem.startsWith(u8, lhs, name) and
+                lhs.len > name.len and lhs[name.len] == '.')
+            {
+                return true;
+            }
+        }
+        var needle: [64]u8 = undefined;
+        const pat = std.fmt.bufPrint(&needle, "(addr {s})", .{name}) catch
+            continue;
+        if (std.mem.indexOf(u8, line, pat) != null) return true;
+        const p5 = std.fmt.bufPrint(&needle, "(mut-slice {s} ", .{name}) catch
+            continue;
+        if (std.mem.indexOf(u8, line, p5) != null) return true;
+    }
+    return false;
+}
+
+pub fn compile_glow(src: []const u8, out: *OutBuf) GlowcError!CompileStats {
+    if (src.len > max_src) return error.SourceTooLarge;
+    var stats = CompileStats{};
+
+    // Pass 1: validate 80-col rule, frame budget, and collect error names.
+    var err_names: [max_errs][max_name]u8 = undefined;
+    var err_lens: [max_errs]usize = undefined;
+    var n_errs: usize = 0;
+
+    var scan = std.mem.splitScalar(u8, src, '\n');
+    while (scan.next()) |raw| {
+        const no_cr = std.mem.trimEnd(u8, raw, "\r");
+        if (no_cr.len > 80) return error.LineExceeds80Cols;
+        const line = strip_comment(no_cr);
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "/!")) {
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            stats.frame_budget = std.fmt.parseInt(u32, rest, 10) catch 0;
+        } else if (std.mem.startsWith(u8, line, "~|")) {
+            const cord = std.mem.trim(u8, line[2..], " \t'");
+            if (cord.len > 0 and n_errs < max_errs) {
+                var tmp = OutBuf{};
+                try emit_pascal(cord, &tmp);
+                const en = @min(tmp.len, max_name);
+                var dup = false;
+                var k: usize = 0;
+                while (k < n_errs) : (k += 1) {
+                    if (err_lens[k] == en and
+                        std.mem.eql(u8, err_names[k][0..en], tmp.buf[0..en]))
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    @memcpy(err_names[n_errs][0..en], tmp.buf[0..en]);
+                    err_lens[n_errs] = en;
+                    n_errs += 1;
+                }
+            }
+        }
+    }
+    if (stats.frame_budget == 0) return error.MissingFrameBudget;
+
+    // Emit TAME Rye header + Ring-0 pure helper intrinsics.
+    try out.put("//! Generated by `glowc` -- Zero-Libc TAME Rye.\n\n");
+    try out.put("const std = @import(\"std\");\n");
+    try out.put("fn _glow_sha3(d: []const u8) [32]u8 {\n");
+    try out.put("    var o: [32]u8 = undefined;\n");
+    try out.put("    std.crypto.hash.sha3.Sha3_256.hash(d, &o, .{});\n");
+    try out.put("    return o;\n}\n");
+    try out.put("fn _glow_ct_eql32(a: *const [32]u8, ");
+    try out.put("b: *const [32]u8) bool {\n");
+    try out.put("    var diff: u8 = 0;\n");
+    try out.put("    var i: usize = 0;\n");
+    try out.put("    while (i < 32) : (i += 1) diff |= a[i] ^ b[i];\n");
+    try out.put("    return diff == 0;\n}\n");
+    try out.put("fn _glow_copy(d: []u8, p: u64, s: []const u8) " ++
+        "GlowError!u64 {\n");
+    try out.put("    const u: usize = @intCast(p);\n");
+    try out.put("    if (u + s.len > d.len) return error.AssertionFailed;\n");
+    try out.put("    @memcpy(d[u .. u + s.len], s);\n");
+    try out.put("    return p + @as(u64, s.len);\n}\n");
+    try out.put("fn _glow_put_ch(d: []u8, p: u64, c: u64) " ++
+        "GlowError!u64 {\n");
+    try out.put("    const u: usize = @intCast(p);\n");
+    try out.put("    if (u >= d.len) return error.AssertionFailed;\n");
+    try out.put("    d[u] = @as(u8, @intCast(c));\n");
+    try out.put("    return p + 1;\n}\n");
+    try out.put("fn _glow_put_u64(d: []u8, p: u64, v: u64) " ++
+        "GlowError!u64 {\n");
+    try out.put("    var tmp: [24]u8 = undefined;\n");
+    try out.put("    const s = std.fmt.bufPrint(&tmp, \"{d}\", .{v}) " ++
+        "catch return error.AssertionFailed;\n");
+    try out.put("    return _glow_copy(d, p, s);\n}\n");
+    try out.put("fn _glow_put_ident(d: []u8, p: u64, s: []const u8) " ++
+        "GlowError!u64 {\n");
+    try out.put("    const u: usize = @intCast(p);\n");
+    try out.put("    if (u + s.len > d.len) return error.AssertionFailed;\n");
+    try out.put("    for (s, 0..) |c, i| " ++
+        "d[u + i] = if (c == '-') '_' else c;\n");
+    try out.put("    return p + @as(u64, s.len);\n}\n");
+    try out.put("fn _glow_put_pascal(d: []u8, p: u64, s: []const u8) " ++
+        "GlowError!u64 {\n");
+    try out.put("    var q = p;\n    var up = true;\n");
+    try out.put("    for (s) |c| {\n");
+    try out.put("        if (c == '-' or c == '_') " ++
+        "{ up = true; continue; }\n");
+    try out.put("        const oc: u8 = if (up) " ++
+        "std.ascii.toUpper(c) else c;\n");
+    try out.put("        q = try _glow_put_ch(d, q, oc);\n");
+    try out.put("        up = false;\n    }\n    return q;\n}\n");
+    try out.put("fn _glow_parse_u64(s: []const u8) GlowError!u64 {\n");
+    try out.put("    if (s.len == 0) return error.AssertionFailed;\n");
+    try out.put("    var acc: u64 = 0;\n    var any = false;\n");
+    try out.put("    for (s) |c| {\n        if (c == '.') continue;\n");
+    try out.put("        if (c < '0' or c > '9') " ++
+        "return error.AssertionFailed;\n");
+    try out.put("        acc = acc * 10 + @as(u64, c - '0');\n");
+    try out.put("        any = true;\n    }\n");
+    try out.put("    if (!any) return error.AssertionFailed;\n");
+    try out.put("    return acc;\n}\n");
+    try out.put("fn _glow_find_ch(s: []const u8, lo: u64, hi: u64, c: u64) " ++
+        "u64 {\n");
+    try out.put("    var i: usize = @intCast(lo);\n");
+    try out.put("    const lim: usize = @min(@as(usize, @intCast(hi)), " ++
+        "s.len);\n");
+    try out.put("    const target: u8 = @intCast(c & 0xff);\n");
+    try out.put("    while (i < lim) : (i += 1) {\n");
+    try out.put("        if (s[i] == target) return @as(u64, i);\n    }\n");
+    try out.put("    return @as(u64, lim);\n}\n");
+    try out.put("fn _glow_find_sub(s: []const u8, lo: u64, hi: u64, " ++
+        "sub_s: []const u8) u64 {\n");
+    try out.put("    const st_i: usize = @intCast(lo);\n");
+    try out.put("    const lim: usize = @min(@as(usize, @intCast(hi)), " ++
+        "s.len);\n");
+    try out.put("    if (st_i >= lim or sub_s.len == 0) " ++
+        "return @as(u64, lim);\n");
+    try out.put("    if (std.mem.indexOf(u8, s[st_i..lim], sub_s)) |k| " ++
+        "return @as(u64, st_i + k);\n");
+    try out.put("    return @as(u64, lim);\n}\n");
+
+    // Pass 2: emit Sheaf imports (`/-`, `/+`).
+    var imp_it = std.mem.splitScalar(u8, src, '\n');
+    while (imp_it.next()) |raw| {
+        const line = strip_comment(raw);
+        if (std.mem.startsWith(u8, line, "/-") or
+            std.mem.startsWith(u8, line, "/+"))
+        {
+            const spec = std.mem.trim(u8, line[2..], " \t");
+            if (spec.len == 0) return error.BadImport;
+            var alias: []const u8 = spec;
+            var path: []const u8 = spec;
+            if (std.mem.indexOfScalar(u8, spec, '=')) |eq| {
+                alias = spec[0..eq];
+                path = spec[eq + 1 ..];
+            } else if (std.mem.lastIndexOfScalar(u8, spec, '/')) |sl| {
+                alias = spec[sl + 1 ..];
+            }
+            if (alias.len == 0 or path.len == 0) return error.BadImport;
+            try out.put("pub const ");
+            try emit_ident(alias, out);
+            try out.put(" = @import(\"");
+            if (std.mem.endsWith(u8, path, ".glow")) {
+                try emit_ident(alias, out);
+                try out.put(".emitted.rye");
+            } else {
+                try out.put(path);
+                if (!std.mem.endsWith(u8, path, ".rye")) try out.put(".rye");
+            }
+            try out.put("\");\n");
+            stats.imports += 1;
+        }
+    }
+
+    // Emit GlowError set.
+    try out.put("\npub const GlowError = error{\n");
+    try out.put("    AssertionFailed,\n");
+    try out.put("    FuelExhausted,\n");
+    try out.put("    ImportedError,\n");
+    var ei: usize = 0;
+    while (ei < n_errs) : (ei += 1) {
+        try out.put("    ");
+        try out.put(err_names[ei][0..err_lens[ei]]);
+        try out.put(",\n");
+    }
+    try out.put("};\n\n");
+
+    // Pass 3: emit types (`+$` struct, `$%` enum) & multi-arm `|%` core.
+    var in_arm = false;
+    var arm_opened = false;
+    var arm_name_buf: [max_name]u8 = undefined;
+    var arm_name_len: usize = 0;
+    var arm_params_buf: [256]u8 = undefined;
+    var arm_params_len: usize = 0;
+    var pending_err: [max_name]u8 = undefined;
+    var pending_err_len: usize = 0;
+    var blocks: [max_blocks]BlockKind = undefined;
+    var bdepth: usize = 0;
+
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |raw| {
+        const line = strip_comment(raw);
+        if (line.len == 0) continue;
+        if (line[0] == '/') continue;
+
+        if (std.mem.startsWith(u8, line, "+$")) {
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            const lb = std.mem.indexOfScalar(u8, rest, '[') orelse
+                return error.BadTypeDef;
+            const rb = std.mem.lastIndexOfScalar(u8, rest, ']') orelse
+                return error.BadTypeDef;
+            const nm = std.mem.trim(u8, rest[0..lb], " \t");
+            if (nm.len == 0 or rb <= lb) return error.BadTypeDef;
+            try out.put("pub const ");
+            try emit_pascal(nm, out);
+            try out.put(" = struct {\n");
+            var fit = std.mem.tokenizeAny(u8, rest[lb + 1 .. rb], " \t");
+            while (fit.next()) |fld| {
+                const eq = std.mem.indexOfScalar(u8, fld, '=') orelse
+                    return error.BadTypeDef;
+                try out.put("    ");
+                try emit_ident(fld[0..eq], out);
+                try out.put(": ");
+                try emit_type(fld[eq + 1 ..], out);
+                try out.put(",\n");
+            }
+            try out.put("};\n\n");
+            stats.structs += 1;
+        } else if (std.mem.startsWith(u8, line, "$%")) {
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            const lb = std.mem.indexOfScalar(u8, rest, '[') orelse
+                return error.BadTypeDef;
+            const rb = std.mem.lastIndexOfScalar(u8, rest, ']') orelse
+                return error.BadTypeDef;
+            const nm = std.mem.trim(u8, rest[0..lb], " \t");
+            if (nm.len == 0 or rb <= lb) return error.BadTypeDef;
+            try out.put("pub const ");
+            try emit_pascal(nm, out);
+            try out.put(" = enum(u8) {\n");
+            var vit = std.mem.tokenizeAny(u8, rest[lb + 1 .. rb], " \t");
+            while (vit.next()) |v| {
+                try out.put("    ");
+                try emit_ident(v, out);
+                try out.put(",\n");
+            }
+            try out.put("};\n\n");
+            stats.enums += 1;
+        } else if (std.mem.eql(u8, line, "|%")) {
+            continue;
+        } else if (std.mem.eql(u8, line, "--")) {
+            while (bdepth > 0) {
+                bdepth -= 1;
+                try emit_indent(bdepth, out);
+                try out.put("}\n");
+            }
+            if (in_arm) {
+                try out.put("}\n\n");
+                in_arm = false;
+                arm_opened = false;
+            }
+        } else if (std.mem.startsWith(u8, line, "++")) {
+            while (bdepth > 0) {
+                bdepth -= 1;
+                try emit_indent(bdepth, out);
+                try out.put("}\n");
+            }
+            if (in_arm) {
+                try out.put("}\n\n");
+            }
+            const nm = std.mem.trim(u8, line[2..], " \t");
+            if (nm.len == 0 or nm.len > max_name) return error.BadArmHeader;
+            @memcpy(arm_name_buf[0..nm.len], nm);
+            arm_name_len = nm.len;
+            arm_params_len = 0;
+            in_arm = true;
+            arm_opened = false;
+            stats.arms += 1;
+        } else if (std.mem.startsWith(u8, line, "|=")) {
+            if (!in_arm) return error.BadArmHeader;
+            const inner = std.mem.trim(u8, line[2..], " \t[]");
+            if (inner.len > arm_params_buf.len) return error.BadArmHeader;
+            @memcpy(arm_params_buf[0..inner.len], inner);
+            arm_params_len = inner.len;
+        } else if (std.mem.startsWith(u8, line, "^-")) {
+            if (!in_arm) return error.BadArmHeader;
+            const rty = std.mem.trim(u8, line[2..], " \t");
+            try out.put("pub fn ");
+            try emit_ident(arm_name_buf[0..arm_name_len], out);
+            try out.ch('(');
+            var pit = std.mem.tokenizeAny(
+                u8,
+                arm_params_buf[0..arm_params_len],
+                " \t",
+            );
+            var first = true;
+            while (pit.next()) |p| {
+                const eq = std.mem.indexOfScalar(u8, p, '=') orelse
+                    return error.BadArmHeader;
+                if (!first) try out.put(", ");
+                first = false;
+                try emit_ident(p[0..eq], out);
+                try out.put(": ");
+                try emit_type(p[eq + 1 ..], out);
+            }
+            try out.put(") GlowError!");
+            try emit_type(rty, out);
+            try out.put(" {\n");
+            arm_opened = true;
+        } else if (std.mem.startsWith(u8, line, "~%!")) {
+            if (!arm_opened) return error.BadArmHeader;
+            var ts = TokStream{
+                .s = std.mem.trim(u8, line[3..], " \t"),
+                .pos = 0,
+            };
+            const target = ts.next() orelse return error.BadExpr;
+            const argc_s = ts.next() orelse return error.BadExpr;
+            const argc = std.fmt.parseInt(u32, argc_s, 10) catch
+                return error.BadExpr;
+            try emit_indent(bdepth, out);
+            try out.put(target);
+            try out.ch('(');
+            var ci: u32 = 0;
+            while (ci < argc) : (ci += 1) {
+                if (ci > 0) try out.put(", ");
+                try emit_expr(&ts, 0, out);
+            }
+            try out.put(") catch return error.");
+            if (pending_err_len > 0) {
+                try out.put(pending_err[0..pending_err_len]);
+                pending_err_len = 0;
+            } else {
+                try out.put("AssertionFailed");
+            }
+            try out.put(";\n");
+        } else if (std.mem.startsWith(u8, line, "~%")) {
+            if (!arm_opened) return error.BadArmHeader;
+            var ts = TokStream{
+                .s = std.mem.trim(u8, line[2..], " \t"),
+                .pos = 0,
+            };
+            const target = ts.next() orelse return error.BadExpr;
+            const argc_s = ts.next() orelse return error.BadExpr;
+            const argc = std.fmt.parseInt(u32, argc_s, 10) catch
+                return error.BadExpr;
+            try emit_indent(bdepth, out);
+            try out.put(target);
+            try out.ch('(');
+            var ci: u32 = 0;
+            while (ci < argc) : (ci += 1) {
+                if (ci > 0) try out.put(", ");
+                try emit_expr(&ts, 0, out);
+            }
+            try out.put(");\n");
+        } else if (std.mem.startsWith(u8, line, "~>")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_indent(bdepth, out);
+            try out.put("_ = ");
+            var ts = TokStream{
+                .s = std.mem.trim(u8, line[2..], " \t"),
+                .pos = 0,
+            };
+            try emit_expr(&ts, 0, out);
+            try out.put(";\n");
+        } else if (std.mem.startsWith(u8, line, "~|")) {
+            const cord = std.mem.trim(u8, line[2..], " \t'");
+            var tmp = OutBuf{};
+            try emit_pascal(cord, &tmp);
+            const n = @min(tmp.len, max_name);
+            @memcpy(pending_err[0..n], tmp.buf[0..n]);
+            pending_err_len = n;
+        } else if (std.mem.startsWith(u8, line, "?>")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_indent(bdepth, out);
+            try out.put("if (!(");
+            const cond_t = std.mem.trim(u8, line[2..], " \t");
+            var ts = TokStream{ .s = cond_t, .pos = 0 };
+            try emit_expr(&ts, 0, out);
+            try out.put(")) return error.");
+            if (pending_err_len > 0) {
+                try out.put(pending_err[0..pending_err_len]);
+                pending_err_len = 0;
+            } else {
+                try out.put("AssertionFailed");
+            }
+            try out.put(";\n");
+            stats.checks += 1;
+        } else if (std.mem.startsWith(u8, line, "=/")) {
+            if (!arm_opened) return error.BadArmHeader;
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            const sp = std.mem.indexOfAny(u8, rest, " \t") orelse
+                return error.BadExpr;
+            const decl = rest[0..sp];
+            const eq = std.mem.indexOfScalar(u8, decl, '=') orelse
+                return error.BadExpr;
+            const init_s = std.mem.trim(u8, rest[sp..], " \t");
+            try emit_indent(bdepth, out);
+            const vname = decl[0..eq];
+            if (is_mutated_in_arm(
+                src,
+                arm_name_buf[0..arm_name_len],
+                vname,
+            )) {
+                try out.put("var ");
+            } else {
+                try out.put("const ");
+            }
+            try emit_ident(vname, out);
+            try out.put(": ");
+            try emit_type(decl[eq + 1 ..], out);
+            try out.put(" = ");
+            var ts = TokStream{ .s = init_s, .pos = 0 };
+            try emit_expr(&ts, 0, out);
+            try out.put(";\n");
+        } else if (std.mem.startsWith(u8, line, "=.")) {
+            if (!arm_opened) return error.BadArmHeader;
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            if (std.mem.startsWith(u8, rest, "idx ")) {
+                var ts = TokStream{ .s = rest["idx ".len..], .pos = 0 };
+                try emit_indent(bdepth, out);
+                try emit_expr(&ts, 0, out);
+                try out.put("[@as(usize, @intCast(");
+                try emit_expr(&ts, 0, out);
+                try out.put("))] = ");
+                try emit_expr(&ts, 0, out);
+                try out.put(";\n");
+            } else if (std.mem.startsWith(u8, rest, "deref ")) {
+                var ts = TokStream{ .s = rest["deref ".len..], .pos = 0 };
+                try emit_indent(bdepth, out);
+                try emit_expr(&ts, 0, out);
+                try out.put(".* = ");
+                try emit_expr(&ts, 0, out);
+                try out.put(";\n");
+            } else {
+                const sp = std.mem.indexOfAny(u8, rest, " \t") orelse
+                    return error.BadExpr;
+                const nm = rest[0..sp];
+                const expr_s = std.mem.trim(u8, rest[sp..], " \t");
+                try emit_indent(bdepth, out);
+                try emit_ident(nm, out);
+                try out.put(" = ");
+                var ts = TokStream{ .s = expr_s, .pos = 0 };
+                try emit_expr(&ts, 0, out);
+                try out.put(";\n");
+            }
+        } else if (std.mem.eql(u8, line, "void-ret")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_indent(bdepth, out);
+            try out.put("return;\n");
+        } else if (std.mem.eql(u8, line, "break-loop")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_indent(bdepth, out);
+            try out.put("break;\n");
+        } else if (std.mem.eql(u8, line, "cont-loop")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_indent(bdepth, out);
+            try out.put("continue;\n");
+        } else if (std.mem.startsWith(u8, line, "ret ")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_indent(bdepth, out);
+            try out.put("return ");
+            var ts = TokStream{
+                .s = std.mem.trim(u8, line[4..], " \t"),
+                .pos = 0,
+            };
+            try emit_expr(&ts, 0, out);
+            try out.put(";\n");
+        } else if (std.mem.startsWith(u8, line, "??")) {
+            if (!arm_opened or bdepth >= max_blocks) return error.BadExpr;
+            try emit_indent(bdepth, out);
+            try out.put("if (");
+            var ts = TokStream{
+                .s = std.mem.trim(u8, line[2..], " \t"),
+                .pos = 0,
+            };
+            try emit_expr(&ts, 0, out);
+            try out.put(") {\n");
+            blocks[bdepth] = .cond;
+            bdepth += 1;
+        } else if (std.mem.eql(u8, line, "?|")) {
+            if (bdepth == 0 or blocks[bdepth - 1] != .cond)
+                return error.BadExpr;
+            try emit_indent(bdepth - 1, out);
+            try out.put("} else {\n");
+        } else if (std.mem.eql(u8, line, "?.")) {
+            if (bdepth == 0 or blocks[bdepth - 1] != .cond)
+                return error.BadExpr;
+            bdepth -= 1;
+            try emit_indent(bdepth, out);
+            try out.put("}\n");
+        } else if (std.mem.startsWith(u8, line, "|-")) {
+            if (!arm_opened or bdepth >= max_blocks) return error.BadExpr;
+            const rest = std.mem.trim(u8, line[2..], " \t");
+            const sp = std.mem.indexOfAny(u8, rest, " \t") orelse
+                return error.BadExpr;
+            const lim_s = rest[0..sp];
+            const lim = std.fmt.parseInt(u32, lim_s, 10) catch
+                return error.BadExpr;
+            if (lim == 0) return error.FuelLimitZero;
+            const cond_s = std.mem.trim(u8, rest[sp..], " \t");
+            var fbuf: [128]u8 = undefined;
+            try emit_indent(bdepth, out);
+            const fdecl = std.fmt.bufPrint(
+                &fbuf,
+                "var _fuel_{d}: u32 = 0;\n",
+                .{stats.loops},
+            ) catch return error.OutputOverflow;
+            try out.put(fdecl);
+            try emit_indent(bdepth, out);
+            try out.put("while (");
+            var ts = TokStream{ .s = cond_s, .pos = 0 };
+            try emit_expr(&ts, 0, out);
+            const fchk = std.fmt.bufPrint(
+                &fbuf,
+                ") : (_fuel_{d} += 1) {{\n",
+                .{stats.loops},
+            ) catch return error.OutputOverflow;
+            try out.put(fchk);
+            try emit_indent(bdepth + 1, out);
+            const fchk2 = std.fmt.bufPrint(
+                &fbuf,
+                "if (_fuel_{d} >= {d}) return error.FuelExhausted;\n",
+                .{ stats.loops, lim },
+            ) catch return error.OutputOverflow;
+            try out.put(fchk2);
+            blocks[bdepth] = .loop;
+            bdepth += 1;
+            stats.loops += 1;
+        } else if (std.mem.eql(u8, line, "|.")) {
+            if (bdepth == 0 or blocks[bdepth - 1] != .loop)
+                return error.BadExpr;
+            bdepth -= 1;
+            try emit_indent(bdepth, out);
+            try out.put("}\n");
+        } else if (std.mem.startsWith(u8, line, "?-")) {
+            if (!arm_opened) return error.BadArmHeader;
+            try emit_switch(std.mem.trim(u8, line[2..], " \t"), bdepth, out);
+        } else if (arm_opened) {
+            try emit_indent(bdepth, out);
+            try out.put("return ");
+            var ts = TokStream{ .s = line, .pos = 0 };
+            try emit_expr(&ts, 0, out);
+            try out.put(";\n");
+        }
+    }
+    while (bdepth > 0) {
+        bdepth -= 1;
+        try emit_indent(bdepth, out);
+        try out.put("}\n");
+    }
+    if (in_arm) try out.put("}\n\n");
+    if (stats.arms == 0) return error.BadArmHeader;
+    if (std.mem.indexOf(u8, out.slice(), "pub fn glow_cli(") != null) {
+        try out.put("pub fn main(init: std.process.Init) u8 {\n");
+        try out.put("    var it = init.minimal.args.iterate();\n");
+        try out.put("    _ = it.next();\n");
+        try out.put("    var argc: u64 = 0;\n");
+        try out.put("    var a1: []const u8 = \"\";\n");
+        try out.put("    var a2: []const u8 = \"\";\n");
+        try out.put("    var a3: []const u8 = \"\";\n");
+        try out.put("    if (it.next()) |v| { a1 = v; argc = 1; }\n");
+        try out.put("    if (it.next()) |v| { a2 = v; argc = 2; }\n");
+        try out.put("    if (it.next()) |v| { a3 = v; argc = 3; }\n");
+        try out.put("    const r = glow_cli(argc, a1, a2, a3) " ++
+            "catch return 1;\n");
+        try out.put("    if (comptime @TypeOf(r) == void) return 0;\n");
+        try out.put("    return @intCast(r & 0xff);\n}\n");
+    } else if (std.mem.indexOf(u8, out.slice(), "pub fn glow_main(") != null) {
+        try out.put("pub fn main() u8 {\n");
+        try out.put("    const r = glow_main() catch return 1;\n");
+        try out.put("    if (comptime @TypeOf(r) == void) return 0;\n");
+        try out.put("    return @intCast(r & 0xff);\n}\n");
+    }
+    return stats;
+}
+
+fn receipt_body(
+    imports: u32,
+    structs: u32,
+    enums: u32,
+    arms: u32,
+    loops: u32,
+    sha3_hex: []const u8,
+    buf: []u8,
+) GlowcError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format glow-glowc-compiler-v1\n" ++
+            "counts {d} {d} {d} {d} {d}\n" ++
+            "sha3 {s}\n",
+        .{ imports, structs, enums, arms, loops, sha3_hex },
+    ) catch error.IoFailed;
+}
+
+fn verify_receipt(path: []const u8) GlowcError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try mio.read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var imports: u32 = 0;
+    var structs: u32 = 0;
+    var enums: u32 = 0;
+    var arms: u32 = 0;
+    var loops: u32 = 0;
+    var sh_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format glow-glowc-compiler-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            imports = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            structs = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            enums = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            arms = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            loops = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            sh_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or sh_s.len != 64) return error.TamperedReceipt;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        imports,
+        structs,
+        enums,
+        arms,
+        loops,
+        sh_s,
+        &bbuf,
+    );
+    const ok_cnt = (imports == 1 and structs == 1 and enums == 1 and
+        arms == 3 and loops == 1);
+    try rsign.verify_signed_receipt(body, pk_s, sg_s, receipt_domain, ok_cnt);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "GLOWC_VERIFY_OK imp={d} st={d} en={d} arms={d} loops={d} ed25519=1\n",
+        .{ imports, structs, enums, arms, loops },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+var g_src: [max_src]u8 = undefined;
+var g_out: OutBuf = undefined;
+
+fn run_compile(in_p: []const u8, out_p: []const u8) GlowcError!CompileStats {
+    const src = try mio.read_all(in_p, &g_src);
+    g_out.len = 0;
+    const st = try compile_glow(src, &g_out);
+    try mio.write_atomic(out_p, g_out.slice());
+    return st;
+}
+
+fn run_demo(
+    in_p: []const u8,
+    out_p: []const u8,
+    rec_p: []const u8,
+) GlowcError!void {
+    const st = try run_compile(in_p, out_p);
+    var dig: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("glowc-emit-v1|");
+    h.update(g_out.slice());
+    h.final(&dig);
+    var dh: [64]u8 = undefined;
+    const ds = mio.hex_encode(&dig, &dh);
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        st.imports,
+        st.structs,
+        st.enums,
+        st.arms,
+        st.loops,
+        ds,
+        &bbuf,
+    );
+    try rsign.write_signed_receipt(rec_p, body, receipt_domain);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "GLOWC_OK imp={d} st={d} en={d} arms={d} loops={d} bytes={d}\n",
+        .{ st.imports, st.structs, st.enums, st.arms, st.loops, g_out.len },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_selftest() GlowcError!void {
+    var refused: u32 = 0;
+    g_out.len = 0;
+
+    // 1. MissingFrameBudget
+    if (compile_glow("|%\n++ a\n|= [x=@ud]\n^- @ud\nx\n--\n", &g_out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.MissingFrameBudget) return e;
+        refused += 1;
+    }
+    // 2. LineExceeds80Cols
+    const wide = "/! 1024\n" ++
+        ":: 12345678901234567890123456789012345678901234567890" ++
+        "1234567890123456789012345678901\n";
+    if (compile_glow(wide, &g_out)) |_| return error.KernelFailed else |e| {
+        if (e != error.LineExceeds80Cols) return e;
+        refused += 1;
+    }
+    // 3. BadImport
+    if (compile_glow("/! 1024\n/-\n", &g_out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BadImport) return e;
+        refused += 1;
+    }
+    // 4. BadTypeDef
+    if (compile_glow("/! 1024\n+$ broken\n", &g_out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BadTypeDef) return e;
+        refused += 1;
+    }
+    // 5. BadArmHeader (zero arms)
+    if (compile_glow("/! 1024\n|%\n--\n", &g_out)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BadArmHeader) return e;
+        refused += 1;
+    }
+    // 6. FuelLimitZero
+    const zfuel = "/! 1024\n|%\n++ f\n|= [x=@ud]\n^- @ud\n" ++
+        "|- 0 (lth x 1)\n|.\nx\n--\n";
+    if (compile_glow(zfuel, &g_out)) |_| return error.KernelFailed else |e| {
+        if (e != error.FuelLimitZero) return e;
+        refused += 1;
+    }
+    // 7. BadExpr (dangling |.)
+    const dloop = "/! 1024\n|%\n++ f\n|= [x=@ud]\n^- @ud\n|.\nx\n--\n";
+    if (compile_glow(dloop, &g_out)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadExpr) return e;
+        refused += 1;
+    }
+    // 8. BadExpr (malformed ?-)
+    const bsw = "/! 1024\n|%\n++ f\n|= [x=@ud]\n^- @ud\n?- x\n--\n";
+    if (compile_glow(bsw, &g_out)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadExpr) return e;
+        refused += 1;
+    }
+    // 9. HexLength + 10. HexChar via shared metal_io
+    var hb: [2]u8 = undefined;
+    if (mio.hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    if (mio.hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    mio.write_stderr("GLOWC_SELFTEST_OK b1_b5=1 refusals=10\n");
+}
+
+fn run_main(init: std.process.Init) GlowcError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--compile")) {
+        const in_p = iter.next() orelse return error.BadArgs;
+        const out_p = iter.next() orelse return error.BadArgs;
+        if (iter.next()) |opt| {
+            if (!std.mem.eql(u8, opt, "--emit-exe")) return error.BadArgs;
+            if (iter.next() != null) return error.BadArgs;
+        }
+        const st = try run_compile(in_p, out_p);
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "GLOWC_COMPILE_OK imp={d} st={d} en={d} arms={d} loops={d}\n",
+            .{ st.imports, st.structs, st.enums, st.arms, st.loops },
+        ) catch return error.IoFailed;
+        mio.write_stderr(msg);
+        return;
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const in_p = iter.next() orelse return error.BadArgs;
+        const out_p = iter.next() orelse return error.BadArgs;
+        const rec_p = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(in_p, out_p, rec_p);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rec_p = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rec_p);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "GLOWC_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "GLOWC_REFUSED Unknown\n";
+        mio.write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

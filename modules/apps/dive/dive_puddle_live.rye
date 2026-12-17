@@ -1,0 +1,358 @@
+//! 20261215.024500-est -- Bion #846: Live Zero-`-lc` Dive Puddle Server/Client.
+//! Directly `@import`s all seven Orbit 124 pure .glow Mirror-Rye Dive hearts.
+//! Parses real `context/templates/DIVE_PROFILE.template.husk` from disk, forks
+//! a live Mycelium-hosted Dive Puddle TCP server over 127.0.0.1, exchanges
+//! Ed25519 + ChaCha20-Poly1305 Blaze DAG channel messages & Smilies reactions,
+//! proves planted >= 15-char handle & self-loop refusals, & reaps PIDs.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const mio = @import("../../tally/metal_io.rye");
+const rsign = @import("../../tally/receipt_sign.rye");
+const ly = @import("rye/dive_four_pane_layout.rye");
+const bz = @import("rye/dive_blaze_channel_forward.rye");
+const hr = @import("rye/dive_handle_registry.rye");
+const pf = @import("rye/dive_husk_profile_guard.rye");
+const rx = @import("rye/dive_smilies_reactions.rye");
+const rd = @import("rye/realidream_dive_redirect.rye");
+const sy = @import("rye/dive_puddle_pq_sync.rye");
+
+const husk_path: [:0]const u8 =
+    "context/templates/DIVE_PROFILE.template.husk";
+const receipt_domain = "grain-apps-dive-puddle-live-bion-846-v1";
+const frame_aad = "grain-dive-puddle-pq-v1";
+
+var husk_buf: [8192]u8 = undefined;
+
+pub const DiveLiveErr = error{
+    OpenFailed,
+    ReadFailed,
+    HuskInvalid,
+    SocketFailed,
+    ForkFailed,
+    IoFailed,
+    CryptoFailed,
+    BadReply,
+    RefusalMissed,
+    GlowFailed,
+    ReceiptFailed,
+};
+
+const BoundSock = struct { fd: i32, port: u16 };
+
+fn read_static(path: [:0]const u8, buf: []u8) DiveLiveErr![]const u8 {
+    const fd_rc = linux.openat(
+        linux.AT.FDCWD,
+        path.ptr,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const r = linux.read(fd, buf[total..].ptr, buf.len - total);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS) return error.ReadFailed;
+        if (r == 0) break;
+        total += r;
+    }
+    return buf[0..total];
+}
+
+fn role_kp(tag: []const u8) Ed25519.KeyPair {
+    var h: [32]u8 = undefined;
+    Sha3.hash(tag, &h, .{});
+    return Ed25519.KeyPair.generateDeterministic(h) catch unreachable;
+}
+
+fn session_key() [32]u8 {
+    var out: [32]u8 = undefined;
+    Sha3.hash("grain-dive-puddle-pq-session-key-846", &out, .{});
+    return out;
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = @splat(0),
+    };
+}
+
+fn bind_loopback() DiveLiveErr!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    const addr = loopback_addr(0);
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+    var act: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&act), &slen)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, act.port) };
+}
+
+fn read_exact(fd: i32, buf: []u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const r = linux.read(fd, buf[off..].ptr, buf.len - off);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) return false;
+        off += r;
+    }
+    return true;
+}
+
+fn write_exact(fd: i32, buf: []const u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const w = linux.write(fd, buf[off..].ptr, buf.len - off);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS or w == 0) return false;
+        off += w;
+    }
+    return true;
+}
+
+// Packet (140 bytes):
+// [cmd:1][hlen:1][sch:2][dch:2][smiley:2][nonce:8][ct:44][tag:16][sig:64]
+// Reply (80 bytes): [status:4][edges:4][reacts:4][pad:4][srv_sig:64]
+fn run_dive_server(listen_fd: i32) noreturn {
+    const cli_kp = role_kp("grain-dive-carry-client-846");
+    const srv_kp = role_kp("grain-dive-puddle-server-846");
+    var sk = session_key();
+    defer std.crypto.secureZero(u8, &sk);
+    var fwd = bz.init_fwd(1, 1) catch unreachable;
+    var reg = hr.init_reg(32) catch unreachable;
+    var rxs = rx.init_strip(5001, 16) catch unreachable;
+
+    var loops: usize = 0;
+    while (loops < 16) : (loops += 1) {
+        const cfd_rc = linux.accept4(listen_fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(cfd_rc) != .SUCCESS) break;
+        const cfd: i32 = @intCast(cfd_rc);
+        var req: [140]u8 = undefined;
+        if (!read_exact(cfd, &req)) {
+            _ = linux.close(cfd);
+            continue;
+        }
+        const cmd = req[0];
+        const hlen: u64 = req[1];
+        const sch: u64 = std.mem.readInt(u16, req[2..4], .little);
+        const dch: u64 = std.mem.readInt(u16, req[4..6], .little);
+        const sm_id: u64 = std.mem.readInt(u16, req[6..8], .little);
+        const nonce = std.mem.readInt(u64, req[8..16], .little);
+
+        var rep: [80]u8 = @splat(0);
+        if (cmd == 9) {
+            std.mem.writeInt(u32, rep[0..4], 9, .little);
+            _ = write_exact(cfd, &rep);
+            _ = linux.close(cfd);
+            break;
+        }
+        var sig_b: [64]u8 = undefined;
+        @memcpy(&sig_b, req[76..140]);
+        const csig = Ed25519.Signature.fromBytes(sig_b);
+        const sig_ok = blk: {
+            csig.verify(req[0..76], cli_kp.public_key) catch break :blk false;
+            break :blk true;
+        };
+        var n12: [12]u8 = @splat(0);
+        std.mem.writeInt(u64, n12[4..12], nonce, .little);
+        var tag: [16]u8 = undefined;
+        @memcpy(&tag, req[60..76]);
+        var pt: [44]u8 = undefined;
+        const aead_ok = blk: {
+            Aead.decrypt(&pt, req[16..60], tag, frame_aad, n12, sk) catch {
+                break :blk false;
+            };
+            break :blk true;
+        };
+
+        var status: u32 = 1;
+        if (!sig_ok or !aead_ok) {
+            status = 0xDEAD0002;
+        } else if (hr.reg_handle(reg, hlen, 1000 + nonce, 3)) |nreg| {
+            reg = nreg;
+            if (bz.forward_msg(fwd, sch, dch, 80000 + nonce, 1)) |nfwd| {
+                fwd = nfwd;
+                if (rx.add_react(rxs, sm_id, 1)) |nrxs| {
+                    rxs = nrxs;
+                } else |_| {
+                    status = 0xDEAD0044;
+                }
+            } else |_| {
+                status = 0xDEAD0033;
+            }
+        } else |_| {
+            status = 0xDEAD0015;
+        }
+
+        std.mem.writeInt(u32, rep[0..4], status, .little);
+        std.mem.writeInt(u32, rep[4..8], @intCast(fwd.edges), .little);
+        std.mem.writeInt(u32, rep[8..12], @intCast(rxs.tot), .little);
+        const ssig = srv_kp.sign(rep[0..16], null) catch unreachable;
+        @memcpy(rep[16..80], &ssig.toBytes());
+        _ = write_exact(cfd, &rep);
+        _ = linux.close(cfd);
+    }
+    _ = linux.close(listen_fd);
+    linux.exit_group(0);
+}
+
+fn send_dive_pkt(
+    port: u16,
+    cmd: u8,
+    hlen: u8,
+    sch: u16,
+    dch: u16,
+    sm_id: u16,
+    nonce: u64,
+) DiveLiveErr![80]u8 {
+    const cli_kp = role_kp("grain-dive-carry-client-846");
+    var sk = session_key();
+    defer std.crypto.secureZero(u8, &sk);
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const addr = loopback_addr(port);
+    const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(crc) != .SUCCESS) return error.SocketFailed;
+
+    var req: [140]u8 = @splat(0);
+    req[0] = cmd;
+    req[1] = hlen;
+    std.mem.writeInt(u16, req[2..4], sch, .little);
+    std.mem.writeInt(u16, req[4..6], dch, .little);
+    std.mem.writeInt(u16, req[6..8], sm_id, .little);
+    std.mem.writeInt(u64, req[8..16], nonce, .little);
+
+    var pt: [44]u8 = @splat(' ');
+    @memcpy(pt[0..19], "HELLO_MYCELIUM_DIVE");
+    var n12: [12]u8 = @splat(0);
+    std.mem.writeInt(u64, n12[4..12], nonce, .little);
+    var tag: [16]u8 = undefined;
+    Aead.encrypt(req[16..60], &tag, &pt, frame_aad, n12, sk);
+    @memcpy(req[60..76], &tag);
+    const csig = cli_kp.sign(req[0..76], null) catch return error.CryptoFailed;
+    @memcpy(req[76..140], &csig.toBytes());
+
+    if (!write_exact(fd, &req)) return error.IoFailed;
+    var rep: [80]u8 = undefined;
+    if (!read_exact(fd, &rep)) return error.IoFailed;
+    return rep;
+}
+
+pub fn run_dive_puddle_live(write_rcp: bool) DiveLiveErr!void {
+    // 1. Read & verify real DIVE_PROFILE.template.husk from disk
+    const raw = try read_static(husk_path, &husk_buf);
+    if (std.mem.indexOf(u8, raw, "{{ handle }}") == null or
+        std.mem.indexOf(u8, raw, "{{ full_name }}") == null or
+        std.mem.indexOf(u8, raw, "{{ bio_headline }}") == null or
+        std.mem.indexOf(u8, raw, "dive://") == null)
+    {
+        return error.HuskInvalid;
+    }
+
+    // 2. Drive Dive Husk Profile, 4-Pane Layout, Realidream Redirect, & Sync
+    var prof = pf.init_prof(12, 22, raw.len, 1) catch return error.GlowFailed;
+    prof = pf.sync_husk(prof, 32, raw.len, 2) catch return error.GlowFailed;
+    var lay = ly.init_dive(1280, 800) catch return error.GlowFailed;
+    lay = ly.select_chan(lay, 1, 5) catch return error.GlowFailed;
+    var ho = rd.classify_uri(1, 1, 1, 5) catch return error.GlowFailed;
+    ho = rd.seal_handoff(ho, 884201, 1) catch return error.GlowFailed;
+    var syn = sy.init_sync(5, 2) catch return error.GlowFailed;
+    syn = sy.apply_batch(syn, 8, 90001, 1) catch return error.GlowFailed;
+    if (prof.rev != 2 or lay.vis != 4 or ho.dest != 2 or syn.cur != 8) {
+        return error.GlowFailed;
+    }
+
+    // 3. Fork live loopback PQ Dive Puddle TCP server
+    const bound = try bind_loopback();
+    const f_rc = linux.fork();
+    if (linux.errno(f_rc) != .SUCCESS) {
+        _ = linux.close(bound.fd);
+        return error.ForkFailed;
+    }
+    const pid: linux.pid_t = @intCast(f_rc);
+    if (pid == 0) run_dive_server(bound.fd);
+    _ = linux.close(bound.fd);
+
+    // 3a. Valid Blaze DAG forward (#1 -> #5) + Smiley reaction (#1)
+    const ok_r = try send_dive_pkt(bound.port, 1, 12, 1, 5, 1, 101);
+    if (std.mem.readInt(u32, ok_r[0..4], .little) != 1 or
+        std.mem.readInt(u32, ok_r[4..8], .little) != 1 or
+        std.mem.readInt(u32, ok_r[8..12], .little) != 1)
+    {
+        return error.BadReply;
+    }
+    const srv_kp = role_kp("grain-dive-puddle-server-846");
+    var ssig_b: [64]u8 = undefined;
+    @memcpy(&ssig_b, ok_r[16..80]);
+    const ssig = Ed25519.Signature.fromBytes(ssig_b);
+    ssig.verify(ok_r[0..16], srv_kp.public_key) catch return error.CryptoFailed;
+
+    // 3b. Planted >= 15-char handle refusal (hlen=15)
+    const h15_r = try send_dive_pkt(bound.port, 1, 15, 1, 5, 1, 102);
+    if (std.mem.readInt(u32, h15_r[0..4], .little) != 0xDEAD0015) {
+        return error.RefusalMissed;
+    }
+
+    // 3c. Planted Blaze DAG self-loop refusal (sch=3, dch=3)
+    const lp_r = try send_dive_pkt(bound.port, 1, 10, 3, 3, 1, 103);
+    if (std.mem.readInt(u32, lp_r[0..4], .little) != 0xDEAD0033) {
+        return error.RefusalMissed;
+    }
+
+    // 3d. Clean shutdown & zero-zombie waitpid reap
+    _ = try send_dive_pkt(bound.port, 9, 10, 1, 2, 1, 104);
+    var wstatus: i32 = 0;
+    _ = linux.waitpid(pid, &wstatus, 0);
+
+    const line =
+        "DIVE_PUDDLE_LIVE_OK husk=1 blaze=1 react=1 redir=1 " ++
+        "h15_ref=1 loop_ref=1 zombies=0\n";
+    if (write_rcp) {
+        const rcp = "/tmp/apps_dive_puddle_846.kyri";
+        rsign.write_signed_receipt(rcp, line, receipt_domain) catch {
+            return error.ReceiptFailed;
+        };
+    }
+    mio.write_stderr(line);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var write_rcp = true;
+    var it = init.minimal.args.iterate();
+    _ = it.next();
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--no-receipt") or
+            std.mem.eql(u8, a, "--selftest"))
+        {
+            write_rcp = false;
+        }
+    }
+    try run_dive_puddle_live(write_rcp);
+}

@@ -1,0 +1,729 @@
+//! image/line_order.rye -- read a DIRECTED line named
+//! by TWO anchor taps (A toward B) as a READING ORDER
+//! ALONG the line: rank every object by how far FORWARD
+//! its GROUP center projects in the line direction.
+//! Exact integers, NO float, NO tolerance -- the dot
+//! product of doubled centers ranks without dividing.
+//!
+//! Chapter G (Open Media Primitives) -- reads the DOT
+//! product `(B-A).(C-A)`, the PARALLEL position along
+//! A->B. line_partition reads the cross product (the
+//! PERPENDICULAR side). line_order returns labels sorted
+//! front-to-back; project_label reads one key;
+//! reads_before the pairwise order; along_tie whether
+//! two share a projection; rank_of a label's place;
+//! first_along / last_along the frontmost / backmost.
+//!
+//! DECISIVE CRUX -- along-line ORDER and across-line
+//! SIDE are ORTHOGONAL (dot vs cross of same anchors).
+//! Two objects can TIE in order yet SPLIT to opposite
+//! sides. The order reads the DRAWN direction, and the
+//! tie MOVES with it. Reversing anchors reverses order.
+//!
+//! Compose not braid -- owns only the along-line
+//! PROJECTION and the sort it induces. No side
+//! re-judged, no center re-invented.
+//!
+//! Bounded: projection walk runs `components` times
+//! (under label_max_pixels); insertion sort over same
+//! count; i64 dot product never overflows. Refusals:
+//! SameGroup, EmptyClick, PointOutOfBounds, BadTarget.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/line_order.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const scene_manifest = @import("scene_manifest.rye");
+const scene_graph = @import("scene_graph.rye");
+const hit_test = @import("hit_test.rye");
+const overlap_clusters = @import("overlap_clusters.rye");
+const cluster_facts = @import("cluster_facts.rye");
+const click_order = @import("click_order.rye");
+const click_collinear = @import("click_collinear.rye");
+const line_partition = @import("line_partition.rye");
+
+pub const line_order_version = "20260819.081651";
+
+pub const LineOrderError = error{
+    BadTarget,
+};
+
+/// Directed line as two anchor GROUP centers in
+/// doubled coords (i64 so dot products don't overflow).
+const LineD = struct {
+    ax2: i64,
+    ay2: i64,
+    bx2: i64,
+    by2: i64,
+};
+
+/// Resolve directed line from two anchor taps.
+/// Refuses EmptyClick, PointOutOfBounds, SameGroup.
+fn resolve_line(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !LineD {
+    // invariant: clustering and map same scene.
+    assert(clustering.components == map.count);
+    // invariant: graph and manifest same scene.
+    assert(graph.components == manifest.components);
+
+    const ga = try click_order.click_group_id(clustering, map, ax, ay);
+    const gb = try click_order.click_group_id(clustering, map, bx, by);
+    // invariant: each anchor resolved to a real dense group id.
+    assert(ga >= 1);
+    assert(gb >= 1);
+    if (ga == gb) return error.SameGroup;
+
+    const ca = try click_collinear
+        .click_group_center_doubled(
+        garden, graph, manifest, map, ax, ay,
+    );
+    const cb = try click_collinear
+        .click_group_center_doubled(
+        garden, graph, manifest, map, bx, by,
+    );
+    return LineD{
+        .ax2 = @as(i64, ca.cx2),
+        .ay2 = @as(i64, ca.cy2),
+        .bx2 = @as(i64, cb.cx2),
+        .by2 = @as(i64, cb.cy2),
+    };
+}
+
+/// Doubled center of the GROUP object `lbl` belongs
+/// to -- cluster_of then cluster_bbox midpoint.
+fn label_group_center(
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    lbl: u32,
+) !click_collinear.CenterD {
+    // invariant: a real object label, never background.
+    assert(lbl >= 1);
+    const cid = try overlap_clusters.cluster_of(clustering, lbl);
+    const box = try cluster_facts.cluster_bbox(clustering, graph, cid);
+    // invariant: frame well-formed on both axes.
+    assert(box.max_x >= box.min_x);
+    assert(box.max_y >= box.min_y);
+    return click_collinear.CenterD{
+        .cx2 = box.min_x + box.max_x,
+        .cy2 = box.min_y + box.max_y,
+    };
+}
+
+/// Along-line PROJECTION: dot product (B-A).(C-A)
+/// over doubled centers. Ranks exactly, no float.
+fn projection_of(
+    line: LineD,
+    center: click_collinear.CenterD,
+) i64 {
+    const abx: i64 = line.bx2 - line.ax2;
+    const aby: i64 = line.by2 - line.ay2;
+    const acx: i64 = @as(i64, center.cx2) - line.ax2;
+    const acy: i64 = @as(i64, center.cy2) - line.ay2;
+    return abx * acx + aby * acy;
+}
+
+/// TRUE when `a` sorts before `b` in along-line
+/// order -- ascending projection, ties by label.
+fn order_less(
+    proj_a: i64,
+    lbl_a: u32,
+    proj_b: i64,
+    lbl_b: u32,
+) bool {
+    if (proj_a < proj_b) return true;
+    if (proj_a > proj_b) return false;
+    return lbl_a < lbl_b;
+}
+
+/// Guard: refuses BadTarget for background / past count.
+fn check_target(
+    manifest: scene_manifest.Manifest,
+    lbl: u32,
+) !void {
+    if (lbl < 1 or lbl > manifest.components)
+        return error.BadTarget;
+}
+
+/// Along-line projection of object `lbl` under A->B.
+pub fn project_label(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    lbl: u32,
+) !i64 {
+    // invariant: all describe the same scene.
+    assert(clustering.components == graph.components);
+    assert(manifest.components == map.count);
+
+    try check_target(manifest, lbl);
+    const line = try resolve_line(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by,
+    );
+    const center = try label_group_center(
+        clustering, graph, lbl,
+    );
+    return projection_of(line, center);
+}
+
+/// Scene sorted FRONT-TO-BACK along line A->B.
+/// Caller owns the returned slice.
+pub fn line_order(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) ![]u32 {
+    // invariant: all describe the same scene.
+    assert(clustering.components == graph.components);
+    assert(manifest.components == map.count);
+    // invariant: bounded by pixel ceiling.
+    assert(manifest.components <= label.label_max_pixels);
+
+    const line = try resolve_line(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by,
+    );
+    const n: usize = @as(usize, manifest.components);
+    const order = try garden.alloc(u32, n);
+    const proj = try garden.alloc(i64, n);
+    var lbl: u32 = 1;
+    while (lbl <= manifest.components) : (lbl += 1) {
+        const center = try label_group_center(
+            clustering, graph, lbl,
+        );
+        order[@as(usize, lbl - 1)] = lbl;
+        proj[@as(usize, lbl - 1)] = projection_of(line, center);
+    }
+
+    // insertion sort (projection, label) ascending
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const key_lbl = order[i];
+        const key_proj = proj[i];
+        var j: usize = i;
+        while (j >= 1 and order_less(
+            key_proj, key_lbl,
+            proj[j - 1], order[j - 1],
+        )) : (j -= 1) {
+            order[j] = order[j - 1];
+            proj[j] = proj[j - 1];
+        }
+        order[j] = key_lbl;
+        proj[j] = key_proj;
+    }
+
+    // invariant: strict total order, no repeats.
+    var v: usize = 1;
+    // invariant: sort finished; verify adjacency.
+    while (v < n) : (v += 1) assert(
+        order_less(
+            proj[v - 1], order[v - 1],
+            proj[v], order[v],
+        ),
+    );
+    return order;
+}
+
+/// 0-based place of `lbl` in along-line order.
+pub fn rank_of(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    lbl: u32,
+) !u32 {
+    // invariant: manifest and map same scene.
+    assert(manifest.components == map.count);
+    try check_target(manifest, lbl);
+
+    const order = try line_order(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by,
+    );
+    var i: usize = 0;
+    while (i < order.len) : (i += 1) {
+        if (order[i] == lbl)
+            return @as(u32, @intCast(i));
+    }
+    // invariant: real label always in total order.
+    unreachable;
+}
+
+/// TRUE when `a` sorts before `b` along A->B.
+pub fn reads_before(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    a: u32,
+    b: u32,
+) !bool {
+    // invariant: manifest and map same scene.
+    assert(manifest.components == map.count);
+    try check_target(manifest, a);
+    try check_target(manifest, b);
+    if (a == b) return false;
+
+    const pa = try project_label(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by, a,
+    );
+    const pb = try project_label(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by, b,
+    );
+    return order_less(pa, a, pb, b);
+}
+
+/// TRUE when `a` and `b` share an along-line
+/// PROJECTION (tied depth, broken by label).
+pub fn along_tie(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    a: u32,
+    b: u32,
+) !bool {
+    // invariant: manifest and map same scene.
+    assert(manifest.components == map.count);
+    try check_target(manifest, a);
+    try check_target(manifest, b);
+
+    const pa = try project_label(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by, a,
+    );
+    const pb = try project_label(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by, b,
+    );
+    return pa == pb;
+}
+
+/// FRONTMOST object along line A->B.
+pub fn first_along(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !u32 {
+    // invariant: manifest and map same scene.
+    assert(manifest.components == map.count);
+    const order = try line_order(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by,
+    );
+    // invariant: scene has at least one object.
+    assert(order.len >= 1);
+    return order[0];
+}
+
+/// BACKMOST object along line A->B.
+pub fn last_along(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !u32 {
+    // invariant: manifest and map same scene.
+    assert(manifest.components == map.count);
+    const order = try line_order(
+        garden, clustering, graph,
+        manifest, map, ax, ay, bx, by,
+    );
+    // invariant: scene has at least one object.
+    assert(order.len >= 1);
+    return order[order.len - 1];
+}
+
+// --- selftest: orthogonality crux, direction
+// sensitivity, antisymmetry, rank, refusals ----
+
+/// Mint a one-color RGBA canvas (local builder).
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: a canvas has real extent on both axes.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: canvas within pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const sz = @as(usize, @intCast(total)) * 4;
+    const pixels = try garden.alloc(u8, sz);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const off = @as(usize, y) * @as(usize, img.width);
+    const di = (off + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint a solid bw x bh foreground block at (x,y).
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // 20x14 canvas, six 2x2 singletons. U=1 P=2
+    // A=3 B=4 Q=5 D=6. A-B horizontal, U-D vertical.
+    var scene = try make_canvas(garden, 20, 14, 0);
+    set_block(&scene, 7, 1, 2, 2); // U: cd (15,3)
+    set_block(&scene, 4, 3, 2, 2); // P: cd (9,7)
+    set_block(&scene, 1, 6, 2, 2); // A: cd (3,13)
+    set_block(&scene, 15, 6, 2, 2); // B: cd (31,13)
+    set_block(&scene, 11, 9, 2, 2); // Q: cd (23,19)
+    set_block(&scene, 7, 10, 2, 2); // D: cd (15,21)
+
+    const map = try label.label_components(
+        garden, &scene,
+    );
+    if (map.count != 6)
+        return error.SceneNotSixComponents;
+    const manifest = try scene_manifest
+        .build_manifest(garden, &map);
+    const graph = try scene_graph
+        .build_scene_graph(garden, manifest, &map);
+    const clustering = try overlap_clusters
+        .overlap_clusters(garden, graph);
+    if (clustering.clusters != 6)
+        return error.NotSixClusters;
+
+    const u_lbl: u32 = 1;
+    const p_lbl: u32 = 2;
+    const a_lbl: u32 = 3;
+    const b_lbl: u32 = 4;
+    const q_lbl: u32 = 5;
+    const d_lbl: u32 = 6;
+
+    // confirm raster order by box corners
+    const u_entry = try scene_manifest
+        .object_of(manifest, u_lbl);
+    if (u_entry.min_x != 7 or u_entry.min_y != 1)
+        return error.UNotAtExpectedBox;
+    const a_entry = try scene_manifest
+        .object_of(manifest, a_lbl);
+    if (a_entry.min_x != 1 or a_entry.min_y != 6)
+        return error.ANotAtExpectedBox;
+    const d_entry = try scene_manifest
+        .object_of(manifest, d_lbl);
+    if (d_entry.min_x != 7 or d_entry.min_y != 10)
+        return error.DNotAtExpectedBox;
+
+    // horizontal directed line A->B
+    const ax: u32 = 1;
+    const ay: u32 = 6;
+    const bx: u32 = 15;
+    const by: u32 = 6;
+
+    // horizontal order: A P U D Q B
+    const order_h = try line_order(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+    );
+    if (order_h.len != 6)
+        return error.HOrderNotSix;
+    if (order_h[0] != a_lbl or
+        order_h[1] != p_lbl or
+        order_h[2] != u_lbl or
+        order_h[3] != d_lbl or
+        order_h[4] != q_lbl or
+        order_h[5] != b_lbl)
+        return error.HOrderWrong;
+
+    // first/last along horizontal
+    if (try first_along(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+    ) != a_lbl) return error.HFirstNotA;
+    if (try last_along(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+    ) != b_lbl) return error.HLastNotB;
+    // rank_of: U=2, D=3
+    if (try rank_of(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        u_lbl,
+    ) != 2) return error.URankNotTwo;
+    if (try rank_of(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        d_lbl,
+    ) != 3) return error.DRankNotThree;
+
+    // crux: U/D tied in order, opposite sides
+    if (!try along_tie(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        u_lbl, d_lbl,
+    )) return error.UDNotAlongTied;
+    const pu = try project_label(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        u_lbl,
+    );
+    const pd = try project_label(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        d_lbl,
+    );
+    if (pu != pd)
+        return error.UDProjectionsDiffer;
+    if (try line_partition.object_side(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        u_lbl,
+    ) != .left) return error.UNotLeft;
+    if (try line_partition.object_side(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        d_lbl,
+    ) != .right) return error.DNotRight;
+    // tied yet total order separates by label
+    if (!try reads_before(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        u_lbl, d_lbl,
+    )) return error.UNotBeforeD;
+    if (try reads_before(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        d_lbl, u_lbl,
+    )) return error.DWronglyBeforeU;
+
+    // vertical line U->D: order U P A B Q D
+    const ux: u32 = 7;
+    const uy: u32 = 1;
+    const dx: u32 = 7;
+    const dy: u32 = 10;
+    const order_v = try line_order(
+        garden, clustering, graph,
+        manifest, &map, ux, uy, dx, dy,
+    );
+    if (order_v[0] != u_lbl or
+        order_v[1] != p_lbl or
+        order_v[2] != a_lbl or
+        order_v[3] != b_lbl or
+        order_v[4] != q_lbl or
+        order_v[5] != d_lbl)
+        return error.VOrderWrong;
+    // vertical head differs from horizontal
+    if (order_v[0] == order_h[0])
+        return error.OrderNotDirectionSensitive;
+    // A/B now tie vertically, U/D do not
+    if (!try along_tie(
+        garden, clustering, graph,
+        manifest, &map, ux, uy, dx, dy,
+        a_lbl, b_lbl,
+    )) return error.ABNotAlongTiedVertically;
+    if (try along_tie(
+        garden, clustering, graph,
+        manifest, &map, ux, uy, dx, dy,
+        u_lbl, d_lbl,
+    )) return error.UDWronglyTiedVertically;
+
+    // antisymmetry: B->A reverses order
+    if (!try reads_before(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+        p_lbl, q_lbl,
+    )) return error.PNotBeforeQ;
+    if (!try reads_before(
+        garden, clustering, graph,
+        manifest, &map, bx, by, ax, ay,
+        q_lbl, p_lbl,
+    )) return error.QNotBeforePReversed;
+    // B leads the B->A order
+    const order_r = try line_order(
+        garden, clustering, graph,
+        manifest, &map, bx, by, ax, ay,
+    );
+    if (order_r[0] != b_lbl or
+        order_r[5] != a_lbl)
+        return error.ReversedEndsWrong;
+
+    // refusals: SameGroup, EmptyClick,
+    // PointOutOfBounds, BadTarget
+    const la1 = try hit_test
+        .object_label_at(&map, 1, 6);
+    const la2 = try hit_test
+        .object_label_at(&map, 2, 7);
+    if (la1 != la2)
+        return error.APixelsNotSameObject;
+    if (line_order(
+        garden, clustering, graph,
+        manifest, &map, 1, 6, 2, 7,
+    )) |_|
+        return error.SameGroupNotRefused
+    else |err| {
+        if (err != error.SameGroup)
+            return error.WrongSameGroupError;
+    }
+    const bg = try hit_test
+        .object_label_at(&map, 0, 0);
+    if (bg != 0)
+        return error.BackgroundNotEmpty;
+    if (line_order(
+        garden, clustering, graph,
+        manifest, &map, 0, 0, bx, by,
+    )) |_|
+        return error.MissNotRefused
+    else |err| {
+        if (err != error.EmptyClick)
+            return error.WrongMissError;
+    }
+    if (line_order(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, 20, 0,
+    )) |_|
+        return error.OffMapNotRefused
+    else |err| {
+        if (err != error.PointOutOfBounds)
+            return error.WrongOffMapError;
+    }
+    if (project_label(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by, 7,
+    )) |_|
+        return error.BadTargetNotRefused
+    else |err| {
+        if (err != error.BadTarget)
+            return error.WrongBadTargetError;
+    }
+
+    // determinism: same line, same order twice
+    const o1 = try line_order(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+    );
+    const o2 = try line_order(
+        garden, clustering, graph,
+        manifest, &map, ax, ay, bx, by,
+    );
+    var k: usize = 0;
+    while (k < o1.len) : (k += 1) {
+        if (o1[k] != o2[k]) return error.OrderNotDeterministic;
+    }
+
+    print("GREEN image-line-order:" ++
+        " READING ORDER ALONG a directed" ++
+        " line by GROUP center dot" ++
+        " projection. Exact integers." ++
+        " Along-ORDER and across-SIDE" ++
+        " are orthogonal (dot vs cross)." ++
+        " 6-object 20x14 scene proves:" ++
+        " A,P,U,D,Q,B by doubled col." ++
+        " Tie crux: U,D share column" ++
+        " (along_tie TRUE) yet split to" ++
+        " opposite sides. Direction" ++
+        " matters: vertical U->D reorders" ++
+        " to U,P,A,B,Q,D; former anchors" ++
+        " A,B now tie. Reversal negates" ++
+        " all projections. Refusals:" ++
+        " SameGroup, EmptyClick," ++
+        " PointOutOfBounds, BadTarget." ++
+        " Deterministic. Compose over" ++
+        " line_partition, click_order," ++
+        " click_collinear," ++
+        " cluster_facts\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: line_order selftest\n", .{});
+    return 1;
+}

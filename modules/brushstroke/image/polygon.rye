@@ -1,0 +1,570 @@
+//! image/polygon.rye -- simplify an ORDERED contour
+//! ring to the few VERTICES that define its shape,
+//! by Douglas-Peucker (Chapter G, the polygon a
+//! corner detector and vector outline read from,
+//! companion of contour.rye and hu_moments.rye).
+//!
+//! Chapter G -- contour.rye gives a component's
+//! boundary as an ordered clockwise ring of pixel
+//! coords. The ring names every edge pixel; this
+//! rung reads the minimal ordered VERTICES whose
+//! straight edges reproduce the ring within a
+//! tolerance -- a dozen pixels become four corners.
+//!
+//! DOUGLAS-PEUCKER (Ramer 1972, Douglas & Peucker
+//! 1973): anchor at start and farthest point, split
+//! into two chains. For each chain find the interior
+//! point of greatest perpendicular distance; if it
+//! exceeds tolerance keep it and split there, else
+//! drop all interior points. Collinear runs collapse
+//! to endpoints. Recursion unrolled onto a bounded
+//! work stack -- no unbounded call depth.
+//!
+//! The polygon reads the shape's CORNER COUNT: a
+//! 5x5 square's 16-pixel ring reduces to 4 vertices
+//! while an L reduces to more than 4 -- a fact no
+//! area, box, center, or ring length can express.
+//! Tolerance is the knob: larger keeps fewer; past
+//! the shape's extent every chain collapses to two
+//! anchors, the floor a closed ring cannot breach.
+//!
+//! Compose not braid: OWNS only vertex selection.
+//! contour.rye owns the ring and Point type. No
+//! gather, blend, codec, color, or pixel-writing.
+//!
+//! Bounded: vertex set and work stack sized to ring
+//! length (bounded by label.rye pixel ceiling);
+//! PolygonTooComplex guards overrun; EmptyContour
+//! and BadTolerance refuse bad input by name.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/polygon.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const qoi = @import("qoi.rye");
+const label = @import("label.rye");
+const contour = @import("contour.rye");
+
+pub const polygon_version = "20260818.172519";
+
+pub const PolygonError = error{
+    EmptyContour,
+    BadTolerance,
+    PolygonTooComplex,
+};
+
+/// Simplified polygon of one contour: vertices
+/// survive Douglas-Peucker at a chosen tolerance,
+/// in clockwise order from the ring's start point.
+/// Caller owns vertices. Min two for closed ring.
+pub const Polygon = struct {
+    source_label: u32 = 0,
+    vertices: []contour.Point = &[_]contour.Point{},
+
+    /// Corner count at the chosen tolerance.
+    pub fn vertex_count(self: *const Polygon) u32 {
+        // invariant: a real polygon has at least its own start vertex.
+        assert(self.vertices.len >= 1);
+        // invariant: vertex count <= pixel ceiling.
+        assert(self.vertices.len <= label.label_max_pixels);
+        return @intCast(self.vertices.len);
+    }
+};
+
+/// Squared distance between two ring points, exact
+/// in i64. Used to pick the farthest anchor.
+fn dist_sq(a: contour.Point, b: contour.Point) i64 {
+    const dx: i64 = @as(i64, a.x) - @as(i64, b.x);
+    const dy: i64 = @as(i64, a.y) - @as(i64, b.y);
+    const d = dx * dx + dy * dy;
+    // invariant: a squared span is never negative.
+    assert(d >= 0);
+    // invariant: span stays under i64 ceiling.
+    assert(d < (@as(i64, 1) << 40));
+    return d;
+}
+
+/// Perpendicular distance from point p to line
+/// through a and b, in f64. When a==b, plain span.
+fn perp_distance(p: contour.Point, a: contour.Point, b: contour.Point) f64 {
+    const ax: f64 = @floatFromInt(a.x);
+    const ay: f64 = @floatFromInt(a.y);
+    const bx: f64 = @floatFromInt(b.x);
+    const by: f64 = @floatFromInt(b.y);
+    const px: f64 = @floatFromInt(p.x);
+    const py: f64 = @floatFromInt(p.y);
+    const ex = bx - ax;
+    const ey = by - ay;
+    const len_sq = ex * ex + ey * ey;
+    // invariant: a squared length is never negative.
+    assert(len_sq >= 0.0);
+    if (len_sq == 0.0) {
+        const gx = px - ax;
+        const gy = py - ay;
+        // invariant: a plain span is never negative.
+        const g = @sqrt(gx * gx + gy * gy);
+        // invariant: magnitude, not signed winding.
+        assert(g >= 0.0);
+        return g;
+    }
+    // 2*triangle_area / base_length = perp distance.
+    const cross = ex * (py - ay) - ey * (px - ax);
+    const area2 = if (cross < 0.0) -cross else cross;
+    // invariant: |area|/length >= 0.
+    assert(area2 >= 0.0);
+    return area2 / @sqrt(len_sq);
+}
+
+/// Walk one open chain by Douglas-Peucker, marking
+/// kept interior points in `keep`. Chain runs from
+/// virtual lo to hi (v%n wraps). Recursion unrolled
+/// onto `work` stack; overrun -> PolygonTooComplex.
+fn walk_chain(
+    points: []const contour.Point,
+    n: u32,
+    lo0: u32,
+    hi0: u32,
+    tolerance: f64,
+    keep: []bool,
+    work: [][2]u32,
+) !void {
+    // invariant: ordered virtual range in ring.
+    assert(hi0 > lo0);
+    assert(hi0 <= n);
+    // invariant: the ring and its keep-flags share one length.
+    assert(keep.len == @as(usize, n));
+
+    var top: u32 = 0;
+    work[top] = .{ lo0, hi0 };
+    top += 1;
+
+    while (top > 0) {
+        top -= 1;
+        const lo = work[top][0];
+        const hi = work[top][1];
+        // invariant: ordered anchors in wrapped extent.
+        assert(hi > lo);
+        assert(hi <= n);
+        if (hi <= lo + 1) continue;
+
+        const a = points[@as(usize, lo % n)];
+        const b = points[@as(usize, hi % n)];
+
+        // find max perp distance to chord (a,b).
+        var best_j: u32 = lo + 1;
+        var best_d: f64 = -1.0;
+        var j: u32 = lo + 1;
+        while (j < hi) : (j += 1) {
+            const d = perp_distance(points[@as(usize, j % n)], a, b);
+            if (d > best_d) {
+                best_d = d;
+                best_j = j;
+            }
+        }
+        // invariant: best_j strictly between anchors.
+        assert(best_j > lo);
+        assert(best_j < hi);
+
+        if (best_d > tolerance) {
+            keep[@as(usize, best_j % n)] = true;
+            // split at kept point, walk both halves.
+            if (top + 2 > work.len) return error.PolygonTooComplex;
+            work[top] = .{ lo, best_j };
+            top += 1;
+            work[top] = .{ best_j, hi };
+            top += 1;
+        }
+    }
+}
+
+/// Simplify closed ring to defining vertices by
+/// Douglas-Peucker at tolerance (perpendicular px).
+/// Returns fresh Polygon the caller owns. 1-2 pt
+/// rings copy whole.
+pub fn simplify(
+    allocator: std.mem.Allocator,
+    c: *const contour.Contour,
+    tolerance: f64,
+) !Polygon {
+    // invariant: non-empty ring required.
+    if (c.points.len == 0) return error.EmptyContour;
+    // invariant: tolerance >= 0.
+    if (tolerance < 0.0) return error.BadTolerance;
+    // invariant: ring length <= pixel ceiling.
+    assert(c.points.len <= label.label_max_pixels);
+
+    const n: u32 = @intCast(c.points.len);
+
+    // 1-2 pt ring is already minimal -- copy whole.
+    if (n <= 2) {
+        const small = try allocator.alloc(contour.Point, @as(usize, n));
+        var i: u32 = 0;
+        while (i < n) : (i += 1) small[i] = c.points[i];
+        return Polygon{
+            .source_label = c.label,
+            .vertices = small,
+        };
+    }
+
+    // keep[i] marks surviving vertex; start always kept.
+    const keep = try allocator.alloc(bool, @as(usize, n));
+    var z: u32 = 0;
+    while (z < n) : (z += 1) keep[z] = false;
+    keep[0] = true;
+
+    // anchor two: farthest from start, splits loop.
+    var far_j: u32 = 1;
+    var far_d: i64 = -1;
+    var j: u32 = 1;
+    while (j < n) : (j += 1) {
+        const d = dist_sq(
+            c.points[0],
+            c.points[@as(usize, j)],
+        );
+        if (d > far_d) {
+            far_d = d;
+            far_j = j;
+        }
+    }
+    // invariant: farthest anchor is interior index.
+    assert(far_j >= 1);
+    assert(far_j < n);
+    keep[@as(usize, far_j)] = true;
+
+    // work stack: 2n+2 spans is ample.
+    const work = try allocator.alloc(
+        [2]u32,
+        @as(usize, n) * 2 + 2,
+    );
+    // chain 1: start->far; chain 2: far->start.
+    try walk_chain(
+        c.points, n, 0, far_j, tolerance, keep, work,
+    );
+    try walk_chain(
+        c.points, n, far_j, n, tolerance, keep, work,
+    );
+
+    // collect kept points in ring order.
+    var kept: u32 = 0;
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        if (keep[@as(usize, k)]) kept += 1;
+    }
+    // invariant: 2 <= kept <= n.
+    assert(kept >= 2);
+    assert(kept <= n);
+
+    const verts = try allocator.alloc(
+        contour.Point,
+        @as(usize, kept),
+    );
+    var w: u32 = 0;
+    k = 0;
+    while (k < n) : (k += 1) {
+        if (keep[@as(usize, k)]) {
+            verts[@as(usize, w)] =
+                c.points[@as(usize, k)];
+            w += 1;
+        }
+    }
+    // invariant: vertex slice filled to kept count.
+    assert(w == kept);
+    return Polygon{
+        .source_label = c.label,
+        .vertices = verts,
+    };
+}
+
+// --- selftest ---
+
+/// Mint a one-color RGBA canvas for selftest.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: canvas has real extent.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y) -- the small writer the fixtures share.
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint solid bw x bh block at (x, y).
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+/// True when polygon holds vertex at (x, y).
+fn has_vertex(
+    p: *const Polygon,
+    x: u32,
+    y: u32,
+) bool {
+    var k: usize = 0;
+    while (k < p.vertices.len) : (k += 1) {
+        if (p.vertices[k].x == x and
+            p.vertices[k].y == y) return true;
+    }
+    return false;
+}
+
+/// True when every vertex of p is a ring point in
+/// the same cyclic order -- ordered subset proof.
+fn is_ordered_subset(
+    p: *const Polygon,
+    c: *const contour.Contour,
+) bool {
+    var ri: usize = 0;
+    var vi: usize = 0;
+    while (vi < p.vertices.len) : (vi += 1) {
+        var found = false;
+        while (ri < c.points.len) : (ri += 1) {
+            if (c.points[ri].x ==
+                p.vertices[vi].x and
+                c.points[ri].y ==
+                p.vertices[vi].y) {
+                found = true;
+                ri += 1;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    // --- CORNER-RECOVERY crux ---
+    var big = try make_canvas(garden, 7, 7, 0);
+    set_block(&big, 1, 1, 5, 5);
+    const bmap = try label.label_components(
+        garden,
+        &big,
+    );
+    const bc = try trace(garden, &bmap, 1);
+    if (bc.perimeter() != 16)
+        return error.RingNotSixteen;
+    const bpoly = try simplify(
+        garden, &bc, 0.5,
+    );
+    if (bpoly.vertex_count() != 4)
+        return error.SquareNotFourCorners;
+    if (!has_vertex(&bpoly, 1, 1))
+        return error.MissingCornerTL;
+    if (!has_vertex(&bpoly, 5, 1))
+        return error.MissingCornerTR;
+    if (!has_vertex(&bpoly, 5, 5))
+        return error.MissingCornerBR;
+    if (!has_vertex(&bpoly, 1, 5))
+        return error.MissingCornerBL;
+    if (bpoly.vertices[0].x != 1 or
+        bpoly.vertices[0].y != 1)
+        return error.FirstVertexNotStart;
+
+    // --- SUBSET/ORDER invariant ---
+    if (!is_ordered_subset(&bpoly, &bc))
+        return error.PolygonNotOrderedSubset;
+
+    // --- SPREAD strip, same corner count ---
+    var strip = try make_canvas(garden, 10, 4, 0);
+    set_block(&strip, 1, 1, 8, 2);
+    const lmap = try label.label_components(
+        garden, &strip,
+    );
+    const lc = try trace(garden, &lmap, 1);
+    const lpoly = try simplify(
+        garden, &lc, 0.5,
+    );
+    if (lpoly.vertex_count() != 4)
+        return error.StripNotFourCorners;
+    if (!has_vertex(&lpoly, 1, 1) or
+        !has_vertex(&lpoly, 8, 1) or
+        !has_vertex(&lpoly, 8, 2) or
+        !has_vertex(&lpoly, 1, 2))
+        return error.StripCornersWrong;
+
+    // --- CORNER-COUNT contrast ---
+    var ell = try make_canvas(garden, 8, 8, 0);
+    set_block(&ell, 1, 1, 2, 5);
+    set_block(&ell, 3, 4, 3, 2);
+    const emap = try label.label_components(
+        garden, &ell,
+    );
+    if (emap.count != 1)
+        return error.EllNotOneComponent;
+    const ec = try trace(garden, &emap, 1);
+    const epoly = try simplify(
+        garden, &ec, 0.5,
+    );
+    if (epoly.vertex_count() <= 4)
+        return error.EllNotMoreThanFour;
+    if (bpoly.vertex_count() >=
+        epoly.vertex_count())
+        return error.CornerCountDidNotDistinguish;
+
+    // --- TOLERANCE knob ---
+    const bcoarse = try simplify(
+        garden, &bc, 100.0,
+    );
+    if (bcoarse.vertex_count() != 2)
+        return error.CoarseNotTwoFloor;
+    if (bcoarse.vertices[0].x != 1 or
+        bcoarse.vertices[0].y != 1)
+        return error.CoarseFirstNotStart;
+    const ecoarse = try simplify(
+        garden, &ec, 100.0,
+    );
+    if (ecoarse.vertex_count() != 2)
+        return error.EllCoarseNotTwo;
+    if (!(epoly.vertex_count() >
+        ecoarse.vertex_count()))
+        return error.ToleranceNotMonotone;
+
+    // --- DEGENERATE rings ---
+    var dot = try make_canvas(garden, 3, 3, 0);
+    set_dot(&dot, 1, 1);
+    const dmap = try label.label_components(
+        garden, &dot,
+    );
+    const dc = try trace(garden, &dmap, 1);
+    const dpoly = try simplify(
+        garden, &dc, 0.5,
+    );
+    if (dpoly.vertex_count() != 1)
+        return error.DotNotOneVertex;
+    if (dpoly.vertices[0].x != 1 or
+        dpoly.vertices[0].y != 1)
+        return error.DotVertexWrong;
+
+    var domino = try make_canvas(garden, 4, 3, 0);
+    set_dot(&domino, 1, 1);
+    set_dot(&domino, 2, 1);
+    const domap = try label.label_components(
+        garden, &domino,
+    );
+    const doc = try trace(garden, &domap, 1);
+    const dopoly = try simplify(
+        garden, &doc, 0.5,
+    );
+    if (dopoly.vertex_count() != 2)
+        return error.DominoNotTwoVertices;
+
+    // --- refusals ---
+    var empty_ring = contour.Contour{
+        .label = 1,
+        .points = &[_]contour.Point{},
+    };
+    if (simplify(garden, &empty_ring, 0.5)) |_|
+        return error.EmptyNotRefused
+    else |err| {
+        if (err != error.EmptyContour)
+            return error.WrongEmptyError;
+    }
+    if (simplify(garden, &bc, -1.0)) |_|
+        return error.NegativeToleranceNotRefused
+    else |err| {
+        if (err != error.BadTolerance)
+            return error.WrongToleranceError;
+    }
+
+    // --- determinism ---
+    const p1 = try simplify(
+        garden, &bc, 0.5,
+    );
+    const p2 = try simplify(
+        garden, &bc, 0.5,
+    );
+    if (p1.vertices.len != p2.vertices.len)
+        return error.CountNotDeterministic;
+    var i: usize = 0;
+    while (i < p1.vertices.len) : (i += 1) {
+        if (p1.vertices[i].x !=
+            p2.vertices[i].x or
+            p1.vertices[i].y !=
+            p2.vertices[i].y)
+            return error.PolygonNotDeterministic;
+    }
+
+    print("GREEN image-polygon: " ++
+        "simplify ORDERED contour ring to " ++
+        "defining VERTICES by Douglas-" ++
+        "Peucker -- 5x5 block 16-pixel " ++
+        "ring reduces to FOUR corners; " ++
+        "ordered subset; strip collapses " ++
+        "to endpoints; L-shape MORE THAN " ++
+        "FOUR (corner-count contrast); " ++
+        "tolerance knob coarsens mono" ++
+        "tonically to two-vertex floor; " ++
+        "dot and domino pass minimal; " ++
+        "EmptyContour and BadTolerance " ++
+        "refused; deterministic\n", .{});
+    return 0;
+}
+
+/// Trace outer ring -- selftest shim.
+fn trace(
+    garden: std.mem.Allocator,
+    map: *const label.LabelMap,
+    want: u32,
+) !contour.Contour {
+    return contour.trace_contour(garden, map, want);
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: polygon selftest\n", .{});
+    return 1;
+}

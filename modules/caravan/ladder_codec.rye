@@ -1,0 +1,434 @@
+//! 20261214.113630-est -- Caravan Ring-1 Modular Ladder Frame Codec (zero -lc).
+//!
+//! Modular Ring-1 (`modules/caravan/`, zero `-lc`, zero heap, <= 80 cols)
+//! decomposition of Caravan's hash-chained ladder frame wire format, importing
+//! shared Ring-0 `../tally/metal_io.rye` and `../tally/receipt_sign.rye` with
+//! zero symlinks:
+//!   1. `CVN1` framed ladder wire format: 4B magic + 1B rung (0..15) + 1B kind
+//!      (1..4) + 4B big-endian seq + 32B prev_hash + 2B payload_len + payload
+//!      (0..512 B) + 8B SHA3-256 authentication tag (`52 + len` bytes).
+//!   2. Reusable `pub fn encode_frame` / `pub fn decode_frame` + hash-chained
+//!      `LadderChain` verifier across 16 rungs (`4,096 B` payload).
+//!   3. Deterministic SHA3-256 chain root + atomic Ed25519 `.kyri` receipt
+//!      (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+
+const receipt_domain = "grain-caravan-ladder-codec-bion-630-v1";
+const frame_magic = "CVN1";
+const hdr_bytes: usize = 44;
+const tag_bytes: usize = 8;
+pub const max_payload: usize = 512;
+pub const max_frame: usize = hdr_bytes + max_payload + tag_bytes;
+const max_rung: u8 = 15;
+const demo_rungs: u32 = 16;
+const demo_bytes: u32 = 4096;
+
+pub const CodecError = error{
+    BadArgs,
+    BadMagic,
+    TruncatedFrame,
+    OversizePayload,
+    BadRung,
+    BadKind,
+    TagMismatch,
+    ChainBroken,
+    SeqRegression,
+    OutTooSmall,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+pub const FrameKind = enum(u8) {
+    data = 1,
+    lease = 2,
+    ack = 3,
+    seal = 4,
+};
+
+pub const LadderFrame = struct {
+    rung: u8,
+    kind: FrameKind,
+    seq: u32,
+    prev_hash: [32]u8,
+    payload: []const u8,
+};
+
+fn compute_tag(frame_body: []const u8) [tag_bytes]u8 {
+    var h = Sha3.init(.{});
+    h.update("caravan-ladder-tag-v1|");
+    h.update(frame_body);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var out: [tag_bytes]u8 = undefined;
+    @memcpy(&out, dig[0..tag_bytes]);
+    return out;
+}
+
+pub fn frame_hash(wire: []const u8) [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("caravan-ladder-link-v1|");
+    h.update(wire);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return dig;
+}
+
+pub fn encode_frame(frame: LadderFrame, out: []u8) CodecError![]const u8 {
+    if (frame.rung > max_rung) return error.BadRung;
+    if (frame.payload.len > max_payload) return error.OversizePayload;
+    const total = hdr_bytes + frame.payload.len + tag_bytes;
+    if (out.len < total) return error.OutTooSmall;
+
+    @memcpy(out[0..4], frame_magic);
+    out[4] = frame.rung;
+    out[5] = @intFromEnum(frame.kind);
+    std.mem.writeInt(u32, out[6..10], frame.seq, .big);
+    @memcpy(out[10..42], &frame.prev_hash);
+    std.mem.writeInt(u16, out[42..44], @intCast(frame.payload.len), .big);
+    @memcpy(out[hdr_bytes .. hdr_bytes + frame.payload.len], frame.payload);
+
+    const body_end = hdr_bytes + frame.payload.len;
+    const tag = compute_tag(out[0..body_end]);
+    @memcpy(out[body_end..total], &tag);
+    return out[0..total];
+}
+
+pub fn decode_frame(wire: []const u8) CodecError!LadderFrame {
+    if (wire.len < hdr_bytes + tag_bytes) return error.TruncatedFrame;
+    if (!std.mem.eql(u8, wire[0..4], frame_magic)) return error.BadMagic;
+    const rung = wire[4];
+    if (rung > max_rung) return error.BadRung;
+    const kind_raw = wire[5];
+    if (kind_raw < 1 or kind_raw > 4) return error.BadKind;
+    const kind: FrameKind = @enumFromInt(kind_raw);
+    const seq = std.mem.readInt(u32, wire[6..10], .big);
+    var prev: [32]u8 = undefined;
+    @memcpy(&prev, wire[10..42]);
+    const plen = std.mem.readInt(u16, wire[42..44], .big);
+    if (plen > max_payload) return error.OversizePayload;
+    const need = hdr_bytes + @as(usize, plen) + tag_bytes;
+    if (wire.len != need) return error.TruncatedFrame;
+
+    const body_end = hdr_bytes + @as(usize, plen);
+    const want_tag = compute_tag(wire[0..body_end]);
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < tag_bytes) : (i += 1) {
+        diff |= want_tag[i] ^ wire[body_end + i];
+    }
+    if (diff != 0) return error.TagMismatch;
+
+    return .{
+        .rung = rung,
+        .kind = kind,
+        .seq = seq,
+        .prev_hash = prev,
+        .payload = wire[hdr_bytes..body_end],
+    };
+}
+
+const LadderChain = struct {
+    head: [32]u8,
+    last_seq: u32,
+    frames: u32,
+    bytes: u32,
+
+    fn init() LadderChain {
+        var h = Sha3.init(.{});
+        h.update("caravan-ladder-genesis-v1");
+        var gen: [32]u8 = undefined;
+        h.final(&gen);
+        return .{
+            .head = gen,
+            .last_seq = 0,
+            .frames = 0,
+            .bytes = 0,
+        };
+    }
+
+    fn accept(self: *LadderChain, wire: []const u8) CodecError!LadderFrame {
+        const f = try decode_frame(wire);
+        if (f.seq <= self.last_seq) return error.SeqRegression;
+        if (!mio.ct_eql32(&f.prev_hash, &self.head)) {
+            return error.ChainBroken;
+        }
+        self.head = frame_hash(wire);
+        self.last_seq = f.seq;
+        self.frames += 1;
+        self.bytes += @intCast(f.payload.len);
+        return f;
+    }
+};
+
+fn fill_payload(rung: u32, dst: []u8) void {
+    var h = Sha3.init(.{});
+    h.update("caravan-rung-payload-v1|");
+    var rb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rb, rung, .big);
+    h.update(&rb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        dst[i] = dig[i & 31] ^ @as(u8, @truncate(i));
+    }
+}
+
+fn receipt_body(
+    frames: u32,
+    bytes: u32,
+    root_hex: []const u8,
+    buf: []u8,
+) CodecError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format caravan-ladder-codec-v1\n" ++
+            "counts {d} {d}\n" ++
+            "root {s}\n",
+        .{ frames, bytes, root_hex },
+    ) catch error.IoFailed;
+}
+
+fn verify_receipt(path: []const u8) CodecError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try mio.read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var frames: u32 = 0;
+    var bytes: u32 = 0;
+    var rt_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format caravan-ladder-codec-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            frames = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            bytes = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            rt_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or rt_s.len != 64) return error.TamperedReceipt;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(frames, bytes, rt_s, &bbuf);
+    const ok_cnt = (frames == demo_rungs and bytes == demo_bytes);
+    try rsign.verify_signed_receipt(body, pk_s, sg_s, receipt_domain, ok_cnt);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "CLC_VERIFY_OK frames={d} bytes={d} ed25519=1\n",
+        .{ frames, bytes },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_selftest() CodecError!void {
+    var refused: u32 = 0;
+    var chain = LadderChain.init();
+    var wbuf: [max_frame]u8 = undefined;
+
+    const good_f = LadderFrame{
+        .rung = 0,
+        .kind = .data,
+        .seq = 1,
+        .prev_hash = chain.head,
+        .payload = "grain-caravan-rung-0",
+    };
+    const wire = try encode_frame(good_f, &wbuf);
+
+    // 1. BadMagic
+    var bad_m: [max_frame]u8 = undefined;
+    @memcpy(bad_m[0..wire.len], wire);
+    bad_m[0] = 'X';
+    if (decode_frame(bad_m[0..wire.len])) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BadMagic) return e;
+        refused += 1;
+    }
+    // 2. TruncatedFrame
+    if (decode_frame(wire[0 .. wire.len - 1])) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.TruncatedFrame) return e;
+        refused += 1;
+    }
+    // 3. OversizePayload
+    var big_p: [max_payload + 1]u8 = @splat(0x41);
+    const big_f = LadderFrame{
+        .rung = 0,
+        .kind = .data,
+        .seq = 1,
+        .prev_hash = chain.head,
+        .payload = &big_p,
+    };
+    if (encode_frame(big_f, &wbuf)) |_| return error.KernelFailed else |e| {
+        if (e != error.OversizePayload) return e;
+        refused += 1;
+    }
+    // 4. BadRung
+    var bad_r = good_f;
+    bad_r.rung = 16;
+    if (encode_frame(bad_r, &wbuf)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadRung) return e;
+        refused += 1;
+    }
+    // 5. BadKind
+    var bad_k: [max_frame]u8 = undefined;
+    @memcpy(bad_k[0..wire.len], wire);
+    bad_k[5] = 9;
+    if (decode_frame(bad_k[0..wire.len])) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.BadKind) return e;
+        refused += 1;
+    }
+    // 6. TagMismatch
+    var bad_t: [max_frame]u8 = undefined;
+    @memcpy(bad_t[0..wire.len], wire);
+    bad_t[wire.len - 1] ^= 0x55;
+    if (decode_frame(bad_t[0..wire.len])) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.TagMismatch) return e;
+        refused += 1;
+    }
+    // 7. OutTooSmall
+    var tiny: [16]u8 = undefined;
+    if (encode_frame(good_f, &tiny)) |_| return error.KernelFailed else |e| {
+        if (e != error.OutTooSmall) return e;
+        refused += 1;
+    }
+    // Accept frame 1 cleanly
+    _ = try chain.accept(wire);
+
+    // 8. SeqRegression (replaying seq=1)
+    if (chain.accept(wire)) |_| return error.KernelFailed else |e| {
+        if (e != error.SeqRegression) return e;
+        refused += 1;
+    }
+    // 9. ChainBroken (wrong prev_hash with seq=2)
+    var wrong_prev = good_f;
+    wrong_prev.seq = 2;
+    wrong_prev.prev_hash[0] ^= 0xff;
+    var w2: [max_frame]u8 = undefined;
+    const wire2 = try encode_frame(wrong_prev, &w2);
+    if (chain.accept(wire2)) |_| return error.KernelFailed else |e| {
+        if (e != error.ChainBroken) return e;
+        refused += 1;
+    }
+    // 10. HexChar via shared metal_io
+    var hb: [2]u8 = undefined;
+    if (mio.hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    mio.write_stderr(
+        "CLC_SELFTEST_OK rungs=16 max_payload=512 refusals=10\n",
+    );
+}
+
+fn run_demo(rpath: []const u8) CodecError!void {
+    var chain = LadderChain.init();
+    var pbuf: [256]u8 = undefined;
+    var wbuf: [max_frame]u8 = undefined;
+
+    var r: u32 = 0;
+    while (r < demo_rungs) : (r += 1) {
+        fill_payload(r, &pbuf);
+        const kind: FrameKind = @enumFromInt(@as(u8, @intCast((r % 4) + 1)));
+        const f = LadderFrame{
+            .rung = @intCast(r),
+            .kind = kind,
+            .seq = r + 1,
+            .prev_hash = chain.head,
+            .payload = &pbuf,
+        };
+        const wire = try encode_frame(f, &wbuf);
+        const dec = try chain.accept(wire);
+        if (dec.rung != f.rung or dec.seq != f.seq or
+            !std.mem.eql(u8, dec.payload, f.payload))
+        {
+            return error.KernelFailed;
+        }
+    }
+
+    if (chain.frames != demo_rungs or chain.bytes != demo_bytes) {
+        return error.KernelFailed;
+    }
+    var rh: [64]u8 = undefined;
+    const rs = mio.hex_encode(&chain.head, &rh);
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(chain.frames, chain.bytes, rs, &bbuf);
+    try rsign.write_signed_receipt(rpath, body, receipt_domain);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "CLC_OK frames={d} bytes={d} root={s}\n",
+        .{ chain.frames, chain.bytes, rs[0..16] },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) CodecError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(rpath);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rpath);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "CLC_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "CLC_REFUSED Unknown\n";
+        mio.write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}
