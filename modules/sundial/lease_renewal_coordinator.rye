@@ -1,0 +1,1221 @@
+//! Sundial Zero-`-lc` Monotonic `timerfd` Distributed Lease Coordinator (#568)
+//!
+//! Stamp: `20261207.083300` | Pisces 1377 | Orbit 42 | Bion #568
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 4-process `AF_UNIX` `socketpair` + `CLOCK_MONOTONIC` `timerfd` +
+//! `epoll` distributed lease & fencing-token coordinator:
+//!   1. Bounded `8`-slot lease table with strictly monotonic `u64` fencing
+//!      tokens (`fence 1 -> 2 -> 3`), acquire, renew, release, and TTL expiry.
+//!   2. Real Linux `timerfd_create(.MONOTONIC)` + `epoll_wait` ticks (`4`
+//!      monotonic ticks, `mono=1`) driving `3` isolated forked `AF_UNIX`
+//!      worker processes (`procs=4`, `exits=3`).
+//!   3. Live split-brain protection: active-lease acquire refused (`held=1`),
+//!      abandoned lease expired on kernel timer tick (`exp=1`), successor
+//!      granted bumped `fence=3`, zombie worker stale write refused with
+//!      `StaleFence` (`stale=1`).
+//!   4. Deterministic atomic Ed25519 `.kyri` lease receipt (`--demo` /
+//!      `--verify`) + `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const lease_version = "20261207.083300";
+pub const req_magic = "LSR1";
+pub const rsp_magic = "LSP1";
+pub const req_len: usize = 28;
+pub const rsp_len: usize = 20;
+pub const max_slots: usize = 8;
+pub const max_ttl: u64 = 64;
+pub const worker_count: usize = 3;
+pub const max_path_len: usize = 200;
+
+pub const op_acquire: u8 = 1;
+pub const op_renew: u8 = 2;
+pub const op_write: u8 = 3;
+pub const op_release: u8 = 4;
+pub const op_done: u8 = 5;
+
+pub const st_ok: u8 = 0;
+pub const st_held: u8 = 1;
+pub const st_stale: u8 = 2;
+pub const st_expired: u8 = 3;
+pub const st_err: u8 = 4;
+
+pub const LeaseError = error{
+    BadArgs,
+    BadPath,
+    BadResource,
+    BadHolder,
+    BadTtl,
+    LeaseHeld,
+    NotFound,
+    NotHolder,
+    LeaseExpired,
+    StaleFence,
+    TableFull,
+    BadMagic,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const LeaseSlot = struct {
+    used: bool,
+    active: bool,
+    resource_id: u32,
+    holder_id: u32,
+    fence_token: u64,
+    expires_tick: u64,
+    last_val: u32,
+};
+
+pub const LeaseTable = struct {
+    slots: [max_slots]LeaseSlot,
+    next_fence: u64,
+
+    pub fn init() LeaseTable {
+        return .{
+            .slots = @splat(.{
+                .used = false,
+                .active = false,
+                .resource_id = 0,
+                .holder_id = 0,
+                .fence_token = 0,
+                .expires_tick = 0,
+                .last_val = 0,
+            }),
+            .next_fence = 0,
+        };
+    }
+
+    fn find_slot(self: *LeaseTable, res_id: u32) ?usize {
+        for (0..max_slots) |i| {
+            if (self.slots[i].used and self.slots[i].resource_id == res_id) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    pub fn expire_at(self: *LeaseTable, now_tick: u64) u32 {
+        var expired: u32 = 0;
+        for (0..max_slots) |i| {
+            if (self.slots[i].used and self.slots[i].active and
+                now_tick >= self.slots[i].expires_tick)
+            {
+                self.slots[i].active = false;
+                expired += 1;
+            }
+        }
+        return expired;
+    }
+
+    pub fn acquire(
+        self: *LeaseTable,
+        res_id: u32,
+        holder_id: u32,
+        ttl: u64,
+        now_tick: u64,
+    ) LeaseError!u64 {
+        if (res_id == 0) return error.BadResource;
+        if (holder_id == 0) return error.BadHolder;
+        if (ttl == 0 or ttl > max_ttl) return error.BadTtl;
+
+        if (self.find_slot(res_id)) |idx| {
+            var sl = &self.slots[idx];
+            if (sl.active and now_tick < sl.expires_tick) {
+                return error.LeaseHeld;
+            }
+            self.next_fence += 1;
+            sl.active = true;
+            sl.holder_id = holder_id;
+            sl.fence_token = self.next_fence;
+            sl.expires_tick = now_tick + ttl;
+            return sl.fence_token;
+        }
+
+        for (0..max_slots) |i| {
+            if (!self.slots[i].used) {
+                self.next_fence += 1;
+                self.slots[i] = .{
+                    .used = true,
+                    .active = true,
+                    .resource_id = res_id,
+                    .holder_id = holder_id,
+                    .fence_token = self.next_fence,
+                    .expires_tick = now_tick + ttl,
+                    .last_val = 0,
+                };
+                return self.slots[i].fence_token;
+            }
+        }
+        return error.TableFull;
+    }
+
+    pub fn renew(
+        self: *LeaseTable,
+        res_id: u32,
+        holder_id: u32,
+        fence: u64,
+        ttl: u64,
+        now_tick: u64,
+    ) LeaseError!u64 {
+        if (res_id == 0) return error.BadResource;
+        if (holder_id == 0) return error.BadHolder;
+        if (ttl == 0 or ttl > max_ttl) return error.BadTtl;
+
+        const idx = self.find_slot(res_id) orelse return error.NotFound;
+        var sl = &self.slots[idx];
+        if (!sl.active or now_tick >= sl.expires_tick) {
+            sl.active = false;
+            return error.LeaseExpired;
+        }
+        if (sl.holder_id != holder_id) return error.NotHolder;
+        if (fence != sl.fence_token) return error.StaleFence;
+        sl.expires_tick = now_tick + ttl;
+        return sl.expires_tick;
+    }
+
+    pub fn fenced_write(
+        self: *LeaseTable,
+        res_id: u32,
+        holder_id: u32,
+        fence: u64,
+        val: u32,
+        now_tick: u64,
+    ) LeaseError!void {
+        if (res_id == 0) return error.BadResource;
+        if (holder_id == 0) return error.BadHolder;
+
+        const idx = self.find_slot(res_id) orelse return error.NotFound;
+        var sl = &self.slots[idx];
+        if (fence < sl.fence_token) return error.StaleFence;
+        if (!sl.active or now_tick >= sl.expires_tick) {
+            sl.active = false;
+            return error.LeaseExpired;
+        }
+        if (sl.holder_id != holder_id or fence != sl.fence_token) {
+            return error.StaleFence;
+        }
+        sl.last_val = val;
+    }
+
+    pub fn release(
+        self: *LeaseTable,
+        res_id: u32,
+        holder_id: u32,
+        fence: u64,
+    ) LeaseError!void {
+        if (res_id == 0) return error.BadResource;
+        if (holder_id == 0) return error.BadHolder;
+
+        const idx = self.find_slot(res_id) orelse return error.NotFound;
+        var sl = &self.slots[idx];
+        if (!sl.active) return error.LeaseExpired;
+        if (sl.holder_id != holder_id) return error.NotHolder;
+        if (fence != sl.fence_token) return error.StaleFence;
+        sl.active = false;
+    }
+};
+
+pub const LeaseReport = struct {
+    procs: u32,
+    ticks: u32,
+    acquires: u32,
+    renews: u32,
+    releases: u32,
+    expiries: u32,
+    writes: u32,
+    held_ref: u32,
+    stale_ref: u32,
+    max_fence: u64,
+    mono: u32,
+    exits: u32,
+    lease_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) LeaseError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(label: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+const WireReq = struct {
+    op: u8,
+    res_id: u32,
+    holder_id: u32,
+    fence: u64,
+    arg: u32,
+};
+
+const WireRsp = struct {
+    status: u8,
+    fence: u64,
+    extra: u32,
+};
+
+fn encode_req(r: WireReq, out: *[req_len]u8) void {
+    @memcpy(out[0..4], req_magic);
+    out[4] = r.op;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    std.mem.writeInt(u32, out[8..12], r.res_id, .little);
+    std.mem.writeInt(u32, out[12..16], r.holder_id, .little);
+    std.mem.writeInt(u64, out[16..24], r.fence, .little);
+    std.mem.writeInt(u32, out[24..28], r.arg, .little);
+}
+
+fn decode_req(raw: *const [req_len]u8) LeaseError!WireReq {
+    if (!std.mem.eql(u8, raw[0..4], req_magic)) return error.BadMagic;
+    return .{
+        .op = raw[4],
+        .res_id = std.mem.readInt(u32, raw[8..12], .little),
+        .holder_id = std.mem.readInt(u32, raw[12..16], .little),
+        .fence = std.mem.readInt(u64, raw[16..24], .little),
+        .arg = std.mem.readInt(u32, raw[24..28], .little),
+    };
+}
+
+fn encode_rsp(r: WireRsp, out: *[rsp_len]u8) void {
+    @memcpy(out[0..4], rsp_magic);
+    out[4] = r.status;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    std.mem.writeInt(u64, out[8..16], r.fence, .little);
+    std.mem.writeInt(u32, out[16..20], r.extra, .little);
+}
+
+fn decode_rsp(raw: *const [rsp_len]u8) LeaseError!WireRsp {
+    if (!std.mem.eql(u8, raw[0..4], rsp_magic)) return error.BadMagic;
+    return .{
+        .status = raw[4],
+        .fence = std.mem.readInt(u64, raw[8..16], .little),
+        .extra = std.mem.readInt(u32, raw[16..20], .little),
+    };
+}
+
+fn write_all(fd: i32, data: []const u8) LeaseError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_all(fd: i32, out: []u8) LeaseError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn worker_loop(fd: i32, wid: u32) noreturn {
+    while (true) {
+        var cmd_raw: [req_len]u8 = undefined;
+        read_all(fd, &cmd_raw) catch {
+            _ = linux.close(fd);
+            linux.exit_group(2);
+        };
+        const cmd = decode_req(&cmd_raw) catch {
+            _ = linux.close(fd);
+            linux.exit_group(3);
+        };
+        if (cmd.op == op_done) {
+            var ack: [rsp_len]u8 = undefined;
+            encode_rsp(.{ .status = st_ok, .fence = 0, .extra = wid }, &ack);
+            write_all(fd, &ack) catch {};
+            _ = linux.close(fd);
+            linux.exit_group(0);
+        }
+        // Echo back worker-stamped request for coordinator execution!
+        var stamped = cmd;
+        stamped.holder_id = wid;
+        var out_raw: [req_len]u8 = undefined;
+        encode_req(stamped, &out_raw);
+        write_all(fd, &out_raw) catch {
+            _ = linux.close(fd);
+            linux.exit_group(4);
+        };
+        var rsp_raw: [rsp_len]u8 = undefined;
+        read_all(fd, &rsp_raw) catch {
+            _ = linux.close(fd);
+            linux.exit_group(5);
+        };
+        _ = decode_rsp(&rsp_raw) catch {
+            _ = linux.close(fd);
+            linux.exit_group(6);
+        };
+    }
+}
+
+fn mono_now_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(ts.sec);
+    const n: u64 = @intCast(ts.nsec);
+    return s * 1_000_000 + n / 1_000;
+}
+
+fn wait_timer_tick(epfd: i32, tfd: i32) LeaseError!u64 {
+    var evs: [4]linux.epoll_event = undefined;
+    var tries: u32 = 0;
+    while (tries < 16) : (tries += 1) {
+        const rc = linux.epoll_wait(epfd, &evs, 4, 1000);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        var expirations: u64 = 0;
+        const rrc = linux.read(tfd, @ptrCast(&expirations), 8);
+        if (linux.errno(rrc) != .SUCCESS or rrc != 8 or expirations == 0) {
+            return error.KernelFailed;
+        }
+        return expirations;
+    }
+    return error.KernelFailed;
+}
+
+fn hash_event(
+    h: *Sha3_256,
+    tick: u64,
+    op: u8,
+    st: u8,
+    res_id: u32,
+    holder_id: u32,
+    fence: u64,
+) void {
+    var b: [26]u8 = undefined;
+    std.mem.writeInt(u64, b[0..8], tick, .little);
+    b[8] = op;
+    b[9] = st;
+    std.mem.writeInt(u32, b[10..14], res_id, .little);
+    std.mem.writeInt(u32, b[14..18], holder_id, .little);
+    std.mem.writeInt(u64, b[18..26], fence, .little);
+    h.update(&b);
+}
+
+fn dispatch_worker_rpc(
+    fd: i32,
+    tbl: *LeaseTable,
+    log_h: *Sha3_256,
+    now_tick: u64,
+    req: WireReq,
+) LeaseError!WireRsp {
+    var raw: [req_len]u8 = undefined;
+    encode_req(req, &raw);
+    try write_all(fd, &raw);
+
+    var back_raw: [req_len]u8 = undefined;
+    try read_all(fd, &back_raw);
+    const back = try decode_req(&back_raw);
+
+    var rsp = WireRsp{ .status = st_ok, .fence = back.fence, .extra = 0 };
+    switch (back.op) {
+        op_acquire => {
+            if (tbl.acquire(
+                back.res_id,
+                back.holder_id,
+                back.arg,
+                now_tick,
+            )) |f| {
+                rsp.status = st_ok;
+                rsp.fence = f;
+            } else |err| {
+                rsp.status = if (err == error.LeaseHeld) st_held else st_err;
+            }
+        },
+        op_renew => {
+            if (tbl.renew(
+                back.res_id,
+                back.holder_id,
+                back.fence,
+                back.arg,
+                now_tick,
+            )) |exp| {
+                rsp.status = st_ok;
+                rsp.extra = @intCast(exp);
+            } else |err| {
+                rsp.status = if (err == error.LeaseExpired)
+                    st_expired
+                else
+                    st_err;
+            }
+        },
+        op_write => {
+            if (tbl.fenced_write(
+                back.res_id,
+                back.holder_id,
+                back.fence,
+                back.arg,
+                now_tick,
+            )) |_| {
+                rsp.status = st_ok;
+            } else |err| {
+                rsp.status = if (err == error.StaleFence) st_stale else st_err;
+            }
+        },
+        op_release => {
+            if (tbl.release(back.res_id, back.holder_id, back.fence)) |_| {
+                rsp.status = st_ok;
+            } else |_| {
+                rsp.status = st_err;
+            }
+        },
+        else => return error.VerifyFailed,
+    }
+
+    hash_event(
+        log_h,
+        now_tick,
+        back.op,
+        rsp.status,
+        back.res_id,
+        back.holder_id,
+        rsp.fence,
+    );
+    var rsp_raw: [rsp_len]u8 = undefined;
+    encode_rsp(rsp, &rsp_raw);
+    try write_all(fd, &rsp_raw);
+    return rsp;
+}
+
+pub fn compute_report_root(r: *const LeaseReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("LEASE-568-REPORT|");
+    h.update(lease_version);
+    h.update("|");
+    var buf: [52]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.procs, .little);
+    std.mem.writeInt(u32, buf[4..8], r.ticks, .little);
+    std.mem.writeInt(u32, buf[8..12], r.acquires, .little);
+    std.mem.writeInt(u32, buf[12..16], r.renews, .little);
+    std.mem.writeInt(u32, buf[16..20], r.releases, .little);
+    std.mem.writeInt(u32, buf[20..24], r.expiries, .little);
+    std.mem.writeInt(u32, buf[24..28], r.writes, .little);
+    std.mem.writeInt(u32, buf[28..32], r.held_ref, .little);
+    std.mem.writeInt(u32, buf[32..36], r.stale_ref, .little);
+    std.mem.writeInt(u64, buf[36..44], r.max_fence, .little);
+    std.mem.writeInt(u32, buf[44..48], r.mono, .little);
+    std.mem.writeInt(u32, buf[48..52], r.exits, .little);
+    h.update(&buf);
+    h.update(&r.lease_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn coord_keypair() LeaseError!Ed25519.KeyPair {
+    const seed = sha3_bytes("LEASE-568-ED25519-KEY");
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn sign_report(r: *LeaseReport) LeaseError!void {
+    const kp = try coord_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const LeaseReport) LeaseError!void {
+    const want = compute_report_root(r);
+    if (!std.mem.eql(u8, &want, &r.root)) return error.TamperedReceipt;
+    const kp = try coord_keypair();
+    if (!std.mem.eql(u8, &r.pubkey, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) LeaseError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) LeaseError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const LeaseReport, out: []u8) LeaseError![]const u8 {
+    var lrh: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&r.lease_root, &lrh);
+    encode_hex(&r.root, &rth);
+    encode_hex(&r.pubkey, &pkh);
+    encode_hex(&r.sig, &sgh);
+
+    return std.fmt.bufPrint(
+        out,
+        "format lease-568-receipt-v1\n" ++
+            "v {s}\n" ++
+            "procs {d}\n" ++
+            "ops {d} {d} {d} {d} {d} {d}\n" ++
+            "fence {d} {d} {d} {d} {d}\n" ++
+            "lease_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            lease_version,
+            r.procs,
+            r.ticks,
+            r.acquires,
+            r.renews,
+            r.releases,
+            r.expiries,
+            r.writes,
+            r.held_ref,
+            r.stale_ref,
+            r.max_fence,
+            r.mono,
+            r.exits,
+            lrh,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.BadReceiptFormat;
+}
+
+fn parse_u64(v: []const u8) LeaseError!u64 {
+    return std.fmt.parseInt(u64, v, 10) catch return error.BadReceiptFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) LeaseError!u32 {
+    const s = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) LeaseError!LeaseReport {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "format lease-568-receipt-v1")) {
+        return error.BadReceiptFormat;
+    }
+    var r = LeaseReport{
+        .procs = 0,
+        .ticks = 0,
+        .acquires = 0,
+        .renews = 0,
+        .releases = 0,
+        .expiries = 0,
+        .writes = 0,
+        .held_ref = 0,
+        .stale_ref = 0,
+        .max_fence = 0,
+        .mono = 0,
+        .exits = 0,
+        .lease_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, lease_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "procs")) {
+            r.procs = @intCast(try parse_u64(v));
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "ops")) {
+            var oit = std.mem.splitScalar(u8, v, ' ');
+            r.ticks = try next_u32(&oit);
+            r.acquires = try next_u32(&oit);
+            r.renews = try next_u32(&oit);
+            r.releases = try next_u32(&oit);
+            r.expiries = try next_u32(&oit);
+            r.writes = try next_u32(&oit);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "fence")) {
+            var fit = std.mem.splitScalar(u8, v, ' ');
+            r.held_ref = try next_u32(&fit);
+            r.stale_ref = try next_u32(&fit);
+            r.max_fence = try parse_u64(fit.next() orelse
+                return error.BadReceiptFormat);
+            r.mono = try next_u32(&fit);
+            r.exits = try next_u32(&fit);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "lease_root")) {
+            try decode_hex(v, &r.lease_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) LeaseError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const LeaseReport,
+) LeaseError!void {
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_receipt(r, &txt_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) LeaseError!LeaseReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    const r = try parse_receipt(buf[0..total]);
+    try verify_report(&r);
+    return r;
+}
+
+pub fn run_demo(receipt_path: []const u8) LeaseError!void {
+    try validate_path(receipt_path);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const t_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(t_rc);
+    defer _ = linux.close(tfd);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &ev,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 10_000_000 },
+        .it_value = .{ .sec = 0, .nsec = 10_000_000 },
+    };
+    if (linux.errno(linux.timerfd_settime(
+        tfd,
+        .{},
+        &spec,
+        null,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    // Fork 3 isolated AF_UNIX worker processes (worker_id 1..3)
+    var pids: [worker_count]linux.pid_t = @splat(0);
+    var pfds: [worker_count]i32 = @splat(-1);
+    for (0..worker_count) |i| {
+        var sp: [2]i32 = undefined;
+        const src = linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &sp,
+        );
+        if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        const pid: linux.pid_t = @intCast(frc);
+        if (pid == 0) {
+            _ = linux.close(sp[0]);
+            _ = linux.close(epfd);
+            _ = linux.close(tfd);
+            for (0..i) |prev| _ = linux.close(pfds[prev]);
+            worker_loop(sp[1], @intCast(i + 1));
+        }
+        _ = linux.close(sp[1]);
+        pids[i] = pid;
+        pfds[i] = sp[0];
+    }
+
+    var tbl = LeaseTable.init();
+    var log_h = Sha3_256.init(.{});
+    log_h.update("LEASE-568-LOG|");
+
+    var acq: u32 = 0;
+    var ren: u32 = 0;
+    var rel: u32 = 0;
+    var exp: u32 = 0;
+    var wr: u32 = 0;
+    var held: u32 = 0;
+    var stale: u32 = 0;
+    var mono_ok: u32 = 1;
+    var prev_us = mono_now_us();
+
+    // Tick 1: W1 acquires 101 (f=1), W2 blocked, W1 writes & renews,
+    // W3 acquires 102 (f=2), writes, & releases cleanly.
+    _ = try wait_timer_tick(epfd, tfd);
+    const t1_us = mono_now_us();
+    if (t1_us < prev_us) mono_ok = 0;
+    prev_us = t1_us;
+
+    const r1 = try dispatch_worker_rpc(pfds[0], &tbl, &log_h, 1, .{
+        .op = op_acquire,
+        .res_id = 101,
+        .holder_id = 1,
+        .fence = 0,
+        .arg = 2,
+    });
+    if (r1.status != st_ok or r1.fence != 1) return error.VerifyFailed;
+    acq += 1;
+
+    const r2 = try dispatch_worker_rpc(pfds[1], &tbl, &log_h, 1, .{
+        .op = op_acquire,
+        .res_id = 101,
+        .holder_id = 2,
+        .fence = 0,
+        .arg = 2,
+    });
+    if (r2.status != st_held) return error.VerifyFailed;
+    held += 1;
+
+    const r3 = try dispatch_worker_rpc(pfds[0], &tbl, &log_h, 1, .{
+        .op = op_write,
+        .res_id = 101,
+        .holder_id = 1,
+        .fence = 1,
+        .arg = 777,
+    });
+    if (r3.status != st_ok) return error.VerifyFailed;
+    wr += 1;
+
+    const r4 = try dispatch_worker_rpc(pfds[0], &tbl, &log_h, 1, .{
+        .op = op_renew,
+        .res_id = 101,
+        .holder_id = 1,
+        .fence = 1,
+        .arg = 2,
+    });
+    if (r4.status != st_ok or r4.extra != 3) return error.VerifyFailed;
+    ren += 1;
+
+    const r5 = try dispatch_worker_rpc(pfds[2], &tbl, &log_h, 1, .{
+        .op = op_acquire,
+        .res_id = 102,
+        .holder_id = 3,
+        .fence = 0,
+        .arg = 3,
+    });
+    if (r5.status != st_ok or r5.fence != 2) return error.VerifyFailed;
+    acq += 1;
+
+    const r6 = try dispatch_worker_rpc(pfds[2], &tbl, &log_h, 1, .{
+        .op = op_write,
+        .res_id = 102,
+        .holder_id = 3,
+        .fence = 2,
+        .arg = 888,
+    });
+    if (r6.status != st_ok) return error.VerifyFailed;
+    wr += 1;
+
+    const r7 = try dispatch_worker_rpc(pfds[2], &tbl, &log_h, 1, .{
+        .op = op_release,
+        .res_id = 102,
+        .holder_id = 3,
+        .fence = 2,
+        .arg = 0,
+    });
+    if (r7.status != st_ok) return error.VerifyFailed;
+    rel += 1;
+
+    // Tick 2: W1 stays silent (expires_tick=3 still active -> 0 expiries)
+    _ = try wait_timer_tick(epfd, tfd);
+    const t2_us = mono_now_us();
+    if (t2_us < prev_us) mono_ok = 0;
+    prev_us = t2_us;
+    exp += tbl.expire_at(2);
+
+    // Tick 3: Resource 101 reaches TTL -> expires (exp=1)!
+    _ = try wait_timer_tick(epfd, tfd);
+    const t3_us = mono_now_us();
+    if (t3_us < prev_us) mono_ok = 0;
+    prev_us = t3_us;
+    exp += tbl.expire_at(3);
+    if (exp != 1) return error.VerifyFailed;
+
+    // Tick 4: W2 acquires 101 (fence=3!), writes ok; zombie W1 tries fence=1!
+    _ = try wait_timer_tick(epfd, tfd);
+    const t4_us = mono_now_us();
+    if (t4_us < prev_us) mono_ok = 0;
+
+    const r8 = try dispatch_worker_rpc(pfds[1], &tbl, &log_h, 4, .{
+        .op = op_acquire,
+        .res_id = 101,
+        .holder_id = 2,
+        .fence = 0,
+        .arg = 2,
+    });
+    if (r8.status != st_ok or r8.fence != 3) return error.VerifyFailed;
+    acq += 1;
+
+    const r9 = try dispatch_worker_rpc(pfds[1], &tbl, &log_h, 4, .{
+        .op = op_write,
+        .res_id = 101,
+        .holder_id = 2,
+        .fence = 3,
+        .arg = 999,
+    });
+    if (r9.status != st_ok) return error.VerifyFailed;
+    wr += 1;
+
+    const r10 = try dispatch_worker_rpc(pfds[0], &tbl, &log_h, 4, .{
+        .op = op_write,
+        .res_id = 101,
+        .holder_id = 1,
+        .fence = 1,
+        .arg = 666,
+    });
+    if (r10.status != st_stale) return error.VerifyFailed;
+    stale += 1;
+
+    // Gracefully stop all 3 workers and reap cleanly
+    var exits: u32 = 0;
+    for (0..worker_count) |i| {
+        var done_raw: [req_len]u8 = undefined;
+        encode_req(.{
+            .op = op_done,
+            .res_id = 0,
+            .holder_id = 0,
+            .fence = 0,
+            .arg = 0,
+        }, &done_raw);
+        try write_all(pfds[i], &done_raw);
+        var ack: [rsp_len]u8 = undefined;
+        try read_all(pfds[i], &ack);
+        _ = linux.close(pfds[i]);
+
+        var wstatus: i32 = 0;
+        const wrc = linux.waitpid(pids[i], &wstatus, 0);
+        if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+        if ((wstatus & 0x7f) == 0 and ((wstatus >> 8) & 0xff) == 0) {
+            exits += 1;
+        }
+    }
+    if (exits != worker_count or mono_ok != 1) return error.VerifyFailed;
+
+    var lease_root: [32]u8 = undefined;
+    log_h.final(&lease_root);
+
+    var rep = LeaseReport{
+        .procs = worker_count + 1,
+        .ticks = 4,
+        .acquires = acq,
+        .renews = ren,
+        .releases = rel,
+        .expiries = exp,
+        .writes = wr,
+        .held_ref = held,
+        .stale_ref = stale,
+        .max_fence = tbl.next_fence,
+        .mono = mono_ok,
+        .exits = exits,
+        .lease_root = lease_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try write_receipt_atomic(receipt_path, &rep);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "LEASE_COORD_OK procs={d} ticks={d} acq={d} ren={d} rel={d} " ++
+            "exp={d} wr={d} held={d} stale={d} fence={d} mono={d} " ++
+            "exits={d} atomic=1 root={s}\n",
+        .{
+            rep.procs,
+            rep.ticks,
+            rep.acquires,
+            rep.renews,
+            rep.releases,
+            rep.expiries,
+            rep.writes,
+            rep.held_ref,
+            rep.stale_ref,
+            rep.max_fence,
+            rep.mono,
+            rep.exits,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: LeaseError) LeaseError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() LeaseError!void {
+    var tbl = LeaseTable.init();
+    const f1 = try tbl.acquire(101, 1, 2, 1);
+    assert(f1 == 1);
+    try tbl.fenced_write(101, 1, 1, 42, 1);
+    const exp1 = try tbl.renew(101, 1, 1, 2, 1);
+    assert(exp1 == 3);
+    assert(tbl.expire_at(3) == 1);
+    const f2 = try tbl.acquire(101, 2, 2, 4);
+    assert(f2 == 2);
+    try tbl.fenced_write(101, 2, 2, 99, 4);
+
+    var refusals: u32 = 0;
+    // 1. BadResource
+    try expect_err(tbl.acquire(0, 1, 2, 4), error.BadResource);
+    refusals += 1;
+    // 2. BadHolder
+    try expect_err(tbl.acquire(200, 0, 2, 4), error.BadHolder);
+    refusals += 1;
+    // 3. BadTtl
+    try expect_err(tbl.acquire(200, 1, 0, 4), error.BadTtl);
+    refusals += 1;
+    // 4. LeaseHeld
+    try expect_err(tbl.acquire(101, 3, 2, 4), error.LeaseHeld);
+    refusals += 1;
+    // 5. NotFound
+    try expect_err(tbl.renew(999, 1, 1, 2, 4), error.NotFound);
+    refusals += 1;
+    // 6. NotHolder
+    try expect_err(tbl.renew(101, 3, 2, 2, 4), error.NotHolder);
+    refusals += 1;
+    // 7. LeaseExpired
+    try expect_err(tbl.renew(101, 2, 2, 2, 9), error.LeaseExpired);
+    refusals += 1;
+    // 8. StaleFence
+    const f3 = try tbl.acquire(101, 3, 2, 10);
+    assert(f3 == 3);
+    try expect_err(tbl.fenced_write(101, 1, 1, 7, 10), error.StaleFence);
+    refusals += 1;
+    // 9. TableFull
+    for (0..7) |i| {
+        _ = try tbl.acquire(@intCast(300 + i), 1, 4, 10);
+    }
+    try expect_err(tbl.acquire(999, 1, 4, 10), error.TableFull);
+    refusals += 1;
+    // 10. BadMagic
+    var bad_req: [req_len]u8 = @splat(0);
+    try expect_err(decode_req(&bad_req), error.BadMagic);
+    refusals += 1;
+    // 11. BadHexLength
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    refusals += 1;
+    // 12. BadHexChar
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    // 13. BadReceiptFormat
+    try expect_err(parse_receipt("bogus\n"), error.BadReceiptFormat);
+    refusals += 1;
+    // 14. MissingField
+    try expect_err(
+        parse_receipt("format lease-568-receipt-v1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+    // 15. BadSignature
+    var rep = LeaseReport{
+        .procs = 4,
+        .ticks = 4,
+        .acquires = 3,
+        .renews = 1,
+        .releases = 1,
+        .expiries = 1,
+        .writes = 3,
+        .held_ref = 1,
+        .stale_ref = 1,
+        .max_fence = 3,
+        .mono = 1,
+        .exits = 3,
+        .lease_root = sha3_bytes("SELFTEST-568"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x80;
+    try expect_err(verify_report(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "LEASE_SELFTEST_OK slots={d} fence={d} refusals={d} root={s}\n",
+        .{ max_slots, f3, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) LeaseError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        return run_demo(args[2]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "LEASE_COORD_VERIFY_OK ticks={d} acq={d} exp={d} stale={d} " ++
+                "fence={d} ed25519=1 root={s}\n",
+            .{
+                r.ticks,
+                r.acquires,
+                r.expiries,
+                r.stale_ref,
+                r.max_fence,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: lease_renewal_coordinator --selftest | --demo <rcpt> " ++
+                "| --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("LEASE_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("LEASE_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

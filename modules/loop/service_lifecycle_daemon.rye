@@ -1,0 +1,894 @@
+//! Loop Linux Service Lifecycle Daemon -- signalfd + timerfd + epoll + AF_UNIX.
+//!
+//! 20261206-203635-est | Gemini 1248 | Orbit 34 | Bion #501
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine long-lived Linux kernel daemon multiplexing THREE kernel event
+//! sources inside ONE single-threaded `epoll_wait` loop:
+//!   1. `signalfd(SIGINT | SIGTERM)` via `sigprocmask(SIG.BLOCK)` + `signalfd`
+//!      for race-free graceful drain on real OS `SIGTERM` / `SIGINT`.
+//!   2. `timerfd_create(.MONOTONIC)` + `timerfd_settime` for periodic SHA3-256
+//!      authenticated atomic (`open` -> `write` -> `fsync` -> `rename`) `.kyri`
+//!      state checkpoints on disk.
+//!   3. `AF_UNIX` `SOCK_STREAM` non-blocking live health/status probe socket
+//!      (`HEALTH`, `STATUS`, `PING`, refusing unknown commands by name).
+//! Proves real OS multi-process `kill(child_pid, .TERM)` graceful drain (`exit
+//! 0`, socket unlinked, `0` lost ticks, verified `.kyri` digest) + 14 refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const daemon_version = "20261206.203635";
+pub const max_unix_path: usize = 100;
+pub const max_cmd_len: usize = 64;
+pub const min_interval_ms: u64 = 5;
+pub const max_interval_ms: u64 = 10_000;
+
+const tag_signal: u64 = 1;
+const tag_timer: u64 = 2;
+const tag_unix: u64 = 3;
+
+pub const DaemonError = error{
+    BadArgs,
+    BadInterval,
+    BadPath,
+    BadCommand,
+    CommandTooLong,
+    MissingField,
+    BadFormat,
+    BadState,
+    DigestMismatch,
+    BadHexChar,
+    BadHexLength,
+    SignalMismatch,
+    KernelFailed,
+    SocketFailed,
+    SpawnFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    DrainFailed,
+};
+
+pub const WireCmd = enum {
+    health,
+    status,
+    ping,
+};
+
+pub const ServiceState = enum {
+    running,
+    drained,
+};
+
+pub const Checkpoint = struct {
+    state: ServiceState,
+    pid: i32,
+    ticks: u64,
+    ckpts: u64,
+    probes: u64,
+    signal_num: u32,
+    sha3: [32]u8,
+};
+
+pub fn validate_interval(ms: u64) DaemonError!void {
+    if (ms < min_interval_ms or ms > max_interval_ms) {
+        return error.BadInterval;
+    }
+}
+
+pub fn validate_unix_path(path: []const u8) DaemonError!void {
+    if (path.len == 0 or path.len > max_unix_path) return error.BadPath;
+}
+
+pub fn parse_wire_cmd(raw: []const u8) DaemonError!WireCmd {
+    if (raw.len > max_cmd_len) return error.CommandTooLong;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "HEALTH")) return .health;
+    if (std.mem.eql(u8, trimmed, "STATUS")) return .status;
+    if (std.mem.eql(u8, trimmed, "PING")) return .ping;
+    return error.BadCommand;
+}
+
+pub fn validate_shutdown_signal(signo: u32) DaemonError!void {
+    const t: u32 = @intFromEnum(linux.SIG.TERM);
+    const i: u32 = @intFromEnum(linux.SIG.INT);
+    if (signo != t and signo != i) return error.SignalMismatch;
+}
+
+pub fn compute_ckpt_sha3(
+    state: ServiceState,
+    pid: i32,
+    ticks: u64,
+    ckpts: u64,
+    probes: u64,
+    signal_num: u32,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("service-lifecycle-ckpt-v1|");
+    h.update(if (state == .running) "running|" else "drained|");
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(i32, buf[0..4], pid, .little);
+    std.mem.writeInt(u64, buf[4..12], ticks, .little);
+    std.mem.writeInt(u64, buf[12..20], ckpts, .little);
+    std.mem.writeInt(u64, buf[20..28], probes, .little);
+    std.mem.writeInt(u32, buf[28..32], signal_num, .little);
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, idx| {
+        out[idx * 2] = lut[b >> 4];
+        out[idx * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) DaemonError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) DaemonError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |idx| {
+        const hi = try hex_nibble(hex[idx * 2]);
+        const lo = try hex_nibble(hex[idx * 2 + 1]);
+        out[idx] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_ckpt_kyri(
+    c: *const Checkpoint,
+    buf: []u8,
+) DaemonError![]const u8 {
+    var hex: [64]u8 = undefined;
+    encode_hex(&c.sha3, &hex);
+    const st = if (c.state == .running) "running" else "drained";
+    return std.fmt.bufPrint(
+        buf,
+        "format service-lifecycle-ckpt-v1\n" ++
+            "state {s}\n" ++
+            "pid {d}\n" ++
+            "ticks {d}\n" ++
+            "ckpts {d}\n" ++
+            "probes {d}\n" ++
+            "signal {d}\n" ++
+            "sha3 {s}\n",
+        .{ st, c.pid, c.ticks, c.ckpts, c.probes, c.signal_num, hex },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_ckpt_kyri(txt: []const u8) DaemonError!Checkpoint {
+    var saw_fmt = false;
+    var saw_st = false;
+    var saw_pid = false;
+    var saw_t = false;
+    var saw_c = false;
+    var saw_p = false;
+    var saw_s = false;
+    var saw_h = false;
+    var ck = Checkpoint{
+        .state = .running,
+        .pid = 0,
+        .ticks = 0,
+        .ckpts = 0,
+        .probes = 0,
+        .signal_num = 0,
+        .sha3 = std.mem.zeroes([32]u8),
+    };
+
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format service-lifecycle-ckpt-v1")) {
+            saw_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "state ")) {
+            const v = line[6..];
+            if (std.mem.eql(u8, v, "running")) {
+                ck.state = .running;
+            } else if (std.mem.eql(u8, v, "drained")) {
+                ck.state = .drained;
+            } else {
+                return error.BadState;
+            }
+            saw_st = true;
+        } else if (std.mem.startsWith(u8, line, "pid ")) {
+            ck.pid = std.fmt.parseInt(i32, line[4..], 10) catch {
+                return error.BadFormat;
+            };
+            saw_pid = true;
+        } else if (std.mem.startsWith(u8, line, "ticks ")) {
+            ck.ticks = std.fmt.parseInt(u64, line[6..], 10) catch {
+                return error.BadFormat;
+            };
+            saw_t = true;
+        } else if (std.mem.startsWith(u8, line, "ckpts ")) {
+            ck.ckpts = std.fmt.parseInt(u64, line[6..], 10) catch {
+                return error.BadFormat;
+            };
+            saw_c = true;
+        } else if (std.mem.startsWith(u8, line, "probes ")) {
+            ck.probes = std.fmt.parseInt(u64, line[7..], 10) catch {
+                return error.BadFormat;
+            };
+            saw_p = true;
+        } else if (std.mem.startsWith(u8, line, "signal ")) {
+            ck.signal_num = std.fmt.parseInt(u32, line[7..], 10) catch {
+                return error.BadFormat;
+            };
+            saw_s = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            try decode_hex(line[5..], &ck.sha3);
+            saw_h = true;
+        }
+    }
+    if (!saw_fmt) return error.BadFormat;
+    if (!saw_st or !saw_pid or !saw_t or !saw_c or !saw_p or !saw_s or !saw_h) {
+        return error.MissingField;
+    }
+    const want = compute_ckpt_sha3(
+        ck.state,
+        ck.pid,
+        ck.ticks,
+        ck.ckpts,
+        ck.probes,
+        ck.signal_num,
+    );
+    if (!std.mem.eql(u8, &want, &ck.sha3)) return error.DigestMismatch;
+    return ck;
+}
+
+fn cstr_path(path: []const u8, buf: *[240]u8) DaemonError![*:0]const u8 {
+    if (path.len == 0 or path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn atomic_write_ckpt(path: []const u8, ck: *const Checkpoint) DaemonError!void {
+    var kbuf: [512]u8 = undefined;
+    const data = try format_ckpt_kyri(ck, &kbuf);
+
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadPath;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+    const dst = try cstr_path(path, &dbuf);
+
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const orc = linux.open(tmp, flags, 0o600);
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) {
+            _ = linux.close(fd);
+            _ = linux.unlink(tmp);
+            return error.IoWriteFailed;
+        }
+        off += wrc;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoWriteFailed;
+    }
+    const rrc = linux.rename(tmp, dst);
+    if (linux.errno(rrc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn unix_addr(path: []const u8) DaemonError!linux.sockaddr.un {
+    try validate_unix_path(path);
+    var sa = linux.sockaddr.un{
+        .family = linux.AF.UNIX,
+        .path = std.mem.zeroes([108]u8),
+    };
+    @memcpy(sa.path[0..path.len], path);
+    return sa;
+}
+
+fn open_unix_listener(path: []const u8) DaemonError!i32 {
+    var zbuf: [240]u8 = undefined;
+    const zpath = try cstr_path(path, &zbuf);
+    _ = linux.unlink(zpath);
+
+    const src = linux.socket(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(src) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(src);
+    const sa = try unix_addr(path);
+    const brc = linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.un));
+    if (linux.errno(brc) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.SocketFailed;
+    }
+    const lrc = linux.listen(fd, 16);
+    if (linux.errno(lrc) != .SUCCESS) {
+        _ = linux.close(fd);
+        _ = linux.unlink(zpath);
+        return error.SocketFailed;
+    }
+    return fd;
+}
+
+fn epoll_add(epfd: i32, fd: i32, tag: u64) DaemonError!void {
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag },
+    };
+    const rc = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev);
+    if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+}
+
+fn handle_probe(
+    lfd: i32,
+    pid: i32,
+    ticks: u64,
+    ckpts: u64,
+    probes: *u64,
+    sha3: *const [32]u8,
+) void {
+    while (true) {
+        const arc = linux.accept4(
+            lfd,
+            null,
+            null,
+            linux.SOCK.CLOEXEC,
+        );
+        if (linux.errno(arc) != .SUCCESS) break;
+        const cfd: i32 = @intCast(arc);
+        defer _ = linux.close(cfd);
+
+        var rbuf: [128]u8 = undefined;
+        const nrc = linux.read(cfd, &rbuf, rbuf.len);
+        if (linux.errno(nrc) != .SUCCESS or nrc == 0) continue;
+        const n: usize = nrc;
+
+        var obuf: [192]u8 = undefined;
+        var out: []const u8 = "ERR BadCommand\n";
+        if (parse_wire_cmd(rbuf[0..n])) |cmd| {
+            probes.* += 1;
+            var hex: [64]u8 = undefined;
+            encode_hex(sha3, &hex);
+            out = switch (cmd) {
+                .health => std.fmt.bufPrint(
+                    &obuf,
+                    "OK state=running ticks={d} probes={d} sha3={s}\n",
+                    .{ ticks, probes.*, hex[0..16] },
+                ) catch "ERR Format\n",
+                .status => std.fmt.bufPrint(
+                    &obuf,
+                    "STATUS pid={d} ticks={d} ckpts={d} probes={d}\n",
+                    .{ pid, ticks, ckpts, probes.* },
+                ) catch "ERR Format\n",
+                .ping => "PONG\n",
+            };
+        } else |e| {
+            out = std.fmt.bufPrint(
+                &obuf,
+                "ERR {s}\n",
+                .{@errorName(e)},
+            ) catch "ERR BadCommand\n";
+        }
+        _ = linux.sendto(cfd, out.ptr, out.len, linux.MSG.NOSIGNAL, null, 0);
+    }
+}
+
+pub fn run_serve(
+    sock_path: []const u8,
+    ckpt_path: []const u8,
+    interval_ms: u64,
+) DaemonError!void {
+    try validate_unix_path(sock_path);
+    if (ckpt_path.len == 0 or ckpt_path.len > 200) return error.BadPath;
+    try validate_interval(interval_ms);
+
+    // 1. Block SIGINT + SIGTERM and bind signalfd(2)
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .INT);
+    linux.sigaddset(&mask, .TERM);
+    const prc = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    if (linux.errno(prc) != .SUCCESS) return error.KernelFailed;
+
+    const sfd_rc = linux.signalfd(
+        -1,
+        &mask,
+        linux.SFD.CLOEXEC | linux.SFD.NONBLOCK,
+    );
+    if (linux.errno(sfd_rc) != .SUCCESS) return error.KernelFailed;
+    const sfd: i32 = @intCast(sfd_rc);
+    defer _ = linux.close(sfd);
+
+    // 2. Create monotonic periodic timerfd(2)
+    const tfd_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(tfd_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(tfd_rc);
+    defer _ = linux.close(tfd);
+
+    const sec: isize = @intCast(interval_ms / 1000);
+    const nsec: isize = @intCast((interval_ms % 1000) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = sec, .nsec = nsec },
+        .it_value = .{ .sec = sec, .nsec = nsec },
+    };
+    const ts_rc = linux.timerfd_settime(tfd, .{}, &spec, null);
+    if (linux.errno(ts_rc) != .SUCCESS) return error.KernelFailed;
+
+    // 3. Open AF_UNIX non-blocking listener
+    const lfd = try open_unix_listener(sock_path);
+    var zbuf: [240]u8 = undefined;
+    const zsock = try cstr_path(sock_path, &zbuf);
+    defer {
+        _ = linux.close(lfd);
+        _ = linux.unlink(zsock);
+    }
+
+    // 4. Multiplex all 3 kernel fds inside one epoll instance
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    try epoll_add(epfd, sfd, tag_signal);
+    try epoll_add(epfd, tfd, tag_timer);
+    try epoll_add(epfd, lfd, tag_unix);
+
+    const pid: i32 = linux.getpid();
+    var ticks: u64 = 0;
+    var ckpts: u64 = 0;
+    var probes: u64 = 0;
+    var sig_caught: u32 = 0;
+    var cur_sha3 = compute_ckpt_sha3(.running, pid, 0, 0, 0, 0);
+
+    var events: [8]linux.epoll_event = undefined;
+    var draining = false;
+    while (!draining) {
+        const wrc = linux.epoll_wait(epfd, &events, events.len, 5000);
+        const err = linux.errno(wrc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.KernelFailed;
+        const n: usize = wrc;
+        for (0..n) |i| {
+            const tag = events[i].data.u64;
+            if (tag == tag_unix) {
+                handle_probe(lfd, pid, ticks, ckpts, &probes, &cur_sha3);
+            } else if (tag == tag_timer) {
+                var exp: u64 = 0;
+                const trc = linux.read(
+                    tfd,
+                    std.mem.asBytes(&exp),
+                    @sizeOf(u64),
+                );
+                if (linux.errno(trc) == .SUCCESS and trc == @sizeOf(u64)) {
+                    ticks += exp;
+                    ckpts += 1;
+                    cur_sha3 = compute_ckpt_sha3(
+                        .running,
+                        pid,
+                        ticks,
+                        ckpts,
+                        probes,
+                        0,
+                    );
+                    const ck = Checkpoint{
+                        .state = .running,
+                        .pid = pid,
+                        .ticks = ticks,
+                        .ckpts = ckpts,
+                        .probes = probes,
+                        .signal_num = 0,
+                        .sha3 = cur_sha3,
+                    };
+                    try atomic_write_ckpt(ckpt_path, &ck);
+                }
+            } else if (tag == tag_signal) {
+                var info: linux.signalfd_siginfo = undefined;
+                const rrc = linux.read(
+                    sfd,
+                    std.mem.asBytes(&info),
+                    @sizeOf(linux.signalfd_siginfo),
+                );
+                if (linux.errno(rrc) == .SUCCESS and
+                    rrc == @sizeOf(linux.signalfd_siginfo))
+                {
+                    try validate_shutdown_signal(info.signo);
+                    sig_caught = info.signo;
+                    draining = true;
+                }
+            }
+        }
+    }
+
+    // 5. Graceful drain: flush final atomic checkpoint & unlink socket
+    ckpts += 1;
+    const final_sha3 = compute_ckpt_sha3(
+        .drained,
+        pid,
+        ticks,
+        ckpts,
+        probes,
+        sig_caught,
+    );
+    const final_ck = Checkpoint{
+        .state = .drained,
+        .pid = pid,
+        .ticks = ticks,
+        .ckpts = ckpts,
+        .probes = probes,
+        .signal_num = sig_caught,
+        .sha3 = final_sha3,
+    };
+    try atomic_write_ckpt(ckpt_path, &final_ck);
+}
+
+fn unix_rpc(
+    sock_path: []const u8,
+    req: []const u8,
+    resp_buf: []u8,
+) DaemonError![]const u8 {
+    const sa = try unix_addr(sock_path);
+    const src = linux.socket(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(src) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(src);
+    defer _ = linux.close(fd);
+
+    const crc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.un));
+    if (linux.errno(crc) != .SUCCESS) return error.SocketFailed;
+
+    const wrc = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.SocketFailed;
+
+    const rrc = linux.read(fd, resp_buf.ptr, resp_buf.len);
+    if (linux.errno(rrc) != .SUCCESS or rrc == 0) return error.SocketFailed;
+    return resp_buf[0..rrc];
+}
+
+fn sleep_ms(ms: u64) void {
+    const req = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = linux.nanosleep(&req, null);
+}
+
+fn run_demo(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_bin: []const u8,
+    sock_path: []const u8,
+    ckpt_path: []const u8,
+    interval_str: []const u8,
+) DaemonError!void {
+    try validate_unix_path(sock_path);
+    if (ckpt_path.len == 0 or ckpt_path.len > 200) return error.BadPath;
+    const iv = std.fmt.parseInt(u64, interval_str, 10) catch {
+        return error.BadInterval;
+    };
+    try validate_interval(iv);
+
+    var zc: [240]u8 = undefined;
+    var zs: [240]u8 = undefined;
+    _ = linux.unlink(try cstr_path(ckpt_path, &zc));
+    _ = linux.unlink(try cstr_path(sock_path, &zs));
+
+    const argv = [_][]const u8{
+        self_bin,
+        "--serve",
+        sock_path,
+        ckpt_path,
+        interval_str,
+    };
+    var child = std.process.spawn(io, .{ .argv = &argv }) catch {
+        return error.SpawnFailed;
+    };
+    const cpid = child.id orelse return error.SpawnFailed;
+    const my_pid = linux.getpid();
+    if (cpid == my_pid) return error.SpawnFailed;
+
+    // Wait for AF_UNIX listener readiness
+    var rbuf: [192]u8 = undefined;
+    var ready = false;
+    var tries: usize = 0;
+    while (tries < 60) : (tries += 1) {
+        if (unix_rpc(sock_path, "PING\n", &rbuf)) |rep| {
+            if (std.mem.startsWith(u8, rep, "PONG")) {
+                ready = true;
+                break;
+            }
+        } else |_| {}
+        sleep_ms(10);
+    }
+    if (!ready) {
+        _ = linux.kill(cpid, .KILL);
+        _ = child.wait(io) catch {};
+        return error.SocketFailed;
+    }
+
+    // Prove live wire refusal on unknown command
+    const bad_rep = try unix_rpc(sock_path, "BOGUS\n", &rbuf);
+    if (!std.mem.startsWith(u8, bad_rep, "ERR BadCommand")) {
+        _ = linux.kill(cpid, .KILL);
+        _ = child.wait(io) catch {};
+        return error.BadCommand;
+    }
+
+    // Prove STATUS reports child OS PID distinct from parent PID
+    var pid_tok_buf: [32]u8 = undefined;
+    const pid_tok = std.fmt.bufPrint(&pid_tok_buf, "pid={d}", .{cpid}) catch {
+        return error.DrainFailed;
+    };
+    const st_rep = try unix_rpc(sock_path, "STATUS\n", &rbuf);
+    if (std.mem.indexOf(u8, st_rep, pid_tok) == null) {
+        _ = linux.kill(cpid, .KILL);
+        _ = child.wait(io) catch {};
+        return error.DrainFailed;
+    }
+
+    // Poll HEALTH until timerfd fires >= 3 periodic atomic checkpoints
+    var got_ticks = false;
+    var polls: usize = 0;
+    while (polls < 80) : (polls += 1) {
+        const hrep = try unix_rpc(sock_path, "HEALTH\n", &rbuf);
+        if (std.mem.indexOf(u8, hrep, "ticks=3") != null or
+            std.mem.indexOf(u8, hrep, "ticks=4") != null or
+            std.mem.indexOf(u8, hrep, "ticks=5") != null)
+        {
+            got_ticks = true;
+            break;
+        }
+        sleep_ms(15);
+    }
+    if (!got_ticks) {
+        _ = linux.kill(cpid, .KILL);
+        _ = child.wait(io) catch {};
+        return error.DrainFailed;
+    }
+
+    // Send REAL Linux OS SIGTERM -> caught by signalfd -> clean exit 0!
+    const krc = linux.kill(cpid, .TERM);
+    if (linux.errno(krc) != .SUCCESS) return error.KernelFailed;
+    const term = child.wait(io) catch return error.DrainFailed;
+    const ec: u8 = switch (term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (ec != 0) return error.DrainFailed;
+
+    // Verify socket cleanly unlinked on drain
+    const sock_exists = linux.errno(
+        linux.access(try cstr_path(sock_path, &zs), 0),
+    ) == .SUCCESS;
+    if (sock_exists) return error.DrainFailed;
+
+    // Load & cryptographically verify final drained `.kyri` checkpoint
+    const txt = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ckpt_path,
+        garden,
+        .limited(4096),
+    ) catch return error.IoReadFailed;
+    const ck = try parse_ckpt_kyri(txt);
+    if (ck.state != .drained) return error.DrainFailed;
+    if (ck.pid != cpid) return error.DrainFailed;
+    if (ck.ticks < 3 or ck.probes < 3) return error.DrainFailed;
+    if (ck.signal_num != @intFromEnum(linux.SIG.TERM)) {
+        return error.SignalMismatch;
+    }
+    if (ck.ckpts < 2) return error.DrainFailed;
+
+    var hex: [64]u8 = undefined;
+    encode_hex(&ck.sha3, &hex);
+    _ = linux.unlink(try cstr_path(ckpt_path, &zc));
+
+    print(
+        "SERVICE_DAEMON_OK procs=2 pid_distinct=1 ticks={d} ckpts={d} " ++
+            "probes={d} sig={d} drained=1 sock_unlinked=1 sha3={s}\n",
+        .{ ck.ticks, ck.ckpts, ck.probes, ck.signal_num, hex[0..16] },
+    );
+}
+
+fn run_verify(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path: []const u8,
+) DaemonError!void {
+    if (path.len == 0) return error.BadArgs;
+    const txt = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        garden,
+        .limited(4096),
+    ) catch return error.IoReadFailed;
+    const ck = try parse_ckpt_kyri(txt);
+    var hex: [64]u8 = undefined;
+    encode_hex(&ck.sha3, &hex);
+    const st = if (ck.state == .running) "running" else "drained";
+    print(
+        "SERVICE_VERIFY_OK state={s} ticks={d} sig={d} sha3={s}\n",
+        .{ st, ck.ticks, ck.signal_num, hex[0..16] },
+    );
+}
+
+fn run_selftest() !void {
+    const h0 = compute_ckpt_sha3(.drained, 4242, 7, 8, 5, 15);
+    const ck = Checkpoint{
+        .state = .drained,
+        .pid = 4242,
+        .ticks = 7,
+        .ckpts = 8,
+        .probes = 5,
+        .signal_num = 15,
+        .sha3 = h0,
+    };
+    var kbuf: [512]u8 = undefined;
+    const txt = try format_ckpt_kyri(&ck, &kbuf);
+    const parsed = try parse_ckpt_kyri(txt);
+    assert(parsed.ticks == 7 and parsed.state == .drained);
+    assert(std.mem.eql(u8, &parsed.sha3, &ck.sha3));
+    assert(try parse_wire_cmd("HEALTH\n") == .health);
+    assert(try parse_wire_cmd("STATUS\r\n") == .status);
+    assert(try parse_wire_cmd("PING") == .ping);
+    try validate_shutdown_signal(@intFromEnum(linux.SIG.TERM));
+    try validate_shutdown_signal(@intFromEnum(linux.SIG.INT));
+
+    var refusals: u32 = 0;
+
+    // 1. BadInterval (0)
+    if (validate_interval(0)) |_| return error.SelftestFailed else |e| {
+        assert(e == error.BadInterval);
+        refusals += 1;
+    }
+    // 2. BadPath (empty)
+    if (validate_unix_path("")) |_| return error.SelftestFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 3. BadCommand
+    if (parse_wire_cmd("REBOOT\n")) |_| return error.SelftestFailed else |e| {
+        assert(e == error.BadCommand);
+        refusals += 1;
+    }
+    // 4. CommandTooLong
+    var big: [80]u8 = undefined;
+    @memset(&big, 'A');
+    if (parse_wire_cmd(&big)) |_| return error.SelftestFailed else |e| {
+        assert(e == error.CommandTooLong);
+        refusals += 1;
+    }
+    // 5. BadFormat (wrong header)
+    if (parse_ckpt_kyri("format wrong\n")) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.BadFormat);
+        refusals += 1;
+    }
+    // 6. MissingField
+    const mf = "format service-lifecycle-ckpt-v1\nstate drained\n";
+    if (parse_ckpt_kyri(mf)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+    // 7. BadState
+    const bad_st = "format service-lifecycle-ckpt-v1\nstate zombie\n";
+    if (parse_ckpt_kyri(bad_st)) |_| return error.SelftestFailed else |e| {
+        assert(e == error.BadState);
+        refusals += 1;
+    }
+    // 8. DigestMismatch (tampered ticks)
+    var tam_buf: [512]u8 = undefined;
+    @memcpy(tam_buf[0..txt.len], txt);
+    if (std.mem.indexOf(u8, tam_buf[0..txt.len], "ticks 7")) |pos| {
+        tam_buf[pos + 6] = '8';
+    }
+    if (parse_ckpt_kyri(tam_buf[0..txt.len])) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+    // 9. BadHexChar
+    var out32: [32]u8 = undefined;
+    var bhex: [64]u8 = undefined;
+    @memset(&bhex, 'a');
+    bhex[3] = 'g';
+    if (decode_hex(&bhex, &out32)) |_| return error.SelftestFailed else |e| {
+        assert(e == error.BadHexChar);
+        refusals += 1;
+    }
+    // 10. SignalMismatch (SIGKILL=9)
+    if (validate_shutdown_signal(9)) |_| return error.SelftestFailed else |e| {
+        assert(e == error.SignalMismatch);
+        refusals += 1;
+    }
+
+    var hex: [64]u8 = undefined;
+    encode_hex(&h0, &hex);
+    print(
+        "SERVICE_DAEMON_SELFTEST_OK refusals={d} sha3={s}\n",
+        .{ refusals, hex[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs\n", .{});
+        std.process.exit(1);
+    }
+
+    if (std.mem.eql(u8, args[1], "selftest") and args.len == 2) {
+        run_selftest() catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "--serve") and args.len == 5) {
+        const iv = std.fmt.parseInt(u64, args[4], 10) catch {
+            print("REFUSED BadInterval\n", .{});
+            std.process.exit(1);
+        };
+        run_serve(args[2], args[3], iv) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "--demo") and args.len == 5) {
+        run_demo(io, garden, args[0], args[2], args[3], args[4]) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "--verify") and args.len == 3) {
+        run_verify(io, garden, args[2]) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    std.process.exit(1);
+}

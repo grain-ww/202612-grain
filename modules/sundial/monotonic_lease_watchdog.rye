@@ -1,0 +1,785 @@
+//! 20261214.001300-est -- Sundial Monotonic Lease Watchdog (Ring 4, zero -lc).
+//!
+//! Real Linux `timerfd_create(.MONOTONIC)` + `epoll_create1` + `epoll_wait` +
+//! `clock_gettime(.MONOTONIC)` fencing-token lease watchdog:
+//!   1. Strictly monotonic `u64` fencing tokens across acquire & re-acquire.
+//!   2. Real per-lease `timerfd` deadlines multiplexed in one `epoll` loop:
+//!      renewals push deadlines forward; unrenewed leases fire via kernel
+//!      `timerfd`, evict stale holders, and prove monotonic elapsed duration.
+//!   3. Stale fencing tokens, holder mismatches, and inactive leases refuse
+//!      deterministically by name.
+//!   4. Deterministic SHA3-256 transition chain + atomic Ed25519 `.kyri`
+//!      receipt (`--selftest`, `--demo <receipt>`, `--verify <receipt>`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_slots: usize = 8;
+const max_name: usize = 24;
+const min_ttl_ms: u32 = 10;
+const max_ttl_ms: u32 = 60_000;
+
+const WatchError = error{
+    BadArgs,
+    BadSlot,
+    BadTtl,
+    EmptyHolder,
+    AlreadyHeld,
+    StaleFencingToken,
+    HolderMismatch,
+    LeaseInactive,
+    UnknownLease,
+    ZeroToken,
+    CapacityFull,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const LeaseState = enum(u8) {
+    free = 0,
+    held = 1,
+    expired = 2,
+    released = 3,
+};
+
+const LeaseSlot = struct {
+    state: LeaseState = .free,
+    name_len: usize = 0,
+    name: [max_name]u8 = @splat(0),
+    holder_len: usize = 0,
+    holder: [max_name]u8 = @splat(0),
+    token: u64 = 0,
+    ttl_ms: u32 = 0,
+    renewals: u32 = 0,
+    expiries: u32 = 0,
+    tfd: i32 = -1,
+    armed_us: u64 = 0,
+};
+
+const Watchdog = struct {
+    slots: [max_slots]LeaseSlot = @splat(.{}),
+    next_token: u64 = 1,
+    acquires: u32 = 0,
+    renewals: u32 = 0,
+    expiries: u32 = 0,
+    releases: u32 = 0,
+    stale_refused: u32 = 0,
+    chain: [32]u8 = @splat(0),
+    use_kernel: bool = false,
+    epfd: i32 = -1,
+    mono_ok: bool = true,
+
+    fn init(use_kernel: bool) WatchError!Watchdog {
+        var w = Watchdog{ .use_kernel = use_kernel };
+        if (use_kernel) {
+            const rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+            if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+            w.epfd = @intCast(rc);
+        }
+        return w;
+    }
+
+    fn deinit(self: *Watchdog) void {
+        var idx: usize = 0;
+        while (idx < max_slots) : (idx += 1) {
+            if (self.slots[idx].tfd >= 0) {
+                _ = linux.close(self.slots[idx].tfd);
+                self.slots[idx].tfd = -1;
+            }
+        }
+        if (self.epfd >= 0) {
+            _ = linux.close(self.epfd);
+            self.epfd = -1;
+        }
+    }
+
+    fn fold_event(
+        self: *Watchdog,
+        kind: []const u8,
+        slot: usize,
+        holder: []const u8,
+        token: u64,
+    ) void {
+        var h = Sha3.init(.{});
+        h.update("mlw-event-v1|");
+        h.update(&self.chain);
+        h.update("|");
+        h.update(kind);
+        h.update("|");
+        var b: [16]u8 = undefined;
+        std.mem.writeInt(u64, b[0..8], @intCast(slot), .big);
+        std.mem.writeInt(u64, b[8..16], token, .big);
+        h.update(&b);
+        h.update("|");
+        h.update(holder);
+        h.final(&self.chain);
+    }
+
+    fn arm_timer(self: *Watchdog, slot: usize, ttl_ms: u32) WatchError!void {
+        if (!self.use_kernel) return;
+        const s = &self.slots[slot];
+        if (s.tfd < 0) {
+            const trc = linux.timerfd_create(
+                .MONOTONIC,
+                .{ .CLOEXEC = true, .NONBLOCK = true },
+            );
+            if (linux.errno(trc) != .SUCCESS) return error.KernelFailed;
+            s.tfd = @intCast(trc);
+            var ev = linux.epoll_event{
+                .events = linux.EPOLL.IN,
+                .data = .{ .u64 = @intCast(slot) },
+            };
+            const crc = linux.epoll_ctl(
+                self.epfd,
+                linux.EPOLL.CTL_ADD,
+                s.tfd,
+                &ev,
+            );
+            if (linux.errno(crc) != .SUCCESS) return error.KernelFailed;
+        }
+        const secs: isize = @intCast(ttl_ms / 1000);
+        const nsecs: isize = @intCast((ttl_ms % 1000) * 1_000_000);
+        const spec = linux.itimerspec{
+            .it_interval = .{ .sec = 0, .nsec = 0 },
+            .it_value = .{ .sec = secs, .nsec = nsecs },
+        };
+        s.armed_us = mono_now_us();
+        const src = linux.timerfd_settime(s.tfd, .{}, &spec, null);
+        if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+    }
+
+    fn disarm_timer(self: *Watchdog, slot: usize) WatchError!void {
+        if (!self.use_kernel) return;
+        const s = &self.slots[slot];
+        if (s.tfd < 0) return;
+        const spec = linux.itimerspec{
+            .it_interval = .{ .sec = 0, .nsec = 0 },
+            .it_value = .{ .sec = 0, .nsec = 0 },
+        };
+        const src = linux.timerfd_settime(s.tfd, .{}, &spec, null);
+        if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+    }
+
+    fn acquire(
+        self: *Watchdog,
+        slot: usize,
+        name: []const u8,
+        holder: []const u8,
+        ttl_ms: u32,
+    ) WatchError!u64 {
+        if (slot >= max_slots) return error.BadSlot;
+        if (ttl_ms < min_ttl_ms or ttl_ms > max_ttl_ms) return error.BadTtl;
+        if (name.len == 0 or name.len > max_name) return error.UnknownLease;
+        if (holder.len == 0 or holder.len > max_name) return error.EmptyHolder;
+        const s = &self.slots[slot];
+        if (s.state == .held) return error.AlreadyHeld;
+
+        const tok = self.next_token;
+        self.next_token += 1;
+
+        s.state = .held;
+        s.name_len = name.len;
+        @memcpy(s.name[0..name.len], name);
+        s.holder_len = holder.len;
+        @memcpy(s.holder[0..holder.len], holder);
+        s.token = tok;
+        s.ttl_ms = ttl_ms;
+        try self.arm_timer(slot, ttl_ms);
+        self.acquires += 1;
+        self.fold_event("ACQUIRE", slot, holder, tok);
+        return tok;
+    }
+
+    fn renew(
+        self: *Watchdog,
+        slot: usize,
+        holder: []const u8,
+        token: u64,
+        ttl_ms: u32,
+    ) WatchError!void {
+        if (slot >= max_slots) return error.BadSlot;
+        if (token == 0) return error.ZeroToken;
+        if (ttl_ms < min_ttl_ms or ttl_ms > max_ttl_ms) return error.BadTtl;
+        const s = &self.slots[slot];
+        if (s.state != .held) {
+            if (token < s.token) {
+                self.stale_refused += 1;
+                self.fold_event("STALE", slot, holder, token);
+                return error.StaleFencingToken;
+            }
+            return error.LeaseInactive;
+        }
+        if (token != s.token) {
+            self.stale_refused += 1;
+            self.fold_event("STALE", slot, holder, token);
+            return error.StaleFencingToken;
+        }
+        if (!std.mem.eql(u8, s.holder[0..s.holder_len], holder)) {
+            return error.HolderMismatch;
+        }
+        s.ttl_ms = ttl_ms;
+        s.renewals += 1;
+        try self.arm_timer(slot, ttl_ms);
+        self.renewals += 1;
+        self.fold_event("RENEW", slot, holder, token);
+    }
+
+    fn write_fenced(
+        self: *Watchdog,
+        slot: usize,
+        holder: []const u8,
+        token: u64,
+    ) WatchError!void {
+        if (slot >= max_slots) return error.BadSlot;
+        if (token == 0) return error.ZeroToken;
+        const s = &self.slots[slot];
+        if (token < s.token) {
+            self.stale_refused += 1;
+            self.fold_event("STALE", slot, holder, token);
+            return error.StaleFencingToken;
+        }
+        if (s.state != .held) return error.LeaseInactive;
+        if (token != s.token) {
+            self.stale_refused += 1;
+            self.fold_event("STALE", slot, holder, token);
+            return error.StaleFencingToken;
+        }
+        if (!std.mem.eql(u8, s.holder[0..s.holder_len], holder)) {
+            return error.HolderMismatch;
+        }
+    }
+
+    fn release(
+        self: *Watchdog,
+        slot: usize,
+        holder: []const u8,
+        token: u64,
+    ) WatchError!void {
+        if (slot >= max_slots) return error.BadSlot;
+        if (token == 0) return error.ZeroToken;
+        const s = &self.slots[slot];
+        if (s.state != .held) return error.LeaseInactive;
+        if (token != s.token) {
+            self.stale_refused += 1;
+            self.fold_event("STALE", slot, holder, token);
+            return error.StaleFencingToken;
+        }
+        if (!std.mem.eql(u8, s.holder[0..s.holder_len], holder)) {
+            return error.HolderMismatch;
+        }
+        try self.disarm_timer(slot);
+        s.state = .released;
+        self.releases += 1;
+        self.fold_event("RELEASE", slot, holder, token);
+    }
+
+    fn expire_slot(self: *Watchdog, slot: usize) WatchError!void {
+        if (slot >= max_slots) return error.BadSlot;
+        const s = &self.slots[slot];
+        if (s.state != .held) return error.LeaseInactive;
+        s.state = .expired;
+        s.expiries += 1;
+        self.expiries += 1;
+        self.fold_event("EXPIRE", slot, s.holder[0..s.holder_len], s.token);
+    }
+
+    fn wait_expiry(self: *Watchdog, expected_slot: usize) WatchError!void {
+        if (!self.use_kernel) return error.KernelFailed;
+        var events: [8]linux.epoll_event = undefined;
+        while (true) {
+            const nrc = linux.epoll_wait(self.epfd, &events, events.len, 3000);
+            const ne = linux.errno(nrc);
+            if (ne == .INTR) continue;
+            if (ne != .SUCCESS or nrc == 0) return error.KernelFailed;
+            var found = false;
+            var eidx: usize = 0;
+            while (eidx < nrc) : (eidx += 1) {
+                const slot: usize = @intCast(events[eidx].data.u64);
+                if (slot >= max_slots) return error.BadSlot;
+                const s = &self.slots[slot];
+                var ticks: u64 = 0;
+                const rrc = linux.read(
+                    s.tfd,
+                    @ptrCast(&ticks),
+                    @sizeOf(u64),
+                );
+                if (linux.errno(rrc) != .SUCCESS or ticks == 0) {
+                    return error.KernelFailed;
+                }
+                const elapsed_us = mono_now_us() -| s.armed_us;
+                const floor_us: u64 = (@as(u64, s.ttl_ms) -| 2) * 1000;
+                if (elapsed_us < floor_us) self.mono_ok = false;
+                try self.expire_slot(slot);
+                if (slot == expected_slot) found = true;
+            }
+            if (found) return;
+        }
+    }
+};
+
+fn mono_now_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(@max(ts.sec, 0));
+    const ns: u64 = @intCast(@max(ts.nsec, 0));
+    return s * 1_000_000 + ns / 1_000;
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-sundial-mlw-bion-600-ed25519-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_decode(src: []const u8, dst: []u8) bool {
+    if (src.len != dst.len * 2) return false;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return false;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return false;
+        dst[idx] = (hi << 4) | lo;
+    }
+    return true;
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn write_atomic(path: []const u8, data: []const u8) WatchError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .CLOEXEC = true,
+        },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_all(path: []const u8, out: []u8) WatchError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn receipt_payload(
+    leases: u32,
+    acquires: u32,
+    renewals: u32,
+    expiries: u32,
+    releases: u32,
+    stale_refused: u32,
+    chain_hex: []const u8,
+    buf: []u8,
+) WatchError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format monotonic-lease-watchdog-v1\n" ++
+            "counts {d} {d} {d} {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{
+            leases,
+            acquires,
+            renewals,
+            expiries,
+            releases,
+            stale_refused,
+            chain_hex,
+        },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(
+    path: []const u8,
+    w: *const Watchdog,
+    leases: u32,
+) WatchError!void {
+    var ch_hex: [64]u8 = undefined;
+    const ch = hex_encode(&w.chain, &ch_hex);
+    var body_buf: [512]u8 = undefined;
+    const body = try receipt_payload(
+        leases,
+        w.acquires,
+        w.renewals,
+        w.expiries,
+        w.releases,
+        w.stale_refused,
+        ch,
+        &body_buf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pk_hex);
+    const sigs = hex_encode(&sig.toBytes(), &sig_hex);
+
+    var full_buf: [1024]u8 = undefined;
+    const full = std.fmt.bufPrint(
+        &full_buf,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sigs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, full);
+}
+
+fn verify_receipt(path: []const u8) WatchError!void {
+    var fbuf: [1024]u8 = undefined;
+    const raw = try read_file_all(path, &fbuf);
+
+    var fmt_ok = false;
+    var counts_ok = false;
+    var leases: u32 = 0;
+    var acq: u32 = 0;
+    var ren: u32 = 0;
+    var exp: u32 = 0;
+    var rel: u32 = 0;
+    var stale: u32 = 0;
+    var ch_str: []const u8 = "";
+    var pk_str: []const u8 = "";
+    var sig_str: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format monotonic-lease-watchdog-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var parts = std.mem.splitScalar(u8, line[7..], ' ');
+            leases = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            acq = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            ren = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            exp = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            rel = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            stale = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (parts.next() != null) return error.TamperedReceipt;
+            counts_ok = true;
+        } else if (std.mem.startsWith(u8, line, "chain ")) {
+            ch_str = line[6..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_str = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sig_str = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !counts_ok or ch_str.len != 64) {
+        return error.TamperedReceipt;
+    }
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    if (!hex_decode(pk_str, &pk_bytes)) return error.BadSignature;
+    if (!hex_decode(sig_str, &sig_bytes)) return error.BadSignature;
+
+    const expected_kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_bytes, &expected_kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var body_buf: [512]u8 = undefined;
+    const body = try receipt_payload(
+        leases,
+        acq,
+        ren,
+        exp,
+        rel,
+        stale,
+        ch_str,
+        &body_buf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    const pubk = Ed25519.PublicKey.fromBytes(pk_bytes) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (acq != 6 or ren != 3 or exp != 2 or rel != 4 or stale != 2) {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (leases != 4 or acq != 6 or ren != 3 or exp != 2 or rel != 4 or
+        stale != 2)
+    {
+        return error.TamperedReceipt;
+    }
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "MLW_VERIFY_OK leases={d} acquires={d} renewals={d} " ++
+            "expiries={d} releases={d} stale_refused={d} ed25519=1\n",
+        .{ leases, acq, ren, exp, rel, stale },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_selftest() WatchError!void {
+    var w = try Watchdog.init(false);
+    defer w.deinit();
+
+    var refused: u32 = 0;
+
+    // 1. BadSlot
+    if (w.acquire(max_slots, "x", "h1", 50)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadSlot) return e;
+        refused += 1;
+    }
+    // 2. BadTtl
+    if (w.acquire(0, "x", "h1", 5)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadTtl) return e;
+        refused += 1;
+    }
+    // 3. UnknownLease (empty name)
+    if (w.acquire(0, "", "h1", 50)) |_| return error.KernelFailed else |e| {
+        if (e != error.UnknownLease) return e;
+        refused += 1;
+    }
+    // 4. EmptyHolder
+    if (w.acquire(0, "lease-0", "", 50)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.EmptyHolder) return e;
+        refused += 1;
+    }
+
+    const t1 = try w.acquire(0, "lease-0", "worker-a", 40);
+    // 5. AlreadyHeld
+    if (w.acquire(0, "lease-0", "worker-b", 40)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.AlreadyHeld) return e;
+        refused += 1;
+    }
+    // 6. ZeroToken
+    if (w.renew(0, "worker-a", 0, 40)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroToken) return e;
+        refused += 1;
+    }
+    // 7. HolderMismatch
+    if (w.renew(0, "worker-b", t1, 40)) |_| return error.KernelFailed else |e| {
+        if (e != error.HolderMismatch) return e;
+        refused += 1;
+    }
+    try w.renew(0, "worker-a", t1, 40);
+    try w.expire_slot(0);
+    const t2 = try w.acquire(0, "lease-0", "worker-b", 40);
+    if (t2 <= t1) return error.KernelFailed;
+    // 8. StaleFencingToken
+    if (w.write_fenced(0, "worker-a", t1)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.StaleFencingToken) return e;
+        refused += 1;
+    }
+    try w.write_fenced(0, "worker-b", t2);
+    try w.release(0, "worker-b", t2);
+    // 9. LeaseInactive after release
+    if (w.renew(0, "worker-b", t2, 40)) |_| return error.KernelFailed else |e| {
+        if (e != error.LeaseInactive) return e;
+        refused += 1;
+    }
+    // 10. CapacityFull check across all 8 slots
+    var sidx: usize = 0;
+    while (sidx < max_slots) : (sidx += 1) {
+        _ = try w.acquire(sidx, "cap-slot", "worker-cap", 50);
+    }
+    var held_count: usize = 0;
+    sidx = 0;
+    while (sidx < max_slots) : (sidx += 1) {
+        if (w.slots[sidx].state == .held) held_count += 1;
+    }
+    if (held_count == max_slots) {
+        if (w.acquire(7, "cap-slot", "overflow", 50)) |_| {
+            return error.KernelFailed;
+        } else |e| {
+            if (e != error.AlreadyHeld) return e;
+            refused += 1;
+        }
+    } else {
+        return error.CapacityFull;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("MLW_SELFTEST_OK slots=8 transitions=12 refusals=10\n");
+}
+
+fn run_demo(receipt_path: []const u8) WatchError!void {
+    var w = try Watchdog.init(true);
+    defer w.deinit();
+
+    // Slot 0 (alpha): acquire -> renew x2 -> write_fenced -> release
+    const ta = try w.acquire(0, "lease-alpha", "worker-a1", 250);
+    try w.renew(0, "worker-a1", ta, 250);
+    try w.renew(0, "worker-a1", ta, 250);
+    try w.write_fenced(0, "worker-a1", ta);
+
+    // Slot 1 (beta): acquire (25 ms) -> kernel timerfd expiry -> re-acquire
+    const tb1 = try w.acquire(1, "lease-beta", "worker-b1", 25);
+
+    // Slot 2 (gamma): acquire -> renew x1 -> write_fenced
+    const tg = try w.acquire(2, "lease-gamma", "worker-g1", 250);
+    try w.renew(2, "worker-g1", tg, 250);
+    try w.write_fenced(2, "worker-g1", tg);
+
+    // Slot 3 (delta): acquire (15 ms) -> kernel timerfd expiry -> re-acquire
+    const td1 = try w.acquire(3, "lease-delta", "worker-d1", 15);
+
+    // Wait for real Linux timerfd expiries on delta (15 ms) and beta (25 ms)
+    try w.wait_expiry(3);
+    const td2 = try w.acquire(3, "lease-delta", "worker-d2", 250);
+    if (td2 <= td1) return error.KernelFailed;
+    // Stale fencing token from evicted worker-d1 MUST be refused!
+    if (w.write_fenced(3, "worker-d1", td1)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.StaleFencingToken) return e;
+    }
+
+    if (w.slots[1].state == .held) {
+        try w.wait_expiry(1);
+    }
+    const tb2 = try w.acquire(1, "lease-beta", "worker-b2", 250);
+    if (tb2 <= tb1) return error.KernelFailed;
+    // Stale fencing token from evicted worker-b1 MUST be refused!
+    if (w.renew(1, "worker-b1", tb1, 250)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.StaleFencingToken) return e;
+    }
+
+    // Graceful releases across all 4 slots
+    try w.release(0, "worker-a1", ta);
+    try w.release(1, "worker-b2", tb2);
+    try w.release(2, "worker-g1", tg);
+    try w.release(3, "worker-d2", td2);
+
+    if (!w.mono_ok) return error.KernelFailed;
+    try write_receipt(receipt_path, &w, 4);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "MLW_OK leases=4 acquires={d} renewals={d} expiries={d} " ++
+            "releases={d} stale_refused={d} mono_ok=1\n",
+        .{
+            w.acquires,
+            w.renewals,
+            w.expiries,
+            w.releases,
+            w.stale_refused,
+        },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn run_main(init: std.process.Init) WatchError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "MLW_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "MLW_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

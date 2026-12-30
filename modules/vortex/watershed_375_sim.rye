@@ -1,0 +1,461 @@
+//! modules/vortex/watershed_375_sim.rye -- 8-Core 375-Watershed Ecological
+//! Civic Hydrology & Conserved Mycelium Social-Profit Simulator (Ring 3).
+//!
+//! Stamp: `20261205.204615`
+//! Models `375` micro-watersheds (`15` river basins x `25` micro-watersheds)
+//! inside a bounded Ring-0 Tally `Region` (`65536 B`), uniting canopy sponge
+//! hydrology (`infiltration + runoff == 1000`), permeable civic work bounds
+//! (`safety >= 2.0x`, `infiltration >= 600`, `colloquium >= 300/375`), and
+//! strictly conserved `WOOD`/`DAR`/`NALA` basin dividend treasuries (`drift=0`)
+//! across `8` parallel Oregon worker threads (`std.Thread.spawn`, zero `-lc`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261205.204615";
+const nl: u8 = 10;
+
+pub const num_basins: usize = 15;
+pub const sheds_per_basin: usize = 25;
+pub const total_sheds: usize = num_basins * sheds_per_basin; // 375
+pub const num_lanes: usize = 8;
+pub const num_div_tokens: usize = 3; // 0=WOOD, 1=DAR, 2=NALA
+pub const basin_treasury_init: u64 = 300_000;
+pub const expected_per_token: u64 = basin_treasury_init * num_basins; // 4.5M
+pub const expected_combined: u64 = expected_per_token * num_div_tokens; // 13.5M
+pub const min_safety_permille: u32 = 2000;
+pub const min_permeable_permille: u32 = 600;
+pub const colloquium_quorum: u32 = 300;
+pub const default_seasons: u32 = 4;
+pub const max_seasons: u32 = 48;
+pub const region_cap: usize = 65536;
+
+pub const VortexError = error{
+    WaterMassDrift,
+    DividendDrift,
+    SafetyFactorLow,
+    ImpermeableRunoffRisk,
+    ColloquiumQuorumShort,
+    InvalidSeasonCount,
+    InvalidLanePartition,
+    InvalidSignature,
+};
+
+pub const ShedState = struct {
+    canopy_layers: u32,
+    humus_permille: u32,
+    ambient_deci_c: i32,
+    rain_total_mm: u64,
+    retained_mm: u64,
+    runoff_mm: u64,
+    cooling_deci_c: i32,
+    draw_pa: u32,
+    dividends: [num_div_tokens]u64,
+};
+
+pub const BasinState = struct {
+    treasury: [num_div_tokens]u64,
+    root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    b_start: usize,
+    b_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .b_start = 0, .b_end = 2 },
+    .{ .b_start = 2, .b_end = 4 },
+    .{ .b_start = 4, .b_end = 6 },
+    .{ .b_start = 6, .b_end = 8 },
+    .{ .b_start = 8, .b_end = 10 },
+    .{ .b_start = 10, .b_end = 12 },
+    .{ .b_start = 12, .b_end = 14 },
+    .{ .b_start = 14, .b_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) VortexError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].b_start != next or lanes[i].b_end <= lanes[i].b_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].b_end;
+    }
+    if (next != num_basins) return error.InvalidLanePartition;
+}
+
+pub fn check_civic_work(
+    safety_permille: u32,
+    infiltration_permille: u32,
+    colloquium_yes: u32,
+) VortexError!void {
+    if (safety_permille < min_safety_permille) return error.SafetyFactorLow;
+    if (infiltration_permille < min_permeable_permille) {
+        return error.ImpermeableRunoffRisk;
+    }
+    if (colloquium_yes < colloquium_quorum) {
+        return error.ColloquiumQuorumShort;
+    }
+}
+
+pub const VortexWorld = struct {
+    backing: [region_cap]u8,
+    region: Region,
+    sheds: []ShedState,
+    basins: []BasinState,
+
+    pub fn init(self: *VortexWorld) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const s_bytes = self.region.alloc(total_sheds * @sizeOf(ShedState))
+            catch unreachable;
+        const b_bytes = self.region.alloc(num_basins * @sizeOf(BasinState))
+            catch unreachable;
+        self.sheds = @as(
+            [*]ShedState,
+            @ptrCast(@alignCast(s_bytes.ptr)),
+        )[0..total_sheds];
+        self.basins = @as(
+            [*]BasinState,
+            @ptrCast(@alignCast(b_bytes.ptr)),
+        )[0..num_basins];
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+
+        var b: usize = 0;
+        while (b < num_basins) : (b += 1) {
+            var t: usize = 0;
+            while (t < num_div_tokens) : (t += 1) {
+                self.basins[b].treasury[t] = basin_treasury_init;
+            }
+            self.basins[b].root = @splat(0);
+            var s: usize = 0;
+            while (s < sheds_per_basin) : (s += 1) {
+                const idx = b * sheds_per_basin + s;
+                self.sheds[idx] = .{
+                    .canopy_layers = @intCast(2 + ((b + s) % 3)),
+                    .humus_permille = @intCast(500 + ((b * 17 + s * 13) % 400)),
+                    .ambient_deci_c = @intCast(280 + ((b * 7 + s * 3) % 120)),
+                    .rain_total_mm = 0,
+                    .retained_mm = 0,
+                    .runoff_mm = 0,
+                    .cooling_deci_c = 0,
+                    .draw_pa = 0,
+                    .dividends = .{ 0, 0, 0 },
+                };
+            }
+        }
+    }
+
+    pub fn hash_basin(self: *const VortexWorld, b: usize) [32]u8 {
+        assert(b < num_basins);
+        var h = Sha3_256.init(.{});
+        h.update("vortex-375-basin-v1:");
+        var gb = [_]u8{@intCast(b)};
+        h.update(&gb);
+        var t: usize = 0;
+        while (t < num_div_tokens) : (t += 1) {
+            var b8: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b8, self.basins[b].treasury[t], .little);
+            h.update(&b8);
+        }
+        const base = b * sheds_per_basin;
+        var s: usize = 0;
+        while (s < sheds_per_basin) : (s += 1) {
+            const sh = &self.sheds[base + s];
+            var b8: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b8, sh.retained_mm, .little);
+            h.update(&b8);
+            std.mem.writeInt(u64, &b8, sh.runoff_mm, .little);
+            h.update(&b8);
+            var k: usize = 0;
+            while (k < num_div_tokens) : (k += 1) {
+                std.mem.writeInt(u64, &b8, sh.dividends[k], .little);
+                h.update(&b8);
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn verify_conservation(self: *const VortexWorld) VortexError!u64 {
+        var total_retained: u64 = 0;
+        var combined_div: u64 = 0;
+        var b: usize = 0;
+        while (b < num_basins) : (b += 1) {
+            var sum_tok = self.basins[b].treasury;
+            const base = b * sheds_per_basin;
+            var s: usize = 0;
+            while (s < sheds_per_basin) : (s += 1) {
+                const sh = &self.sheds[base + s];
+                if (sh.retained_mm + sh.runoff_mm != sh.rain_total_mm) {
+                    return error.WaterMassDrift;
+                }
+                total_retained += sh.retained_mm;
+                var t: usize = 0;
+                while (t < num_div_tokens) : (t += 1) {
+                    sum_tok[t] += sh.dividends[t];
+                }
+            }
+            var t: usize = 0;
+            while (t < num_div_tokens) : (t += 1) {
+                if (sum_tok[t] != basin_treasury_init) {
+                    return error.DividendDrift;
+                }
+                combined_div += sum_tok[t];
+            }
+        }
+        if (combined_div != expected_combined) return error.DividendDrift;
+        return total_retained;
+    }
+
+    pub fn world_root(self: *const VortexWorld) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("vortex-375-world-root-v1:");
+        var b: usize = 0;
+        while (b < num_basins) : (b += 1) h.update(&self.basins[b].root);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+const LaneCtx = struct {
+    world: *VortexWorld,
+    lane: LaneSlice,
+    seasons: u32,
+};
+
+fn step_lane(ctx: *LaneCtx) void {
+    var b = ctx.lane.b_start;
+    while (b < ctx.lane.b_end) : (b += 1) {
+        const base = b * sheds_per_basin;
+        var seas: u32 = 0;
+        while (seas < ctx.seasons) : (seas += 1) {
+            var s: usize = 0;
+            while (s < sheds_per_basin) : (s += 1) {
+                var sh = &ctx.world.sheds[base + s];
+                const layers: u32 = @min(sh.canopy_layers, 4);
+                const humus: u32 = @min(sh.humus_permille, 1000);
+                const raw_inf: u32 = 100 + layers * 140 + (humus * 220) / 1000;
+                const inf: u32 = @min(raw_inf, 950);
+                const rain: u64 = 80 + ((b * 11 + s * 7 + seas * 19) % 140);
+                const ret: u64 = (rain * inf) / 1000;
+                const run: u64 = rain - ret;
+                sh.rain_total_mm += rain;
+                sh.retained_mm += ret;
+                sh.runoff_mm += run;
+                sh.cooling_deci_c = @intCast(layers * 35 + (humus * 30) / 1000);
+                sh.draw_pa = layers * layers * 45 + (humus / 20);
+                // Regenerative humus grows boundedly up to 950 permille.
+                if (sh.humus_permille + 5 <= 950) sh.humus_permille += 5;
+
+                // Conserved social-profit dividends from basin treasury.
+                const d_wood: u64 = @min(
+                    ret / 2 + layers * 10,
+                    ctx.world.basins[b].treasury[0],
+                );
+                const d_dar: u64 = @min(
+                    @as(u64, sh.draw_pa) / 10 + 5,
+                    ctx.world.basins[b].treasury[1],
+                );
+                const d_nala: u64 = @min(
+                    @as(u64, @intCast(sh.cooling_deci_c)) / 2 + 4,
+                    ctx.world.basins[b].treasury[2],
+                );
+                ctx.world.basins[b].treasury[0] -= d_wood;
+                ctx.world.basins[b].treasury[1] -= d_dar;
+                ctx.world.basins[b].treasury[2] -= d_nala;
+                sh.dividends[0] += d_wood;
+                sh.dividends[1] += d_dar;
+                sh.dividends[2] += d_nala;
+            }
+        }
+        ctx.world.basins[b].root = ctx.world.hash_basin(b);
+    }
+}
+
+pub fn run_serial(world: *VortexWorld, seasons: u32) VortexError![32]u8 {
+    if (seasons < 1 or seasons > max_seasons) return error.InvalidSeasonCount;
+    try validate_lanes(&canonical_lanes);
+    world.init();
+    var l: usize = 0;
+    while (l < num_lanes) : (l += 1) {
+        var ctx = LaneCtx{
+            .world = world,
+            .lane = canonical_lanes[l],
+            .seasons = seasons,
+        };
+        step_lane(&ctx);
+    }
+    _ = try world.verify_conservation();
+    return world.world_root();
+}
+
+pub fn run_parallel(world: *VortexWorld, seasons: u32) !([32]u8) {
+    if (seasons < 1 or seasons > max_seasons) return error.InvalidSeasonCount;
+    try validate_lanes(&canonical_lanes);
+    world.init();
+    var ctxs: [num_lanes]LaneCtx = undefined;
+    var threads: [num_lanes]std.Thread = undefined;
+    var l: usize = 0;
+    while (l < num_lanes) : (l += 1) {
+        ctxs[l] = .{
+            .world = world,
+            .lane = canonical_lanes[l],
+            .seasons = seasons,
+        };
+        threads[l] = try std.Thread.spawn(.{}, step_lane, .{&ctxs[l]});
+    }
+    l = 0;
+    while (l < num_lanes) : (l += 1) threads[l].join();
+    _ = try world.verify_conservation();
+    return world.world_root();
+}
+
+fn verify_signed_root(
+    root: [32]u8,
+    sig_bytes: [64]u8,
+    pk: Ed25519.PublicKey,
+) VortexError!void {
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(&root, pk) catch return error.InvalidSignature;
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn expect_err(res: anyerror!void, want: VortexError) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator, seasons: u32) !u8 {
+    const w_ser = try garden.create(VortexWorld);
+    const w_par = try garden.create(VortexWorld);
+
+    const ser_root = try run_serial(w_ser, seasons);
+    const par_root = try run_parallel(w_par, seasons);
+    if (!std.mem.eql(u8, &ser_root, &par_root)) {
+        return error.ParallelRootDiverged;
+    }
+    const retained = try w_par.verify_conservation();
+
+    // Sign and verify the Vortex 375-watershed root with deterministic Ed25519.
+    const seed: [32]u8 = @splat(0x37);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    const sig = try kp.sign(&par_root, null);
+    try verify_signed_root(par_root, sig.toBytes(), kp.public_key);
+
+    // 8 named ecological, civic, & conservation refusals proven!
+    var refusals: u32 = 0;
+
+    // 1. WaterMassDrift.
+    w_par.sheds[0].retained_mm += 1;
+    try expect_err(
+        if (w_par.verify_conservation()) |_| {} else |e| e,
+        error.WaterMassDrift,
+    );
+    w_par.sheds[0].retained_mm -= 1;
+    refusals += 1;
+
+    // 2. DividendDrift.
+    w_par.basins[0].treasury[0] += 1;
+    try expect_err(
+        if (w_par.verify_conservation()) |_| {} else |e| e,
+        error.DividendDrift,
+    );
+    w_par.basins[0].treasury[0] -= 1;
+    refusals += 1;
+
+    // 3-5. Civic work gates: safety, permeability, colloquium 300/375 quorum.
+    try check_civic_work(2500, 750, 340);
+    try expect_err(check_civic_work(1800, 750, 340), error.SafetyFactorLow);
+    refusals += 1;
+    try expect_err(
+        check_civic_work(2500, 400, 340),
+        error.ImpermeableRunoffRisk,
+    );
+    refusals += 1;
+    try expect_err(
+        check_civic_work(2500, 750, 299),
+        error.ColloquiumQuorumShort,
+    );
+    refusals += 1;
+
+    // 6. InvalidSeasonCount.
+    try expect_err(
+        if (run_serial(w_ser, 0)) |_| {} else |e| e,
+        error.InvalidSeasonCount,
+    );
+    refusals += 1;
+
+    // 7. InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[7].b_end = 14;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. InvalidSignature.
+    var bad_sig = sig.toBytes();
+    bad_sig[0] ^= 0xff;
+    try expect_err(
+        verify_signed_root(par_root, bad_sig, kp.public_key),
+        error.InvalidSignature,
+    );
+    refusals += 1;
+
+    assert(refusals == 8);
+    var hex: [64]u8 = undefined;
+    const hstr = hex_digest(par_root, &hex);
+    print(
+        "GREEN: watershed_375_sim -- 375 sheds (15x25), {d} lanes, " ++
+            "{d} seasons, Tally {d}/{d} B, retained={d} mm, drift=0 ({d}), " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            seasons,
+            w_par.region.used(),
+            w_par.region.capacity(),
+            retained,
+            expected_combined,
+            hstr[0..16],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var seasons: u32 = default_seasons;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--seasons")) {
+        seasons = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadSeasons{c}", .{nl});
+            return 1;
+        };
+        if (seasons < 1 or seasons > max_seasons) {
+            print("REFUSED SeasonsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    }
+    return run_selftest(garden, seasons);
+}

@@ -1,0 +1,925 @@
+//! modules/pond/apps/con_buffer.rye -- Conifer (`con`) Tally-backed text
+//! buffer, Kakoune multi-selection engine, bounded undo ring, and registers.
+//!
+//! Stamp: `20261205.202632`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0
+//! (`tally_region.rye -> ../../tally/region.rye`, zero climbs). Zero `ncurses`,
+//! zero unbounded heap: text bytes and undo snapshots live inside Tally
+//! `Region` gardens with explicit `used() + remaining() == capacity()`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const con_buffer_version = "20261205.202632";
+
+pub const max_buf_bytes: u32 = 16384;
+pub const max_sels: u32 = 256;
+pub const max_reg_bytes: u32 = 4096;
+pub const max_undo: u32 = 32;
+pub const max_undo_bytes: u32 = 4096;
+pub const max_regex_tokens: u32 = 64;
+pub const max_regex_steps: u32 = 4096;
+
+pub const ConError = error{
+    BufferFull,
+    SelectionCapReached,
+    ReadOnlyBuffer,
+    EmptyBuffer,
+    InvalidRange,
+    InvalidUtf8,
+    UndoEmpty,
+    RedoEmpty,
+    PatternNotFound,
+    UnknownCommand,
+    UnsavedChanges,
+    NoMatches,
+    NonAsciiByte,
+    LineOver80Cols,
+    UnbalancedDelimiter,
+    InvalidRegister,
+    InvalidPattern,
+    PatternTooComplex,
+    StepBudgetExceeded,
+};
+
+pub const RegexQuant = enum(u8) {
+    one,
+    zero_or_more,
+    one_or_more,
+    zero_or_one,
+};
+
+pub const RegexAtom = enum(u8) {
+    lit,
+    any,
+    bol,
+    eol,
+    digit,
+    non_digit,
+    word,
+    non_word,
+    space,
+    non_space,
+    class,
+};
+
+pub const RegexTok = struct {
+    atom: RegexAtom,
+    quant: RegexQuant,
+    ch: u8,
+    bits: [4]u64,
+};
+
+pub const RegexMatch = struct {
+    lo: u32,
+    hi_ex: u32,
+};
+
+fn is_rx_digit(c: u8) bool {
+    return c >= '0' and c <= '9';
+}
+
+fn is_rx_word(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_';
+}
+
+fn is_rx_space(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn set_bit(bits: *[4]u64, c: u8) void {
+    bits[c >> 6] |= @as(u64, 1) << @as(u6, @intCast(c & 63));
+}
+
+fn has_bit(bits: *const [4]u64, c: u8) bool {
+    return (bits[c >> 6] & (@as(u64, 1) << @as(u6, @intCast(c & 63)))) != 0;
+}
+
+fn set_class_range(bits: *[4]u64, a: u8, b: u8) void {
+    var c: u16 = a;
+    while (c <= b) : (c += 1) {
+        set_bit(bits, @intCast(c));
+    }
+}
+
+fn set_class_pred(bits: *[4]u64, kind: u8) void {
+    var c: u16 = 0;
+    while (c < 256) : (c += 1) {
+        const ch: u8 = @intCast(c);
+        const hit = switch (kind) {
+            'd' => is_rx_digit(ch),
+            'D' => !is_rx_digit(ch),
+            'w' => is_rx_word(ch),
+            'W' => !is_rx_word(ch),
+            's' => is_rx_space(ch),
+            'S' => !is_rx_space(ch),
+            else => false,
+        };
+        if (hit) set_bit(bits, ch);
+    }
+}
+
+fn tok_matches_byte(t: *const RegexTok, c: u8) bool {
+    return switch (t.atom) {
+        .lit => c == t.ch,
+        .any => c != '\n',
+        .digit => is_rx_digit(c),
+        .non_digit => !is_rx_digit(c),
+        .word => is_rx_word(c),
+        .non_word => !is_rx_word(c),
+        .space => is_rx_space(c),
+        .non_space => !is_rx_space(c),
+        .class => has_bit(&t.bits, c),
+        .bol, .eol => false,
+    };
+}
+
+/// Bounded zero-heap regex engine for Kakoune `s`, `S`, `<a-k>`, `<a-K>`, `/`.
+/// Supports `^`, `$`, `.`, `*`, `+`, `?`, `\d`/`\w`/`\s` (+ uppercase),
+/// escaped literals, and `[a-z]`/`[^...]` classes with hard ReDoS step cap.
+pub const ConRegex = struct {
+    toks: [max_regex_tokens]RegexTok,
+    len: u32,
+
+    pub fn compile(pat: []const u8) ConError!ConRegex {
+        if (pat.len == 0) return error.PatternNotFound;
+        var rx: ConRegex = undefined;
+        rx.len = 0;
+        var i: usize = 0;
+        while (i < pat.len) {
+            const c = pat[i];
+            if (c == '*' or c == '+' or c == '?') {
+                if (rx.len == 0) return error.InvalidPattern;
+                return error.PatternTooComplex;
+            }
+            if (rx.len >= max_regex_tokens) return error.PatternTooComplex;
+            var tok = RegexTok{
+                .atom = .lit,
+                .quant = .one,
+                .ch = 0,
+                .bits = .{ 0, 0, 0, 0 },
+            };
+            if (c == '^') {
+                tok.atom = .bol;
+                i += 1;
+            } else if (c == '$') {
+                tok.atom = .eol;
+                i += 1;
+            } else if (c == '.') {
+                tok.atom = .any;
+                i += 1;
+            } else if (c == '\\') {
+                if (i + 1 >= pat.len) return error.InvalidPattern;
+                const esc = pat[i + 1];
+                i += 2;
+                switch (esc) {
+                    'd' => tok.atom = .digit,
+                    'D' => tok.atom = .non_digit,
+                    'w' => tok.atom = .word,
+                    'W' => tok.atom = .non_word,
+                    's' => tok.atom = .space,
+                    'S' => tok.atom = .non_space,
+                    'n' => {
+                        tok.atom = .lit;
+                        tok.ch = '\n';
+                    },
+                    't' => {
+                        tok.atom = .lit;
+                        tok.ch = '\t';
+                    },
+                    'r' => {
+                        tok.atom = .lit;
+                        tok.ch = '\r';
+                    },
+                    else => {
+                        tok.atom = .lit;
+                        tok.ch = esc;
+                    },
+                }
+            } else if (c == '[') {
+                tok.atom = .class;
+                i += 1;
+                var neg = false;
+                if (i < pat.len and pat[i] == '^') {
+                    neg = true;
+                    i += 1;
+                }
+                var items: u32 = 0;
+                var closed = false;
+                while (i < pat.len) {
+                    if (pat[i] == ']' and items > 0) {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if (pat[i] == ']' and items == 0) {
+                        return error.InvalidPattern;
+                    }
+                    var ch_val: u8 = 0;
+                    var is_pred = false;
+                    if (pat[i] == '\\') {
+                        if (i + 1 >= pat.len) return error.InvalidPattern;
+                        const e = pat[i + 1];
+                        i += 2;
+                        if (e == 'd' or e == 'D' or e == 'w' or e == 'W' or
+                            e == 's' or e == 'S')
+                        {
+                            set_class_pred(&tok.bits, e);
+                            is_pred = true;
+                        } else if (e == 'n') {
+                            ch_val = '\n';
+                        } else if (e == 't') {
+                            ch_val = '\t';
+                        } else if (e == 'r') {
+                            ch_val = '\r';
+                        } else {
+                            ch_val = e;
+                        }
+                    } else {
+                        ch_val = pat[i];
+                        i += 1;
+                    }
+                    if (!is_pred) {
+                        if (i + 1 < pat.len and pat[i] == '-' and
+                            pat[i + 1] != ']')
+                        {
+                            i += 1;
+                            var end_ch = pat[i];
+                            i += 1;
+                            if (end_ch == '\\') {
+                                if (i >= pat.len) return error.InvalidPattern;
+                                end_ch = switch (pat[i]) {
+                                    'n' => '\n',
+                                    't' => '\t',
+                                    'r' => '\r',
+                                    else => pat[i],
+                                };
+                                i += 1;
+                            }
+                            if (ch_val > end_ch) return error.InvalidPattern;
+                            set_class_range(&tok.bits, ch_val, end_ch);
+                        } else {
+                            set_bit(&tok.bits, ch_val);
+                        }
+                    }
+                    items += 1;
+                }
+                if (!closed) return error.InvalidPattern;
+                if (neg) {
+                    tok.bits[0] = ~tok.bits[0];
+                    tok.bits[1] = ~tok.bits[1];
+                    tok.bits[2] = ~tok.bits[2];
+                    tok.bits[3] = ~tok.bits[3];
+                }
+            } else {
+                tok.atom = .lit;
+                tok.ch = c;
+                i += 1;
+            }
+
+            // Parse optional quantifier (`*`, `+`, `?`) on non-anchor atoms.
+            if (i < pat.len and
+                (pat[i] == '*' or pat[i] == '+' or pat[i] == '?'))
+            {
+                if (tok.atom == .bol or tok.atom == .eol) {
+                    return error.InvalidPattern;
+                }
+                tok.quant = switch (pat[i]) {
+                    '*' => .zero_or_more,
+                    '+' => .one_or_more,
+                    '?' => .zero_or_one,
+                    else => unreachable,
+                };
+                i += 1;
+            }
+            rx.toks[rx.len] = tok;
+            rx.len += 1;
+        }
+        return rx;
+    }
+
+    fn match_rec(
+        self: *const ConRegex,
+        ti: u32,
+        buf: []const u8,
+        seg_lo: u32,
+        seg_hi_ex: u32,
+        pos: u32,
+        steps: *u32,
+    ) ConError!?u32 {
+        if (steps.* >= max_regex_steps) return error.StepBudgetExceeded;
+        steps.* += 1;
+        if (ti == self.len) return pos;
+
+        const t = &self.toks[ti];
+        if (t.atom == .bol) {
+            if (pos == seg_lo or (pos > 0 and buf[pos - 1] == '\n')) {
+                return self.match_rec(
+                    ti + 1,
+                    buf,
+                    seg_lo,
+                    seg_hi_ex,
+                    pos,
+                    steps,
+                );
+            }
+            return null;
+        }
+        if (t.atom == .eol) {
+            if (pos == seg_hi_ex or (pos < seg_hi_ex and buf[pos] == '\n')) {
+                return self.match_rec(
+                    ti + 1,
+                    buf,
+                    seg_lo,
+                    seg_hi_ex,
+                    pos,
+                    steps,
+                );
+            }
+            return null;
+        }
+
+        switch (t.quant) {
+            .one => {
+                if (pos < seg_hi_ex and tok_matches_byte(t, buf[pos])) {
+                    return self.match_rec(
+                        ti + 1,
+                        buf,
+                        seg_lo,
+                        seg_hi_ex,
+                        pos + 1,
+                        steps,
+                    );
+                }
+                return null;
+            },
+            .zero_or_one => {
+                if (pos < seg_hi_ex and tok_matches_byte(t, buf[pos])) {
+                    if (try self.match_rec(
+                        ti + 1,
+                        buf,
+                        seg_lo,
+                        seg_hi_ex,
+                        pos + 1,
+                        steps,
+                    )) |end_p| {
+                        return end_p;
+                    }
+                }
+                return self.match_rec(
+                    ti + 1,
+                    buf,
+                    seg_lo,
+                    seg_hi_ex,
+                    pos,
+                    steps,
+                );
+            },
+            .zero_or_more, .one_or_more => {
+                const min_rep: u32 = if (t.quant == .one_or_more) 1 else 0;
+                var end_p = pos;
+                while (end_p < seg_hi_ex and tok_matches_byte(t, buf[end_p])) {
+                    end_p += 1;
+                }
+                if (end_p - pos < min_rep) return null;
+                var cur = end_p;
+                while (true) {
+                    if (try self.match_rec(
+                        ti + 1,
+                        buf,
+                        seg_lo,
+                        seg_hi_ex,
+                        cur,
+                        steps,
+                    )) |hit| {
+                        return hit;
+                    }
+                    if (cur == pos + min_rep) break;
+                    cur -= 1;
+                }
+                return null;
+            },
+        }
+    }
+
+    pub fn find_next(
+        self: *const ConRegex,
+        buf: []const u8,
+        seg_lo: u32,
+        seg_hi_ex: u32,
+        start: u32,
+        allow_empty: bool,
+    ) ConError!?RegexMatch {
+        var p = start;
+        while (p <= seg_hi_ex) : (p += 1) {
+            var steps: u32 = 0;
+            if (try self.match_rec(0, buf, seg_lo, seg_hi_ex, p, &steps)) |ep| {
+                if (ep > p or allow_empty) {
+                    return .{ .lo = p, .hi_ex = ep };
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn matches_any(
+        self: *const ConRegex,
+        buf: []const u8,
+        seg_lo: u32,
+        seg_hi_ex: u32,
+    ) ConError!bool {
+        return (try self.find_next(buf, seg_lo, seg_hi_ex, seg_lo, true)) !=
+            null;
+    }
+};
+
+/// Inclusive character selection `[min(anchor, cursor)..max(anchor, cursor)]`,
+/// matching Kakoune's object-first cursor model.
+pub const Sel = struct {
+    anchor: u32,
+    cursor: u32,
+
+    pub fn lo(self: Sel) u32 {
+        return @min(self.anchor, self.cursor);
+    }
+
+    pub fn hi(self: Sel) u32 {
+        return @max(self.anchor, self.cursor);
+    }
+
+    pub fn flipped(self: Sel) Sel {
+        return .{ .anchor = self.cursor, .cursor = self.anchor };
+    }
+};
+
+pub const UndoSnap = struct {
+    len: u32,
+    sel_count: u32,
+    main_sel: u32,
+    data: [max_undo_bytes]u8,
+    sels: [max_sels]Sel,
+};
+
+pub const ConBuffer = struct {
+    backing: [max_buf_bytes]u8,
+    region: Region,
+    text: []u8,
+    len: u32,
+    readonly: bool,
+    dirty: bool,
+    sels: [max_sels]Sel,
+    sel_count: u32,
+    main_sel: u32,
+    reg: [max_reg_bytes]u8,
+    reg_len: u32,
+    undo_buf: [max_undo]UndoSnap,
+    undo_len: u32,
+    redo_buf: [max_undo]UndoSnap,
+    redo_len: u32,
+
+    pub fn init(self: *ConBuffer) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        self.text = self.region.alloc(max_buf_bytes) catch unreachable;
+        self.len = 0;
+        self.readonly = false;
+        self.dirty = false;
+        self.sels[0] = .{ .anchor = 0, .cursor = 0 };
+        self.sel_count = 1;
+        self.main_sel = 0;
+        self.reg_len = 0;
+        self.undo_len = 0;
+        self.redo_len = 0;
+        // invariant: Tally region capacity is strictly conserved.
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+        assert(self.text.len == max_buf_bytes);
+    }
+
+    pub fn slice(self: *const ConBuffer) []const u8 {
+        assert(self.len <= max_buf_bytes);
+        return self.text[0..self.len];
+    }
+
+    pub fn load_bytes(self: *ConBuffer, src: []const u8) ConError!void {
+        if (src.len > max_buf_bytes) return error.BufferFull;
+        if (!std.unicode.utf8ValidateSlice(src)) return error.InvalidUtf8;
+        if (src.len > 0) @memcpy(self.text[0..src.len], src);
+        self.len = @intCast(src.len);
+        self.dirty = false;
+        self.sels[0] = .{ .anchor = 0, .cursor = 0 };
+        self.sel_count = 1;
+        self.main_sel = 0;
+        self.undo_len = 0;
+        self.redo_len = 0;
+        assert(self.len == src.len);
+    }
+
+    pub fn clamp_pos(self: *const ConBuffer, pos: u32) u32 {
+        if (self.len == 0) return 0;
+        return @min(pos, self.len - 1);
+    }
+
+    pub fn sel_text(self: *const ConBuffer, s: Sel) ConError![]const u8 {
+        if (self.len == 0) return error.EmptyBuffer;
+        const a = s.lo();
+        const b = s.hi();
+        if (b >= self.len or a > b) return error.InvalidRange;
+        return self.text[a .. b + 1];
+    }
+
+    pub fn push_undo(self: *ConBuffer) void {
+        if (self.len > max_undo_bytes) return;
+        if (self.undo_len == max_undo) {
+            var i: u32 = 1;
+            while (i < max_undo) : (i += 1) {
+                self.undo_buf[i - 1] = self.undo_buf[i];
+            }
+            self.undo_len = max_undo - 1;
+        }
+        var snap = &self.undo_buf[self.undo_len];
+        snap.len = self.len;
+        snap.sel_count = self.sel_count;
+        snap.main_sel = self.main_sel;
+        if (self.len > 0) {
+            @memcpy(snap.data[0..self.len], self.text[0..self.len]);
+        }
+        var j: u32 = 0;
+        while (j < self.sel_count) : (j += 1) snap.sels[j] = self.sels[j];
+        self.undo_len += 1;
+        self.redo_len = 0;
+        assert(self.undo_len <= max_undo);
+    }
+
+    pub fn undo(self: *ConBuffer) ConError!void {
+        if (self.readonly) return error.ReadOnlyBuffer;
+        if (self.undo_len == 0) return error.UndoEmpty;
+        if (self.len <= max_undo_bytes and self.redo_len < max_undo) {
+            var r = &self.redo_buf[self.redo_len];
+            r.len = self.len;
+            r.sel_count = self.sel_count;
+            r.main_sel = self.main_sel;
+            if (self.len > 0) {
+                @memcpy(r.data[0..self.len], self.text[0..self.len]);
+            }
+            var k: u32 = 0;
+            while (k < self.sel_count) : (k += 1) r.sels[k] = self.sels[k];
+            self.redo_len += 1;
+        }
+        self.undo_len -= 1;
+        const snap = &self.undo_buf[self.undo_len];
+        self.len = snap.len;
+        if (snap.len > 0) {
+            @memcpy(self.text[0..snap.len], snap.data[0..snap.len]);
+        }
+        self.sel_count = snap.sel_count;
+        self.main_sel = snap.main_sel;
+        var j: u32 = 0;
+        while (j < snap.sel_count) : (j += 1) self.sels[j] = snap.sels[j];
+        self.dirty = true;
+    }
+
+    pub fn redo(self: *ConBuffer) ConError!void {
+        if (self.readonly) return error.ReadOnlyBuffer;
+        if (self.redo_len == 0) return error.RedoEmpty;
+        if (self.len <= max_undo_bytes and self.undo_len < max_undo) {
+            var u = &self.undo_buf[self.undo_len];
+            u.len = self.len;
+            u.sel_count = self.sel_count;
+            u.main_sel = self.main_sel;
+            if (self.len > 0) {
+                @memcpy(u.data[0..self.len], self.text[0..self.len]);
+            }
+            var k: u32 = 0;
+            while (k < self.sel_count) : (k += 1) u.sels[k] = self.sels[k];
+            self.undo_len += 1;
+        }
+        self.redo_len -= 1;
+        const snap = &self.redo_buf[self.redo_len];
+        self.len = snap.len;
+        if (snap.len > 0) {
+            @memcpy(self.text[0..snap.len], snap.data[0..snap.len]);
+        }
+        self.sel_count = snap.sel_count;
+        self.main_sel = snap.main_sel;
+        var j: u32 = 0;
+        while (j < snap.sel_count) : (j += 1) self.sels[j] = snap.sels[j];
+        self.dirty = true;
+    }
+
+    /// Sort selections ascending by `lo` and merge overlaps while keeping
+    /// `main_sel` valid (`sel_count >= 1`).
+    pub fn normalize_sels(self: *ConBuffer) void {
+        assert(self.sel_count >= 1 and self.sel_count <= max_sels);
+        var i: u32 = 0;
+        while (i < self.sel_count) : (i += 1) {
+            self.sels[i].anchor = self.clamp_pos(self.sels[i].anchor);
+            self.sels[i].cursor = self.clamp_pos(self.sels[i].cursor);
+        }
+        // Insertion sort (bounded by max_sels = 256).
+        i = 1;
+        while (i < self.sel_count) : (i += 1) {
+            const key = self.sels[i];
+            var j: u32 = i;
+            while (j > 0 and self.sels[j - 1].lo() > key.lo()) : (j -= 1) {
+                self.sels[j] = self.sels[j - 1];
+            }
+            self.sels[j] = key;
+        }
+        var out: u32 = 0;
+        i = 0;
+        while (i < self.sel_count) : (i += 1) {
+            if (out == 0) {
+                self.sels[0] = self.sels[i];
+                out = 1;
+            } else if (self.sels[i].lo() <= self.sels[out - 1].hi()) {
+                const prev = self.sels[out - 1];
+                const new_lo = @min(prev.lo(), self.sels[i].lo());
+                const new_hi = @max(prev.hi(), self.sels[i].hi());
+                self.sels[out - 1] = .{ .anchor = new_lo, .cursor = new_hi };
+            } else {
+                self.sels[out] = self.sels[i];
+                out += 1;
+            }
+        }
+        self.sel_count = out;
+        if (self.main_sel >= self.sel_count) {
+            self.main_sel = self.sel_count - 1;
+        }
+        assert(self.sel_count >= 1 and self.main_sel < self.sel_count);
+    }
+
+    pub fn insert_at(
+        self: *ConBuffer,
+        pos: u32,
+        ins: []const u8,
+    ) ConError!void {
+        if (self.readonly) return error.ReadOnlyBuffer;
+        if (pos > self.len) return error.InvalidRange;
+        if (ins.len == 0) return;
+        if (self.len + ins.len > max_buf_bytes) return error.BufferFull;
+        if (!std.unicode.utf8ValidateSlice(ins)) return error.InvalidUtf8;
+        const tail_len = self.len - pos;
+        if (tail_len > 0) {
+            var k: u32 = tail_len;
+            while (k > 0) : (k -= 1) {
+                self.text[pos + ins.len + k - 1] = self.text[pos + k - 1];
+            }
+        }
+        @memcpy(self.text[pos .. pos + ins.len], ins);
+        self.len += @intCast(ins.len);
+        self.dirty = true;
+        assert(self.len <= max_buf_bytes);
+    }
+
+    pub fn delete_range(self: *ConBuffer, lo: u32, hi_excl: u32) ConError!void {
+        if (self.readonly) return error.ReadOnlyBuffer;
+        if (lo > hi_excl or hi_excl > self.len) return error.InvalidRange;
+        const count = hi_excl - lo;
+        if (count == 0) return;
+        const tail = self.len - hi_excl;
+        var k: u32 = 0;
+        while (k < tail) : (k += 1) {
+            self.text[lo + k] = self.text[hi_excl + k];
+        }
+        self.len -= count;
+        self.dirty = true;
+        assert(self.len <= max_buf_bytes);
+    }
+
+    pub fn yank_main(self: *ConBuffer) ConError!void {
+        const s = try self.sel_text(self.sels[self.main_sel]);
+        const n: u32 = @intCast(@min(s.len, max_reg_bytes));
+        @memcpy(self.reg[0..n], s[0..n]);
+        self.reg_len = n;
+    }
+
+    pub fn reg_slice(self: *const ConBuffer) []const u8 {
+        return self.reg[0..self.reg_len];
+    }
+
+    /// Delete every active selection right-to-left so earlier offsets stay
+    /// invariant; yanks main selection first (Kakoune `d` / `c` law). When
+    /// `keep_eof` is true (`c`), preserves `lo == len` for end-of-buffer edit.
+    pub fn delete_all_sels(self: *ConBuffer, keep_eof: bool) ConError!void {
+        if (self.readonly) return error.ReadOnlyBuffer;
+        if (self.len == 0) return error.EmptyBuffer;
+        self.normalize_sels();
+        try self.yank_main();
+        self.push_undo();
+        var i: u32 = self.sel_count;
+        while (i > 0) {
+            i -= 1;
+            const lo = self.sels[i].lo();
+            const hi_ex = @min(self.sels[i].hi() + 1, self.len);
+            const count = hi_ex - lo;
+            try self.delete_range(lo, hi_ex);
+            self.sels[i] = .{ .anchor = lo, .cursor = lo };
+            var j: u32 = i + 1;
+            while (j < self.sel_count) : (j += 1) {
+                self.sels[j].anchor -= count;
+                self.sels[j].cursor -= count;
+            }
+        }
+        if (!keep_eof) self.normalize_sels();
+    }
+
+    /// Insert `ins` before (`after == false`) or after (`after == true`)
+    /// every active selection right-to-left, keeping multi-cursors exact.
+    pub fn insert_all_sels(
+        self: *ConBuffer,
+        ins: []const u8,
+        after: bool,
+    ) ConError!void {
+        if (self.readonly) return error.ReadOnlyBuffer;
+        if (ins.len == 0) return;
+        const delta: u32 = @intCast(ins.len);
+        const need = @as(u64, self.len) + @as(u64, delta) * self.sel_count;
+        if (need > max_buf_bytes) return error.BufferFull;
+        self.push_undo();
+        var i: u32 = self.sel_count;
+        while (i > 0) {
+            i -= 1;
+            const s = self.sels[i];
+            const at: u32 = if (self.len == 0)
+                0
+            else if (after)
+                @min(s.hi() + 1, self.len)
+            else
+                @min(s.lo(), self.len);
+            try self.insert_at(at, ins);
+            // Shift this and all later selections forward by delta.
+            var j: u32 = i + 1;
+            while (j < self.sel_count) : (j += 1) {
+                self.sels[j].anchor += delta;
+                self.sels[j].cursor += delta;
+            }
+            if (after) {
+                self.sels[i] = .{
+                    .anchor = at,
+                    .cursor = at + delta - 1,
+                };
+            } else {
+                self.sels[i] = .{
+                    .anchor = at + delta,
+                    .cursor = at + delta,
+                };
+            }
+        }
+        self.normalize_sels();
+    }
+
+    pub fn line_start(self: *const ConBuffer, pos: u32) u32 {
+        if (self.len == 0) return 0;
+        var p = self.clamp_pos(pos);
+        while (p > 0 and self.text[p - 1] != '\n') : (p -= 1) {}
+        return p;
+    }
+
+    pub fn line_end(self: *const ConBuffer, pos: u32) u32 {
+        if (self.len == 0) return 0;
+        var p = self.clamp_pos(pos);
+        while (p + 1 < self.len and self.text[p] != '\n') : (p += 1) {}
+        return p;
+    }
+
+    pub fn select_all(self: *ConBuffer) ConError!void {
+        if (self.len == 0) return error.EmptyBuffer;
+        self.sels[0] = .{ .anchor = 0, .cursor = self.len - 1 };
+        self.sel_count = 1;
+        self.main_sel = 0;
+    }
+
+    /// Kakoune `<a-s>`: split every selection on newlines into per-line spans.
+    pub fn split_on_newlines(self: *ConBuffer) ConError!void {
+        if (self.len == 0) return error.EmptyBuffer;
+        self.normalize_sels();
+        var next: [max_sels]Sel = undefined;
+        var out: u32 = 0;
+        var i: u32 = 0;
+        while (i < self.sel_count) : (i += 1) {
+            const lo = self.sels[i].lo();
+            const hi = self.sels[i].hi();
+            var start = lo;
+            var p = lo;
+            while (p <= hi) : (p += 1) {
+                if (self.text[p] == '\n' or p == hi) {
+                    const end = if (self.text[p] == '\n' and p > start)
+                        p - 1
+                    else
+                        p;
+                    if (out >= max_sels) return error.SelectionCapReached;
+                    next[out] = .{ .anchor = start, .cursor = end };
+                    out += 1;
+                    start = p + 1;
+                }
+            }
+        }
+        if (out == 0) return error.NoMatches;
+        var k: u32 = 0;
+        while (k < out) : (k += 1) self.sels[k] = next[k];
+        self.sel_count = out;
+        self.main_sel = 0;
+        self.normalize_sels();
+    }
+
+    /// Kakoune `s`: select every non-overlapping bounded-regex match of `pat`
+    /// inside the current selections.
+    pub fn select_matches(self: *ConBuffer, pat: []const u8) ConError!void {
+        if (self.len == 0) return error.EmptyBuffer;
+        const rx = try ConRegex.compile(pat);
+        self.normalize_sels();
+        var next: [max_sels]Sel = undefined;
+        var out: u32 = 0;
+        var i: u32 = 0;
+        while (i < self.sel_count) : (i += 1) {
+            const lo = self.sels[i].lo();
+            const hi_ex = self.sels[i].hi() + 1;
+            var p = lo;
+            while (p < hi_ex) {
+                const hit = try rx.find_next(
+                    self.text,
+                    lo,
+                    hi_ex,
+                    p,
+                    false,
+                ) orelse break;
+                if (out >= max_sels) return error.SelectionCapReached;
+                next[out] = .{ .anchor = hit.lo, .cursor = hit.hi_ex - 1 };
+                out += 1;
+                p = hit.hi_ex;
+            }
+        }
+        if (out == 0) return error.PatternNotFound;
+        var k: u32 = 0;
+        while (k < out) : (k += 1) self.sels[k] = next[k];
+        self.sel_count = out;
+        self.main_sel = 0;
+        self.normalize_sels();
+    }
+
+    /// Kakoune `S`: split each active selection on every bounded-regex match
+    /// of `pat`, keeping pieces around the delimiter.
+    pub fn split_matches(self: *ConBuffer, pat: []const u8) ConError!void {
+        if (self.len == 0) return error.EmptyBuffer;
+        const rx = try ConRegex.compile(pat);
+        self.normalize_sels();
+        var next: [max_sels]Sel = undefined;
+        var out: u32 = 0;
+        var i: u32 = 0;
+        while (i < self.sel_count) : (i += 1) {
+            const lo = self.sels[i].lo();
+            const hi_ex = self.sels[i].hi() + 1;
+            var seg = lo;
+            var p = lo;
+            while (p < hi_ex) {
+                const hit = try rx.find_next(
+                    self.text,
+                    lo,
+                    hi_ex,
+                    p,
+                    false,
+                ) orelse break;
+                if (hit.lo > seg) {
+                    if (out >= max_sels) return error.SelectionCapReached;
+                    next[out] = .{ .anchor = seg, .cursor = hit.lo - 1 };
+                    out += 1;
+                }
+                p = hit.hi_ex;
+                seg = p;
+            }
+            if (seg < hi_ex) {
+                if (out >= max_sels) return error.SelectionCapReached;
+                next[out] = .{ .anchor = seg, .cursor = hi_ex - 1 };
+                out += 1;
+            }
+        }
+        if (out == 0) return error.NoMatches;
+        var k: u32 = 0;
+        while (k < out) : (k += 1) self.sels[k] = next[k];
+        self.sel_count = out;
+        self.main_sel = 0;
+        self.normalize_sels();
+    }
+
+    /// Kakoune `C`: duplicate the last selection onto the next line at the same
+    /// column when a next line stands.
+    pub fn copy_sel_down(self: *ConBuffer) ConError!void {
+        if (self.len == 0) return error.EmptyBuffer;
+        if (self.sel_count >= max_sels) return error.SelectionCapReached;
+        const last = self.sels[self.sel_count - 1];
+        const cur_ls = self.line_start(last.cursor);
+        const col = last.cursor - cur_ls;
+        const cur_le = self.line_end(last.cursor);
+        if (cur_le + 1 >= self.len) return error.NoMatches;
+        const next_ls = cur_le + 1;
+        const next_le = self.line_end(next_ls);
+        const target = @min(next_ls + col, next_le);
+        self.sels[self.sel_count] = .{ .anchor = target, .cursor = target };
+        self.sel_count += 1;
+        self.main_sel = self.sel_count - 1;
+        self.normalize_sels();
+    }
+};

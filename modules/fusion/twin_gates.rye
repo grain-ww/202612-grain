@@ -1,0 +1,507 @@
+//! modules/fusion/twin_gates.rye -- the gates of the design twin, in one run.
+//!
+//! Stamp: `20261201.040500` -- the twin room `active-designing-2/` holds one
+//! living page per topic, and each page passes these gates before a commit
+//! lands it:
+//!   1. width     every line within 80 columns,
+//!   2. ASCII     plain 7-bit ASCII (a tab is the one control byte allowed),
+//!   3. Radiant   0.0% prose negation, read by `radiant_zero_neg_check.rye`
+//!                (imported here, so the word list keeps one home),
+//!   4. bounds    at most 400 lines in a page and at most 64 pages in the room,
+//!   5. header    a title line, the six fields Language, Stamp, Voice, Style,
+//!                Status, and Shelf, a stamp of the shape YYYYMMDD.HHMMSS, a
+//!                plain shelf name that the shelf list of
+//!                `perpetuate-ledger.kyri` holds (when the room holds a
+//!                ledger), and a Room mark (checkable, vision, or mixed) in the
+//!                header block,
+//!   6. flat      no folder inside the room.
+//! The door `README.md` and the generated index `index.md` (written by
+//! `twin_index.rye`) meet gates 1 to 4 and 6; they stand outside the page count
+//! and the header check. Files that are not Markdown (the perpetuate ledger)
+//! keep their own witness.
+//!
+//!   twin_gates selftest | [ROOM]
+//!
+//! `twin_gates selftest` proves the gates on embedded text, welcome and
+//! refusal together. `twin_gates` reads `active-designing-2/` and any other
+//! room named on the command line, which the Rishi witness uses to plant
+//! violations in a pen.
+//!
+//! TAME bounds: at most 64 pages and two doors, 64 KiB read per file, 400 lines
+//! per page, 80 bytes per line, all static.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const radiant = @import("radiant_zero_neg_check.rye");
+
+pub const version = "20261201.040500";
+const nl: u8 = 10;
+const cr: u8 = 13;
+
+const max_pages: usize = 64;
+const max_lines: u32 = 400;
+const max_line: usize = 80;
+const read_cap: usize = 65536;
+const default_room = "active-designing-2";
+const door_name = "README.md";
+const index_name = "index.md";
+const ledger_name = "perpetuate-ledger.kyri";
+
+pub const GateError = error{
+    LineTooLong,
+    NonAscii,
+    BannedWord,
+    PageTooLong,
+    TooManyPages,
+    NotFlat,
+    MissingTitle,
+    MissingField,
+    BadStamp,
+    BadShelf,
+    MissingRoom,
+    NoDoor,
+    UnknownShelf,
+};
+
+const max_shelves: usize = 16;
+
+const field_names = [_][]const u8{
+    "Language", "Stamp", "Voice", "Style", "Status", "Shelf",
+};
+
+// Where the last refusal stood: the file, the line, and the missing field.
+var bad_file: []const u8 = "";
+var bad_line: u32 = 0;
+var bad_field: []const u8 = "";
+
+/// One file of the room: its name and its bytes.
+pub const Page = struct {
+    name: []const u8,
+    text: []const u8,
+};
+
+pub const Tally = struct {
+    pages: u32,
+    longest: u32,
+};
+
+fn count_lines(text: []const u8) u32 {
+    // invariant: a read file is bounded, so its line count fits a u32.
+    assert(text.len <= read_cap);
+    var n: u32 = 0;
+    for (text) |c| {
+        if (c == nl) n += 1;
+    }
+    if (text.len > 0 and text[text.len - 1] != nl) n += 1;
+    assert(n <= text.len);
+    return n;
+}
+
+fn line_shape(line: []const u8) GateError!void {
+    // invariant: the width bound is the tree's 80 columns of plain ASCII.
+    assert(max_line == 80);
+    if (line.len > max_line) return error.LineTooLong;
+    for (line) |c| if (c > 126 or (c < 32 and c != 9)) return error.NonAscii;
+    assert(line.len <= max_line);
+}
+
+/// The lines of the page before its first rule or second-level heading.
+fn header_block(text: []const u8) []const u8 {
+    var at: usize = 0;
+    // invariant: the walk stays inside the text and ends at its last line.
+    assert(text.len <= read_cap);
+    while (at < text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, at, nl) orelse text.len;
+        const line = text[at..end];
+        if (std.mem.startsWith(u8, line, "## ")) return text[0..at];
+        if (std.mem.eql(u8, line, "---")) return text[0..at];
+        at = end + 1;
+    }
+    return text;
+}
+
+/// The text after `**NAME:** ` on the line that opens with that field.
+fn find_field(head: []const u8, name: []const u8) ?[]const u8 {
+    var buf: [24]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&buf, "**{s}:** ", .{name}) catch {
+        return null;
+    };
+    // invariant: a field name is short, so its prefix fits the buffer.
+    assert(prefix.len >= 6);
+    var it = std.mem.splitScalar(u8, head, nl);
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, prefix)) {
+            const value = std.mem.trim(u8, line[prefix.len..], " \t\r");
+            assert(value.len <= line.len);
+            return value;
+        }
+    }
+    return null;
+}
+
+fn is_digits(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return s.len > 0;
+}
+
+/// A stamp reads as a code span of the shape `YYYYMMDD.HHMMSS`.
+fn stamp_ok(value: []const u8) bool {
+    if (value.len < 17 or value[0] != '`' or value[16] != '`') return false;
+    const s = value[1..16];
+    assert(s.len == 15);
+    return is_digits(s[0..8]) and s[8] == '.' and is_digits(s[9..15]);
+}
+
+/// A shelf is plain lowercase words, as in `docs and rooms`.
+fn shelf_ok(value: []const u8) bool {
+    if (value.len == 0 or value.len > 40) return false;
+    if (!std.ascii.isLower(value[0])) return false;
+    for (value) |c| {
+        const ok = std.ascii.isLower(c) or std.ascii.isDigit(c) or c == ' ';
+        if (!ok) return false;
+    }
+    return value[value.len - 1] != ' ';
+}
+
+fn room_marked(head: []const u8) bool {
+    const marks = [_][]const u8{
+        "Room: checkable", "Room: vision", "Room: mixed",
+    };
+    // invariant: three marks, each read as a plain substring of the header.
+    assert(marks.len == 3);
+    for (marks) |m| {
+        if (std.mem.indexOf(u8, head, m) != null) return true;
+    }
+    return false;
+}
+
+fn shelf_listed(shelves: []const []const u8, name: []const u8) bool {
+    // invariant: an empty list means the room holds no ledger to read.
+    assert(shelves.len <= max_shelves);
+    if (shelves.len == 0) return true;
+    for (shelves) |s| if (std.mem.eql(u8, s, name)) return true;
+    return false;
+}
+
+fn check_header(text: []const u8, shelves: []const []const u8) GateError!void {
+    if (!std.mem.startsWith(u8, text, "# ")) return error.MissingTitle;
+    const head = header_block(text);
+    // invariant: the header block is a prefix of the page.
+    assert(head.len <= text.len);
+    for (field_names) |f| {
+        if (find_field(head, f) == null) {
+            bad_field = f;
+            return error.MissingField;
+        }
+    }
+    if (!stamp_ok(find_field(head, "Stamp").?)) return error.BadStamp;
+    const shelf = find_field(head, "Shelf").?;
+    if (!shelf_ok(shelf)) return error.BadShelf;
+    if (!shelf_listed(shelves, shelf)) return error.UnknownShelf;
+    if (!room_marked(head)) return error.MissingRoom;
+}
+
+/// Holds one file to the gates. A door skips the header check. Returns the
+/// line count of the file.
+pub fn check_text(
+    name: []const u8,
+    text: []const u8,
+    door: bool,
+    shelves: []const []const u8,
+) GateError!u32 {
+    var lines: u32 = 0;
+    bad_file = name;
+    bad_line = 0;
+    bad_field = "";
+    assert(name.len > 0);
+    assert(text.len <= read_cap);
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        lines += 1;
+        bad_line = lines;
+        try line_shape(std.mem.trimEnd(u8, raw, &[_]u8{cr}));
+    }
+    bad_line = 0;
+    const total = count_lines(text);
+    if (total > max_lines) return error.PageTooLong;
+    _ = radiant.check_zero_negation(name, text) catch return error.BannedWord;
+    if (!door) try check_header(text, shelves);
+    return total;
+}
+
+/// Holds the room to the gates: the door, then each page, then the bound on
+/// the page count.
+pub fn check_room(
+    pages: []const Page,
+    doors: []const Page,
+    shelves: []const []const u8,
+) GateError!Tally {
+    var longest: u32 = 0;
+    // invariant: the page table is the static one, so a longer slice is the
+    // room outgrowing its bound.
+    if (pages.len > max_pages) return error.TooManyPages;
+    assert(pages.len <= max_pages);
+    for (doors) |d| {
+        const n = try check_text(d.name, d.text, true, shelves);
+        if (n > longest) longest = n;
+    }
+    for (pages) |p| {
+        const n = try check_text(p.name, p.text, false, shelves);
+        if (n > longest) longest = n;
+    }
+    return .{ .pages = @intCast(pages.len), .longest = longest };
+}
+
+/// The shelf names of a ledger header: each `shelf CODE name words` line.
+fn read_shelves(text: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, nl);
+    // invariant: the list is the static one, and the header ends at the rows.
+    assert(out.len == max_shelves);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "perpetuate ")) break;
+        if (!std.mem.startsWith(u8, line, "shelf ")) continue;
+        const rest = line[6..];
+        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+        if (n >= out.len) break;
+        out[n] = std.mem.trim(u8, rest[sp + 1 ..], " \t");
+        n += 1;
+    }
+    assert(n <= out.len);
+    return n;
+}
+
+fn less_than(_: void, a: Page, b: Page) bool {
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+/// Reads the room at `dir_path`: the door, the pages, and the flat rule.
+fn read_room(
+    io: std.Io,
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    pages: []Page,
+    doors: []Page,
+    door_n: *usize,
+) !usize {
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    door_n.* = 0;
+    // invariant: one slot more than the bound, so a 65th page is seen.
+    assert(pages.len == max_pages + 1);
+    assert(doors.len >= 2);
+    while (try it.next(io)) |e| {
+        if (e.kind == .directory) {
+            bad_file = try a.dupe(u8, e.name);
+            return error.NotFlat;
+        }
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.name, ".md")) continue;
+        const name = try a.dupe(u8, e.name);
+        const text = try dir.readFileAlloc(io, e.name, a, .limited(read_cap));
+        const is_door = std.mem.eql(u8, name, door_name);
+        if (is_door or std.mem.eql(u8, name, index_name)) {
+            if (door_n.* >= doors.len) return error.TooManyPages;
+            doors[door_n.*] = .{ .name = name, .text = text };
+            door_n.* += 1;
+            continue;
+        }
+        if (n >= pages.len) return error.TooManyPages;
+        pages[n] = .{ .name = name, .text = text };
+        n += 1;
+    }
+    std.sort.pdq(Page, pages[0..n], {}, less_than);
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// The gates prove themselves on embedded text, welcome and refusal together.
+// ---------------------------------------------------------------------------
+
+const hd_title = "# Sample Page -- A Design That Passes the Gates\n\n";
+const hd_lang = "**Language:** EN\n";
+const hd_stamp = "**Stamp:** `20261201.040500` (EST)\n";
+const hd_voice = "**Voice:** Kyri / Reya\n";
+const hd_style = "**Style:** Gauge + Radiant (`0.0%` prose negation)\n";
+const hd_status = "**Status:** Living (`Room: vision` -- a plain reason)\n";
+const hd_shelf = "**Shelf:** docs and rooms\n";
+const body = "\n## What It Is\n\nA plain sentence that leads with what\n" ++
+    "holds.\n";
+
+const good_page = hd_title ++ hd_lang ++ hd_stamp ++ hd_voice ++ hd_style ++
+    hd_status ++ hd_shelf ++ body;
+const good_door = "# Door -- The Room\n\nA plain door that greets a reader.\n";
+
+fn expect_page(want: GateError, text: []const u8) GateError!void {
+    const none = [_][]const u8{};
+    return expect_shelved(want, text, &none);
+}
+
+fn expect_shelved(
+    want: GateError,
+    text: []const u8,
+    shelves: []const []const u8,
+) GateError!void {
+    if (check_text("sample.md", text, false, shelves)) |_| {
+        print("RED: a planted violation was accepted ({s}){c}", .{
+            @errorName(want),
+            nl,
+        });
+        return error.BadShelf;
+    } else |err| {
+        if (err != want) {
+            print("RED: wanted {s}, got {s}{c}", .{
+                @errorName(want),
+                @errorName(err),
+                nl,
+            });
+            return err;
+        }
+    }
+}
+
+fn run_selftest() GateError!u8 {
+    // welcome: a page that follows the template, and a plain door
+    const none = [_][]const u8{};
+    const n = try check_text("sample.md", good_page, false, &none);
+    assert(n == count_lines(good_page));
+    _ = try check_text("README.md", good_door, true, &none);
+    const pair = [_]Page{.{ .name = "sample.md", .text = good_page }};
+    const door = Page{ .name = "README.md", .text = good_door };
+    const index = Page{ .name = "index.md", .text = good_door };
+    const doors = [_]Page{ door, index };
+    const t = try check_room(&pair, &doors, &none);
+    assert(t.pages == 1 and t.longest == n);
+    // refusal: an 81-column line
+    const pad: [81]u8 = @splat('x');
+    try expect_page(error.LineTooLong, good_page ++ "\n" ++ pad ++ "\n");
+    // refusal: a byte outside plain ASCII
+    try expect_page(error.NonAscii, good_page ++ "\ncaf\xc3\xa9\n");
+    // refusal: a negation word in prose
+    const neg = "\nThis sentence does not lead with affirmation.\n";
+    try expect_page(error.BannedWord, good_page ++ neg);
+    // refusal: a page of 401 lines
+    var big: [8192]u8 = undefined;
+    @memcpy(big[0..good_page.len], good_page);
+    var used: usize = good_page.len;
+    var k: u32 = 0;
+    while (k < 400) : (k += 1) {
+        const row = "line\n";
+        @memcpy(big[used .. used + row.len], row);
+        used += row.len;
+    }
+    try expect_page(error.PageTooLong, big[0..used]);
+    // refusal: each header field missing, a bad stamp, shelf, and room
+    try expect_page(error.MissingTitle, good_page[2..]);
+    const no_shelf = hd_title ++ hd_lang ++ hd_stamp ++ hd_voice ++ hd_style ++
+        hd_status ++ body;
+    try expect_page(error.MissingField, no_shelf);
+    assert(std.mem.eql(u8, bad_field, "Shelf"));
+    const no_style = hd_title ++ hd_lang ++ hd_stamp ++ hd_voice ++ hd_status ++
+        hd_shelf ++ body;
+    try expect_page(error.MissingField, no_style);
+    assert(std.mem.eql(u8, bad_field, "Style"));
+    const bad_stamp = "**Stamp:** `20261201` (EST)\n";
+    const short_stamp = hd_title ++ hd_lang ++ bad_stamp ++ hd_voice ++
+        hd_style ++ hd_status ++ hd_shelf ++ body;
+    try expect_page(error.BadStamp, short_stamp);
+    const loud = "**Shelf:** Docs And Rooms\n";
+    const loud_shelf = hd_title ++ hd_lang ++ hd_stamp ++ hd_voice ++
+        hd_style ++ hd_status ++ loud ++ body;
+    try expect_page(error.BadShelf, loud_shelf);
+    const no_room = hd_title ++ hd_lang ++ hd_stamp ++ hd_voice ++ hd_style ++
+        "**Status:** Living (a plain reason)\n" ++ hd_shelf ++ body;
+    try expect_page(error.MissingRoom, no_room);
+    // refusal: a shelf that the ledger header leaves out, and a listed shelf
+    const listed = [_][]const u8{ "docs and rooms", "surfaces and studio" };
+    _ = try check_text("sample.md", good_page, false, &listed);
+    const other = [_][]const u8{"surfaces and studio"};
+    try expect_shelved(error.UnknownShelf, good_page, &other);
+    // the reader takes the names from the header of a ledger
+    var names: [max_shelves][]const u8 = undefined;
+    const head_text = "format perpetuate-ledger-v1\n" ++
+        "shelf surf surfaces and studio\nshelf docs docs and rooms\n" ++
+        "perpetuate x y open surf -\nshelf lang no\n";
+    const got = read_shelves(head_text, &names);
+    assert(got == 2 and std.mem.eql(u8, names[1], "docs and rooms"));
+    // refusal: a 65th page
+    var many: [max_pages + 1]Page = undefined;
+    for (&many) |*p| p.* = .{ .name = "sample.md", .text = good_page };
+    _ = try check_room(many[0..max_pages], &doors, &none);
+    if (check_room(&many, &doors, &none)) |_| {
+        return error.NoDoor;
+    } else |err| {
+        if (err != error.TooManyPages) return err;
+    }
+    // refusal: the index door meets the width gate like the README door
+    const wide_text = good_door ++ "\n" ++ pad ++ "\n";
+    const wide = Page{ .name = "index.md", .text = wide_text };
+    if (check_room(&pair, &[_]Page{wide}, &none)) |_| {
+        return error.NoDoor;
+    } else |err| {
+        if (err != error.LineTooLong) return err;
+    }
+    print("GREEN: twin_gates -- gates proven on embedded text.{c}", .{nl});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    const room = if (args.len >= 2) args[1] else default_room;
+    var pages: [max_pages + 1]Page = undefined;
+    var doors: [2]Page = undefined;
+    var door_n: usize = 0;
+    const n = read_room(io, garden, room, &pages, &doors, &door_n) catch |err| {
+        print("RED: {s} in {s}/{s}{c}", .{
+            @errorName(err),
+            room,
+            bad_file,
+            nl,
+        });
+        return err;
+    };
+    var names: [max_shelves][]const u8 = undefined;
+    var listed: usize = 0;
+    const cwd = std.Io.Dir.cwd();
+    const fmt = "{s}/{s}";
+    const lpath = std.fmt.allocPrint(
+        garden,
+        fmt,
+        .{ room, ledger_name },
+    ) catch "";
+    if (cwd.readFileAlloc(io, lpath, garden, .limited(read_cap))) |lt| {
+        listed = read_shelves(lt, &names);
+    } else |_| {}
+    const shelf_list = names[0..listed];
+    const t = check_room(
+        pages[0..n],
+        doors[0..door_n],
+        shelf_list,
+    ) catch |err| {
+        print("RED: {s} at {s}/{s}:{d}", .{
+            @errorName(err),
+            room,
+            bad_file,
+            bad_line,
+        });
+        if (bad_field.len > 0) print(" (field {s})", .{bad_field});
+        print("{c}", .{nl});
+        return err;
+    };
+    print(
+        "GREEN: twin_gates -- {d} pages and the doors pass the gates " ++
+            "(longest {d} lines).{c}",
+        .{ t.pages, t.longest, nl },
+    );
+    return 0;
+}

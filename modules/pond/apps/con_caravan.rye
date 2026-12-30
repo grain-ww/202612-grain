@@ -1,0 +1,344 @@
+//! modules/pond/apps/con_caravan.rye -- Conifer (`con`) Caravan-supervised
+//! multi-buffer session manager: bounded gardens, fault containment, restart.
+//!
+//! Stamp: `20261205.203326`
+//! Replaces Kakoune's external UNIX-socket daemon with Caravan supervision:
+//! up to `max_buffers = 8` open buffers, each owning an isolated Tally `Region`
+//! garden (`16384 B`). Faults during scripted edits or filters stay inside the
+//! active buffer and restart cleanly up to `max_restarts = 5` while sibling
+//! buffers remain byte-identical. Pure 7-bit ASCII, `<= 80` cols, zero `-lc`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const cb = @import("con_buffer.rye");
+const ck = @import("con_kak.rye");
+const ConState = ck.ConState;
+const ConError = cb.ConError;
+
+pub const con_caravan_version = "20261205.203326";
+
+pub const max_buffers: u32 = 8;
+pub const max_name_len: u32 = 64;
+pub const max_restarts: u32 = 5;
+
+pub const SessionError = error{
+    BufferTableFull,
+    BufferNotFound,
+    EmptyBufferName,
+    BufferNameTooLong,
+    RestartBudgetExhausted,
+    NoActiveBuffer,
+};
+
+pub const GrepAllResult = struct {
+    matched_bufs: u32,
+    matched_lines: u32,
+    first_buf: u32,
+};
+
+pub const WorkspaceStats = struct {
+    buffers: u32,
+    lines: u32,
+    words: u32,
+    bytes: u32,
+    max_col: u32,
+};
+
+pub const BufferSlot = struct {
+    occupied: bool,
+    name: [max_name_len]u8,
+    name_len: u32,
+    restarts: u32,
+    state: ConState,
+    checkpoint: [cb.max_buf_bytes]u8,
+    checkpoint_len: u32,
+
+    pub fn name_slice(self: *const BufferSlot) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    pub fn snapshot(self: *BufferSlot) void {
+        const cur = self.state.text();
+        if (cur.len > 0) @memcpy(self.checkpoint[0..cur.len], cur);
+        self.checkpoint_len = @intCast(cur.len);
+        assert(self.checkpoint_len == cur.len);
+    }
+
+    pub fn restore_checkpoint(self: *BufferSlot) void {
+        const saved = self.checkpoint[0..self.checkpoint_len];
+        self.state.load(saved) catch unreachable;
+        assert(self.state.buf.len == self.checkpoint_len);
+    }
+};
+
+pub const ConSession = struct {
+    slots: [max_buffers]BufferSlot,
+    open_count: u32,
+    active: u32,
+    total_restarts: u32,
+
+    pub fn init(self: *ConSession) void {
+        self.open_count = 0;
+        self.active = 0;
+        self.total_restarts = 0;
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            self.slots[i].occupied = false;
+            self.slots[i].name_len = 0;
+            self.slots[i].restarts = 0;
+            self.slots[i].checkpoint_len = 0;
+        }
+        assert(self.open_count == 0);
+    }
+
+    pub fn open_buffer(
+        self: *ConSession,
+        name: []const u8,
+        initial: []const u8,
+    ) (SessionError || ConError)!u32 {
+        if (name.len == 0) return error.EmptyBufferName;
+        if (name.len > max_name_len) return error.BufferNameTooLong;
+        var free_idx: ?u32 = null;
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (!self.slots[i].occupied) {
+                free_idx = i;
+                break;
+            }
+        }
+        const idx = free_idx orelse return error.BufferTableFull;
+        var slot = &self.slots[idx];
+        slot.state.init();
+        try slot.state.load(initial);
+        @memcpy(slot.name[0..name.len], name);
+        slot.name_len = @intCast(name.len);
+        slot.restarts = 0;
+        slot.occupied = true;
+        slot.snapshot();
+        self.open_count += 1;
+        self.active = idx;
+        assert(self.open_count <= max_buffers);
+        return idx;
+    }
+
+    pub fn select_buffer(self: *ConSession, idx: u32) SessionError!void {
+        if (idx >= max_buffers or !self.slots[idx].occupied) {
+            return error.BufferNotFound;
+        }
+        self.active = idx;
+    }
+
+    pub fn next_buffer(self: *ConSession) SessionError!u32 {
+        if (self.open_count == 0) return error.NoActiveBuffer;
+        var step: u32 = 1;
+        while (step <= max_buffers) : (step += 1) {
+            const idx = (self.active + step) % max_buffers;
+            if (self.slots[idx].occupied) {
+                self.active = idx;
+                return idx;
+            }
+        }
+        return error.BufferNotFound;
+    }
+
+    pub fn prev_buffer(self: *ConSession) SessionError!u32 {
+        if (self.open_count == 0) return error.NoActiveBuffer;
+        var step: u32 = 1;
+        while (step <= max_buffers) : (step += 1) {
+            const idx = (self.active + max_buffers - step) % max_buffers;
+            if (self.slots[idx].occupied) {
+                self.active = idx;
+                return idx;
+            }
+        }
+        return error.BufferNotFound;
+    }
+
+    pub fn select_by_name(
+        self: *ConSession,
+        name: []const u8,
+    ) SessionError!u32 {
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (self.slots[i].occupied and
+                std.mem.eql(u8, self.slots[i].name_slice(), name))
+            {
+                self.active = i;
+                return i;
+            }
+        }
+        return error.BufferNotFound;
+    }
+
+    pub fn current(self: *ConSession) SessionError!*BufferSlot {
+        if (self.open_count == 0 or !self.slots[self.active].occupied) {
+            return error.NoActiveBuffer;
+        }
+        return &self.slots[self.active];
+    }
+
+    /// Run inline TAME `:check` across every open buffer in this Caravan
+    /// session, returning the count of checked buffers on GREEN or refusing
+    /// the first violation by exact name (`NonAsciiByte`, `LineOver80Cols`,
+    /// or `UnbalancedDelimiter`).
+    pub fn check_all_buffers(self: *ConSession) ConError!u32 {
+        var checked: u32 = 0;
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (self.slots[i].occupied) {
+                try self.slots[i].state.check_tame();
+                checked += 1;
+            }
+        }
+        assert(checked == self.open_count);
+        return checked;
+    }
+
+    /// Zero-heap cross-buffer literal grep across all live Caravan buffers.
+    pub fn grep_all_buffers(
+        self: *const ConSession,
+        pat: []const u8,
+    ) (SessionError || ConError)!GrepAllResult {
+        if (self.open_count == 0) return error.NoActiveBuffer;
+        if (pat.len == 0) return error.PatternNotFound;
+        var matched_bufs: u32 = 0;
+        var matched_lines: u32 = 0;
+        var first_buf: u32 = 0;
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (!self.slots[i].occupied) continue;
+            const txt = self.slots[i].state.text();
+            var buf_hits: u32 = 0;
+            var ls: usize = 0;
+            while (ls < txt.len) {
+                var le = ls;
+                while (le < txt.len and txt[le] != '\n') : (le += 1) {}
+                if (std.mem.indexOf(u8, txt[ls..le], pat) != null) {
+                    buf_hits += 1;
+                }
+                ls = if (le < txt.len) le + 1 else txt.len;
+            }
+            if (buf_hits > 0) {
+                if (matched_bufs == 0) first_buf = i;
+                matched_bufs += 1;
+                matched_lines += buf_hits;
+            }
+        }
+        if (matched_lines == 0) return error.NoMatches;
+        return .{
+            .matched_bufs = matched_bufs,
+            .matched_lines = matched_lines,
+            .first_buf = first_buf,
+        };
+    }
+
+    /// Zero-heap aggregated telemetry across every live Caravan buffer.
+    pub fn workspace_stats(
+        self: *ConSession,
+    ) SessionError!WorkspaceStats {
+        if (self.open_count == 0) return error.NoActiveBuffer;
+        var out = WorkspaceStats{
+            .buffers = 0,
+            .lines = 0,
+            .words = 0,
+            .bytes = 0,
+            .max_col = 0,
+        };
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (!self.slots[i].occupied) continue;
+            out.buffers += 1;
+            const st = self.slots[i].state.compute_stats() catch continue;
+            out.lines += st.lines;
+            out.words += st.words;
+            out.bytes += st.bytes;
+            if (st.max_col > out.max_col) out.max_col = st.max_col;
+        }
+        assert(out.buffers == self.open_count);
+        return out;
+    }
+
+    /// Format deterministic ASCII listing of all open Caravan buffers (`:ls`).
+    pub fn format_buffer_list(
+        self: *const ConSession,
+        out: []u8,
+    ) SessionError![]const u8 {
+        var pos: usize = 0;
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (!self.slots[i].occupied) continue;
+            const mark: u8 = if (i == self.active) '*' else ' ';
+            const dirt: []const u8 = if (self.slots[i].state.buf.dirty)
+                " [+]"
+            else
+                "";
+            const line = std.fmt.bufPrint(
+                out[pos..],
+                "{c} {d}:{s}{s}\n",
+                .{ mark, i, self.slots[i].name_slice(), dirt },
+            ) catch return error.BufferNameTooLong;
+            pos += line.len;
+        }
+        return out[0..pos];
+    }
+
+    /// Run a Kakoune script inside the active Caravan-supervised buffer.
+    /// On success, commits a fresh checkpoint. On fault, restores the buffer's
+    /// prior clean checkpoint and increments its bounded restart counter; past
+    /// `max_restarts`, refuses `RestartBudgetExhausted` without touching
+    /// sibling buffers.
+    pub fn run_supervised(
+        self: *ConSession,
+        script: []const u8,
+    ) (SessionError || ConError)!void {
+        const slot = try self.current();
+        if (slot.restarts >= max_restarts) {
+            return error.RestartBudgetExhausted;
+        }
+        slot.state.replay(script) catch |err| {
+            slot.restore_checkpoint();
+            slot.restarts += 1;
+            self.total_restarts += 1;
+            if (slot.restarts >= max_restarts) {
+                return error.RestartBudgetExhausted;
+            }
+            return err;
+        };
+        slot.snapshot();
+        switch (slot.state.buf_cmd) {
+            .none => {},
+            .next => {
+                slot.state.buf_cmd = .none;
+                _ = try self.next_buffer();
+            },
+            .prev => {
+                slot.state.buf_cmd = .none;
+                _ = try self.prev_buffer();
+            },
+            .by_name => {
+                slot.state.buf_cmd = .none;
+                const nm = slot.state.buf_target[0..slot.state.buf_target_len];
+                _ = try self.select_by_name(nm);
+            },
+        }
+        assert(slot.state.buf.region.used() +
+            slot.state.buf.region.remaining() ==
+            slot.state.buf.region.capacity());
+    }
+
+    /// Consume any pending `:e <path>` open request from the open slots.
+    pub fn take_open_path(self: *ConSession, out: []u8) ?[]const u8 {
+        var i: u32 = 0;
+        while (i < max_buffers) : (i += 1) {
+            if (!self.slots[i].occupied) continue;
+            const n = self.slots[i].state.open_len;
+            if (n > 0) {
+                self.slots[i].state.open_len = 0;
+                if (n > out.len) return null;
+                @memcpy(out[0..n], self.slots[i].state.open_path[0..n]);
+                return out[0..n];
+            }
+        }
+        return null;
+    }
+};

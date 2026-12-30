@@ -1,0 +1,799 @@
+//! image/text_layout.rye -- open text-layout rung
+//! (Chapter G, composition after font family).
+//!
+//! Chapter G (Open Media Primitives) -- the measure
+//! half that makes nine hand-drawn corpora usable.
+//! glyph.rye and font5x7_ascii.rye give glyphs;
+//! this module gives GEOMETRY -- where each glyph
+//! sits along a line and how wide it runs. Pure
+//! measurement, twin of color.rye's arithmetic:
+//! no pixel touched, floor code independent of
+//! DJINN's Bit Design System. Painting placed
+//! coverage into RGBA is the later rung.
+//!
+//! A line is laid left to right: each glyph stamped
+//! at the running pen origin, pen steps by advance.
+//! A byte with no atlas glyph is a NAMED refusal
+//! (UncoveredCodepoint) not a silent hole.
+//! wrap_lines breaks a paragraph into lines within
+//! a max width at space boundaries.
+//! wrap_lines_break splits overwide words at glyph
+//! boundaries so every line stays within the max.
+//! justify_line flushes both margins by spreading
+//! slack across interior word gaps -- pure geometry,
+//! no pixel. No network, no key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/text_layout.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const glyph = @import("glyph.rye");
+const font_ascii = @import("font5x7_ascii.rye");
+
+pub const text_layout_version = "20260817.022328";
+
+/// Max glyphs one laid-out line may hold.
+pub const line_glyph_max: u32 = 4096;
+
+/// Max pen width in cells: glyphs * max advance.
+/// Proven ceiling so pen sum is never unbounded.
+pub const line_width_max: u32 = line_glyph_max * 255;
+
+/// One placed glyph -- codepoint, pen origin, and
+/// atlas glyph pointer (borrowed, not copied).
+pub const PlacedGlyph = struct {
+    codepoint: u32 = 0,
+    pen_x: u32 = 0,
+    src: *const glyph.Glyph = undefined,
+};
+
+/// Laid-out line: glyph count and total pen width.
+pub const LineLayout = struct {
+    count: u32 = 0,
+    width: u32 = 0,
+};
+
+/// Lay `text` into `out`, one PlacedGlyph per byte,
+/// left to right by advance. Returns count and width.
+/// Refuses UncoveredCodepoint if atlas lacks a byte.
+pub fn layout_line(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+    out: []PlacedGlyph,
+) !LineLayout {
+    // invariant: input within ceiling, loop bounded.
+    if (text.len > line_glyph_max)
+        return error.LineTooLong;
+    // invariant: buffer holds one slot per byte.
+    assert(out.len >= text.len);
+
+    var pen: u32 = 0;
+    var i: u32 = 0;
+    const n: u32 = @intCast(text.len);
+    while (i < n) : (i += 1) {
+        const cp: u32 = text[i];
+        const g = atlas.lookup(cp) orelse
+            return error.UncoveredCodepoint;
+        // invariant: advance >= 1, pen increases.
+        assert(g.advance >= 1);
+        out[i] = PlacedGlyph{
+            .codepoint = cp,
+            .pen_x = pen,
+            .src = g,
+        };
+        pen += g.advance;
+        // invariant: pen within width ceiling.
+        assert(pen <= line_width_max);
+    }
+    // invariant: width >= count, no underflow.
+    assert(pen >= n);
+    return LineLayout{ .count = n, .width = pen };
+}
+
+/// Measure pen width of `text` without placing
+/// glyphs. Refuses UncoveredCodepoint by name.
+pub fn measure_width(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+) !u32 {
+    // invariant: line within named ceiling.
+    if (text.len > line_glyph_max) return error.LineTooLong;
+    var pen: u32 = 0;
+    var i: u32 = 0;
+    const n: u32 = @intCast(text.len);
+    while (i < n) : (i += 1) {
+        const g = atlas.lookup(text[i]) orelse
+            return error.UncoveredCodepoint;
+        // invariant: advance >= 1, within ceiling.
+        assert(g.advance >= 1);
+        pen += g.advance;
+        // invariant: pen within line width ceiling.
+        assert(pen <= line_width_max);
+    }
+    return pen;
+}
+
+/// True if `atlas` covers every byte in `text`.
+/// Bounded scan -- text capped at the ceiling.
+pub fn covers(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+) bool {
+    // invariant: text within ceiling, scan bounded.
+    assert(text.len <= line_glyph_max);
+    var i: u32 = 0;
+    const n: u32 = @intCast(text.len);
+    while (i < n) : (i += 1) {
+        if (atlas.lookup(text[i]) == null) return false;
+    }
+    return true;
+}
+
+/// One wrapped line -- byte span (start, length)
+/// and pen width. Excludes the breaking space.
+pub const WrapLine = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+    width: u32 = 0,
+};
+
+/// Measured byte run -- exclusive end and pen width.
+/// Shared by word-measure and glyph-fit helpers.
+const WordRun = struct {
+    end: u32 = 0,
+    width: u32 = 0,
+};
+
+/// Measure non-space run from `at`; returns end and
+/// width. Uncovered byte refuses BY NAME. Shared by
+/// both wrap_lines and wrap_lines_break.
+fn measure_word(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+    at: u32,
+) !WordRun {
+    // invariant: the start sits within the text, so the scan below is bounded.
+    assert(at <= text.len);
+    var p: u32 = at;
+    var wsum: u32 = 0;
+    const len: u32 = @intCast(text.len);
+    while (p < len and text[p] != ' ') : (p += 1) {
+        const g = atlas.lookup(text[p]) orelse
+            return error.UncoveredCodepoint;
+        // invariant: advance >= 1, width grows.
+        assert(g.advance >= 1);
+        wsum += g.advance;
+        // invariant: run fits line width ceiling.
+        assert(wsum <= line_width_max);
+    }
+    return WordRun{ .end = p, .width = wsum };
+}
+
+/// Fit leading glyphs of `[at, end_limit)` within
+/// `max_width`, always taking >= 1 for progress.
+/// Returns end and width. Refuses UncoveredCodepoint.
+fn fit_glyphs(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+    at: u32,
+    end_limit: u32,
+    max_width: u32,
+) !WordRun {
+    // invariant: >= 1 glyph, real max, within text.
+    assert(end_limit <= text.len);
+    assert(at < end_limit);
+    assert(max_width >= 1);
+    var p: u32 = at;
+    var w: u32 = 0;
+    while (p < end_limit) : (p += 1) {
+        const g = atlas.lookup(text[p]) orelse
+            return error.UncoveredCodepoint;
+        // invariant: advance >= 1, fit progresses.
+        assert(g.advance >= 1);
+        const next: u32 = w + g.advance;
+        // Keep first glyph unconditionally (progress).
+        if (p > at and next > max_width) break;
+        w = next;
+        // invariant: placed word fits line width.
+        assert(w <= line_width_max);
+    }
+    // invariant: >= 1 glyph placed, caller advances.
+    assert(p > at);
+    return WordRun{ .end = p, .width = w };
+}
+
+/// Greedy word-wrap: break `text` into lines within
+/// `max_width`, breaking only at spaces. A word wider
+/// than max takes its own line whole (no mid-word
+/// split). Refuses UncoveredCodepoint and
+/// MaxWidthTooSmall by name.
+pub fn wrap_lines(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+    max_width: u32,
+    out_lines: []WrapLine,
+) !u32 {
+    // invariant: max >= 1 glyph, input within ceiling.
+    if (max_width == 0) return error.MaxWidthTooSmall;
+    if (text.len > line_glyph_max) return error.LineTooLong;
+    // invariant: buffer holds one line per byte.
+    assert(out_lines.len >= text.len);
+
+    const space_cp: u32 = ' ';
+    var lines: u32 = 0;
+    var i: u32 = 0;
+    const n: u32 = @intCast(text.len);
+
+    while (i < n) {
+        // Skip separating spaces.
+        while (i < n and text[i] == space_cp) : (i += 1) {}
+        if (i >= n) break;
+
+        const line_start = i;
+        // First word always accepted (no mid-word
+        // split); its width seeds the line.
+        const first = try measure_word(atlas, text, i);
+        var line_width: u32 = first.width;
+        var line_end: u32 = first.end;
+        i = first.end;
+
+        // Grow line word by word; accept while fits.
+        while (i < n) {
+            const sp_start = i;
+            while (i < n and text[i] == space_cp) : (i += 1) {}
+            if (i >= n) break;
+            const sp_adv = (atlas.lookup(space_cp) orelse
+                return error.UncoveredCodepoint).advance;
+            const sp_width: u32 =
+                (i - sp_start) * @as(u32, sp_adv);
+            const word = try measure_word(
+                atlas, text, i,
+            );
+            if (line_width + sp_width + word.width >
+                max_width)
+            {
+                // Word does not fit -- rewind.
+                i = word_start_rewind(
+                    sp_start, text, space_cp,
+                );
+                break;
+            }
+            line_width += sp_width + word.width;
+            line_end = word.end;
+            i = word.end;
+        }
+
+        // invariant: line has >= 1 glyph, no leading space.
+        assert(line_end > line_start);
+        assert(text[line_start] != space_cp);
+        out_lines[lines] = WrapLine{
+            .start = line_start,
+            .len = line_end - line_start,
+            .width = line_width,
+        };
+        lines += 1;
+    }
+    // invariant: lines <= bytes (worst-case ceiling).
+    assert(lines <= n);
+    return lines;
+}
+
+/// Word-wrap with mid-word split: breaks at spaces
+/// like wrap_lines, but splits overwide words at
+/// glyph boundaries so every line stays within
+/// `max_width`. Never-overflow companion to
+/// wrap_lines' whole-word promise.
+pub fn wrap_lines_break(
+    atlas: *const glyph.GlyphAtlas,
+    text: []const u8,
+    max_width: u32,
+    out_lines: []WrapLine,
+) !u32 {
+    // invariant: max >= 1 glyph, input within ceiling.
+    if (max_width == 0) return error.MaxWidthTooSmall;
+    if (text.len > line_glyph_max) return error.LineTooLong;
+    // invariant: buffer holds one line per byte.
+    assert(out_lines.len >= text.len);
+
+    const space_cp: u32 = ' ';
+    var lines: u32 = 0;
+    var i: u32 = 0;
+    const n: u32 = @intCast(text.len);
+
+    while (i < n) {
+        // Skip separating spaces.
+        while (i < n and text[i] == space_cp) : (i += 1) {}
+        if (i >= n) break;
+
+        const line_start = i;
+        const first = try measure_word(
+            atlas, text, i,
+        );
+
+        if (first.width > max_width) {
+            // Word overflows: split at glyph boundary.
+            const fit = try fit_glyphs(
+                atlas, text, i,
+                first.end, max_width,
+            );
+            // invariant: split advanced, wrap progresses.
+            assert(fit.end > line_start);
+            out_lines[lines] = WrapLine{
+                .start = line_start,
+                .len = fit.end - line_start,
+                .width = fit.width,
+            };
+            lines += 1;
+            i = fit.end;
+            continue;
+        }
+
+        var line_width: u32 = first.width;
+        var line_end: u32 = first.end;
+        i = first.end;
+
+        // Grow line word by word; accept while fits.
+        while (i < n) {
+            const sp_start = i;
+            while (i < n and text[i] == space_cp) : (i += 1) {}
+            if (i >= n) break;
+            const sp_adv2 = (atlas.lookup(space_cp) orelse
+                return error.UncoveredCodepoint).advance;
+            const sp_width: u32 =
+                (i - sp_start) * @as(u32, sp_adv2);
+            const word = try measure_word(
+                atlas, text, i,
+            );
+            if (line_width + sp_width + word.width >
+                max_width)
+            {
+                // Word does not fit -- rewind.
+                i = word_start_rewind(
+                    sp_start, text, space_cp,
+                );
+                break;
+            }
+            line_width += sp_width + word.width;
+            line_end = word.end;
+            i = word.end;
+        }
+
+        // invariant: line has >= 1 glyph, no leading space.
+        assert(line_end > line_start);
+        assert(text[line_start] != space_cp);
+        out_lines[lines] = WrapLine{
+            .start = line_start,
+            .len = line_end - line_start,
+            .width = line_width,
+        };
+        lines += 1;
+    }
+    // invariant: lines <= bytes (worst-case ceiling).
+    assert(lines <= n);
+    return lines;
+}
+
+/// Rewind helper: from whitespace run start, return
+/// first non-space byte index (overflowed word start).
+fn word_start_rewind(
+    sp_start: u32,
+    text: []const u8,
+    space_cp: u32,
+) u32 {
+    var p: u32 = sp_start;
+    const n: u32 = @intCast(text.len);
+    // invariant: the run stays within the text.
+    assert(sp_start <= n);
+    while (p < n and text[p] == space_cp) : (p += 1) {}
+    return p;
+}
+
+/// Count interior word gaps in a laid-out line --
+/// space glyphs with non-space neighbors on both
+/// sides. Single-word line has zero gaps.
+fn interior_gaps(
+    placed: []const PlacedGlyph,
+    count: u32,
+    space_cp: u32,
+) u32 {
+    // invariant: count fits buffer and line ceiling.
+    assert(count <= placed.len);
+    assert(count <= line_glyph_max);
+    // A gap needs a glyph on each side (min 3).
+    if (count < 3) return 0;
+    var gaps: u32 = 0;
+    var i: u32 = 1;
+    while (i + 1 < count) : (i += 1) {
+        const is_gap = placed[i].codepoint == space_cp and
+            placed[i - 1].codepoint != space_cp and
+            placed[i + 1].codepoint != space_cp;
+        if (is_gap) gaps += 1;
+    }
+    // invariant: gaps < count (neighbor-pair rule).
+    assert(gaps < count);
+    return gaps;
+}
+
+/// Justify a laid-out line to `target_width` by
+/// widening interior word gaps evenly. Slack is
+/// spread across gaps; single-word lines (zero gaps)
+/// stay untouched. Pure geometry -- shifts pen
+/// origins, touches no pixel, allocates nothing.
+pub fn justify_line(
+    placed: []PlacedGlyph,
+    count: u32,
+    space_cp: u32,
+    current_width: u32,
+    target_width: u32,
+) !u32 {
+    // invariant: buffer holds count, within ceiling.
+    assert(count <= placed.len);
+    assert(count <= line_glyph_max);
+    // invariant: justify only widens, never shrinks.
+    if (target_width < current_width)
+        return error.JustifyTargetTooSmall;
+    // invariant: target within width ceiling.
+    if (target_width > line_width_max)
+        return error.JustifyTargetTooWide;
+
+    const gaps = interior_gaps(
+        placed, count, space_cp,
+    );
+    if (gaps == 0) return current_width;
+
+    const slack: u32 = target_width - current_width;
+    const base: u32 = slack / gaps;
+    const extra: u32 = slack % gaps;
+
+    var added: u32 = 0;
+    var seen_gaps: u32 = 0;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        // Shift right by cumulative widening.
+        placed[i].pen_x += added;
+        const is_gap = i > 0 and i + 1 < count and
+            placed[i].codepoint == space_cp and
+            placed[i - 1].codepoint != space_cp and
+            placed[i + 1].codepoint != space_cp;
+        if (is_gap) {
+            // Widen after the space glyph.
+            added += base;
+            if (seen_gaps < extra) added += 1;
+            seen_gaps += 1;
+        }
+    }
+    // invariant: all gaps widened, added == slack.
+    assert(seen_gaps == gaps);
+    assert(added == slack);
+    const new_width: u32 = current_width + added;
+    // invariant: new width equals target.
+    assert(new_width == target_width);
+    return new_width;
+}
+
+// --- selftest: pen positions, width, coverage ---
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const atlas = try font_ascii.build_atlas(garden);
+    const advance: u32 = font_ascii.glyph_advance;
+
+    // Three glyphs at 0, advance, 2*advance.
+    const text = "Hi!";
+    const out = try garden.alloc(PlacedGlyph, text.len);
+    const line = try layout_line(&atlas, text, out);
+    // invariant: all bytes placed, width = sum advances.
+    assert(line.count == text.len);
+    assert(line.width == advance * @as(u32, text.len));
+
+    // Each glyph at cumulative pen origin.
+    var i: u32 = 0;
+    var expect_pen: u32 = 0;
+    while (i < line.count) : (i += 1) {
+        assert(out[i].codepoint == text[i]);
+        assert(out[i].pen_x == expect_pen);
+        assert(out[i].src.codepoint == text[i]);
+        expect_pen += out[i].src.advance;
+    }
+    // invariant: walked pen == reported width.
+    assert(expect_pen == line.width);
+
+    // measure_width agrees with laid line.
+    const w = try measure_width(&atlas, text);
+    assert(w == line.width);
+
+    // Empty line: zero count, zero width.
+    const empty_line = try layout_line(
+        &atlas, "", out,
+    );
+    assert(empty_line.count == 0);
+    assert(empty_line.width == 0);
+    assert((try measure_width(&atlas, "")) == 0);
+
+    // covers: printable yes, control char no.
+    assert(covers(&atlas, text));
+    const tab = [_]u8{0x09};
+    assert(!covers(&atlas, tab[0..]));
+
+    // UncoveredCodepoint: refuses BY NAME.
+    if (layout_line(&atlas, tab[0..], out)) |_|
+        return error.UncoveredSlipped
+    else |e| {
+        if (e != error.UncoveredCodepoint)
+            return error.WrongUncovered;
+    }
+    if (measure_width(&atlas, tab[0..])) |_|
+        return error.MeasureSlipped
+    else |e| {
+        if (e != error.UncoveredCodepoint)
+            return error.WrongMeasure;
+    }
+
+    // Full printable-band sweep: 32..126 covered.
+    const band_lo: u32 = font_ascii.printable_lo;
+    const band_hi: u32 = font_ascii.printable_hi;
+    const band_len: u32 = band_hi - band_lo + 1;
+    const band = try garden.alloc(u8, band_len);
+    var c: u32 = 0;
+    while (c < band_len) : (c += 1)
+        band[c] = @intCast(band_lo + c);
+    const band_out = try garden.alloc(
+        PlacedGlyph, band_len,
+    );
+    const band_line = try layout_line(
+        &atlas, band, band_out,
+    );
+    assert(band_line.count == band_len);
+    assert(band_line.width == advance * band_len);
+    assert(covers(&atlas, band));
+
+    // --- word-wrap test ---
+    const para = "ab cd ef";
+    // One WrapLine per byte is the worst case.
+    const wl = try garden.alloc(WrapLine, 64);
+
+    // Wide max holds whole paragraph on one line.
+    const one = try wrap_lines(
+        &atlas, para, 1000, wl,
+    );
+    assert(one == 1);
+    assert(wl[0].start == 0);
+    assert(wl[0].len == para.len);
+    assert(wl[0].width == advance * 8);
+
+    // 5*advance fits "ab cd" but not third word.
+    const two = try wrap_lines(
+        &atlas, para, advance * 5, wl,
+    );
+    assert(two == 2);
+    // Span width equals fresh measure.
+    var li: u32 = 0;
+    while (li < two) : (li += 1) {
+        const s_start = wl[li].start;
+        const s_end = s_start + wl[li].len;
+        const span = para[s_start..s_end];
+        assert(wl[li].width ==
+            (try measure_width(&atlas, span)));
+        assert(para[wl[li].start] != ' ');
+    }
+    assert(wl[0].width == advance * 5);
+    assert(wl[1].width == advance * 2);
+
+    // Single word wider than max: own line whole.
+    const longword = try wrap_lines(
+        &atlas, "abcdef", advance, wl,
+    );
+    assert(longword == 1);
+    assert(wl[0].width == advance * 6);
+
+    // Multiple and leading spaces collapse cleanly.
+    const messy = try wrap_lines(
+        &atlas, "  ab   cd  ", 1000, wl,
+    );
+    assert(messy == 1);
+    const ms = wl[0].start;
+    const me = ms + wl[0].len;
+    const mspan = "  ab   cd  "[ms..me];
+    assert(mspan[0] != ' ');
+    assert(wl[0].width ==
+        (try measure_width(&atlas, mspan)));
+
+    // MaxWidthTooSmall: zero max refuses by name.
+    if (wrap_lines(&atlas, para, 0, wl)) |_|
+        return error.ZeroWidthSlipped
+    else |e| {
+        if (e != error.MaxWidthTooSmall)
+            return error.WrongZeroWidth;
+    }
+
+    // --- wrap_lines_break test ---
+    // "abcdef" at max 3*advance -> "abc" "def".
+    const bw = try garden.alloc(WrapLine, 64);
+    const split2 = try wrap_lines_break(
+        &atlas, "abcdef", advance * 3, bw,
+    );
+    assert(split2 == 2);
+    assert(bw[0].start == 0);
+    assert(bw[0].len == 3);
+    assert(bw[0].width == advance * 3);
+    assert(bw[1].start == 3);
+    assert(bw[1].len == 3);
+    assert(bw[1].width == advance * 3);
+
+    // Seven glyphs -> "abc" "def" "g".
+    const split3 = try wrap_lines_break(
+        &atlas, "abcdefg", advance * 3, bw,
+    );
+    assert(split3 == 3);
+    assert(bw[2].len == 1); // "g" alone
+    assert(bw[2].width == advance);
+
+    // Every line within max AND no glyph lost.
+    const recon = try garden.alloc(u8, 16);
+    var rlen: u32 = 0;
+    var bi: u32 = 0;
+    while (bi < split3) : (bi += 1) {
+        assert(bw[bi].width <= advance * 3);
+        const bs = bw[bi].start;
+        const be = bs + bw[bi].len;
+        const s = "abcdefg"[bs..be];
+        var si: u32 = 0;
+        while (si < s.len) : (si += 1) {
+            recon[rlen] = s[si];
+            rlen += 1;
+        }
+    }
+    assert(rlen == "abcdefg".len);
+    assert(std.mem.eql(
+        u8, recon[0..rlen], "abcdefg",
+    ));
+
+    // Fitting words: break wrap agrees with wrap.
+    const agree_wb = try wrap_lines_break(
+        &atlas, para, advance * 5, bw,
+    );
+    const agree_wl = try wrap_lines(
+        &atlas, para, advance * 5, wl,
+    );
+    assert(agree_wb == agree_wl);
+    var ai: u32 = 0;
+    while (ai < agree_wb) : (ai += 1) {
+        assert(bw[ai].start == wl[ai].start);
+        assert(bw[ai].len == wl[ai].len);
+        assert(bw[ai].width == wl[ai].width);
+    }
+
+    // Word wrap + mid-word split compose.
+    const mixed = try wrap_lines_break(
+        &atlas, "ab cdefghij", advance * 3, bw,
+    );
+    assert(mixed == 4);
+    var mi: u32 = 0;
+    while (mi < mixed) : (mi += 1)
+        assert(bw[mi].width <= advance * 3);
+
+    // Max < one glyph: one glyph per line.
+    const tiny = try wrap_lines_break(
+        &atlas, "ab", advance - 1, bw,
+    );
+    assert(tiny == 2);
+    assert(bw[0].len == 1);
+    assert(bw[1].len == 1);
+
+    // The zero-max refusal holds for the break companion too.
+    if (wrap_lines_break(&atlas, para, 0, bw)) |_|
+        return error.ZeroWidthSlipped
+    else |e| {
+        if (e != error.MaxWidthTooSmall)
+            return error.WrongZeroWidth;
+    }
+
+    // --- justify test ---
+    // "ab cd ef": two gaps; +6 -> +3 each.
+    const jtext = "ab cd ef";
+    const jout = try garden.alloc(
+        PlacedGlyph, jtext.len,
+    );
+    const jlaid = try layout_line(
+        &atlas, jtext, jout,
+    );
+    const jtarget: u32 = jlaid.width + 6;
+    const jwidth = try justify_line(
+        jout, jlaid.count, ' ',
+        jlaid.width, jtarget,
+    );
+    assert(jwidth == jtarget);
+    assert(jout[0].pen_x == 0);
+    assert(jout[1].pen_x == advance);
+    assert(jout[2].pen_x == advance * 2);
+    assert(jout[3].pen_x == advance * 3 + 3);
+    assert(jout[6].pen_x == advance * 6 + 6);
+    // Pen origins stay strictly monotone.
+    var ji: u32 = 1;
+    while (ji < jlaid.count) : (ji += 1)
+        assert(jout[ji].pen_x > jout[ji - 1].pen_x);
+
+    // Uneven slack: +7 over two gaps is 4 then 3.
+    const jout2 = try garden.alloc(
+        PlacedGlyph, jtext.len,
+    );
+    const jlaid2 = try layout_line(
+        &atlas, jtext, jout2,
+    );
+    const jwidth2 = try justify_line(
+        jout2, jlaid2.count, ' ',
+        jlaid2.width, jlaid2.width + 7,
+    );
+    assert(jwidth2 == jlaid2.width + 7);
+    assert(jout2[3].pen_x == advance * 3 + 4);
+    assert(jout2[6].pen_x == advance * 6 + 7);
+
+    // Single-word line: no gap, stays as laid.
+    const jsolo = try garden.alloc(
+        PlacedGlyph, "word".len,
+    );
+    const jsololaid = try layout_line(
+        &atlas, "word", jsolo,
+    );
+    const jsolowidth = try justify_line(
+        jsolo, jsololaid.count, ' ',
+        jsololaid.width, jsololaid.width + 10,
+    );
+    assert(jsolowidth == jsololaid.width);
+    assert(jsolo[0].pen_x == 0);
+
+    // Target too tight: refuses BY NAME.
+    if (justify_line(
+        jout, jlaid.count, ' ',
+        jlaid.width, jlaid.width - 1,
+    )) |_|
+        return error.TightJustifySlipped
+    else |e| {
+        if (e != error.JustifyTargetTooSmall)
+            return error.WrongTightJustify;
+    }
+
+    print("GREEN image-text-layout:" ++
+        " laid '{s}' as {d} glyphs" ++
+        " pen 0..{d} width {d};" ++
+        " measure agrees;" ++
+        " band {d}..{d}" ++
+        " ({d} glyphs) width {d};" ++
+        " wrap '{s}' -> {d} lines" ++
+        " at width {d};" ++
+        " break-wrap 'abcdefg' ->" ++
+        " {d} lines;" ++
+        " justify {d} -> {d};" ++
+        " refusals proven\n", .{
+        text,
+        line.count,
+        line.width - advance,
+        line.width,
+        band_lo,
+        band_hi,
+        band_len,
+        band_line.width,
+        para,
+        two,
+        advance * 5,
+        split3,
+        jlaid.width,
+        jtarget,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(
+        garden,
+    );
+    if (args.len >= 2 and
+        std.mem.eql(u8, args[1], "selftest"))
+    {
+        return run_selftest(garden);
+    }
+    print("usage: text_layout selftest\n", .{});
+    return 1;
+}

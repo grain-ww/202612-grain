@@ -1,0 +1,514 @@
+//! 20261214.054400-est -- Tally Ring-0 Bump Watermark Garden (zero `-lc`).
+//!
+//! Ring 0 (`modules/tally/`), zero `-lc`, zero heap, pure 7-bit ASCII:
+//!   1. Bounded `16 KiB` (`16,384 B`) aligned bump-pointer garden with
+//!      per-allocation 64-bit front/back canary guards (`CanaryCorrupt`).
+//!   2. Nested 8-level LIFO checkpoints (`mark()`/`rewind()`) with generation
+//!      tokens (`MarkOrderMismatch`, `StaleMark`, `MarkDepthExceeded`).
+//!   3. `secureZero` scrub over every rewound byte + `audit_free_tail` zero
+//!      verification + exact high-water peak telemetry (`leaks=0`).
+//!   4. Deterministic SHA3-256 payload digest + atomic Ed25519 `.kyri` receipt
+//!      (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("metal_io.rye");
+const rsign = @import("receipt_sign.rye");
+
+const receipt_domain = "grain-tally-bump-watermark-garden-bion-621-v1";
+
+const garden_cap: usize = 16384;
+const max_alloc_bytes: usize = 4096;
+const max_depth: usize = 8;
+const max_records: usize = 64;
+const canary_head: u64 = 0x4255_4d50_4752_4430;
+const canary_tail: u64 = 0x4752_4430_4255_4d50;
+
+const demo_allocs: u32 = 16;
+const demo_marks: u32 = 3;
+const demo_rewinds: u32 = 3;
+
+const BumpError = error{
+    BadArgs,
+    ZeroAlloc,
+    BadAlign,
+    OversizeAlloc,
+    GardenExhausted,
+    MarkDepthExceeded,
+    MarkOrderMismatch,
+    StaleMark,
+    CanaryCorrupt,
+    DirtyTail,
+    HexLength,
+    HexChar,
+    IoFailed,
+    KernelFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const MarkToken = struct {
+    depth: u32,
+    cursor: usize,
+    rec_count: usize,
+    gen: u32,
+};
+
+const AllocRec = struct {
+    head_pos: usize,
+    data_pos: usize,
+    data_len: usize,
+    tail_pos: usize,
+};
+
+fn align_up(pos: usize, alignment: usize) usize {
+    return (pos + alignment - 1) & ~(alignment - 1);
+}
+
+fn is_valid_align(alignment: usize) bool {
+    return alignment >= 1 and alignment <= 64 and
+        (alignment & (alignment - 1)) == 0;
+}
+
+const BumpGarden = struct {
+    mem: [garden_cap]u8,
+    cursor: usize,
+    high_water: usize,
+    allocs: u32,
+    marks_pushed: u32,
+    rewinds: u32,
+    scrubbed_bytes: u32,
+    next_gen: u32,
+    depth: usize,
+    stack: [max_depth]MarkToken,
+    rec_count: usize,
+    recs: [max_records]AllocRec,
+
+    fn init() BumpGarden {
+        var g: BumpGarden = undefined;
+        @memset(&g.mem, 0);
+        g.cursor = 0;
+        g.high_water = 0;
+        g.allocs = 0;
+        g.marks_pushed = 0;
+        g.rewinds = 0;
+        g.scrubbed_bytes = 0;
+        g.next_gen = 1;
+        g.depth = 0;
+        g.rec_count = 0;
+        return g;
+    }
+
+    fn alloc(self: *BumpGarden, len: usize, alignment: usize) BumpError![]u8 {
+        if (len == 0) return error.ZeroAlloc;
+        if (!is_valid_align(alignment)) return error.BadAlign;
+        if (len > max_alloc_bytes) return error.OversizeAlloc;
+        if (self.rec_count >= max_records) return error.GardenExhausted;
+
+        const head_pos = align_up(self.cursor, 8);
+        const data_pos = align_up(head_pos + 8, alignment);
+        const tail_pos = align_up(data_pos + len, 8);
+        const end_pos = tail_pos + 8;
+        if (end_pos > garden_cap) return error.GardenExhausted;
+
+        std.mem.writeInt(u64, self.mem[head_pos..][0..8], canary_head, .little);
+        std.mem.writeInt(u64, self.mem[tail_pos..][0..8], canary_tail, .little);
+
+        self.recs[self.rec_count] = .{
+            .head_pos = head_pos,
+            .data_pos = data_pos,
+            .data_len = len,
+            .tail_pos = tail_pos,
+        };
+        self.rec_count += 1;
+        self.cursor = end_pos;
+        if (self.cursor > self.high_water) self.high_water = self.cursor;
+        self.allocs += 1;
+        return self.mem[data_pos .. data_pos + len];
+    }
+
+    fn check_canaries(self: *const BumpGarden, from_rec: usize) BumpError!void {
+        var i: usize = from_rec;
+        while (i < self.rec_count) : (i += 1) {
+            const r = self.recs[i];
+            const h = std.mem.readInt(
+                u64,
+                self.mem[r.head_pos..][0..8],
+                .little,
+            );
+            const t = std.mem.readInt(
+                u64,
+                self.mem[r.tail_pos..][0..8],
+                .little,
+            );
+            if (h != canary_head or t != canary_tail) {
+                return error.CanaryCorrupt;
+            }
+        }
+    }
+
+    fn mark(self: *BumpGarden) BumpError!MarkToken {
+        if (self.depth >= max_depth) return error.MarkDepthExceeded;
+        const tok = MarkToken{
+            .depth = @intCast(self.depth),
+            .cursor = self.cursor,
+            .rec_count = self.rec_count,
+            .gen = self.next_gen,
+        };
+        self.next_gen += 1;
+        self.stack[self.depth] = tok;
+        self.depth += 1;
+        self.marks_pushed += 1;
+        return tok;
+    }
+
+    fn rewind(self: *BumpGarden, tok: MarkToken) BumpError!void {
+        if (self.depth == 0) return error.MarkOrderMismatch;
+        const top = self.stack[self.depth - 1];
+        if (tok.depth != top.depth) return error.MarkOrderMismatch;
+        if (tok.gen != top.gen or tok.cursor != top.cursor or
+            tok.rec_count != top.rec_count)
+        {
+            return error.StaleMark;
+        }
+        try self.check_canaries(top.rec_count);
+        const reclaimed = self.cursor - top.cursor;
+        if (reclaimed > 0) {
+            std.crypto.secureZero(u8, self.mem[top.cursor..self.cursor]);
+            self.scrubbed_bytes += @intCast(reclaimed);
+        }
+        self.cursor = top.cursor;
+        self.rec_count = top.rec_count;
+        self.depth -= 1;
+        self.rewinds += 1;
+    }
+
+    fn audit_free_tail(self: *const BumpGarden) BumpError!void {
+        try self.check_canaries(0);
+        var i: usize = self.cursor;
+        while (i < garden_cap) : (i += 1) {
+            if (self.mem[i] != 0) return error.DirtyTail;
+        }
+    }
+};
+
+fn fill_slice(tag: u32, dst: []u8) void {
+    var h = Sha3.init(.{});
+    h.update("tally-bwg-v1|");
+    var tb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tb, tag, .big);
+    h.update(&tb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        dst[i] = dig[i & 31] ^ @as(u8, @truncate(i >> 5));
+    }
+}
+
+fn receipt_body(
+    allocs: u32,
+    marks: u32,
+    rewinds: u32,
+    peak: u32,
+    scrubbed: u32,
+    sha3_hex: []const u8,
+    buf: []u8,
+) BumpError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format tally-bump-watermark-v1\n" ++
+            "counts {d} {d} {d} {d} {d}\n" ++
+            "sha3 {s}\n",
+        .{ allocs, marks, rewinds, peak, scrubbed, sha3_hex },
+    ) catch error.IoFailed;
+}
+
+fn parse_u32_tok(it: *std.mem.SplitIterator(u8, .scalar)) BumpError!u32 {
+    return std.fmt.parseInt(u32, it.next() orelse "", 10) catch
+        error.TamperedReceipt;
+}
+
+fn verify_receipt(path: []const u8) BumpError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try mio.read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var allocs: u32 = 0;
+    var marks: u32 = 0;
+    var rewinds: u32 = 0;
+    var peak: u32 = 0;
+    var scrubbed: u32 = 0;
+    var sh_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format tally-bump-watermark-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            allocs = try parse_u32_tok(&p);
+            marks = try parse_u32_tok(&p);
+            rewinds = try parse_u32_tok(&p);
+            peak = try parse_u32_tok(&p);
+            scrubbed = try parse_u32_tok(&p);
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            sh_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or sh_s.len != 64) return error.TamperedReceipt;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        allocs,
+        marks,
+        rewinds,
+        peak,
+        scrubbed,
+        sh_s,
+        &bbuf,
+    );
+    const ok_cnt = (allocs == demo_allocs and marks == demo_marks and
+        rewinds == demo_rewinds and peak > 0 and scrubbed == peak);
+    try rsign.verify_signed_receipt(
+        body,
+        pk_s,
+        sg_s,
+        receipt_domain,
+        ok_cnt,
+    );
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "BWG_VERIFY_OK allocs={d} marks={d} rewinds={d} peak={d} ed25519=1\n",
+        .{ allocs, marks, rewinds, peak },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+var g_garden: BumpGarden = undefined;
+
+fn run_selftest() BumpError!void {
+    var refused: u32 = 0;
+    g_garden = BumpGarden.init();
+
+    // 1. ZeroAlloc
+    if (g_garden.alloc(0, 8)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroAlloc) return e;
+        refused += 1;
+    }
+    // 2. BadAlign
+    if (g_garden.alloc(16, 12)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadAlign) return e;
+        refused += 1;
+    }
+    // 3. OversizeAlloc
+    if (g_garden.alloc(max_alloc_bytes + 1, 8)) |_|
+        return error.KernelFailed
+    else |e| {
+        if (e != error.OversizeAlloc) return e;
+        refused += 1;
+    }
+    // 4. MarkOrderMismatch on empty stack
+    const dummy = MarkToken{
+        .depth = 0,
+        .cursor = 0,
+        .rec_count = 0,
+        .gen = 1,
+    };
+    if (g_garden.rewind(dummy)) |_| return error.KernelFailed else |e| {
+        if (e != error.MarkOrderMismatch) return e;
+        refused += 1;
+    }
+    // 5. MarkDepthExceeded (push 8, 9th refuses)
+    var toks: [max_depth]MarkToken = undefined;
+    var d: usize = 0;
+    while (d < max_depth) : (d += 1) toks[d] = try g_garden.mark();
+    if (g_garden.mark()) |_| return error.KernelFailed else |e| {
+        if (e != error.MarkDepthExceeded) return e;
+        refused += 1;
+    }
+    // 6. StaleMark (tampered gen on top token)
+    var bad_tok = toks[max_depth - 1];
+    bad_tok.gen += 99;
+    if (g_garden.rewind(bad_tok)) |_| return error.KernelFailed else |e| {
+        if (e != error.StaleMark) return e;
+        refused += 1;
+    }
+    // Unwind all 8 marks cleanly
+    while (d > 0) {
+        d -= 1;
+        try g_garden.rewind(toks[d]);
+    }
+    // 7. CanaryCorrupt
+    const m0 = try g_garden.mark();
+    _ = try g_garden.alloc(32, 8);
+    const tail_p = g_garden.recs[0].tail_pos;
+    g_garden.mem[tail_p] ^= 0xff;
+    if (g_garden.rewind(m0)) |_| return error.KernelFailed else |e| {
+        if (e != error.CanaryCorrupt) return e;
+        refused += 1;
+    }
+    g_garden.mem[tail_p] ^= 0xff;
+    try g_garden.rewind(m0);
+
+    // 8. DirtyTail
+    g_garden.mem[100] = 0xaa;
+    if (g_garden.audit_free_tail()) |_| return error.KernelFailed else |e| {
+        if (e != error.DirtyTail) return e;
+        refused += 1;
+    }
+    g_garden.mem[100] = 0;
+    try g_garden.audit_free_tail();
+
+    // 9. GardenExhausted (4 x 4000 B fills 16 KiB, 5th refuses)
+    _ = try g_garden.alloc(4000, 8);
+    _ = try g_garden.alloc(4000, 8);
+    _ = try g_garden.alloc(4000, 8);
+    _ = try g_garden.alloc(4000, 8);
+    if (g_garden.alloc(512, 8)) |_| return error.KernelFailed else |e| {
+        if (e != error.GardenExhausted) return e;
+        refused += 1;
+    }
+
+    // 10. HexChar
+    var hb: [2]u8 = undefined;
+    if (mio.hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    mio.write_stderr("BWG_SELFTEST_OK cap=16384 max_depth=8 refusals=10\n");
+}
+
+fn run_demo(rpath: []const u8) BumpError!void {
+    g_garden = BumpGarden.init();
+    var h = Sha3.init(.{});
+
+    const aligns = [4]usize{ 8, 16, 32, 64 };
+    const sizes = [4]usize{ 64, 128, 192, 256 };
+
+    const m0 = try g_garden.mark();
+    var tag: u32 = 0;
+    // Scope 0: 4 allocations
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const s = try g_garden.alloc(sizes[i], aligns[i]);
+        fill_slice(tag, s);
+        h.update(s);
+        tag += 1;
+    }
+    // Scope 1: 6 allocations
+    const m1 = try g_garden.mark();
+    var j: usize = 0;
+    while (j < 6) : (j += 1) {
+        const s = try g_garden.alloc(sizes[j & 3], aligns[j & 3]);
+        fill_slice(tag, s);
+        h.update(s);
+        tag += 1;
+    }
+    // Scope 2: 6 allocations
+    const m2 = try g_garden.mark();
+    var k: usize = 0;
+    while (k < 6) : (k += 1) {
+        const s = try g_garden.alloc(sizes[k & 3], aligns[k & 3]);
+        fill_slice(tag, s);
+        h.update(s);
+        tag += 1;
+    }
+
+    // Rewind nested scopes 2 -> 1 -> 0 with canary check + secureZero scrub
+    try g_garden.rewind(m2);
+    try g_garden.audit_free_tail();
+    try g_garden.rewind(m1);
+    try g_garden.audit_free_tail();
+    try g_garden.rewind(m0);
+    try g_garden.audit_free_tail();
+
+    if (g_garden.cursor != 0 or g_garden.depth != 0 or
+        g_garden.allocs != demo_allocs or
+        g_garden.scrubbed_bytes != g_garden.high_water)
+    {
+        return error.KernelFailed;
+    }
+
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var dh: [64]u8 = undefined;
+    const ds = mio.hex_encode(&dig, &dh);
+
+    const peak_u32: u32 = @intCast(g_garden.high_water);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        g_garden.allocs,
+        g_garden.marks_pushed,
+        g_garden.rewinds,
+        peak_u32,
+        g_garden.scrubbed_bytes,
+        ds,
+        &bbuf,
+    );
+    try rsign.write_signed_receipt(rpath, body, receipt_domain);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "BWG_OK allocs={d} marks={d} rewinds={d} peak={d} " ++
+            "scrub={d} leaks=0\n",
+        .{
+            g_garden.allocs,
+            g_garden.marks_pushed,
+            g_garden.rewinds,
+            peak_u32,
+            g_garden.scrubbed_bytes,
+        },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) BumpError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(rpath);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const rpath = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(rpath);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "BWG_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "BWG_REFUSED Unknown\n";
+        mio.write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

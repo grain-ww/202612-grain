@@ -1,0 +1,4549 @@
+//! Conifer `con` Pure-ANSI Raw TTY Key-Byte Decoder & Live Session Engine.
+//!
+//! 20261206-180200-est | Taurus 1217 | Milestone Bion #480
+//! Ring 1 (`modules/pond/apps/`): zero `ncurses`, zero `terminfo`, zero `-lc`.
+//! Decodes raw VT100/ANSI terminal key-byte streams straight into
+//! `con_kak.KakKey` events, manages raw Linux `termios` (`TCGETS`/`TCSETS`/
+//! `TIOCGWINSZ`) with guaranteed exit restoration, drives `con_kak.ConState`,
+//! and projects live `24 x 80` Vantage frames & pure-ANSI output.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const ck = @import("./con_kak.rye");
+const cc = @import("./con_caravan.rye");
+const cs = @import("./con_surface.rye");
+const cw = @import("./con_wal.rye");
+
+pub const max_raw_stream_bytes: usize = 8192;
+pub const enter_alt_screen: []const u8 = "\x1b[?1049h\x1b[?25l";
+pub const leave_alt_screen: []const u8 = "\x1b[?25h\x1b[?1049l";
+const nl: u8 = 0x0a;
+
+pub const TtyError = error{
+    TruncatedEscape,
+    MalformedCsi,
+    UnsupportedControl,
+    StreamTooLong,
+    InvalidHex,
+    NotATty,
+    PtyFailed,
+    IoFailed,
+    BadArgs,
+};
+
+pub const TermSize = struct {
+    rows: u16,
+    cols: u16,
+};
+
+/// Pure raw-mode `termios` transform (zero `-lc`, original preserved).
+pub fn make_raw_termios(orig: std.os.linux.termios) std.os.linux.termios {
+    var raw = orig;
+    raw.iflag.IGNBRK = false;
+    raw.iflag.BRKINT = false;
+    raw.iflag.PARMRK = false;
+    raw.iflag.ISTRIP = false;
+    raw.iflag.INLCR = false;
+    raw.iflag.IGNCR = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.IXON = false;
+    raw.oflag.OPOST = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ECHONL = false;
+    raw.lflag.ICANON = false;
+    raw.lflag.ISIG = false;
+    raw.lflag.IEXTEN = false;
+    raw.cc[@intFromEnum(std.os.linux.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.os.linux.V.TIME)] = 0;
+    return raw;
+}
+
+/// Probe live terminal size via raw Linux `TIOCGWINSZ`, calming to 24 x 80.
+pub fn probe_winsize(fd: std.posix.fd_t) TermSize {
+    if (builtin.os.tag == .linux and fd >= 0) {
+        var ws: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
+        const rc = std.os.linux.ioctl(
+            fd,
+            std.os.linux.T.IOCGWINSZ,
+            @intFromPtr(&ws),
+        );
+        if (std.os.linux.errno(rc) == .SUCCESS and ws.row > 0 and ws.col > 0) {
+            return .{ .rows = ws.row, .cols = ws.col };
+        }
+    }
+    return .{ .rows = 24, .cols = 80 };
+}
+
+/// RAII raw-mode terminal guard (`TCGETS` + `TCSETS`, idempotent `restore`).
+pub const RawTtyGuard = struct {
+    fd: std.posix.fd_t,
+    orig: std.os.linux.termios,
+    raw: std.os.linux.termios,
+    active: bool,
+    size: TermSize,
+
+    pub fn enter(fd: std.posix.fd_t) RawTtyGuard {
+        var g = RawTtyGuard{
+            .fd = fd,
+            .orig = std.mem.zeroes(std.os.linux.termios),
+            .raw = std.mem.zeroes(std.os.linux.termios),
+            .active = false,
+            .size = .{ .rows = 24, .cols = 80 },
+        };
+        if (builtin.os.tag != .linux or fd < 0) return g;
+        if (std.os.linux.errno(std.os.linux.tcgetattr(fd, &g.orig)) !=
+            .SUCCESS)
+        {
+            return g;
+        }
+        g.raw = make_raw_termios(g.orig);
+        if (std.os.linux.errno(std.os.linux.tcsetattr(fd, .DRAIN, &g.raw)) !=
+            .SUCCESS)
+        {
+            return g;
+        }
+        g.active = true;
+        g.size = probe_winsize(fd);
+        return g;
+    }
+
+    pub fn enter_strict(fd: std.posix.fd_t) TtyError!RawTtyGuard {
+        const g = enter(fd);
+        if (!g.active) return error.NotATty;
+        return g;
+    }
+
+    pub fn restore(self: *RawTtyGuard) void {
+        if (builtin.os.tag == .linux and self.active) {
+            _ = std.os.linux.tcsetattr(self.fd, .DRAIN, &self.orig);
+            self.active = false;
+        }
+    }
+};
+
+fn fd_write_all(fd: std.posix.fd_t, data: []const u8) TtyError!void {
+    if (builtin.os.tag != .linux) return error.IoFailed;
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.os.linux.write(
+            fd,
+            data[off..].ptr,
+            data.len - off,
+        );
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn save_file_atomic(
+    io: std.Io,
+    path: []const u8,
+    data: []const u8,
+) !void {
+    if (path.len == 0 or path.len > 240) return error.BadArgs;
+    var tmp_buf: [244]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. path.len + 4];
+    const cwd = std.Io.Dir.cwd();
+    var f = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+    var open = true;
+    errdefer if (open) f.close(io);
+    try f.writeStreamingAll(io, data);
+    try f.sync(io);
+    f.close(io);
+    open = false;
+    try cwd.rename(tmp_path, cwd, path, io);
+}
+
+fn render_frame_ansi(
+    frame: *const cs.ConFrame,
+    out: []u8,
+    with_alt_screen: bool,
+) ![]const u8 {
+    assert(out.len >= cs.max_ansi_bytes + 64);
+    var pos: usize = 0;
+    if (with_alt_screen) {
+        @memcpy(out[pos .. pos + enter_alt_screen.len], enter_alt_screen);
+        pos += enter_alt_screen.len;
+    }
+    const body = try cs.render_ansi(frame, out[pos..]);
+    pos += body.len;
+    var cbuf: [32]u8 = undefined;
+    const cseq = std.fmt.bufPrint(
+        &cbuf,
+        "\x1b[{d};{d}H",
+        .{ frame.cursor_row + 1, frame.cursor_col + 1 },
+    ) catch return error.AnsiBufferFull;
+    if (pos + cseq.len > out.len) return error.AnsiBufferFull;
+    @memcpy(out[pos .. pos + cseq.len], cseq);
+    pos += cseq.len;
+    if (with_alt_screen) {
+        if (pos + leave_alt_screen.len > out.len) {
+            return error.AnsiBufferFull;
+        }
+        @memcpy(out[pos .. pos + leave_alt_screen.len], leave_alt_screen);
+        pos += leave_alt_screen.len;
+    }
+    return out[0..pos];
+}
+
+const InteractiveResult = struct {
+    is_tty: bool,
+    size: TermSize,
+    resizes: u32,
+    buffers: u32,
+    switches: u32,
+    keys: u32,
+    frames: u32,
+    saves: u32,
+    wal_ckpts: u32,
+    last_ckpt_id: u16,
+    rye_ok: u32,
+    rye_red: u32,
+    subst_ops: u32,
+    subst_total: u32,
+    grep_ops: u32,
+    grep_hits: u32,
+    grep_jumps: u32,
+    check_ops: u32,
+    check_hits: u32,
+    fmt_ops: u32,
+    fmt_bufs: u32,
+    fmt_lines: u32,
+    diff_ops: u32,
+    diff_first_line: u32,
+    diff_changed: u32,
+    diff_added: u32,
+    diff_removed: u32,
+    diff_eq: u32,
+    stat_ops: u32,
+    stat_bytes: u32,
+    stat_lines: u32,
+    stat_words: u32,
+    stat_dirty: u32,
+    max_top_line: u32,
+    final_top_line: u32,
+    max_left_col: u32,
+    final_left_col: u32,
+    sha3: [32]u8,
+};
+
+fn read_file_or_empty(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path: []const u8,
+) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    return cwd.readFileAlloc(
+        io,
+        path,
+        garden,
+        .limited(max_raw_stream_bytes),
+    ) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+}
+
+fn run_interactive_fd(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    in_fd: std.posix.fd_t,
+    out_fd: std.posix.fd_t,
+    file_path: []const u8,
+    wal_path: ?[]const u8,
+    require_tty: bool,
+    progress_saves: ?*std.atomic.Value(u32),
+) !InteractiveResult {
+    if (file_path.len == 0 or file_path.len > 240) return error.BadArgs;
+    const initial = try read_file_or_empty(io, garden, file_path);
+
+    var guard = if (require_tty)
+        try RawTtyGuard.enter_strict(in_fd)
+    else
+        RawTtyGuard.enter(in_fd);
+    defer guard.restore();
+
+    const ansi_buf = try garden.alloc(u8, cs.max_ansi_bytes + 128);
+    const caravan = try garden.create(cc.ConSession);
+    caravan.init();
+    const frame = try garden.create(cs.ConFrame);
+    frame.clear();
+
+    var paths: [cc.max_buffers][240]u8 = undefined;
+    var path_lens = std.mem.zeroes([cc.max_buffers]usize);
+    var saved_writes = std.mem.zeroes([cc.max_buffers]u32);
+    var top_lines = std.mem.zeroes([cc.max_buffers]u32);
+    var left_cols = std.mem.zeroes([cc.max_buffers]u32);
+    var max_top_line: u32 = 0;
+    var max_left_col: u32 = 0;
+
+    const b0 = try caravan.open_buffer(
+        std.fs.path.basename(file_path),
+        initial,
+    );
+    @memcpy(paths[b0][0..file_path.len], file_path);
+    path_lens[b0] = file_path.len;
+    saved_writes[b0] = caravan.slots[b0].state.write_count;
+
+    var cur_size = guard.size;
+    var resizes: u32 = 0;
+    var switches: u32 = 0;
+    var keys_decoded: u32 = 0;
+    var frames_rendered: u32 = 0;
+    var saves: u32 = 0;
+    var wal_ckpts: u32 = 0;
+    var last_ckpt_id: u16 = 0;
+    var rye_ok: u32 = 0;
+    var rye_red: u32 = 0;
+    var subst_ops: u32 = 0;
+    var subst_total: u32 = 0;
+    const GrepHit = struct {
+        buf_idx: u32,
+        offset: u32,
+        len: u32,
+        line_1: u32,
+        kind: u8,
+    };
+    var grep_list: [64]GrepHit = undefined;
+    var grep_cnt: u32 = 0;
+    var grep_pos: u32 = 0;
+    var grep_ops: u32 = 0;
+    var grep_jumps: u32 = 0;
+    var check_ops: u32 = 0;
+    var check_hits: u32 = 0;
+    var fmt_ops: u32 = 0;
+    var fmt_bufs: u32 = 0;
+    var fmt_lines: u32 = 0;
+    var diff_ops: u32 = 0;
+    var diff_first_line: u32 = 0;
+    var diff_changed: u32 = 0;
+    var diff_added: u32 = 0;
+    var diff_removed: u32 = 0;
+    var diff_eq: u32 = 0;
+    var stat_ops: u32 = 0;
+    var stat_bytes: u32 = 0;
+    var stat_lines: u32 = 0;
+    var stat_words: u32 = 0;
+    var stat_dirty: u32 = 0;
+    var qf_is_check = false;
+    var info_buf: [80]u8 = @splat(0);
+    var info_len: usize = 0;
+    var quit = false;
+
+    const slot0 = try caravan.current();
+    const lang0 = cs.detect_lang(slot0.name_slice());
+    cs.render_vantage_ex(
+        &slot0.state,
+        slot0.name_slice(),
+        top_lines[caravan.active],
+        left_cols[caravan.active],
+        lang0,
+        cs.gutter_from_u8(slot0.state.gutter_mode),
+        slot0.state.hl_search,
+        frame,
+    );
+    top_lines[caravan.active] = frame.top_line;
+    left_cols[caravan.active] = frame.left_col;
+    if (frame.top_line > max_top_line) max_top_line = frame.top_line;
+    if (frame.left_col > max_left_col) max_left_col = frame.left_col;
+    frames_rendered += 1;
+
+    if (guard.active) {
+        try fd_write_all(out_fd, enter_alt_screen);
+    }
+    defer if (guard.active) {
+        fd_write_all(out_fd, leave_alt_screen) catch {};
+    };
+
+    if (guard.active) {
+        const f0 = try render_frame_ansi(frame, ansi_buf, false);
+        try fd_write_all(out_fd, f0);
+    }
+
+    var chunk: [256]u8 = undefined;
+    var pending: [512]u8 = undefined;
+    var plen: usize = 0;
+    while (!quit) {
+        const rc = std.os.linux.read(in_fd, &chunk, chunk.len);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) {
+            if (guard.active) {
+                const ns = probe_winsize(in_fd);
+                if (ns.rows != cur_size.rows or ns.cols != cur_size.cols) {
+                    cur_size = ns;
+                    resizes += 1;
+                    const s_cur = try caravan.current();
+                    const lang_c = cs.detect_lang(s_cur.name_slice());
+                    cs.render_vantage_ex(
+                        &s_cur.state,
+                        s_cur.name_slice(),
+                        top_lines[caravan.active],
+                        left_cols[caravan.active],
+                        lang_c,
+                        cs.gutter_from_u8(s_cur.state.gutter_mode),
+                        s_cur.state.hl_search,
+                        frame,
+                    );
+                    cs.apply_buffer_tab(
+                        frame,
+                        &s_cur.state,
+                        s_cur.name_slice(),
+                        caravan.active + 1,
+                        caravan.open_count,
+                        info_buf[0..info_len],
+                    );
+                    top_lines[caravan.active] = frame.top_line;
+                    left_cols[caravan.active] = frame.left_col;
+                    if (frame.top_line > max_top_line) {
+                        max_top_line = frame.top_line;
+                    }
+                    if (frame.left_col > max_left_col) {
+                        max_left_col = frame.left_col;
+                    }
+                    frames_rendered += 1;
+                    const fr = try render_frame_ansi(frame, ansi_buf, false);
+                    try fd_write_all(out_fd, fr);
+                }
+            }
+            continue;
+        }
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        if (plen + rc > pending.len) return error.StreamTooLong;
+        @memcpy(pending[plen .. plen + rc], chunk[0..rc]);
+        plen += rc;
+
+        if (guard.active) {
+            const ns = probe_winsize(in_fd);
+            if (ns.rows != cur_size.rows or ns.cols != cur_size.cols) {
+                cur_size = ns;
+                resizes += 1;
+            }
+        }
+
+        var pos: usize = 0;
+        while (pos < plen and !quit) {
+            const seq = decode_next_key(pending[0..plen], pos) catch |derr| {
+                if (derr == error.TruncatedEscape and plen - pos < 8) {
+                    break;
+                }
+                return derr;
+            };
+            pos += seq.consumed;
+            var ki: u8 = 0;
+            while (ki < seq.count and !quit) : (ki += 1) {
+                const slot = try caravan.current();
+                const idx = caravan.active;
+                try slot.state.press(seq.keys[ki]);
+                keys_decoded += 1;
+
+                if (slot.state.write_count > saved_writes[idx]) {
+                    const cur_p = paths[idx][0..path_lens[idx]];
+                    try save_file_atomic(io, cur_p, slot.state.text());
+                    saved_writes[idx] = slot.state.write_count;
+                    saves += 1;
+                    if (wal_path) |wp| {
+                        const wr = try cw.append_state_to_disk_wal(
+                            io,
+                            wp,
+                            &slot.state,
+                            garden,
+                        );
+                        wal_ckpts += 1;
+                        last_ckpt_id = wr.ckpt_id;
+                    }
+                    if (progress_saves) |ps| {
+                        ps.store(saves, .release);
+                    }
+                }
+
+                if (slot.state.open_len > 0) {
+                    var op_buf: [240]u8 = undefined;
+                    const olen = slot.state.open_len;
+                    if (olen > op_buf.len) return error.BadArgs;
+                    @memcpy(op_buf[0..olen], slot.state.open_path[0..olen]);
+                    slot.state.open_len = 0;
+                    const open_p = op_buf[0..olen];
+
+                    var found: ?u32 = null;
+                    var bi: u32 = 0;
+                    while (bi < cc.max_buffers) : (bi += 1) {
+                        const bp = paths[bi][0..path_lens[bi]];
+                        if (caravan.slots[bi].occupied and
+                            std.mem.eql(u8, bp, open_p))
+                        {
+                            found = bi;
+                            break;
+                        }
+                    }
+                    if (found) |fidx| {
+                        try caravan.select_buffer(fidx);
+                    } else {
+                        const txt = try read_file_or_empty(io, garden, open_p);
+                        const nidx = try caravan.open_buffer(
+                            std.fs.path.basename(open_p),
+                            txt,
+                        );
+                        @memcpy(paths[nidx][0..olen], open_p);
+                        path_lens[nidx] = olen;
+                        saved_writes[nidx] =
+                            caravan.slots[nidx].state.write_count;
+                    }
+                    switches += 1;
+                }
+
+                if (slot.state.buf_cmd != .none) {
+                    const bcmd = slot.state.buf_cmd;
+                    slot.state.buf_cmd = .none;
+                    switch (bcmd) {
+                        .next => _ = try caravan.next_buffer(),
+                        .prev => _ = try caravan.prev_buffer(),
+                        .by_name => {
+                            const bl = slot.state.buf_target_len;
+                            const tn = slot.state.buf_target[0..bl];
+                            _ = try caravan.select_by_name(tn);
+                        },
+                        .none => {},
+                    }
+                    switches += 1;
+                    if (guard.active) {
+                        const sb = try caravan.current();
+                        const lb = cs.detect_lang(sb.name_slice());
+                        cs.render_vantage_ex(
+                            &sb.state,
+                            sb.name_slice(),
+                            top_lines[caravan.active],
+                            left_cols[caravan.active],
+                            lb,
+                            cs.gutter_from_u8(sb.state.gutter_mode),
+                            sb.state.hl_search,
+                            frame,
+                        );
+                        cs.apply_buffer_tab(
+                            frame,
+                            &sb.state,
+                            sb.name_slice(),
+                            caravan.active + 1,
+                            caravan.open_count,
+                            "",
+                        );
+                        frames_rendered += 1;
+                        const fa = try render_frame_ansi(
+                            frame,
+                            ansi_buf,
+                            false,
+                        );
+                        try fd_write_all(out_fd, fa);
+                    }
+                }
+
+                if (slot.state.list_req) {
+                    slot.state.list_req = false;
+                    var lp: usize = 0;
+                    const pfx = " ls:";
+                    @memcpy(info_buf[0..pfx.len], pfx);
+                    lp = pfx.len;
+                    var bi: u32 = 0;
+                    while (bi < caravan.slots.len) : (bi += 1) {
+                        if (!caravan.slots[bi].occupied) continue;
+                        const mk: u8 = if (bi == caravan.active) '*' else ' ';
+                        const seg = std.fmt.bufPrint(
+                            info_buf[lp..],
+                            " {c}{d}:{s}",
+                            .{ mk, bi, caravan.slots[bi].name_slice() },
+                        ) catch break;
+                        lp += seg.len;
+                    }
+                    info_len = lp;
+                    if (guard.active) {
+                        const sl = try caravan.current();
+                        const ll = cs.detect_lang(sl.name_slice());
+                        cs.render_vantage_ex(
+                            &sl.state,
+                            sl.name_slice(),
+                            top_lines[caravan.active],
+                            left_cols[caravan.active],
+                            ll,
+                            cs.gutter_from_u8(sl.state.gutter_mode),
+                            sl.state.hl_search,
+                            frame,
+                        );
+                        cs.apply_buffer_tab(
+                            frame,
+                            &sl.state,
+                            sl.name_slice(),
+                            caravan.active + 1,
+                            caravan.open_count,
+                            info_buf[0..info_len],
+                        );
+                        frames_rendered += 1;
+                        const fl = try render_frame_ansi(
+                            frame,
+                            ansi_buf,
+                            false,
+                        );
+                        try fd_write_all(out_fd, fl);
+                    }
+                }
+
+                if (slot.state.rye_check_req) {
+                    slot.state.rye_check_req = false;
+                    const cur_p = paths[caravan.active][
+                        0..path_lens[caravan.active]
+                    ];
+                    if (slot.state.buf.dirty) {
+                        const s_txt = slot.state.buf.slice();
+                        try save_file_atomic(io, cur_p, s_txt);
+                        slot.state.buf.dirty = false;
+                    }
+                    const chk_bin = "/tmp/con_tty_rye_check.bin";
+                    const chk_arg = "-femit-bin=" ++ chk_bin;
+                    const argv = [_][]const u8{
+                        "sh",
+                        "tools/fixtures/r/rye_build.sh",
+                        cur_p,
+                        chk_arg,
+                    };
+                    if (std.process.run(garden, io, .{
+                        .argv = &argv,
+                        .stdout_limit = .limited(4096),
+                        .stderr_limit = .limited(8192),
+                    })) |rr| {
+                        const chk_ec: u8 = switch (rr.term) {
+                            .exited => |c| c,
+                            else => 1,
+                        };
+                        if (chk_ec == 0) {
+                            rye_ok += 1;
+                        } else {
+                            rye_red += 1;
+                        }
+                    } else |_| {
+                        rye_red += 1;
+                    }
+                    _ = std.os.linux.unlink(chk_bin);
+                }
+
+                if (slot.state.subst_event) {
+                    slot.state.subst_event = false;
+                    subst_ops += 1;
+                    subst_total += slot.state.last_subst_count;
+                    const smsg = std.fmt.bufPrint(
+                        &info_buf,
+                        " :s replaced={d}",
+                        .{slot.state.last_subst_count},
+                    ) catch " :s ok";
+                    info_len = smsg.len;
+                }
+
+                if (slot.state.grep_cmd != .none) {
+                    const gcmd = slot.state.grep_cmd;
+                    slot.state.grep_cmd = .none;
+                    var clean_check = false;
+                    switch (gcmd) {
+                        .search => {
+                            const gp = slot.state.grep_pat[
+                                0..slot.state.grep_pat_len
+                            ];
+                            grep_cnt = 0;
+                            var bi: u32 = 0;
+                            while (bi < caravan.slots.len) : (bi += 1) {
+                                if (!caravan.slots[bi].occupied) continue;
+                                const bt = caravan.slots[bi].state.buf.slice();
+                                var off: usize = 0;
+                                var line_no: u32 = 1;
+                                while (off + gp.len <= bt.len and
+                                    grep_cnt < grep_list.len)
+                                {
+                                    if (std.mem.eql(
+                                        u8,
+                                        bt[off .. off + gp.len],
+                                        gp,
+                                    )) {
+                                        grep_list[grep_cnt] = .{
+                                            .buf_idx = bi,
+                                            .offset = @intCast(off),
+                                            .len = @intCast(gp.len),
+                                            .line_1 = line_no,
+                                            .kind = 'G',
+                                        };
+                                        grep_cnt += 1;
+                                        off += gp.len;
+                                    } else {
+                                        if (bt[off] == '\n') line_no += 1;
+                                        off += 1;
+                                    }
+                                }
+                            }
+                            if (grep_cnt == 0) return error.PatternNotFound;
+                            grep_pos = 0;
+                            grep_ops += 1;
+                            qf_is_check = false;
+                        },
+                        .check => {
+                            grep_cnt = 0;
+                            var bi: u32 = 0;
+                            while (bi < caravan.slots.len) : (bi += 1) {
+                                if (!caravan.slots[bi].occupied) continue;
+                                const bt = caravan.slots[bi].state.buf.slice();
+                                scan_check_buf(
+                                    bt,
+                                    bi,
+                                    GrepHit,
+                                    &grep_list,
+                                    &grep_cnt,
+                                );
+                            }
+                            check_ops += 1;
+                            check_hits = grep_cnt;
+                            qf_is_check = true;
+                            if (grep_cnt == 0) {
+                                clean_check = true;
+                            } else {
+                                grep_pos = 0;
+                            }
+                        },
+                        .next => {
+                            if (grep_cnt == 0) return error.PatternNotFound;
+                            grep_pos = (grep_pos + 1) % grep_cnt;
+                            grep_jumps += 1;
+                        },
+                        .prev => {
+                            if (grep_cnt == 0) return error.PatternNotFound;
+                            grep_pos = if (grep_pos == 0)
+                                grep_cnt - 1
+                            else
+                                grep_pos - 1;
+                            grep_jumps += 1;
+                        },
+                        .none => {},
+                    }
+                    if (clean_check) {
+                        const cmsg = " :check clean";
+                        @memcpy(info_buf[0..cmsg.len], cmsg);
+                        info_len = cmsg.len;
+                    } else {
+                        const hit = grep_list[grep_pos];
+                        if (caravan.active != hit.buf_idx) {
+                            caravan.active = hit.buf_idx;
+                            switches += 1;
+                        }
+                        const dst = try caravan.current();
+                        const blen = dst.state.buf.len;
+                        const max_o: u32 = if (blen > 0) blen - 1 else 0;
+                        const a_off: u32 = @min(hit.offset, max_o);
+                        const raw_end: u32 = if (hit.len > 0)
+                            hit.offset + hit.len - 1
+                        else
+                            hit.offset;
+                        const end_off: u32 = @min(raw_end, max_o);
+                        dst.state.buf.sels[0] = .{
+                            .anchor = a_off,
+                            .cursor = end_off,
+                        };
+                        dst.state.buf.sel_count = 1;
+                        dst.state.buf.main_sel = 0;
+                        dst.state.grep_hit_idx = grep_pos + 1;
+                        dst.state.grep_hit_total = grep_cnt;
+                        const gmsg = if (qf_is_check)
+                            std.fmt.bufPrint(
+                                &info_buf,
+                                " :check [{d}/{d}] L{d} {c}",
+                                .{
+                                    grep_pos + 1,
+                                    grep_cnt,
+                                    hit.line_1,
+                                    hit.kind,
+                                },
+                            ) catch " :check ok"
+                        else
+                            std.fmt.bufPrint(
+                                &info_buf,
+                                " :grep [{d}/{d}] L{d}",
+                                .{ grep_pos + 1, grep_cnt, hit.line_1 },
+                            ) catch " :grep ok";
+                        info_len = gmsg.len;
+                    }
+                    if (guard.active) {
+                        const dst = try caravan.current();
+                        const lg = cs.detect_lang(dst.name_slice());
+                        cs.render_vantage_ex(
+                            &dst.state,
+                            dst.name_slice(),
+                            top_lines[caravan.active],
+                            left_cols[caravan.active],
+                            lg,
+                            cs.gutter_from_u8(dst.state.gutter_mode),
+                            dst.state.hl_search,
+                            frame,
+                        );
+                        cs.apply_buffer_tab(
+                            frame,
+                            &dst.state,
+                            dst.name_slice(),
+                            caravan.active + 1,
+                            caravan.open_count,
+                            info_buf[0..info_len],
+                        );
+                        frames_rendered += 1;
+                        const fg = try render_frame_ansi(
+                            frame,
+                            ansi_buf,
+                            false,
+                        );
+                        try fd_write_all(out_fd, fg);
+                    }
+                }
+
+                if (slot.state.fmt_req) {
+                    slot.state.fmt_req = false;
+                    var mod_bufs: u32 = 0;
+                    var mod_lines: u32 = 0;
+                    var bi: u32 = 0;
+                    while (bi < caravan.slots.len) : (bi += 1) {
+                        if (!caravan.slots[bi].occupied) continue;
+                        const fr = try caravan.slots[bi].state.fmt_buf();
+                        if (fr.changed) {
+                            mod_bufs += 1;
+                            mod_lines += fr.lines_fixed;
+                        }
+                    }
+                    fmt_ops += 1;
+                    fmt_bufs += mod_bufs;
+                    fmt_lines += mod_lines;
+                    const fmsg = if (mod_bufs == 0)
+                        " :fmt clean"
+                    else
+                        std.fmt.bufPrint(
+                            &info_buf,
+                            " :fmt bufs={d} lines={d}",
+                            .{ mod_bufs, mod_lines },
+                        ) catch " :fmt ok";
+                    if (mod_bufs == 0) {
+                        @memcpy(info_buf[0..fmsg.len], fmsg);
+                    }
+                    info_len = fmsg.len;
+                    if (guard.active) {
+                        const sf = try caravan.current();
+                        const lf = cs.detect_lang(sf.name_slice());
+                        cs.render_vantage_ex(
+                            &sf.state,
+                            sf.name_slice(),
+                            top_lines[caravan.active],
+                            left_cols[caravan.active],
+                            lf,
+                            cs.gutter_from_u8(sf.state.gutter_mode),
+                            sf.state.hl_search,
+                            frame,
+                        );
+                        cs.apply_buffer_tab(
+                            frame,
+                            &sf.state,
+                            sf.name_slice(),
+                            caravan.active + 1,
+                            caravan.open_count,
+                            info_buf[0..info_len],
+                        );
+                        frames_rendered += 1;
+                        const ff = try render_frame_ansi(
+                            frame,
+                            ansi_buf,
+                            false,
+                        );
+                        try fd_write_all(out_fd, ff);
+                    }
+                }
+
+                if (slot.state.diff_req) {
+                    slot.state.diff_req = false;
+                    const want_slot = slot.state.diff_target;
+                    slot.state.diff_target = 0;
+                    var tidx: ?usize = null;
+                    if (want_slot == 0) {
+                        var step: usize = 1;
+                        while (step < caravan.slots.len) : (step += 1) {
+                            const cand = (caravan.active + step) %
+                                caravan.slots.len;
+                            if (caravan.slots[cand].occupied) {
+                                tidx = cand;
+                                break;
+                            }
+                        }
+                    } else {
+                        const cand: usize = want_slot - 1;
+                        if (cand < caravan.slots.len and
+                            caravan.slots[cand].occupied and
+                            cand != caravan.active)
+                        {
+                            tidx = cand;
+                        }
+                    }
+                    const other = tidx orelse return error.InvalidRange;
+                    const dr = ck.diff_slices(
+                        slot.state.buf.slice(),
+                        caravan.slots[other].state.buf.slice(),
+                    );
+                    diff_ops += 1;
+                    if (dr.identical) {
+                        diff_eq += 1;
+                    } else {
+                        if (diff_first_line == 0) {
+                            diff_first_line = dr.first_line;
+                        }
+                        diff_changed += dr.changed;
+                        diff_added += dr.added;
+                        diff_removed += dr.removed;
+                        slot.state.buf.sels[0] = .{
+                            .anchor = dr.first_byte,
+                            .cursor = dr.first_byte,
+                        };
+                        slot.state.buf.sel_count = 1;
+                        slot.state.buf.main_sel = 0;
+                    }
+                    const dmsg = if (dr.identical)
+                        " :diff eq"
+                    else
+                        std.fmt.bufPrint(
+                            &info_buf,
+                            " :diff L{d} ~{d} +{d} -{d}",
+                            .{
+                                dr.first_line,
+                                dr.changed,
+                                dr.added,
+                                dr.removed,
+                            },
+                        ) catch " :diff ok";
+                    if (dr.identical) {
+                        @memcpy(info_buf[0..dmsg.len], dmsg);
+                    }
+                    info_len = dmsg.len;
+                    if (guard.active) {
+                        const sd = try caravan.current();
+                        const ld = cs.detect_lang(sd.name_slice());
+                        cs.render_vantage_ex(
+                            &sd.state,
+                            sd.name_slice(),
+                            top_lines[caravan.active],
+                            left_cols[caravan.active],
+                            ld,
+                            cs.gutter_from_u8(sd.state.gutter_mode),
+                            sd.state.hl_search,
+                            frame,
+                        );
+                        cs.apply_buffer_tab(
+                            frame,
+                            &sd.state,
+                            sd.name_slice(),
+                            caravan.active + 1,
+                            caravan.open_count,
+                            info_buf[0..info_len],
+                        );
+                        frames_rendered += 1;
+                        const df = try render_frame_ansi(
+                            frame,
+                            ansi_buf,
+                            false,
+                        );
+                        try fd_write_all(out_fd, df);
+                    }
+                }
+
+                if (slot.state.stat_req) {
+                    slot.state.stat_req = false;
+                    const want_slot = slot.state.stat_target;
+                    slot.state.stat_target = 0;
+                    const tidx: usize = if (want_slot == 0)
+                        caravan.active
+                    else blk: {
+                        const c: usize = want_slot - 1;
+                        if (c >= caravan.slots.len or
+                            !caravan.slots[c].occupied)
+                        {
+                            return error.InvalidRange;
+                        }
+                        break :blk c;
+                    };
+                    const target = &caravan.slots[tidx];
+                    const si = ck.stat_slice(target.state.buf.slice());
+                    stat_ops += 1;
+                    stat_bytes += si.bytes;
+                    stat_lines += si.lines;
+                    stat_words += si.words;
+                    if (target.state.buf.dirty) stat_dirty += 1;
+                    const lut = "0123456789abcdef";
+                    var h8: [8]u8 = undefined;
+                    for (si.sha3_head, 0..) |b, bi| {
+                        h8[bi * 2] = lut[b >> 4];
+                        h8[bi * 2 + 1] = lut[b & 0x0f];
+                    }
+                    const dflag: []const u8 = if (target.state.buf.dirty)
+                        "dirty"
+                    else
+                        "clean";
+                    const smsg = std.fmt.bufPrint(
+                        &info_buf,
+                        " :stat S{d} {d}B {d}L {d}W s{d} {s} {s}",
+                        .{
+                            tidx + 1,
+                            si.bytes,
+                            si.lines,
+                            si.words,
+                            target.state.buf.sel_count,
+                            dflag,
+                            h8[0..8],
+                        },
+                    ) catch " :stat ok";
+                    info_len = smsg.len;
+                    if (guard.active) {
+                        const sd = try caravan.current();
+                        const ld = cs.detect_lang(sd.name_slice());
+                        cs.render_vantage_ex(
+                            &sd.state,
+                            sd.name_slice(),
+                            top_lines[caravan.active],
+                            left_cols[caravan.active],
+                            ld,
+                            cs.gutter_from_u8(sd.state.gutter_mode),
+                            sd.state.hl_search,
+                            frame,
+                        );
+                        cs.apply_buffer_tab(
+                            frame,
+                            &sd.state,
+                            sd.name_slice(),
+                            caravan.active + 1,
+                            caravan.open_count,
+                            info_buf[0..info_len],
+                        );
+                        frames_rendered += 1;
+                        const sf = try render_frame_ansi(
+                            frame,
+                            ansi_buf,
+                            false,
+                        );
+                        try fd_write_all(out_fd, sf);
+                    }
+                }
+
+                if (slot.state.quit_requested) {
+                    quit = true;
+                }
+            }
+        }
+        const rem = plen - pos;
+        if (rem > 0 and pos > 0) {
+            std.mem.copyForwards(u8, pending[0..rem], pending[pos..plen]);
+        }
+        plen = rem;
+        const s_now = try caravan.current();
+        const lang_n = cs.detect_lang(s_now.name_slice());
+        cs.render_vantage_ex(
+            &s_now.state,
+            s_now.name_slice(),
+            top_lines[caravan.active],
+            left_cols[caravan.active],
+            lang_n,
+            cs.gutter_from_u8(s_now.state.gutter_mode),
+            s_now.state.hl_search,
+            frame,
+        );
+        cs.apply_buffer_tab(
+            frame,
+            &s_now.state,
+            s_now.name_slice(),
+            caravan.active + 1,
+            caravan.open_count,
+            info_buf[0..info_len],
+        );
+        info_len = 0;
+        top_lines[caravan.active] = frame.top_line;
+        left_cols[caravan.active] = frame.left_col;
+        if (frame.top_line > max_top_line) max_top_line = frame.top_line;
+        if (frame.left_col > max_left_col) max_left_col = frame.left_col;
+        frames_rendered += 1;
+        if (guard.active and !quit) {
+            const fa = try render_frame_ansi(frame, ansi_buf, false);
+            try fd_write_all(out_fd, fa);
+        }
+    }
+
+    guard.size = cur_size;
+    return .{
+        .is_tty = guard.active,
+        .size = cur_size,
+        .resizes = resizes,
+        .buffers = caravan.open_count,
+        .switches = switches,
+        .keys = keys_decoded,
+        .frames = frames_rendered,
+        .saves = saves,
+        .wal_ckpts = wal_ckpts,
+        .last_ckpt_id = last_ckpt_id,
+        .rye_ok = rye_ok,
+        .rye_red = rye_red,
+        .subst_ops = subst_ops,
+        .subst_total = subst_total,
+        .grep_ops = grep_ops,
+        .grep_hits = grep_cnt,
+        .grep_jumps = grep_jumps,
+        .check_ops = check_ops,
+        .check_hits = check_hits,
+        .fmt_ops = fmt_ops,
+        .fmt_bufs = fmt_bufs,
+        .fmt_lines = fmt_lines,
+        .diff_ops = diff_ops,
+        .diff_first_line = diff_first_line,
+        .diff_changed = diff_changed,
+        .diff_added = diff_added,
+        .diff_removed = diff_removed,
+        .diff_eq = diff_eq,
+        .stat_ops = stat_ops,
+        .stat_bytes = stat_bytes,
+        .stat_lines = stat_lines,
+        .stat_words = stat_words,
+        .stat_dirty = stat_dirty,
+        .max_top_line = max_top_line,
+        .final_top_line = frame.top_line,
+        .max_left_col = max_left_col,
+        .final_left_col = frame.left_col,
+        .sha3 = frame.sha3_256(),
+    };
+}
+
+/// Real Linux kernel `/dev/ptmx` + `/dev/pts/N` PTY proof (zero `-lc`).
+fn run_pty_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    file_path: []const u8,
+    wal_path: ?[]const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.PtyFailed;
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    // Program real kernel winsize 30 x 100 on the PTY pair.
+    var ws_set = std.posix.winsize{
+        .row = 30,
+        .col = 100,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws_set),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    // 1. Direct kernel verification of raw mode enter + bit-exact restore!
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+    var g = try RawTtyGuard.enter_strict(slave_fd);
+    assert(g.active and g.size.rows == 30 and g.size.cols == 100);
+    var during: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &during)) ==
+        .SUCCESS);
+    assert(!during.lflag.ICANON and !during.lflag.ECHO);
+    assert(!during.oflag.OPOST and !during.iflag.ICRNL);
+    assert(during.cc[@intFromEnum(std.os.linux.V.MIN)] == 1);
+    g.restore();
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    // 2. Drive live `run_interactive_fd` across the real kernel PTY!
+    try save_file_atomic(io, file_path, "hello world\n");
+    const keys = if (wal_path != null)
+        "\x1b[H\x1b[1;2C\x1b[1;2C\x1b[1;2C\x1b[1;2C" ++
+            "\x1b[3~\x1b[2~grain\x1b\x1b:w\r\x1b[Fi!\x1b\x1b:wq\r"
+    else
+        "\x1b[H\x1b[1;2C\x1b[1;2C\x1b[1;2C\x1b[1;2C" ++
+            "\x1b[3~\x1b[2~grain\x1b\x1b:wq\r";
+    try fd_write_all(master_fd, keys);
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        file_path,
+        wal_path,
+        true,
+        null,
+    );
+    assert(res.is_tty and res.size.rows == 30 and res.size.cols == 100);
+    const want_saves: u32 = if (wal_path != null) 2 else 1;
+    assert(res.saves == want_saves);
+    if (wal_path != null) assert(res.wal_ckpts == 2 and res.last_ckpt_id == 2);
+
+    // 3. Confirm kernel termios restored bit-exact after interactive exit!
+    var final_t: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &final_t)) ==
+        .SUCCESS);
+    assert(
+        std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&final_t)),
+    );
+
+    // 4. Read ANSI output from master_fd (non-blocking drain) & saved file!
+    var pfd = [1]std.os.linux.pollfd{.{
+        .fd = master_fd,
+        .events = std.os.linux.POLL.IN,
+        .revents = 0,
+    }};
+    var ansi_got = try garden.alloc(u8, 8192);
+    var ansi_len: usize = 0;
+    while (true) {
+        const prc = std.os.linux.poll(&pfd, 1, 0);
+        if (std.os.linux.errno(prc) != .SUCCESS or prc == 0) break;
+        if (ansi_len >= ansi_got.len) break;
+        const rrc = std.os.linux.read(
+            master_fd,
+            ansi_got[ansi_len..].ptr,
+            ansi_got.len - ansi_len,
+        );
+        if (std.os.linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+        ansi_len += rrc;
+    }
+    const ansi_out = ansi_got[0..ansi_len];
+    assert(std.mem.indexOf(u8, ansi_out, "[?1049h") != null);
+    assert(std.mem.indexOf(u8, ansi_out, "[2J") != null);
+    assert(std.mem.indexOf(u8, ansi_out, "[?1049l") != null);
+
+    const cwd = std.Io.Dir.cwd();
+    const saved = try cwd.readFileAlloc(io, file_path, garden, .limited(4096));
+    const want_txt = if (wal_path != null)
+        "grain world!\n"
+    else
+        "grain world\n";
+    assert(std.mem.eql(u8, saved, want_txt));
+
+    print(
+        "PTY_SELFTEST_OK rows={d} cols={d} raw_ok=1 restored=1 " ++
+            "saves={d} wal_ckpts={d} saved_bytes={d} ansi_bytes={d}{c}",
+        .{
+            res.size.rows,
+            res.size.cols,
+            res.saves,
+            res.wal_ckpts,
+            saved.len,
+            ansi_len,
+            nl,
+        },
+    );
+    return 0;
+}
+
+const MultibufDriverCtx = struct {
+    master_fd: std.posix.fd_t,
+    phase1: []const u8,
+    phase2: []const u8,
+    progress_saves: *std.atomic.Value(u32),
+    done: *std.atomic.Value(u32),
+    ansi_buf: []u8,
+    ansi_len: usize,
+    ok: bool,
+};
+
+fn drain_master_nb(ctx: *MultibufDriverCtx) void {
+    var pfd = [1]std.os.linux.pollfd{.{
+        .fd = ctx.master_fd,
+        .events = std.os.linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const prc = std.os.linux.poll(&pfd, 1, 0);
+        if (std.os.linux.errno(prc) != .SUCCESS or prc == 0) break;
+        if (ctx.ansi_len >= ctx.ansi_buf.len) {
+            var sink: [256]u8 = undefined;
+            const rrc = std.os.linux.read(ctx.master_fd, &sink, sink.len);
+            if (std.os.linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+            continue;
+        }
+        const rrc = std.os.linux.read(
+            ctx.master_fd,
+            ctx.ansi_buf[ctx.ansi_len..].ptr,
+            ctx.ansi_buf.len - ctx.ansi_len,
+        );
+        if (std.os.linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+        ctx.ansi_len += rrc;
+    }
+}
+
+fn multibuf_master_thread(ctx: *MultibufDriverCtx) void {
+    fd_write_all(ctx.master_fd, ctx.phase1) catch return;
+    var spins: usize = 0;
+    while (ctx.progress_saves.load(.acquire) < 1 and
+        spins < 500) : (spins += 1)
+    {
+        drain_master_nb(ctx);
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    if (ctx.progress_saves.load(.acquire) < 1) return;
+
+    // Live mid-session kernel PTY resize: 30x100 -> 40x120 via TIOCSWINSZ!
+    var ws2 = std.posix.winsize{
+        .row = 40,
+        .col = 120,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        ctx.master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws2),
+    )) != .SUCCESS) return;
+
+    fd_write_all(ctx.master_fd, ctx.phase2) catch return;
+    spins = 0;
+    while (ctx.done.load(.acquire) == 0 and spins < 500) : (spins += 1) {
+        drain_master_nb(ctx);
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    drain_master_nb(ctx);
+    ctx.ok = true;
+}
+
+/// Real Linux kernel `/dev/ptmx` live multi-buffer (`:e`/`:bp`/`:bn`) +
+/// mid-session `TIOCSWINSZ` (`30x100 -> 40x120`) + Ring-0 auto-WAL proof!
+fn run_pty_multibuf_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    file1: []const u8,
+    file2: []const u8,
+    wal_path: ?[]const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.PtyFailed;
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws1 = std.posix.winsize{
+        .row = 30,
+        .col = 100,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws1),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    try save_file_atomic(io, file1, "alpha one\n");
+    try save_file_atomic(io, file2, "beta two\n");
+
+    var p1_buf: [320]u8 = undefined;
+    const p1 = std.fmt.bufPrint(
+        &p1_buf,
+        "ecprime\x1b\x1b:w\r:e {s}\r",
+        .{file2},
+    ) catch return error.BadArgs;
+    const p2 = "ecsecond\x1b\x1b:w\r:bp\r:ls\r\x1b[Fi!\x1b\x1b:w\r" ++
+        ":bn\r\x1b[Fi!\x1b\x1b:wq\r";
+
+    var progress_saves = std.atomic.Value(u32).init(0);
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 65536);
+    var ctx = MultibufDriverCtx{
+        .master_fd = master_fd,
+        .phase1 = p1,
+        .phase2 = p2,
+        .progress_saves = &progress_saves,
+        .done = &done,
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, multibuf_master_thread, .{&ctx});
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        file1,
+        wal_path,
+        true,
+        &progress_saves,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    assert(res.is_tty and res.size.rows == 40 and res.size.cols == 120);
+    assert(res.resizes >= 1 and res.buffers == 2 and res.switches == 3);
+    assert(res.saves == 4);
+    if (wal_path != null) assert(res.wal_ckpts == 4 and res.last_ckpt_id == 4);
+
+    const cwd = std.Io.Dir.cwd();
+    const s1 = try cwd.readFileAlloc(io, file1, garden, .limited(4096));
+    const s2 = try cwd.readFileAlloc(io, file2, garden, .limited(4096));
+    assert(std.mem.eql(u8, s1, "prime one!\n"));
+    assert(std.mem.eql(u8, s2, "second two!\n"));
+    const ansi_out = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(std.mem.indexOf(u8, ansi_out, "[?1049h") != null);
+    assert(std.mem.indexOf(u8, ansi_out, "[?1049l") != null);
+    const has_tab1 = std.mem.indexOf(u8, ansi_out, "con [1/2] |") != null;
+    const has_tab2 = std.mem.indexOf(u8, ansi_out, "con [2/2] |") != null;
+    const has_ls = std.mem.indexOf(u8, ansi_out, "ls: *0:") != null;
+    assert(has_tab1 and has_tab2 and has_ls);
+
+    print(
+        "PTY_MULTIBUF_OK rows={d} cols={d} resizes={d} buffers={d} " ++
+            "switches={d} saves={d} wal_ckpts={d} tab_bar=1 ls_ok=1 " ++
+            "restored=1 ansi_bytes={d}{c}",
+        .{
+            res.size.rows,
+            res.size.cols,
+            res.resizes,
+            res.buffers,
+            res.switches,
+            res.saves,
+            res.wal_ckpts,
+            ctx.ansi_len,
+            nl,
+        },
+    );
+    return 0;
+}
+
+/// Real Linux `/dev/ptmx` PTY proof of Kakoune `<a-i>"`, `<a-i>(`, `<a-i>w`,
+/// `%`+`s` multi-cursor regex, AND inline `:rye-check` (red -> repaired OK)!
+fn run_pty_objects_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    good_rye: []const u8,
+    bad_rye: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (good_rye.len == 0 or bad_rye.len == 0) return error.BadArgs;
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 30,
+        .col = 100,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    const src_good =
+        "const std = @import(\"std\");\n" ++
+        "pub fn main() void {\n" ++
+        "    const msg = \"old_val\";\n" ++
+        "    const x: u32 = (10);\n" ++
+        "    _ = msg;\n" ++
+        "    _ = x;\n" ++
+        "    _ = std;\n" ++
+        "}\n";
+    const src_bad =
+        "pub fn main() void {\n" ++
+        "    const y: u32 = broken_sym;\n" ++
+        "    _ = y;\n" ++
+        "}\n";
+    try save_file_atomic(io, good_rye, src_good);
+    try save_file_atomic(io, bad_rye, src_bad);
+
+    // Live Kakoune PTY sequence:
+    //  1) /old_val<CR> <a-i>" c conifer_ok <ESC><ESC>
+    //  2) /10<CR> <a-i>( c 42 <ESC><ESC>
+    //  3) % s msg<CR> c tag <ESC><ESC> :w<CR> :rye-check<CR>
+    //  4) :e <bad_rye><CR> :rye-check<CR> (catches real compiler red!)
+    //  5) /broken_sym<CR> <a-i>w c 99 <ESC><ESC> :w<CR> :rye-check<CR> :wq<CR>
+    var kbuf: [512]u8 = undefined;
+    const keys = std.fmt.bufPrint(
+        &kbuf,
+        "/old_val\r\x1bi\"cconifer_ok\x1b\x1b" ++
+            "/10\r\x1bi(c42\x1b\x1b" ++
+            "%smsg\rctag\x1b\x1b:w\r:rye-check\r" ++
+            ":e {s}\r:rye-check\r" ++
+            "/broken_sym\r\x1biwc99\x1b\x1b:w\r:rye-check\r:wq\r",
+        .{bad_rye},
+    ) catch return error.BadArgs;
+
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 32768);
+    var p_saves = std.atomic.Value(u32).init(0);
+    var ctx = MultibufDriverCtx{
+        .master_fd = master_fd,
+        .phase1 = keys,
+        .phase2 = "",
+        .progress_saves = &p_saves,
+        .done = &done,
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(c: *MultibufDriverCtx) void {
+            fd_write_all(c.master_fd, c.phase1) catch return;
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            while (c.done.load(.acquire) == 0) {
+                const prc = std.os.linux.poll(&pfd, 1, 20);
+                if (std.os.linux.errno(prc) == .SUCCESS and prc > 0) {
+                    if (c.ansi_len < c.ansi_buf.len) {
+                        const rrc = std.os.linux.read(
+                            c.master_fd,
+                            c.ansi_buf[c.ansi_len..].ptr,
+                            c.ansi_buf.len - c.ansi_len,
+                        );
+                        if (std.os.linux.errno(rrc) == .SUCCESS and rrc > 0) {
+                            c.ansi_len += rrc;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        good_rye,
+        null,
+        true,
+        &p_saves,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    assert(res.is_tty and res.buffers == 2 and res.saves == 3);
+    assert(res.rye_ok == 2 and res.rye_red == 1);
+
+    const cwd = std.Io.Dir.cwd();
+    const g_out = try cwd.readFileAlloc(io, good_rye, garden, .limited(4096));
+    const b_out = try cwd.readFileAlloc(io, bad_rye, garden, .limited(4096));
+    assert(std.mem.indexOf(u8, g_out, "const tag = \"conifer_ok\";") != null);
+    assert(std.mem.indexOf(u8, g_out, "const x: u32 = (42);") != null);
+    assert(std.mem.indexOf(u8, g_out, "_ = tag;") != null);
+    assert(std.mem.indexOf(u8, b_out, "const y: u32 = 99;") != null);
+
+    print(
+        "PTY_OBJECTS_OK buffers={d} saves={d} rye_ok={d} rye_red={d} " ++
+            "restored=1 objects_ok=1{c}",
+        .{ res.buffers, res.saves, res.rye_ok, res.rye_red, nl },
+    );
+    return 0;
+}
+
+/// Real Linux `/dev/ptmx` PTY proof of `<a-a>(` + `<a-a>"` outer text objects,
+/// multi-step `u`/`U` undo/redo restoration, & inline `:rye-check`!
+fn run_pty_undo_outer_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    target_rye: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (target_rye.len == 0) return error.BadArgs;
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 30,
+        .col = 100,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    const src_init =
+        "pub fn main() void {\n" ++
+        "    const a: u32 = (10) + 1;\n" ++
+        "    const s = \"old\";\n" ++
+        "    _ = a;\n" ++
+        "    _ = s;\n" ++
+        "}\n";
+    try save_file_atomic(io, target_rye, src_init);
+
+    // Live Kakoune PTY sequence:
+    //  1) /10<CR> <a-a>( d          (deletes `(10)` outer parens -> red)
+    //  2) /old<CR> <a-a>" d         (deletes `"old"` outer quotes -> red)
+    //  3) :w :rye-check             (rye_red=1)
+    //  4) u :w :rye-check           (restores `"old"`, `(10)` still out -> r=2)
+    //  5) u :w :rye-check           (restores `(10)` -> valid Rye -> ok=1)
+    //  6) U :w :rye-check           (redo re-deletes `(10)` -> red=3)
+    //  7) u                         (restore valid Rye)
+    //  8) /10<CR> <a-a>( c 42 <ESC><ESC>
+    //  9) /old<CR> <a-a>" c "ok" <ESC><ESC>
+    // 10) :w :rye-check :q          (valid Rye ok=2 + clean quit!)
+    const keys =
+        "/10\r\x1ba(d" ++
+        "/old\r\x1ba\"d" ++
+        ":w\r:rye-check\r" ++
+        "u:w\r:rye-check\r" ++
+        "u:w\r:rye-check\r" ++
+        "U:w\r:rye-check\r" ++
+        "u" ++
+        "/10\r\x1ba(c42\x1b\x1b" ++
+        "/old\r\x1ba\"c\"ok\"\x1b\x1b" ++
+        ":w\r:rye-check\r:q\r";
+
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 32768);
+    var p_saves = std.atomic.Value(u32).init(0);
+    var ctx = MultibufDriverCtx{
+        .master_fd = master_fd,
+        .phase1 = keys,
+        .phase2 = "",
+        .progress_saves = &p_saves,
+        .done = &done,
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(c: *MultibufDriverCtx) void {
+            fd_write_all(c.master_fd, c.phase1) catch return;
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            while (c.done.load(.acquire) == 0) {
+                const prc = std.os.linux.poll(&pfd, 1, 20);
+                if (std.os.linux.errno(prc) == .SUCCESS and prc > 0) {
+                    if (c.ansi_len < c.ansi_buf.len) {
+                        const rrc = std.os.linux.read(
+                            c.master_fd,
+                            c.ansi_buf[c.ansi_len..].ptr,
+                            c.ansi_buf.len - c.ansi_len,
+                        );
+                        if (std.os.linux.errno(rrc) == .SUCCESS and rrc > 0) {
+                            c.ansi_len += rrc;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        target_rye,
+        null,
+        true,
+        &p_saves,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    assert(res.is_tty and res.buffers == 1 and res.saves == 5);
+    assert(res.rye_ok == 2 and res.rye_red == 3);
+
+    const cwd = std.Io.Dir.cwd();
+    const out = try cwd.readFileAlloc(io, target_rye, garden, .limited(4096));
+    assert(std.mem.indexOf(u8, out, "const a: u32 = 42 + 1;") != null);
+    assert(std.mem.indexOf(u8, out, "const s = \"ok\";") != null);
+    assert(std.mem.indexOf(u8, out, "(10)") == null);
+    assert(std.mem.indexOf(u8, out, "\"old\"") == null);
+
+    print(
+        "PTY_UNDO_OUTER_OK saves={d} rye_ok={d} rye_red={d} " ++
+            "restored=1 outer_ok=1 undo_ok=1{c}",
+        .{ res.saves, res.rye_ok, res.rye_red, nl },
+    );
+    return 0;
+}
+
+const ScrollDriverCtx = struct {
+    master_fd: std.posix.fd_t,
+    done: *std.atomic.Value(u32),
+    ansi_buf: []u8,
+    ansi_len: usize,
+    ok: bool,
+};
+
+fn drain_pty_ms(c: *ScrollDriverCtx, wait_ms: i32) void {
+    var pfd = [1]std.os.linux.pollfd{.{
+        .fd = c.master_fd,
+        .events = std.os.linux.POLL.IN,
+        .revents = 0,
+    }};
+    var rounds: u32 = 0;
+    while (rounds < 6) : (rounds += 1) {
+        const prc = std.os.linux.poll(&pfd, 1, wait_ms);
+        if (std.os.linux.errno(prc) == .SUCCESS and prc > 0) {
+            if (c.ansi_len < c.ansi_buf.len) {
+                const rrc = std.os.linux.read(
+                    c.master_fd,
+                    c.ansi_buf[c.ansi_len..].ptr,
+                    c.ansi_buf.len - c.ansi_len,
+                );
+                if (std.os.linux.errno(rrc) == .SUCCESS and rrc > 0) {
+                    c.ansi_len += rrc;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Real Linux `/dev/ptmx` proof of >24-row vertical viewport scrolling and
+/// pure-ANSI Rye syntax highlighting (keywords, strings, comments).
+fn run_pty_scroll_hl_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    target_rye: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (target_rye.len == 0) return error.BadArgs;
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    var src_buf: [2048]u8 = undefined;
+    var spos: usize = 0;
+    const hdr =
+        "// Conifer scroll and syntax highlight fixture\n" ++
+        "pub fn main() void {\n" ++
+        "    const tag = \"radiant_rye\";\n";
+    @memcpy(src_buf[spos .. spos + hdr.len], hdr);
+    spos += hdr.len;
+    var ln: u32 = 4;
+    while (ln <= 35) : (ln += 1) {
+        const line = std.fmt.bufPrint(
+            src_buf[spos..],
+            "    const line_{d:0>2}: u32 = {d}; // row {d}\n",
+            .{ ln, ln, ln },
+        ) catch return error.IoFailed;
+        spos += line.len;
+    }
+    const ftr = "    return;\n}\n";
+    @memcpy(src_buf[spos .. spos + ftr.len], ftr);
+    spos += ftr.len;
+    try save_file_atomic(io, target_rye, src_buf[0..spos]);
+
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 131072);
+    var ctx = ScrollDriverCtx{
+        .master_fd = master_fd,
+        .done = &done,
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(c: *ScrollDriverCtx) void {
+            drain_pty_ms(c, 30);
+            const down32 = "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj";
+            fd_write_all(c.master_fd, down32) catch return;
+            drain_pty_ms(c, 40);
+            fd_write_all(c.master_fd, "gg") catch return;
+            drain_pty_ms(c, 40);
+            fd_write_all(c.master_fd, ":q\r") catch return;
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            while (c.done.load(.acquire) == 0) {
+                const prc = std.os.linux.poll(&pfd, 1, 20);
+                if (std.os.linux.errno(prc) == .SUCCESS and prc > 0) {
+                    if (c.ansi_len < c.ansi_buf.len) {
+                        const rrc = std.os.linux.read(
+                            c.master_fd,
+                            c.ansi_buf[c.ansi_len..].ptr,
+                            c.ansi_buf.len - c.ansi_len,
+                        );
+                        if (std.os.linux.errno(rrc) == .SUCCESS and rrc > 0) {
+                            c.ansi_len += rrc;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        target_rye,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.max_top_line == 11 and res.final_top_line == 0);
+    assert(std.mem.indexOf(u8, stream, "\x1b[1;35m") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[0;33m") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[0;90m") != null);
+    assert(std.mem.indexOf(u8, stream, " 33 |") != null);
+    assert(std.mem.indexOf(u8, stream, "line_33") != null);
+    assert(std.mem.indexOf(u8, stream, "  1 |") != null);
+
+    print(
+        "PTY_SCROLL_HL_OK lines=36 max_top={d} final_top={d} " ++
+            "kw_ansi=1 str_ansi=1 cmt_ansi=1 scroll_down=1 " ++
+            "scroll_up=1 restored=1{c}",
+        .{ res.max_top_line, res.final_top_line, nl },
+    );
+    return 0;
+}
+
+const HScrollDriverCtx = struct {
+    master_fd: std.posix.fd_t,
+    done: *std.atomic.Value(u32),
+    kyri_path: []const u8,
+    rish_path: []const u8,
+    ansi_buf: []u8,
+    ansi_len: usize,
+    ok: bool,
+};
+
+fn drain_hscroll_ms(c: *HScrollDriverCtx, ms: u32) void {
+    var elapsed: u32 = 0;
+    var tmp: [2048]u8 = undefined;
+    var pfd = [1]std.os.linux.pollfd{.{
+        .fd = c.master_fd,
+        .events = std.os.linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (elapsed < ms) {
+        const pr = std.os.linux.poll(&pfd, 1, 5);
+        if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+            (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+        {
+            const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+            if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                if (take > 0) {
+                    @memcpy(
+                        c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                        tmp[0..take],
+                    );
+                    c.ansi_len += take;
+                }
+                continue;
+            }
+        }
+        elapsed += 5;
+    }
+}
+
+/// Real Linux PTY proof of `left_col` horizontal viewport scrolling (>75-col
+/// wide line) + pure-ANSI `.glow`, `.kyri`, and `.rish` syntax highlighting!
+fn run_pty_hscroll_lang_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    glow_path: []const u8,
+    kyri_path: []const u8,
+    rish_path: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (glow_path.len == 0 or kyri_path.len == 0 or rish_path.len == 0) {
+        return error.BadArgs;
+    }
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    const glow_src =
+        "# glow wide horizontal scroll fixture\n" ++
+        "rune dawn \"radiant_glow\" // padding_01234567890123456789" ++
+        "01234567890123456789 FAR_RIGHT_TAIL_OK\n";
+    const kyri_src =
+        "# kyri record fixture\n" ++
+        "bion aurora_core\n" ++
+        "source \"tools/aurora.rish\"\n";
+    const rish_src =
+        "# rish witness fixture\n" ++
+        "let tag = \"radiant_rish\"\n" ++
+        "assert tag contains \"radiant_rish\" else \"red\"\n";
+    try save_file_atomic(io, glow_path, glow_src);
+    try save_file_atomic(io, kyri_path, kyri_src);
+    try save_file_atomic(io, rish_path, rish_src);
+
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 131072);
+    var ctx = HScrollDriverCtx{
+        .master_fd = master_fd,
+        .done = &done,
+        .kyri_path = kyri_path,
+        .rish_path = rish_path,
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(c: *HScrollDriverCtx) void {
+            drain_hscroll_ms(c, 30);
+            // Move to line 2 (`rune ...`), jump to far right (`gl`), then back!
+            fd_write_all(c.master_fd, "jgl") catch return;
+            drain_hscroll_ms(c, 40);
+            fd_write_all(c.master_fd, "gh") catch return;
+            drain_hscroll_ms(c, 35);
+
+            var e1: [256]u8 = undefined;
+            const c1 = std.fmt.bufPrint(&e1, ":e {s}\r", .{
+                c.kyri_path,
+            }) catch return;
+            fd_write_all(c.master_fd, c1) catch return;
+            drain_hscroll_ms(c, 40);
+
+            var e2: [256]u8 = undefined;
+            const c2 = std.fmt.bufPrint(&e2, ":e {s}\r", .{
+                c.rish_path,
+            }) catch return;
+            fd_write_all(c.master_fd, c2) catch return;
+            drain_hscroll_ms(c, 40);
+
+            fd_write_all(c.master_fd, ":q\r") catch return;
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        glow_path,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.buffers == 3);
+    assert(res.max_left_col >= 20 and res.final_left_col == 0);
+    assert(std.mem.indexOf(u8, stream, "FAR_RIGHT_TAIL_OK") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[1;35mrune") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[1;35mbion") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[1;35mlet") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[0;33m\"radiant_glow\"") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[0;33m\"radiant_rish\"") != null);
+    assert(std.mem.indexOf(u8, stream, "\x1b[0;90m") != null);
+
+    print(
+        "PTY_HSCROLL_LANG_OK max_left={d} final_left={d} hscroll_ok=1 " ++
+            "tail_vis=1 glow_hl=1 kyri_hl=1 rish_hl=1 buffers={d} " ++
+            "restored=1{c}",
+        .{ res.max_left_col, res.final_left_col, res.buffers, nl },
+    );
+    return 0;
+}
+
+/// Real Linux PTY proof of toggleable line-number gutter (`:relnum`,
+/// `:nonumber`, `:absnum`) and live `:hlsearch` + `/pattern` + `n` jump!
+fn run_pty_gutter_search_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    rye_path: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (rye_path.len == 0) return error.BadArgs;
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    var fbuf: [4096]u8 = undefined;
+    var flen: usize = 0;
+    var ln: u32 = 1;
+    while (ln <= 34) : (ln += 1) {
+        const line = if (ln == 4 or ln == 29 or ln == 33)
+            std.fmt.bufPrint(
+                fbuf[flen..],
+                "const hit_{d:0>2} = \"NEEDLE_ORBIT38\"; // match\n",
+                .{ln},
+            ) catch return error.IoFailed
+        else
+            std.fmt.bufPrint(
+                fbuf[flen..],
+                "const row_{d:0>2}: u32 = {d}; // filler line\n",
+                .{ ln, ln },
+            ) catch return error.IoFailed;
+        flen += line.len;
+    }
+    try save_file_atomic(io, rye_path, fbuf[0..flen]);
+
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 131072);
+    var ctx = HScrollDriverCtx{
+        .master_fd = master_fd,
+        .done = &done,
+        .kyri_path = "",
+        .rish_path = "",
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(c: *HScrollDriverCtx) void {
+            drain_hscroll_ms(c, 30);
+            fd_write_all(c.master_fd, ":hlsearch\r") catch return;
+            drain_hscroll_ms(c, 30);
+            fd_write_all(c.master_fd, "/NEEDLE_ORBIT38\r") catch return;
+            drain_hscroll_ms(c, 40);
+            fd_write_all(c.master_fd, "n") catch return;
+            drain_hscroll_ms(c, 40);
+            fd_write_all(c.master_fd, ":relnum\r") catch return;
+            drain_hscroll_ms(c, 40);
+            fd_write_all(c.master_fd, "n") catch return;
+            drain_hscroll_ms(c, 40);
+            fd_write_all(c.master_fd, ":nonumber\r") catch return;
+            drain_hscroll_ms(c, 30);
+            fd_write_all(c.master_fd, ":absnum\r") catch return;
+            drain_hscroll_ms(c, 30);
+            fd_write_all(c.master_fd, ":q\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        rye_path,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.max_top_line >= 11);
+    assert(std.mem.indexOf(u8, stream, "\x1b[0;30;43m") != null);
+    assert(std.mem.indexOf(u8, stream, " 29 |") != null);
+    assert(std.mem.indexOf(u8, stream, "- 4 |") != null);
+
+    print(
+        "PTY_GUTTER_SEARCH_OK lines=34 max_top={d} hl_ansi=1 abs_gutter=1 " ++
+            "rel_gutter=1 search_scroll=1 restored=1{c}",
+        .{ res.max_top_line, nl },
+    );
+    return 0;
+}
+
+/// Real Linux PTY proof of live `:s/old/new/`, `:s/old/new/g`, and
+/// `:%s/old/new/g` substitution with status-bar feedback, undo/redo, & save!
+fn run_pty_subst_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    file_path: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (file_path.len == 0) return error.BadArgs;
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var before: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) ==
+        .SUCCESS);
+
+    const init_txt =
+        "alpha old beta old gamma\n" ++
+        "keep old untouched here\n" ++
+        "delta old eps old zeta\n" ++
+        "tail old end\n";
+    try save_file_atomic(io, file_path, init_txt);
+
+    var done = std.atomic.Value(u32).init(0);
+    const ansi_got = try garden.alloc(u8, 131072);
+    var ctx = HScrollDriverCtx{
+        .master_fd = master_fd,
+        .done = &done,
+        .kyri_path = "",
+        .rish_path = "",
+        .ansi_buf = ansi_got,
+        .ansi_len = 0,
+        .ok = false,
+    };
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(c: *HScrollDriverCtx) void {
+            drain_hscroll_ms(c, 30);
+            fd_write_all(c.master_fd, ":s/old/ONE/\r") catch return;
+            drain_hscroll_ms(c, 35);
+            fd_write_all(c.master_fd, ":s/old/TWO/g\r") catch return;
+            drain_hscroll_ms(c, 35);
+            fd_write_all(c.master_fd, "jj:s/old/THREE/g\r") catch return;
+            drain_hscroll_ms(c, 35);
+            fd_write_all(c.master_fd, ":%s/old/ALL/g\r") catch return;
+            drain_hscroll_ms(c, 35);
+            fd_write_all(c.master_fd, "uU:wq\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        file_path,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const saved = try read_file_or_empty(io, garden, file_path);
+    const want =
+        "alpha ONE beta TWO gamma\n" ++
+        "keep ALL untouched here\n" ++
+        "delta THREE eps THREE zeta\n" ++
+        "tail ALL end\n";
+    assert(std.mem.eql(u8, saved, want));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.saves == 1);
+    assert(res.subst_ops == 4 and res.subst_total == 6);
+    assert(std.mem.indexOf(u8, stream, ":s replaced=1") != null);
+    assert(std.mem.indexOf(u8, stream, ":s replaced=2") != null);
+
+    print(
+        "PTY_SUBST_OK ops={d} total={d} line_one=1 line_g=1 buf_g=1 " ++
+            "info_ansi=1 undo_redo=1 file_ok=1 saves={d} restored=1{c}",
+        .{ res.subst_ops, res.subst_total, res.saves, nl },
+    );
+    return 0;
+}
+
+/// Real Linux PTY proof of multi-buffer `:grep <pattern>` + `:gn`/`:gp`
+/// quickfix jump across two open files with live selection edit & save!
+fn run_pty_grep_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path_a: []const u8,
+    path_b: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.NotATty;
+    if (path_a.len == 0 or path_b.len == 0) return error.BadArgs;
+
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        pts_buf[0..31],
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const pts_z: [*:0]const u8 = @ptrCast(&pts_buf);
+    const src_fd = std.os.linux.open(pts_z, o_pty, 0);
+    if (std.os.linux.errno(src_fd) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src_fd);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    const init_a =
+        "alpha target one\n" ++
+        "middle line\n" ++
+        "beta target two\n";
+    const init_b =
+        "gamma line\n" ++
+        "delta target three\n";
+    try save_file_atomic(io, path_a, init_a);
+    try save_file_atomic(io, path_b, init_b);
+
+    var before: std.os.linux.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) !=
+        .SUCCESS) return error.PtyFailed;
+
+    var done = std.atomic.Value(u32).init(0);
+    const Ctx = struct {
+        master_fd: std.posix.fd_t,
+        done: *std.atomic.Value(u32),
+        path_b: []const u8,
+        ansi_buf: []u8,
+        ansi_len: usize = 0,
+        ok: bool = false,
+    };
+    const cap_buf = try garden.alloc(u8, 65536);
+    var ctx = Ctx{
+        .master_fd = master_fd,
+        .done = &done,
+        .path_b = path_b,
+        .ansi_buf = cap_buf,
+    };
+
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn drain_ms(c: *Ctx, ms_loops: u32) void {
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var k: u32 = 0;
+            while (k < ms_loops) : (k += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 8);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+        }
+        fn run(c: *Ctx) void {
+            drain_ms(c, 25);
+            var eb: [256]u8 = undefined;
+            const ecmd = std.fmt.bufPrint(
+                &eb,
+                ":e {s}\r",
+                .{c.path_b},
+            ) catch return;
+            fd_write_all(c.master_fd, ecmd) catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":grep-all target\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":gn\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":gn\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":gp\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, "cHIT\x1b\x1b:wq\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        path_a,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const saved_a = try read_file_or_empty(io, garden, path_a);
+    const saved_b = try read_file_or_empty(io, garden, path_b);
+    const want_a =
+        "alpha target one\n" ++
+        "middle line\n" ++
+        "beta HIT two\n";
+    assert(std.mem.eql(u8, saved_a, want_a));
+    assert(std.mem.eql(u8, saved_b, init_b));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.saves == 1);
+    assert(res.grep_ops == 1 and res.grep_hits == 3 and res.grep_jumps == 3);
+    assert(res.switches >= 3);
+    assert(std.mem.indexOf(u8, stream, ":grep [1/3]") != null);
+    assert(std.mem.indexOf(u8, stream, ":grep [2/3]") != null);
+    assert(std.mem.indexOf(u8, stream, ":grep [3/3]") != null);
+
+    print(
+        "PTY_GREP_OK ops={d} hits={d} jumps={d} cross_buf=1 " ++
+            "info_ansi=1 edit_ok=1 saves={d} restored=1{c}",
+        .{ res.grep_ops, res.grep_hits, res.grep_jumps, res.saves, nl },
+    );
+    return 0;
+}
+
+fn scan_check_buf(
+    bt: []const u8,
+    bi: u32,
+    comptime HitT: type,
+    list: []HitT,
+    cnt: *u32,
+) void {
+    var pos: usize = 0;
+    var line_no: u32 = 1;
+    while (pos < bt.len and cnt.* < list.len) {
+        const lstart = pos;
+        while (pos < bt.len and bt[pos] != '\n') : (pos += 1) {}
+        const lend = pos;
+        const llen = lend - lstart;
+        if (llen > 80 and cnt.* < list.len) {
+            list[cnt.*] = .{
+                .buf_idx = bi,
+                .offset = @intCast(lstart + 80),
+                .len = @intCast(llen - 80),
+                .line_1 = line_no,
+                .kind = 'C',
+            };
+            cnt.* += 1;
+        }
+        var trim = lend;
+        while (trim > lstart and
+            (bt[trim - 1] == ' ' or bt[trim - 1] == '\t'))
+        {
+            trim -= 1;
+        }
+        if (trim < lend and cnt.* < list.len) {
+            list[cnt.*] = .{
+                .buf_idx = bi,
+                .offset = @intCast(trim),
+                .len = @intCast(lend - trim),
+                .line_1 = line_no,
+                .kind = 'W',
+            };
+            cnt.* += 1;
+        }
+        if (pos < bt.len and bt[pos] == '\n') {
+            pos += 1;
+            line_no += 1;
+        }
+    }
+
+    // Balanced delimiter check across (), [], {} (skipping quoted strings).
+    const OpenDelim = struct { ch: u8, off: u32, line_1: u32 };
+    var stk: [64]OpenDelim = undefined;
+    var sp: usize = 0;
+    var in_str = false;
+    var cur_line: u32 = 1;
+    var idx: usize = 0;
+    while (idx < bt.len and cnt.* < list.len) : (idx += 1) {
+        const c = bt[idx];
+        if (c == '\n') {
+            cur_line += 1;
+            in_str = false;
+            continue;
+        }
+        if (c == '"') {
+            in_str = !in_str;
+            continue;
+        }
+        if (in_str) continue;
+        if (c == '(' or c == '[' or c == '{') {
+            if (sp < stk.len) {
+                stk[sp] = .{
+                    .ch = c,
+                    .off = @intCast(idx),
+                    .line_1 = cur_line,
+                };
+                sp += 1;
+            }
+        } else if (c == ')' or c == ']' or c == '}') {
+            const want: u8 = if (c == ')') '(' else if (c == ']') '[' else '{';
+            if (sp > 0 and stk[sp - 1].ch == want) {
+                sp -= 1;
+            } else if (cnt.* < list.len) {
+                list[cnt.*] = .{
+                    .buf_idx = bi,
+                    .offset = @intCast(idx),
+                    .len = 1,
+                    .line_1 = cur_line,
+                    .kind = 'D',
+                };
+                cnt.* += 1;
+            }
+        }
+    }
+    while (sp > 0 and cnt.* < list.len) {
+        sp -= 1;
+        list[cnt.*] = .{
+            .buf_idx = bi,
+            .offset = stk[sp].off,
+            .len = 1,
+            .line_1 = stk[sp].line_1,
+            .kind = 'D',
+        };
+        cnt.* += 1;
+    }
+}
+
+/// Real Linux PTY multi-buffer `:check-all`/`:lint` + `:gn`/`:gp` proof!
+fn run_pty_check_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path_a: []const u8,
+    path_b: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.PtyFailed;
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        &pts_buf,
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const src = std.os.linux.open(@ptrCast(pts_buf[0..pts_s.len :0]), o_pty, 0);
+    if (std.os.linux.errno(src) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    const init_a =
+        "const a = \"0123456789012345678901234567890123456789" ++
+        "012345678901234567890123456789\";\n" ++
+        "const b = 1;  \n";
+    const init_b =
+        "const ok = (1 + 2);\n" ++
+        "const bad = (1 + 2;\n";
+    try save_file_atomic(io, path_a, init_a);
+    try save_file_atomic(io, path_b, init_b);
+
+    var before: std.os.linux.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) !=
+        .SUCCESS) return error.PtyFailed;
+
+    var done = std.atomic.Value(u32).init(0);
+    const Ctx = struct {
+        master_fd: std.posix.fd_t,
+        done: *std.atomic.Value(u32),
+        path_b: []const u8,
+        ansi_buf: []u8,
+        ansi_len: usize = 0,
+        ok: bool = false,
+    };
+    const cap_buf = try garden.alloc(u8, 65536);
+    var ctx = Ctx{
+        .master_fd = master_fd,
+        .done = &done,
+        .path_b = path_b,
+        .ansi_buf = cap_buf,
+    };
+
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn drain_ms(c: *Ctx, ms_loops: u32) void {
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var k: u32 = 0;
+            while (k < ms_loops) : (k += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 8);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+        }
+        fn run(c: *Ctx) void {
+            drain_ms(c, 25);
+            var eb: [256]u8 = undefined;
+            const ecmd = std.fmt.bufPrint(
+                &eb,
+                ":e {s}\r",
+                .{c.path_b},
+            ) catch return;
+            fd_write_all(c.master_fd, ecmd) catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":check-all\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":gn\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, "d") catch return;
+            drain_ms(c, 25);
+            fd_write_all(c.master_fd, ":gn\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":gp\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":wq\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        path_a,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const saved_a = try read_file_or_empty(io, garden, path_a);
+    const saved_b = try read_file_or_empty(io, garden, path_b);
+    const want_a =
+        "const a = \"0123456789012345678901234567890123456789" ++
+        "012345678901234567890123456789\";\n" ++
+        "const b = 1;\n";
+    assert(std.mem.eql(u8, saved_a, want_a));
+    assert(std.mem.eql(u8, saved_b, init_b));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.saves == 1);
+    assert(res.check_ops == 1 and res.check_hits == 3 and res.grep_jumps == 3);
+    assert(res.switches >= 3);
+    assert(std.mem.indexOf(u8, stream, ":check [1/3] L1 C") != null);
+    assert(std.mem.indexOf(u8, stream, ":check [2/3] L2 W") != null);
+    assert(std.mem.indexOf(u8, stream, ":check [3/3] L2 D") != null);
+
+    print(
+        "PTY_CHECK_OK ops={d} hits={d} jumps={d} cross_buf=1 " ++
+            "info_ansi=1 fix_ok=1 saves={d} restored=1{c}",
+        .{ res.check_ops, res.check_hits, res.grep_jumps, res.saves, nl },
+    );
+    return 0;
+}
+
+/// Real Linux PTY multi-buffer `:fmt-all`/`:trim-all` proof (zero `-lc`).
+fn run_pty_fmt_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path_a: []const u8,
+    path_b: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.PtyFailed;
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        &pts_buf,
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const src = std.os.linux.open(@ptrCast(pts_buf[0..pts_s.len :0]), o_pty, 0);
+    if (std.os.linux.errno(src) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    const init_a =
+        "fn main() void {\n" ++
+        "\tconst x = 1;  \n" ++
+        "\t\tconst y = 2;\t \n" ++
+        "}\n";
+    const init_b =
+        "const clean = 0;\n" ++
+        "\tconst z = 3;   \n";
+    try save_file_atomic(io, path_a, init_a);
+    try save_file_atomic(io, path_b, init_b);
+
+    var before: std.os.linux.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) !=
+        .SUCCESS) return error.PtyFailed;
+
+    var done = std.atomic.Value(u32).init(0);
+    const Ctx = struct {
+        master_fd: std.posix.fd_t,
+        done: *std.atomic.Value(u32),
+        path_b: []const u8,
+        ansi_buf: []u8,
+        ansi_len: usize = 0,
+        ok: bool = false,
+    };
+    const cap_buf = try garden.alloc(u8, 65536);
+    var ctx = Ctx{
+        .master_fd = master_fd,
+        .done = &done,
+        .path_b = path_b,
+        .ansi_buf = cap_buf,
+    };
+
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn drain_ms(c: *Ctx, ms_loops: u32) void {
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var k: u32 = 0;
+            while (k < ms_loops) : (k += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 8);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+        }
+        fn run(c: *Ctx) void {
+            drain_ms(c, 25);
+            var eb: [256]u8 = undefined;
+            const ecmd = std.fmt.bufPrint(
+                &eb,
+                ":e {s}\r",
+                .{c.path_b},
+            ) catch return;
+            fd_write_all(c.master_fd, ecmd) catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":fmt-all\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":trim-all\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":w\r") catch return;
+            drain_ms(c, 30);
+            fd_write_all(c.master_fd, ":bp\r") catch return;
+            drain_ms(c, 30);
+            fd_write_all(c.master_fd, "u") catch return;
+            drain_ms(c, 25);
+            fd_write_all(c.master_fd, "U") catch return;
+            drain_ms(c, 25);
+            fd_write_all(c.master_fd, ":wq\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        path_a,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const saved_a = try read_file_or_empty(io, garden, path_a);
+    const saved_b = try read_file_or_empty(io, garden, path_b);
+    const want_a =
+        "fn main() void {\n" ++
+        "    const x = 1;\n" ++
+        "        const y = 2;\n" ++
+        "}\n";
+    const want_b =
+        "const clean = 0;\n" ++
+        "    const z = 3;\n";
+    assert(std.mem.eql(u8, saved_a, want_a));
+    assert(std.mem.eql(u8, saved_b, want_b));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.saves == 2);
+    assert(res.fmt_ops == 2 and res.fmt_bufs == 2 and res.fmt_lines == 3);
+    assert(std.mem.indexOf(u8, stream, ":fmt bufs=2 lines=3") != null);
+    assert(std.mem.indexOf(u8, stream, ":fmt clean") != null);
+
+    print(
+        "PTY_FMT_OK ops={d} bufs={d} lines={d} clean_idem=1 undo_redo=1 " ++
+            "info_ansi=1 files_ok=1 saves={d} restored=1{c}",
+        .{ res.fmt_ops, res.fmt_bufs, res.fmt_lines, res.saves, nl },
+    );
+    return 0;
+}
+
+/// Real Linux PTY multi-slot `:diff-buf` proof (zero `-lc`).
+fn run_pty_diff_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path_a: []const u8,
+    path_b: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.PtyFailed;
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        &pts_buf,
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const src = std.os.linux.open(@ptrCast(pts_buf[0..pts_s.len :0]), o_pty, 0);
+    if (std.os.linux.errno(src) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    const init_a = "line1\nb\nline3\n";
+    const init_b = "line1\nx\n";
+    try save_file_atomic(io, path_a, init_a);
+    try save_file_atomic(io, path_b, init_b);
+
+    var before: std.os.linux.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) !=
+        .SUCCESS) return error.PtyFailed;
+
+    var done = std.atomic.Value(u32).init(0);
+    const Ctx = struct {
+        master_fd: std.posix.fd_t,
+        done: *std.atomic.Value(u32),
+        path_b: []const u8,
+        ansi_buf: []u8,
+        ansi_len: usize = 0,
+        ok: bool = false,
+    };
+    const cap_buf = try garden.alloc(u8, 65536);
+    var ctx = Ctx{
+        .master_fd = master_fd,
+        .done = &done,
+        .path_b = path_b,
+        .ansi_buf = cap_buf,
+    };
+
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn drain_ms(c: *Ctx, ms_loops: u32) void {
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var k: u32 = 0;
+            while (k < ms_loops) : (k += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 8);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+        }
+        fn run(c: *Ctx) void {
+            drain_ms(c, 25);
+            var eb: [256]u8 = undefined;
+            const ecmd = std.fmt.bufPrint(
+                &eb,
+                ":e {s}\r",
+                .{c.path_b},
+            ) catch return;
+            fd_write_all(c.master_fd, ecmd) catch return;
+            drain_ms(c, 35);
+            // Slot 2 vs implicit other slot 1 -> L2 ~1 +0 -1
+            fd_write_all(c.master_fd, ":diff-buf\r") catch return;
+            drain_ms(c, 35);
+            // Switch to slot 1 and diff explicit slot 2 -> L2 ~1 +1 -0
+            fd_write_all(c.master_fd, ":bp\r") catch return;
+            drain_ms(c, 30);
+            fd_write_all(c.master_fd, ":diff-buf 2\r") catch return;
+            drain_ms(c, 35);
+            // Cursor jumped to 'b' on L2: replace with 'x', delete L3!
+            fd_write_all(c.master_fd, "rx") catch return;
+            drain_ms(c, 25);
+            fd_write_all(c.master_fd, "jxd") catch return;
+            drain_ms(c, 25);
+            // Re-diff slot 1 vs slot 2 -> :diff eq!
+            fd_write_all(c.master_fd, ":diff-buf 2\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":wq\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        path_a,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const saved_a = try read_file_or_empty(io, garden, path_a);
+    assert(std.mem.eql(u8, saved_a, init_b));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.saves == 1);
+    assert(res.diff_ops == 3 and res.diff_first_line == 2);
+    assert(res.diff_changed == 2 and res.diff_added == 1);
+    assert(res.diff_removed == 1 and res.diff_eq == 1);
+    assert(std.mem.indexOf(u8, stream, ":diff L2 ~1 +0 -1") != null);
+    assert(std.mem.indexOf(u8, stream, ":diff L2 ~1 +1 -0") != null);
+    assert(std.mem.indexOf(u8, stream, ":diff eq") != null);
+
+    print(
+        "PTY_DIFF_OK ops={d} first={d} chg={d} add={d} rem={d} eq={d} " ++
+            "info_ansi=1 files_ok=1 restored=1{c}",
+        .{
+            res.diff_ops,
+            res.diff_first_line,
+            res.diff_changed,
+            res.diff_added,
+            res.diff_removed,
+            res.diff_eq,
+            nl,
+        },
+    );
+    return 0;
+}
+
+/// Real Linux PTY multi-slot `:stat-buf` proof (zero `-lc`).
+fn run_pty_stat_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path_a: []const u8,
+    path_b: []const u8,
+) !u8 {
+    if (builtin.os.tag != .linux) return error.PtyFailed;
+    const o_pty: std.os.linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const mrc = std.os.linux.open("/dev/ptmx", o_pty, 0);
+    if (std.os.linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+    const master_fd: std.posix.fd_t = @intCast(mrc);
+    defer _ = std.os.linux.close(master_fd);
+
+    var unlock: c_int = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSPTLCK,
+        @intFromPtr(&unlock),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var ptn: c_uint = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCGPTN,
+        @intFromPtr(&ptn),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var pts_buf: [32]u8 = undefined;
+    const pts_s = std.fmt.bufPrint(
+        &pts_buf,
+        "/dev/pts/{d}",
+        .{ptn},
+    ) catch return error.PtyFailed;
+    pts_buf[pts_s.len] = 0;
+    const src = std.os.linux.open(@ptrCast(pts_buf[0..pts_s.len :0]), o_pty, 0);
+    if (std.os.linux.errno(src) != .SUCCESS) return error.PtyFailed;
+    const slave_fd: std.posix.fd_t = @intCast(src);
+    defer _ = std.os.linux.close(slave_fd);
+
+    var ws = std.posix.winsize{
+        .row = 24,
+        .col = 80,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    if (std.os.linux.errno(std.os.linux.ioctl(
+        master_fd,
+        std.os.linux.T.IOCSWINSZ,
+        @intFromPtr(&ws),
+    )) != .SUCCESS) return error.PtyFailed;
+
+    const init_a = "alpha beta\ngamma\n";
+    const init_b = "one two three\n";
+    try save_file_atomic(io, path_a, init_a);
+    try save_file_atomic(io, path_b, init_b);
+
+    var before: std.os.linux.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &before)) !=
+        .SUCCESS) return error.PtyFailed;
+
+    var done = std.atomic.Value(u32).init(0);
+    const Ctx = struct {
+        master_fd: std.posix.fd_t,
+        done: *std.atomic.Value(u32),
+        path_b: []const u8,
+        ansi_buf: []u8,
+        ansi_len: usize = 0,
+        ok: bool = false,
+    };
+    const cap_buf = try garden.alloc(u8, 65536);
+    var ctx = Ctx{
+        .master_fd = master_fd,
+        .done = &done,
+        .path_b = path_b,
+        .ansi_buf = cap_buf,
+    };
+
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn drain_ms(c: *Ctx, ms_loops: u32) void {
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var k: u32 = 0;
+            while (k < ms_loops) : (k += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 8);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+        }
+        fn run(c: *Ctx) void {
+            drain_ms(c, 25);
+            var eb: [256]u8 = undefined;
+            const ecmd = std.fmt.bufPrint(
+                &eb,
+                ":e {s}\r",
+                .{c.path_b},
+            ) catch return;
+            fd_write_all(c.master_fd, ecmd) catch return;
+            drain_ms(c, 35);
+            // Slot 2 implicit stat -> S2 14B 1L 3W s1 clean
+            fd_write_all(c.master_fd, ":stat-buf\r") catch return;
+            drain_ms(c, 35);
+            // Cross-slot inspect slot 1 -> S1 17B 2L 3W s1 clean
+            fd_write_all(c.master_fd, ":stat-buf 1\r") catch return;
+            drain_ms(c, 35);
+            // Switch to slot 1, insert "! ", stat dirty -> S1 19B 2L 4W dirty
+            fd_write_all(c.master_fd, ":bp\r") catch return;
+            drain_ms(c, 30);
+            fd_write_all(c.master_fd, "i! \x1b") catch return;
+            drain_ms(c, 25);
+            fd_write_all(c.master_fd, ":stat-buf\r") catch return;
+            drain_ms(c, 35);
+            fd_write_all(c.master_fd, ":wq\r") catch return;
+
+            var pfd = [1]std.os.linux.pollfd{.{
+                .fd = c.master_fd,
+                .events = std.os.linux.POLL.IN,
+                .revents = 0,
+            }};
+            var tmp: [2048]u8 = undefined;
+            var tries: u32 = 0;
+            while (tries < 60 and c.done.load(.acquire) == 0) : (tries += 1) {
+                const pr = std.os.linux.poll(&pfd, 1, 10);
+                if (std.os.linux.errno(pr) == .SUCCESS and pr > 0 and
+                    (pfd[0].revents & std.os.linux.POLL.IN) != 0)
+                {
+                    const n = std.os.linux.read(c.master_fd, &tmp, tmp.len);
+                    if (std.os.linux.errno(n) == .SUCCESS and n > 0) {
+                        const take = @min(n, c.ansi_buf.len - c.ansi_len);
+                        if (take > 0) {
+                            @memcpy(
+                                c.ansi_buf[c.ansi_len .. c.ansi_len + take],
+                                tmp[0..take],
+                            );
+                            c.ansi_len += take;
+                        }
+                    }
+                }
+            }
+            c.ok = true;
+        }
+    }.run, .{&ctx});
+
+    const res = try run_interactive_fd(
+        io,
+        garden,
+        slave_fd,
+        slave_fd,
+        path_a,
+        null,
+        true,
+        null,
+    );
+    done.store(1, .release);
+    thr.join();
+    assert(ctx.ok);
+
+    var after: std.os.linux.termios = undefined;
+    assert(std.os.linux.errno(std.os.linux.tcgetattr(slave_fd, &after)) ==
+        .SUCCESS);
+    assert(std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)));
+
+    const saved_a = try read_file_or_empty(io, garden, path_a);
+    assert(std.mem.eql(u8, saved_a, "! alpha beta\ngamma\n"));
+
+    const stream = ctx.ansi_buf[0..ctx.ansi_len];
+    assert(res.is_tty and res.saves == 1);
+    assert(res.stat_ops == 3 and res.stat_bytes == 50);
+    assert(res.stat_lines == 5 and res.stat_words == 10);
+    assert(res.stat_dirty == 1);
+    assert(std.mem.indexOf(u8, stream, ":stat S2 14B 1L 3W s1 clean ") != null);
+    assert(std.mem.indexOf(u8, stream, ":stat S1 17B 2L 3W s1 clean ") != null);
+    assert(std.mem.indexOf(u8, stream, ":stat S1 19B 2L 4W s1 dirty ") != null);
+
+    print(
+        "PTY_STAT_OK ops={d} bytes={d} lines={d} words={d} dirty={d} " ++
+            "info_ansi=1 files_ok=1 restored=1{c}",
+        .{
+            res.stat_ops,
+            res.stat_bytes,
+            res.stat_lines,
+            res.stat_words,
+            res.stat_dirty,
+            nl,
+        },
+    );
+    return 0;
+}
+
+pub const DecodedSeq = struct {
+    keys: [2]ck.KakKey,
+    count: u8,
+    consumed: usize,
+};
+
+fn key_ch(ch: u8) ck.KakKey {
+    return .{ .ch = ch };
+}
+
+fn key_alt(ch: u8) ck.KakKey {
+    return .{ .alt = true, .ch = ch };
+}
+
+fn single_seq(k: ck.KakKey, consumed: usize) DecodedSeq {
+    return .{
+        .keys = .{ k, .{} },
+        .count = 1,
+        .consumed = consumed,
+    };
+}
+
+fn pair_seq(k0: ck.KakKey, k1: ck.KakKey, consumed: usize) DecodedSeq {
+    return .{
+        .keys = .{ k0, k1 },
+        .count = 2,
+        .consumed = consumed,
+    };
+}
+
+/// Decode one VT100/ANSI CSI sequence starting at `bytes[pos] == 0x1b` and
+/// `bytes[pos + 1] == '['`.
+fn decode_csi(bytes: []const u8, pos: usize) TtyError!DecodedSeq {
+    assert(pos + 2 <= bytes.len);
+    assert(bytes[pos] == 0x1b and bytes[pos + 1] == '[');
+    if (pos + 2 >= bytes.len) return error.TruncatedEscape;
+
+    const b2 = bytes[pos + 2];
+    // 3-byte CSI: arrows and Home/End (`ESC [ A/B/C/D/H/F`).
+    switch (b2) {
+        'A' => return single_seq(key_ch('k'), 3),
+        'B' => return single_seq(key_ch('j'), 3),
+        'C' => return single_seq(key_ch('l'), 3),
+        'D' => return single_seq(key_ch('h'), 3),
+        'H' => return pair_seq(key_ch('g'), key_ch('h'), 3),
+        'F' => return pair_seq(key_ch('g'), key_ch('l'), 3),
+        else => {},
+    }
+
+    // 4-byte tilde CSI (`ESC [ 1~`, `2~`, `3~`, `4~`).
+    if (b2 >= '1' and b2 <= '4') {
+        if (pos + 3 >= bytes.len) return error.TruncatedEscape;
+        const b3 = bytes[pos + 3];
+        if (b3 == '~') {
+            return switch (b2) {
+                '1' => pair_seq(key_ch('g'), key_ch('h'), 4),
+                '2' => single_seq(key_ch('i'), 4),
+                '3' => single_seq(key_ch('d'), 4),
+                '4' => pair_seq(key_ch('g'), key_ch('l'), 4),
+                else => error.MalformedCsi,
+            };
+        }
+        // 6-byte modified arrow CSI (`ESC [ 1 ; 2 A/B/C/D` -> Shift extend).
+        if (b2 == '1' and b3 == ';') {
+            if (pos + 5 >= bytes.len) return error.TruncatedEscape;
+            const mod = bytes[pos + 4];
+            const dir = bytes[pos + 5];
+            if (mod == '2') {
+                return switch (dir) {
+                    'A' => single_seq(key_ch('K'), 6),
+                    'B' => single_seq(key_ch('J'), 6),
+                    'C' => single_seq(key_ch('L'), 6),
+                    'D' => single_seq(key_ch('H'), 6),
+                    else => error.MalformedCsi,
+                };
+            }
+            return error.MalformedCsi;
+        }
+        return error.MalformedCsi;
+    }
+
+    return error.MalformedCsi;
+}
+
+/// Decode the next raw terminal key-byte sequence at `bytes[pos..]`.
+pub fn decode_next_key(bytes: []const u8, pos: usize) TtyError!DecodedSeq {
+    assert(pos < bytes.len);
+    const b0 = bytes[pos];
+
+    // Carriage return / line feed (normalize CRLF to one Enter).
+    if (b0 == '\r') {
+        const step: usize = if (pos + 1 < bytes.len and bytes[pos + 1] == '\n')
+            2
+        else
+            1;
+        return single_seq(.{ .enter = true }, step);
+    }
+    if (b0 == '\n') return single_seq(.{ .enter = true }, 1);
+
+    // Backspace (`DEL` 0x7f or `BS` 0x08) and Tab (`0x09`).
+    if (b0 == 0x7f or b0 == 0x08) {
+        return single_seq(.{ .backspace = true }, 1);
+    }
+    if (b0 == '\t') return single_seq(key_ch('\t'), 1);
+
+    // Escape prefix (`0x1b`): standalone ESC, CSI, or Alt+<key>.
+    if (b0 == 0x1b) {
+        if (pos + 1 >= bytes.len) {
+            return single_seq(.{ .esc = true }, 1);
+        }
+        const b1 = bytes[pos + 1];
+        if (b1 == 0x1b) {
+            return single_seq(.{ .esc = true }, 2);
+        }
+        if (b1 == '[') {
+            return decode_csi(bytes, pos);
+        }
+        if (b1 == '\r' or b1 == '\n') {
+            return single_seq(.{ .alt = true, .enter = true }, 2);
+        }
+        if (b1 >= 0x20 and b1 <= 0x7e) {
+            return single_seq(key_alt(b1), 2);
+        }
+        return error.UnsupportedControl;
+    }
+
+    // Printable 7-bit ASCII.
+    if (b0 >= 0x20 and b0 <= 0x7e) {
+        return single_seq(key_ch(b0), 1);
+    }
+
+    return error.UnsupportedControl;
+}
+
+pub const TtySession = struct {
+    st: ck.ConState,
+    frame: cs.ConFrame,
+    buf_name: [64]u8,
+    buf_name_len: usize,
+    keys_decoded: u32,
+    seqs_decoded: u32,
+    frames_rendered: u32,
+    ansi_bytes_total: u64,
+
+    pub fn init(self: *TtySession, name: []const u8) void {
+        self.st.init();
+        self.frame.clear();
+        const n = @min(name.len, self.buf_name.len);
+        @memcpy(self.buf_name[0..n], name[0..n]);
+        self.buf_name_len = n;
+        self.keys_decoded = 0;
+        self.seqs_decoded = 0;
+        self.frames_rendered = 0;
+        self.ansi_bytes_total = 0;
+    }
+
+    pub fn load(self: *TtySession, src: []const u8) !void {
+        try self.st.load(src);
+        self.render_now();
+    }
+
+    pub fn name_slice(self: *const TtySession) []const u8 {
+        return self.buf_name[0..self.buf_name_len];
+    }
+
+    pub fn render_now(self: *TtySession) void {
+        cs.render_vantage(&self.st, self.name_slice(), &self.frame);
+        self.frames_rendered += 1;
+    }
+
+    pub fn render_ansi_frame(
+        self: *const TtySession,
+        out: []u8,
+        with_alt_screen: bool,
+    ) ![]const u8 {
+        assert(out.len >= cs.max_ansi_bytes + 64);
+        var pos: usize = 0;
+        if (with_alt_screen) {
+            @memcpy(out[pos .. pos + enter_alt_screen.len], enter_alt_screen);
+            pos += enter_alt_screen.len;
+        }
+        const body = try cs.render_ansi(&self.frame, out[pos..]);
+        pos += body.len;
+        var cbuf: [32]u8 = undefined;
+        const cseq = std.fmt.bufPrint(
+            &cbuf,
+            "\x1b[{d};{d}H",
+            .{ self.frame.cursor_row + 1, self.frame.cursor_col + 1 },
+        ) catch return error.AnsiBufferFull;
+        if (pos + cseq.len > out.len) return error.AnsiBufferFull;
+        @memcpy(out[pos .. pos + cseq.len], cseq);
+        pos += cseq.len;
+        if (with_alt_screen) {
+            if (pos + leave_alt_screen.len > out.len) {
+                return error.AnsiBufferFull;
+            }
+            @memcpy(out[pos .. pos + leave_alt_screen.len], leave_alt_screen);
+            pos += leave_alt_screen.len;
+        }
+        return out[0..pos];
+    }
+
+    /// Feed raw terminal bytes into this session until EOF or `:q` quit.
+    pub fn feed_raw_bytes(
+        self: *TtySession,
+        bytes: []const u8,
+        ansi_scratch: []u8,
+    ) !usize {
+        if (bytes.len > max_raw_stream_bytes) return error.StreamTooLong;
+        var pos: usize = 0;
+        while (pos < bytes.len and !self.st.quit_requested) {
+            const seq = try decode_next_key(bytes, pos);
+            pos += seq.consumed;
+            self.seqs_decoded += 1;
+            var ki: u8 = 0;
+            while (ki < seq.count and !self.st.quit_requested) : (ki += 1) {
+                try self.st.press(seq.keys[ki]);
+                self.keys_decoded += 1;
+                if (self.st.grep_cmd != .none) {
+                    const gcmd = self.st.grep_cmd;
+                    self.st.grep_cmd = .none;
+                    switch (gcmd) {
+                        .search => {
+                            const gp = self.st.grep_pat[
+                                0..self.st.grep_pat_len
+                            ];
+                            const bt = self.st.buf.slice();
+                            const idx = std.mem.indexOf(u8, bt, gp) orelse {
+                                return error.PatternNotFound;
+                            };
+                            self.st.buf.sels[0] = .{
+                                .anchor = @intCast(idx),
+                                .cursor = @intCast(idx + gp.len - 1),
+                            };
+                            self.st.buf.sel_count = 1;
+                            self.st.buf.main_sel = 0;
+                            self.st.grep_hit_idx = 1;
+                            self.st.grep_hit_total = 1;
+                        },
+                        .check => {
+                            const PipeHit = struct {
+                                buf_idx: u32,
+                                offset: u32,
+                                len: u32,
+                                line_1: u32,
+                                kind: u8,
+                            };
+                            var plist: [64]PipeHit = undefined;
+                            var pcnt: u32 = 0;
+                            scan_check_buf(
+                                self.st.buf.slice(),
+                                0,
+                                PipeHit,
+                                &plist,
+                                &pcnt,
+                            );
+                            if (pcnt == 0) return error.PatternNotFound;
+                            const h0 = plist[0];
+                            self.st.buf.sels[0] = .{
+                                .anchor = h0.offset,
+                                .cursor = h0.offset + h0.len - 1,
+                            };
+                            self.st.buf.sel_count = 1;
+                            self.st.buf.main_sel = 0;
+                            self.st.grep_hit_idx = 1;
+                            self.st.grep_hit_total = pcnt;
+                        },
+                        .next, .prev => {
+                            if (self.st.grep_hit_total == 0) {
+                                return error.PatternNotFound;
+                            }
+                        },
+                        .none => {},
+                    }
+                }
+                if (self.st.fmt_req) {
+                    self.st.fmt_req = false;
+                    _ = try self.st.fmt_buf();
+                }
+                if (self.st.diff_req) {
+                    self.st.diff_req = false;
+                    self.st.diff_target = 0;
+                    return error.InvalidRange;
+                }
+                if (self.st.stat_req) {
+                    self.st.stat_req = false;
+                    const want_s = self.st.stat_target;
+                    self.st.stat_target = 0;
+                    if (want_s > 1) return error.InvalidRange;
+                    _ = ck.stat_slice(self.st.buf.slice());
+                }
+            }
+            self.render_now();
+            const ansi = try self.render_ansi_frame(ansi_scratch, false);
+            self.ansi_bytes_total += ansi.len;
+        }
+        return pos;
+    }
+};
+
+fn hex_nibble(ch: u8) TtyError!u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return error.InvalidHex;
+}
+
+pub fn decode_hex(hex_str: []const u8, out: []u8) TtyError![]const u8 {
+    if (hex_str.len % 2 != 0) return error.InvalidHex;
+    const n = hex_str.len / 2;
+    if (n > out.len) return error.StreamTooLong;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const hi = try hex_nibble(hex_str[i * 2]);
+        const lo = try hex_nibble(hex_str[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out[0..n];
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn print(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print(fmt, args);
+}
+
+fn expect_tty_err(bytes: []const u8, want: TtyError) !void {
+    const res = decode_next_key(bytes, 0);
+    if (res) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        if (err != want) return error.WrongRefusal;
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    const ansi_buf = try garden.alloc(u8, cs.max_ansi_bytes + 128);
+    const sess = try garden.create(TtySession);
+
+    // Proof 1: Printable ASCII, CRLF normalization, Backspace, Tab.
+    {
+        const s0 = try decode_next_key("a", 0);
+        assert(s0.count == 1 and s0.consumed == 1 and s0.keys[0].ch == 'a');
+        const s1 = try decode_next_key("\r\nX", 0);
+        assert(s1.count == 1 and s1.consumed == 2 and s1.keys[0].enter);
+        const s2 = try decode_next_key("\x7f", 0);
+        assert(s2.count == 1 and s2.keys[0].backspace);
+        const s3 = try decode_next_key("\x08", 0);
+        assert(s3.count == 1 and s3.keys[0].backspace);
+        const s4 = try decode_next_key("\t", 0);
+        assert(s4.count == 1 and s4.keys[0].ch == '\t');
+    }
+
+    // Proof 2: Standalone ESC at EOF and double-ESC (`0x1b 0x1b`).
+    {
+        const e0 = try decode_next_key("\x1b", 0);
+        assert(e0.count == 1 and e0.consumed == 1 and e0.keys[0].esc);
+        const e1 = try decode_next_key("\x1b\x1ba", 0);
+        assert(e1.count == 1 and e1.consumed == 2 and e1.keys[0].esc);
+    }
+
+    // Proof 3: Alt+<ch> (`0x1b s`, `0x1b i`, `0x1b a`, `0x1b ;`) + Alt+Enter.
+    {
+        const a0 = try decode_next_key("\x1bs", 0);
+        assert(a0.count == 1 and a0.consumed == 2);
+        assert(a0.keys[0].alt and a0.keys[0].ch == 's');
+        const a1 = try decode_next_key("\x1b\r", 0);
+        assert(a1.count == 1 and a1.consumed == 2);
+        assert(a1.keys[0].alt and a1.keys[0].enter);
+    }
+
+    // Proof 4: CSI arrows (`A/B/C/D`) -> `k/j/l/h`.
+    {
+        assert((try decode_next_key("\x1b[A", 0)).keys[0].ch == 'k');
+        assert((try decode_next_key("\x1b[B", 0)).keys[0].ch == 'j');
+        assert((try decode_next_key("\x1b[C", 0)).keys[0].ch == 'l');
+        assert((try decode_next_key("\x1b[D", 0)).keys[0].ch == 'h');
+    }
+
+    // Proof 5: CSI Home/End (`H/F`, `1~/4~`), Insert (`2~`), Delete (`3~`).
+    {
+        const h0 = try decode_next_key("\x1b[H", 0);
+        assert(h0.count == 2 and h0.keys[0].ch == 'g' and h0.keys[1].ch == 'h');
+        const f0 = try decode_next_key("\x1b[F", 0);
+        assert(f0.count == 2 and f0.keys[0].ch == 'g' and f0.keys[1].ch == 'l');
+        const h1 = try decode_next_key("\x1b[1~", 0);
+        assert(h1.count == 2 and h1.keys[1].ch == 'h');
+        const f1 = try decode_next_key("\x1b[4~", 0);
+        assert(f1.count == 2 and f1.keys[1].ch == 'l');
+        assert((try decode_next_key("\x1b[2~", 0)).keys[0].ch == 'i');
+        assert((try decode_next_key("\x1b[3~", 0)).keys[0].ch == 'd');
+    }
+
+    // Proof 6: CSI Shift+Arrows (`ESC [ 1 ; 2 A/B/C/D`) -> `K/J/L/H`.
+    {
+        assert((try decode_next_key("\x1b[1;2A", 0)).keys[0].ch == 'K');
+        assert((try decode_next_key("\x1b[1;2B", 0)).keys[0].ch == 'J');
+        assert((try decode_next_key("\x1b[1;2C", 0)).keys[0].ch == 'L');
+        assert((try decode_next_key("\x1b[1;2D", 0)).keys[0].ch == 'H');
+    }
+
+    // Proof 7: Live raw-byte multi-cursor edit with `%<a-s>` + nested `<a-i>(`!
+    sess.init("nested.rye");
+    try sess.load("fn(a(b))\nfn(c(d))\n");
+    const raw_nested = "%\x1bsghll\x1bi(cX\x1b\x1b";
+    _ = try sess.feed_raw_bytes(raw_nested, ansi_buf);
+    if (!std.mem.eql(u8, sess.st.text(), "fn(X)\nfn(X)\n")) {
+        return error.NestedRawEditMismatch;
+    }
+
+    // Proof 8: Bit-exact parity between `con_kak.replay()` and raw TTY bytes
+    // (both buffer text AND `24 x 80` Vantage SHA3-256 digest!).
+    const ref_st = try garden.create(ck.ConState);
+    ref_st.init();
+    try ref_st.load("fn(a(b))\nfn(c(d))\n");
+    try ref_st.replay("%<a-s>ghll<a-i>(cX<esc>");
+    const ref_fr = try garden.create(cs.ConFrame);
+    cs.render_vantage(ref_st, "nested.rye", ref_fr);
+    if (!std.mem.eql(u8, &sess.frame.sha3_256(), &ref_fr.sha3_256())) {
+        return error.ReplayParityShaMismatch;
+    }
+
+    // Proof 9: Raw CSI navigation + Shift+Right extend + Delete + Insert + BS!
+    sess.init("nav.txt");
+    try sess.load("alpha beta\n");
+    // End (`ESC [ F`), Home (`ESC [ H`), Shift+Right x4 (`alpha`),
+    // Delete (`ESC [ 3 ~`), Insert (`ESC [ 2 ~`), type "ryeX", BS, ESC.
+    const raw_nav = "\x1b[F\x1b[H\x1b[1;2C\x1b[1;2C\x1b[1;2C\x1b[1;2C" ++
+        "\x1b[3~\x1b[2~ryeX\x7f\x1b";
+    _ = try sess.feed_raw_bytes(raw_nav, ansi_buf);
+    if (!std.mem.eql(u8, sess.st.text(), "rye beta\n")) {
+        return error.NavRawEditMismatch;
+    }
+
+    // Proof 10: Raw `:q` cleanly stops the live session before trailing bytes!
+    sess.init("quit.txt");
+    try sess.load("stay\n");
+    const raw_quit = ":q\rIGNORED_AFTER_QUIT";
+    const consumed = try sess.feed_raw_bytes(raw_quit, ansi_buf);
+    assert(sess.st.quit_requested);
+    assert(consumed == 3);
+    if (!std.mem.eql(u8, sess.st.text(), "stay\n")) {
+        return error.QuitStopFailed;
+    }
+
+    // Proof 11: Alternate-screen ANSI framing + cursor escape emission!
+    const alt_ansi = try sess.render_ansi_frame(ansi_buf, true);
+    assert(std.mem.startsWith(u8, alt_ansi, enter_alt_screen));
+    assert(std.mem.endsWith(u8, alt_ansi, leave_alt_screen));
+    assert(std.mem.indexOf(u8, alt_ansi, "\x1b[2J\x1b[H") != null);
+
+    // Proof 12: Hex decoder round-trip.
+    var htmp: [16]u8 = undefined;
+    const hdec = try decode_hex("1b5b41", &htmp);
+    assert(std.mem.eql(u8, hdec, "\x1b[A"));
+
+    // Proof 13..19: All 7 explicit named refusals!
+    try expect_tty_err("\x1b[", error.TruncatedEscape);
+    try expect_tty_err("\x1b[3", error.TruncatedEscape);
+    try expect_tty_err("\x1b[1;2", error.TruncatedEscape);
+    try expect_tty_err("\x1b[Z", error.MalformedCsi);
+    try expect_tty_err("\x1b[1;9A", error.MalformedCsi);
+    try expect_tty_err("\x01", error.UnsupportedControl);
+    try expect_tty_err("\xff", error.UnsupportedControl);
+    if (decode_hex("abc", &htmp)) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.InvalidHex);
+    }
+
+    // Proof 13: Pure `make_raw_termios` clears canonical/echo/post flags.
+    {
+        var orig: std.os.linux.termios = std.mem.zeroes(std.os.linux.termios);
+        orig.iflag.ICRNL = true;
+        orig.iflag.IXON = true;
+        orig.oflag.OPOST = true;
+        orig.lflag.ECHO = true;
+        orig.lflag.ICANON = true;
+        orig.lflag.ISIG = true;
+        const raw = make_raw_termios(orig);
+        assert(!raw.iflag.ICRNL and !raw.iflag.IXON);
+        assert(!raw.oflag.OPOST);
+        assert(!raw.lflag.ECHO and !raw.lflag.ICANON and !raw.lflag.ISIG);
+        assert(raw.cc[@intFromEnum(std.os.linux.V.MIN)] == 1);
+        assert(raw.cc[@intFromEnum(std.os.linux.V.TIME)] == 0);
+        assert(orig.lflag.ICANON and orig.lflag.ECHO);
+    }
+
+    // Proof 14 & Refusal 9: Calm non-TTY fallback + strict `NotATty` refusal!
+    {
+        var g = RawTtyGuard.enter(-1);
+        assert(!g.active and g.size.rows == 24 and g.size.cols == 80);
+        g.restore();
+        assert(!g.active);
+        if (RawTtyGuard.enter_strict(-1)) |_| {
+            return error.ExpectedRefusal;
+        } else |err| {
+            assert(err == error.NotATty);
+        }
+    }
+
+    var hhex: [64]u8 = undefined;
+    const sha_s = hex_digest(ref_fr.sha3_256(), &hhex);
+    print(
+        "CON_TTY_SELFTEST_OK proofs=14 refusals=9 frames={d} sha3={s}{c}",
+        .{ sess.frames_rendered, sha_s[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--replay-hex")) {
+        const raw_buf = try garden.alloc(u8, max_raw_stream_bytes);
+        const raw = decode_hex(args[3], raw_buf) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const ansi_buf = try garden.alloc(u8, cs.max_ansi_bytes + 128);
+        const sess = try garden.create(TtySession);
+        sess.init("tty");
+        sess.load(args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        _ = sess.feed_raw_bytes(raw, ansi_buf) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const sha_s = hex_digest(sess.frame.sha3_256(), &hhex);
+        const qn: u8 = if (sess.st.quit_requested) 1 else 0;
+        print(
+            "TTY_REPLAY keys={d} frames={d} ansi={d} quit={d} sha3={s}{c}",
+            .{
+                sess.keys_decoded,
+                sess.frames_rendered,
+                sess.ansi_bytes_total,
+                qn,
+                sha_s,
+                nl,
+            },
+        );
+        print("TEXT {s}{c}", .{ sess.st.text(), nl });
+        return 0;
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--decode-hex")) {
+        const raw_buf = try garden.alloc(u8, max_raw_stream_bytes);
+        const raw = decode_hex(args[2], raw_buf) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var pos: usize = 0;
+        var keys: u32 = 0;
+        var seqs: u32 = 0;
+        while (pos < raw.len) {
+            const seq = decode_next_key(raw, pos) catch |err| {
+                print("REFUSED {s}{c}", .{ @errorName(err), nl });
+                return 1;
+            };
+            pos += seq.consumed;
+            keys += seq.count;
+            seqs += 1;
+        }
+        print(
+            "TTY_DECODE bytes={d} seqs={d} keys={d}{c}",
+            .{ pos, seqs, keys, nl },
+        );
+        return 0;
+    }
+
+    if ((args.len == 3 or args.len == 4) and
+        std.mem.eql(u8, args[1], "--pipe-tty"))
+    {
+        const emit_ansi = args.len == 4 and std.mem.eql(u8, args[3], "--ansi");
+        if (args.len == 4 and !emit_ansi) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        var rbuf: [1024]u8 = undefined;
+        var freader = std.Io.File.Reader.initStreaming(
+            std.Io.File.stdin(),
+            io,
+            &rbuf,
+        );
+        const raw_buf = try garden.alloc(u8, max_raw_stream_bytes + 1);
+        var raw_len: usize = 0;
+        while (true) {
+            const b = freader.interface.takeByte() catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => {
+                    print("REFUSED StreamReadFailed{c}", .{nl});
+                    return 1;
+                },
+            };
+            if (raw_len >= max_raw_stream_bytes) {
+                print("REFUSED StreamTooLong{c}", .{nl});
+                return 1;
+            }
+            raw_buf[raw_len] = b;
+            raw_len += 1;
+        }
+        const ansi_buf = try garden.alloc(u8, cs.max_ansi_bytes + 128);
+        const sess = try garden.create(TtySession);
+        sess.init("tty");
+        sess.load(args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const used = sess.feed_raw_bytes(
+            raw_buf[0..raw_len],
+            ansi_buf,
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        if (emit_ansi) {
+            const final_ansi = try sess.render_ansi_frame(ansi_buf, true);
+            try std.Io.File.stdout().writeStreamingAll(io, final_ansi);
+        }
+        var hhex: [64]u8 = undefined;
+        const sha_s = hex_digest(sess.frame.sha3_256(), &hhex);
+        print(
+            "TTY_PIPE in={d} used={d} keys={d} frames={d} sha3={s}{c}",
+            .{
+                raw_len,
+                used,
+                sess.keys_decoded,
+                sess.frames_rendered,
+                sha_s,
+                nl,
+            },
+        );
+        print("TEXT {s}{c}", .{ sess.st.text(), nl });
+        return 0;
+    }
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--probe-tty")) {
+        var g = RawTtyGuard.enter(0);
+        defer g.restore();
+        const tty_n: u8 = if (g.active) 1 else 0;
+        print(
+            "TTY_PROBE is_tty={d} rows={d} cols={d}{c}",
+            .{ tty_n, g.size.rows, g.size.cols, nl },
+        );
+        return 0;
+    }
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--require-tty")) {
+        var g = RawTtyGuard.enter_strict(0) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        defer g.restore();
+        print(
+            "TTY_PROBE is_tty=1 rows={d} cols={d}{c}",
+            .{ g.size.rows, g.size.cols, nl },
+        );
+        return 0;
+    }
+
+    if ((args.len == 3 or
+        (args.len == 5 and std.mem.eql(u8, args[3], "--wal"))) and
+        std.mem.eql(u8, args[1], "--interactive"))
+    {
+        const wp: ?[]const u8 = if (args.len == 5) args[4] else null;
+        const res = run_interactive_fd(
+            io,
+            garden,
+            0,
+            1,
+            args[2],
+            wp,
+            false,
+            null,
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const sha_s = hex_digest(res.sha3, &hhex);
+        const tty_n: u8 = if (res.is_tty) 1 else 0;
+        print(
+            "TTY_INTERACTIVE is_tty={d} rows={d} cols={d} keys={d} " ++
+                "saves={d} wal_ckpts={d} sha3={s}{c}",
+            .{
+                tty_n,
+                res.size.rows,
+                res.size.cols,
+                res.keys,
+                res.saves,
+                res.wal_ckpts,
+                sha_s[0..16],
+                nl,
+            },
+        );
+        return 0;
+    }
+
+    if ((args.len == 3 or
+        (args.len == 5 and std.mem.eql(u8, args[3], "--wal"))) and
+        std.mem.eql(u8, args[1], "--pty-selftest"))
+    {
+        const wp: ?[]const u8 = if (args.len == 5) args[4] else null;
+        return run_pty_selftest(io, garden, args[2], wp) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if ((args.len == 4 or
+        (args.len == 6 and std.mem.eql(u8, args[4], "--wal"))) and
+        std.mem.eql(u8, args[1], "--pty-multibuf"))
+    {
+        const wp: ?[]const u8 = if (args.len == 6) args[5] else null;
+        return run_pty_multibuf_selftest(
+            io,
+            garden,
+            args[2],
+            args[3],
+            wp,
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--pty-objects")) {
+        return run_pty_objects_selftest(
+            io,
+            garden,
+            args[2],
+            args[3],
+        ) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--pty-undo-outer")) {
+        return run_pty_undo_outer_selftest(io, garden, args[2]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--pty-scroll-hl")) {
+        return run_pty_scroll_hl_selftest(io, garden, args[2]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--pty-hscroll-lang")) {
+        return run_pty_hscroll_lang_selftest(
+            io,
+            garden,
+            args[2],
+            args[3],
+            args[4],
+        ) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--pty-gutter-search")) {
+        return run_pty_gutter_search_selftest(io, garden, args[2]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--pty-subst")) {
+        return run_pty_subst_selftest(io, garden, args[2]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--pty-grep")) {
+        return run_pty_grep_selftest(io, garden, args[2], args[3]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--pty-check")) {
+        return run_pty_check_selftest(io, garden, args[2], args[3]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--pty-fmt")) {
+        return run_pty_fmt_selftest(io, garden, args[2], args[3]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--pty-diff")) {
+        return run_pty_diff_selftest(io, garden, args[2], args[3]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--pty-stat")) {
+        return run_pty_stat_selftest(io, garden, args[2], args[3]) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            return 1;
+        };
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

@@ -1,0 +1,274 @@
+//! modules/tally/fractal_storage_bench.rye -- Bion #464 (Storage 3/4).
+//!
+//! Unified Ring-0 benchmark & parity harness comparing RAM-Only vs VN-Mode
+//! fractal storage (`ram_fractal_store.rye` + `vn_fractal_wal.rye`):
+//!   - Footprint: 1,048,576 B (1 MiB) RAM Garden vs +393,216 B (384 KiB) WAL
+//!     + 2 atomic A/B superblocks (zero heap after boot, zero `-lc`).
+//!   - Safety: ABA/UAF generation guards, per-cell FNV-1a tags, SHA3-256 WAL
+//!     chain, single-SB fault survival, bit-exact crash recovery replay==live.
+//!   - Performance: live monotonic ns/op & ops/sec for RAM-Only vs VN-Mode,
+//!     plus zero-rewrite RAM-Only <-> VN-Mode promotion/demotion experience.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const ram = @import("ram_fractal_store.rye");
+const wal = @import("vn_fractal_wal.rye");
+
+pub const bench_version = "20261206.150800";
+
+pub const BenchSummary = struct {
+    cycles: usize,
+    ram_ops: usize,
+    vn_ops: usize,
+    vn_frames: usize,
+    ram_ns: u64,
+    vn_ns: u64,
+    replay_ns: u64,
+    ram_root: [32]u8,
+    vn_root: [32]u8,
+    replay_root: [32]u8,
+    promote_seq: u64,
+    demote_seq: u64,
+};
+
+fn elapsed_ns(t0: i96, t1: i96) u64 {
+    if (t1 <= t0) return 1;
+    const diff = t1 - t0;
+    return @intCast(diff);
+}
+
+fn ops_per_sec(ops: usize, ns: u64) u64 {
+    const denom: u128 = if (ns == 0) 1 else @as(u128, ns);
+    const num: u128 = @as(u128, ops) * 1_000_000_000;
+    return @intCast(num / denom);
+}
+
+pub fn run_paired_bench(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    cycles: usize,
+) !BenchSummary {
+    // invariant: 3 WAL frames per cycle must fit inside 4,096-frame WAL.
+    if (cycles == 0 or cycles * 3 + 16 > wal.max_wal_frames) {
+        return error.BadArgs;
+    }
+
+    const raw_ram = try garden.alloc(u8, ram.garden_bytes);
+    const ram_store = try garden.create(ram.RamFractalGarden);
+    try ram_store.init(raw_ram);
+
+    const raw_vn = try garden.alloc(u8, ram.garden_bytes);
+    const vn_store = try garden.create(ram.RamFractalGarden);
+    try vn_store.init(raw_vn);
+
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(vn_store, wal_mem, .vn_durable);
+
+    const raw_rep = try garden.alloc(u8, ram.garden_bytes);
+    const rep_store = try garden.create(ram.RamFractalGarden);
+    try rep_store.init(raw_rep);
+
+    var keep_ram: [32]ram.FractalHandle = undefined;
+    var keep_vn: [32]ram.FractalHandle = undefined;
+    var keep_n: usize = 0;
+
+    // 1. RAM-Only workload (put + verified read + update + free).
+    const t_ram0 = std.Io.Clock.awake.now(io).nanoseconds;
+    var i: usize = 0;
+    while (i < cycles) : (i += 1) {
+        const key: u64 = 0x4652_0000 + @as(u64, i);
+        const h = try ram_store.alloc_put(key, "ram-fractal-cell-v1");
+        const v0 = try ram_store.read_view(h);
+        assert(v0.len == 19);
+        try ram_store.update(h, key, "ram-fractal-cell-v2-verified");
+        const v1 = try ram_store.read_view(h);
+        assert(v1.len == 28);
+        if (keep_n < keep_ram.len and (i % 16 == 0)) {
+            keep_ram[keep_n] = h;
+            keep_n += 1;
+        } else {
+            try ram_store.free(h);
+        }
+    }
+    const t_ram1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const ram_root = ram_store.epoch_root();
+
+    // 2. Identical VN-Mode durable workload (SHA3-256 WAL + A/B checkpoint).
+    var keep_vn_n: usize = 0;
+    const t_vn0 = std.Io.Clock.awake.now(io).nanoseconds;
+    i = 0;
+    while (i < cycles) : (i += 1) {
+        const key: u64 = 0x4652_0000 + @as(u64, i);
+        const h = try vault.put(key, "ram-fractal-cell-v1");
+        const v0 = try vn_store.read_view(h);
+        assert(v0.len == 19);
+        try vault.update(h, key, "ram-fractal-cell-v2-verified");
+        const v1 = try vn_store.read_view(h);
+        assert(v1.len == 28);
+        if (keep_vn_n < keep_vn.len and (i % 16 == 0)) {
+            keep_vn[keep_vn_n] = h;
+            keep_vn_n += 1;
+        } else {
+            try vault.free(h);
+        }
+    }
+    _ = try vault.checkpoint();
+    const t_vn1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const vn_root = vn_store.epoch_root();
+
+    // invariant: identical mutations yield bit-exact roots across modes!
+    assert(keep_n == keep_vn_n);
+    assert(std.mem.eql(u8, &ram_root, &vn_root));
+
+    // 3. Cold VN-Mode crash recovery replay into empty RamFractalGarden.
+    const t_rep0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const replayed = try vault.recover_into(rep_store, true);
+    const t_rep1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const replay_root = rep_store.epoch_root();
+    assert(std.mem.eql(u8, &vn_root, &replay_root));
+    assert(rep_store.live_count == keep_vn_n);
+
+    // 4. Verify live RAM-Only <-> VN-Mode demote & re-promote experience.
+    const demote_seq = try vault.demote_to_ram();
+    assert(vault.mode == .ram_only);
+    const ephem = try vault.put(0xeeee, "ram-burst-zero-wal-overhead");
+    assert(std.mem.eql(
+        u8,
+        try vn_store.read_view(ephem),
+        "ram-burst-zero-wal-overhead",
+    ));
+    const promote_seq = try vault.promote_to_vn();
+    assert(vault.mode == .vn_durable);
+    // All earlier handles survive demote + promote with zero rewrite!
+    var k: usize = 0;
+    while (k < keep_vn_n) : (k += 1) {
+        const v = try vn_store.read_view(keep_vn[k]);
+        assert(std.mem.eql(u8, v, "ram-fractal-cell-v2-verified"));
+    }
+
+    return .{
+        .cycles = cycles,
+        .ram_ops = cycles * 5 - keep_n,
+        .vn_ops = cycles * 5 - keep_vn_n,
+        .vn_frames = @intCast(replayed),
+        .ram_ns = elapsed_ns(t_ram0, t_ram1),
+        .vn_ns = elapsed_ns(t_vn0, t_vn1),
+        .replay_ns = elapsed_ns(t_rep0, t_rep1),
+        .ram_root = ram_root,
+        .vn_root = vn_root,
+        .replay_root = replay_root,
+        .promote_seq = promote_seq,
+        .demote_seq = demote_seq,
+    };
+}
+
+fn run_selftest(garden: std.mem.Allocator, io: std.Io) !void {
+    const s = try run_paired_bench(garden, io, 512);
+    assert(s.vn_frames == 1504);
+    assert(std.mem.eql(u8, &s.ram_root, &s.vn_root));
+    assert(std.mem.eql(u8, &s.vn_root, &s.replay_root));
+    assert(s.demote_seq == 2 and s.promote_seq == 3);
+
+    // Deterministic summary line (exact SHA3 roots, zero wall-clock jitter).
+    print(
+        "GREEN: fractal_storage_bench -- 512 paired cycles " ++
+            "(RAM-Only==VN-Mode==Replay, {d} SHA3 frames, " ++
+            "ram_1MiB + wal_384KiB, promote_seq={d}, " ++
+            "sha3={x:0>2}{x:0>2}{x:0>2}{x:0>2}).\n",
+        .{
+            s.vn_frames,
+            s.promote_seq,
+            s.replay_root[0],
+            s.replay_root[1],
+            s.replay_root[2],
+            s.replay_root[3],
+        },
+    );
+}
+
+fn run_report(garden: std.mem.Allocator, io: std.Io, cycles: usize) !void {
+    const s = try run_paired_bench(garden, io, cycles);
+    const ram_ops_s = ops_per_sec(s.ram_ops, s.ram_ns);
+    const vn_ops_s = ops_per_sec(s.vn_ops, s.vn_ns);
+    const rep_fr_s = ops_per_sec(s.vn_frames, s.replay_ns);
+    const ram_ns_op = s.ram_ns / @as(u64, @intCast(s.ram_ops));
+    const vn_ns_op = s.vn_ns / @as(u64, @intCast(s.vn_ops));
+    const rep_ns_fr = s.replay_ns / @as(u64, @intCast(s.vn_frames));
+
+    print("FRACTAL STORAGE BENCH ({s}, cycles={d}):\n", .{
+        bench_version,
+        s.cycles,
+    });
+    print("  Footprint : RAM-Only 1048576 B (16384x64B) | " ++
+        "VN-Mode +393216 B WAL + 2 A/B SB\n", .{});
+    print("  RAM-Only  : {d} ops in {d} ns ({d} ns/op, {d} ops/s)\n", .{
+        s.ram_ops,
+        s.ram_ns,
+        ram_ns_op,
+        ram_ops_s,
+    });
+    print("  VN-Mode   : {d} ops in {d} ns ({d} ns/op, {d} ops/s, " ++
+        "{d} SHA3 frames)\n", .{
+        s.vn_ops,
+        s.vn_ns,
+        vn_ns_op,
+        vn_ops_s,
+        s.vn_frames,
+    });
+    print("  Recovery  : {d} frames in {d} ns ({d} ns/frame, " ++
+        "{d} frames/s, replay==live)\n", .{
+        s.vn_frames,
+        s.replay_ns,
+        rep_ns_fr,
+        rep_fr_s,
+    });
+    print("  Parity    : RAM==VN==Replay sha3={x:0>2}{x:0>2}{x:0>2}{x:0>2}" ++
+        "{x:0>2}{x:0>2}{x:0>2}{x:0>2} (demote={d}, promote={d})\n", .{
+        s.replay_root[0],
+        s.replay_root[1],
+        s.replay_root[2],
+        s.replay_root[3],
+        s.replay_root[4],
+        s.replay_root[5],
+        s.replay_root[6],
+        s.replay_root[7],
+        s.demote_seq,
+        s.promote_seq,
+    });
+    print("GREEN: fractal_storage_bench report -- paired RAM-Only vs " ++
+        "VN-Mode benchmark complete.\n", .{});
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len <= 1 or std.mem.eql(u8, args[1], "selftest")) {
+        try run_selftest(garden, io);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--report") or
+        std.mem.eql(u8, args[1], "report"))
+    {
+        var cycles: usize = 1000;
+        if (args.len >= 3) {
+            cycles = std.fmt.parseInt(usize, args[2], 10) catch {
+                print("REFUSED BadArgs: invalid report cycles\n", .{});
+                return 1;
+            };
+        }
+        run_report(garden, io, cycles) catch |err| {
+            print("REFUSED {s}: report cycles out of bounds\n", .{
+                @errorName(err),
+            });
+            return 1;
+        };
+        return 0;
+    }
+    print("REFUSED BadArgs: usage fractal_storage_bench " ++
+        "[selftest | --report [1..1360]]\n", .{});
+    return 1;
+}

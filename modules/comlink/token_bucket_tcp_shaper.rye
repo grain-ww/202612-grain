@@ -1,0 +1,731 @@
+//! 20261214.005500-est -- Comlink Loopback TCP Token-Bucket Shaper (Ring 2).
+//!
+//! Zero-`-lc`, zero-heap real Linux loopback TCP (`127.0.0.1:0`) + `epoll` +
+//! `CLOCK_MONOTONIC` token-bucket bandwidth shaper & burst admission guard:
+//!   1. Initial 4 KiB burst (4 x 1 KiB TCP frames) admitted cleanly (`4 -> 0`).
+//!   2. Immediate over-burst (2 x 1 KiB frames) refused (`THROTTLED`) on wire.
+//!   3. Real `20 ms` monotonic refill restores >= 2 KiB; next 2 x 1 KiB frames
+//!      admitted cleanly (`6` accepted = `6,144 B`, `2` throttled).
+//!   4. Deterministic SHA3-256 stream digest + atomic Ed25519 `.kyri` receipt
+//!      (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_frame_payload: usize = 1024;
+const hdr_len: usize = 8; // 4B seq + 4B len
+const ack_len: usize = 16; // 4B seq + 4B status + 4B tokens + 4B admitted
+const status_accept: u32 = 1;
+const status_throttle: u32 = 2;
+
+const demo_cap: u32 = 4096;
+const demo_rate_per_10ms: u32 = 1024;
+const demo_frames: u32 = 8;
+
+const ShaperError = error{
+    BadArgs,
+    ZeroCapacity,
+    ZeroRate,
+    ZeroPacket,
+    OversizePacket,
+    BucketDepleted,
+    ClockRegressed,
+    BadFrameLen,
+    DigestMismatch,
+    HexLength,
+    HexChar,
+    SocketFailed,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const TokenBucket = struct {
+    capacity: u32,
+    rate_per_10ms: u32,
+    tokens: u32,
+    last_ms: u64,
+
+    fn init(
+        capacity: u32,
+        rate_per_10ms: u32,
+        now_ms: u64,
+    ) ShaperError!TokenBucket {
+        if (capacity == 0) return error.ZeroCapacity;
+        if (rate_per_10ms == 0) return error.ZeroRate;
+        return .{
+            .capacity = capacity,
+            .rate_per_10ms = rate_per_10ms,
+            .tokens = capacity,
+            .last_ms = now_ms,
+        };
+    }
+
+    fn refill(self: *TokenBucket, now_ms: u64) ShaperError!void {
+        if (now_ms < self.last_ms) return error.ClockRegressed;
+        const dt = now_ms - self.last_ms;
+        const ticks = dt / 10;
+        if (ticks > 0) {
+            const add64 = ticks * @as(u64, self.rate_per_10ms);
+            const sum64 = @as(u64, self.tokens) + add64;
+            self.tokens = @intCast(@min(sum64, @as(u64, self.capacity)));
+            self.last_ms += ticks * 10;
+        }
+    }
+
+    fn take(self: *TokenBucket, bytes: u32, now_ms: u64) ShaperError!void {
+        if (bytes == 0) return error.ZeroPacket;
+        if (bytes > max_frame_payload) return error.OversizePacket;
+        try self.refill(now_ms);
+        if (self.tokens < bytes) return error.BucketDepleted;
+        self.tokens -= bytes;
+    }
+};
+
+fn mono_now_ms() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(@max(ts.sec, 0));
+    const ns: u64 = @intCast(@max(ts.nsec, 0));
+    return s * 1000 + ns / 1_000_000;
+}
+
+fn sleep_ms(ms: u32) void {
+    var req = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    var rem = linux.timespec{ .sec = 0, .nsec = 0 };
+    while (true) {
+        const rc = linux.nanosleep(&req, &rem);
+        if (linux.errno(rc) == .INTR) {
+            req = rem;
+            continue;
+        }
+        break;
+    }
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn bind_ephemeral_tcp() ShaperError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn set_tcp_nodelay(fd: i32) void {
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.IPPROTO.TCP,
+        linux.TCP.NODELAY,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+}
+
+fn tcp_connect(port: u16) ShaperError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    set_tcp_nodelay(fd);
+    return fd;
+}
+
+fn write_exact(fd: i32, data: []const u8) ShaperError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+fn read_exact(fd: i32, out: []u8) ShaperError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+fn fill_payload(seq: u32, buf: *[max_frame_payload]u8) void {
+    var h = Sha3.init(.{});
+    h.update("comlink-tbts-frame-v1|");
+    var sb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sb, seq, .big);
+    h.update(&sb);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    var off: usize = 0;
+    while (off < max_frame_payload) : (off += 32) {
+        var idx: usize = 0;
+        while (idx < 32) : (idx += 1) {
+            buf[off + idx] = seed[idx] ^ @as(u8, @truncate(off >> 5));
+        }
+    }
+}
+
+fn server_worker(listen_fd: i32, digest_pipe_w: i32) noreturn {
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) linux.exit_group(2);
+    const epfd: i32 = @intCast(ep_rc);
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(
+        linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, listen_fd, &ev),
+    ) != .SUCCESS) linux.exit_group(3);
+
+    var events: [2]linux.epoll_event = undefined;
+    const nrc = linux.epoll_wait(epfd, &events, events.len, 3000);
+    if (linux.errno(nrc) != .SUCCESS or nrc == 0) linux.exit_group(4);
+
+    const crc = linux.accept4(listen_fd, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(crc) != .SUCCESS) linux.exit_group(5);
+    const cfd: i32 = @intCast(crc);
+    set_tcp_nodelay(cfd);
+
+    var bucket = TokenBucket.init(
+        demo_cap,
+        demo_rate_per_10ms,
+        mono_now_ms(),
+    ) catch linux.exit_group(6);
+
+    var stream_h = Sha3.init(.{});
+    var hdr: [hdr_len]u8 = undefined;
+    var pay: [max_frame_payload]u8 = undefined;
+    var ack: [ack_len]u8 = undefined;
+
+    var idx: u32 = 0;
+    while (idx < demo_frames) : (idx += 1) {
+        read_exact(cfd, &hdr) catch linux.exit_group(7);
+        const seq = std.mem.readInt(u32, hdr[0..4], .big);
+        const plen = std.mem.readInt(u32, hdr[4..8], .big);
+        if (plen == 0 or plen > max_frame_payload) linux.exit_group(8);
+        read_exact(cfd, pay[0..plen]) catch linux.exit_group(9);
+
+        var st: u32 = status_accept;
+        var adm: u32 = plen;
+        if (bucket.take(plen, mono_now_ms())) |_| {
+            stream_h.update(pay[0..plen]);
+        } else |_| {
+            st = status_throttle;
+            adm = 0;
+        }
+        std.mem.writeInt(u32, ack[0..4], seq, .big);
+        std.mem.writeInt(u32, ack[4..8], st, .big);
+        std.mem.writeInt(u32, ack[8..12], bucket.tokens, .big);
+        std.mem.writeInt(u32, ack[12..16], adm, .big);
+        write_exact(cfd, &ack) catch linux.exit_group(10);
+    }
+
+    var dig: [32]u8 = undefined;
+    stream_h.final(&dig);
+    write_exact(digest_pipe_w, &dig) catch linux.exit_group(11);
+    _ = linux.close(cfd);
+    _ = linux.close(listen_fd);
+    _ = linux.close(epfd);
+    _ = linux.close(digest_pipe_w);
+    linux.exit_group(0);
+}
+
+const RunResult = struct {
+    frames: u32,
+    accepted: u32,
+    throttled: u32,
+    bytes: u32,
+    digest: [32]u8,
+};
+
+fn run_live_shaper() ShaperError!RunResult {
+    const bound = try bind_ephemeral_tcp();
+    defer _ = linux.close(bound.fd);
+
+    var dpipe: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&dpipe, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(dpipe[0]);
+        if (dpipe[1] >= 0) _ = linux.close(dpipe[1]);
+    }
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        _ = linux.close(dpipe[0]);
+        server_worker(bound.fd, dpipe[1]);
+    }
+    _ = linux.close(dpipe[1]);
+    dpipe[1] = -1;
+
+    const cfd = try tcp_connect(bound.port);
+    defer _ = linux.close(cfd);
+
+    var client_h = Sha3.init(.{});
+    var pkt: [hdr_len + max_frame_payload]u8 = undefined;
+    var ack: [ack_len]u8 = undefined;
+    var accepted: u32 = 0;
+    var throttled: u32 = 0;
+    var total_bytes: u32 = 0;
+
+    var seq: u32 = 0;
+    while (seq < demo_frames) : (seq += 1) {
+        // After 4 burst + 2 throttled frames, wait 25 ms so >= 2 KiB refills!
+        if (seq == 6) {
+            const t0 = mono_now_ms();
+            sleep_ms(25);
+            const t1 = mono_now_ms();
+            if (t1 < t0 + 20) return error.ClockRegressed;
+        }
+        fill_payload(seq, pkt[hdr_len..]);
+        std.mem.writeInt(u32, pkt[0..4], seq, .big);
+        std.mem.writeInt(u32, pkt[4..8], max_frame_payload, .big);
+        try write_exact(cfd, &pkt);
+        try read_exact(cfd, &ack);
+
+        const rseq = std.mem.readInt(u32, ack[0..4], .big);
+        const rst = std.mem.readInt(u32, ack[4..8], .big);
+        const radm = std.mem.readInt(u32, ack[12..16], .big);
+        if (rseq != seq) return error.BadFrameLen;
+        if (rst == status_accept) {
+            accepted += 1;
+            total_bytes += radm;
+            client_h.update(pkt[hdr_len..]);
+        } else if (rst == status_throttle) {
+            throttled += 1;
+        } else {
+            return error.BadFrameLen;
+        }
+    }
+
+    var srv_dig: [32]u8 = undefined;
+    try read_exact(dpipe[0], &srv_dig);
+    var st: i32 = 0;
+    const wrc = linux.waitpid(pid, &st, 0);
+    if (linux.errno(wrc) != .SUCCESS or st != 0) return error.KernelFailed;
+
+    var cli_dig: [32]u8 = undefined;
+    client_h.final(&cli_dig);
+    if (!std.mem.eql(u8, &cli_dig, &srv_dig)) return error.DigestMismatch;
+    if (accepted != 6 or throttled != 2 or total_bytes != 6144) {
+        return error.KernelFailed;
+    }
+    return .{
+        .frames = demo_frames,
+        .accepted = accepted,
+        .throttled = throttled,
+        .bytes = total_bytes,
+        .digest = cli_dig,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-comlink-token-bucket-tcp-shaper-bion-605-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) ShaperError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) ShaperError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) ShaperError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    frames: u32,
+    accepted: u32,
+    throttled: u32,
+    bytes: u32,
+    sha3_hex: []const u8,
+    buf: []u8,
+) ShaperError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format comlink-tcp-shaper-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "sha3 {s}\n",
+        .{ frames, accepted, throttled, bytes, sha3_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, res: *const RunResult) ShaperError!void {
+    var dh: [64]u8 = undefined;
+    const ds = hex_encode(&res.digest, &dh);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        res.frames,
+        res.accepted,
+        res.throttled,
+        res.bytes,
+        ds,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn verify_receipt(path: []const u8) ShaperError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var frames: u32 = 0;
+    var accepted: u32 = 0;
+    var throttled: u32 = 0;
+    var bytes: u32 = 0;
+    var sh_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format comlink-tcp-shaper-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            frames = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            accepted = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            throttled = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            bytes = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            sh_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or sh_s.len != 64) return error.TamperedReceipt;
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        frames,
+        accepted,
+        throttled,
+        bytes,
+        sh_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (frames != 8 or accepted != 6 or throttled != 2 or bytes != 6144) {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (frames != 8 or accepted != 6 or throttled != 2 or bytes != 6144) {
+        return error.TamperedReceipt;
+    }
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "TBTS_VERIFY_OK frames={d} accepted={d} throttled={d} " ++
+            "bytes={d} ed25519=1\n",
+        .{ frames, accepted, throttled, bytes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn check_dig(a: *const [32]u8, b: *const [32]u8) ShaperError!void {
+    if (!std.mem.eql(u8, a, b)) return error.DigestMismatch;
+}
+
+fn check_flen(n: usize) ShaperError!void {
+    if (n != ack_len) return error.BadFrameLen;
+}
+
+fn run_selftest() ShaperError!void {
+    var refused: u32 = 0;
+
+    // 1. ZeroCapacity
+    if (TokenBucket.init(0, 1024, 100)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroCapacity) return e;
+        refused += 1;
+    }
+    // 2. ZeroRate
+    if (TokenBucket.init(4096, 0, 100)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroRate) return e;
+        refused += 1;
+    }
+    var tb = try TokenBucket.init(4096, 1024, 100);
+    // 3. ZeroPacket
+    if (tb.take(0, 100)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroPacket) return e;
+        refused += 1;
+    }
+    // 4. OversizePacket
+    if (tb.take(2048, 100)) |_| return error.KernelFailed else |e| {
+        if (e != error.OversizePacket) return e;
+        refused += 1;
+    }
+    // 5. ClockRegressed
+    if (tb.take(512, 50)) |_| return error.KernelFailed else |e| {
+        if (e != error.ClockRegressed) return e;
+        refused += 1;
+    }
+    // Drain 4096 -> 0
+    try tb.take(1024, 100);
+    try tb.take(1024, 100);
+    try tb.take(1024, 100);
+    try tb.take(1024, 100);
+    // 6. BucketDepleted
+    if (tb.take(1024, 100)) |_| return error.KernelFailed else |e| {
+        if (e != error.BucketDepleted) return e;
+        refused += 1;
+    }
+    // Advance +20 ms -> refills 2048 B
+    try tb.take(1024, 120);
+    try tb.take(1024, 120);
+    // 7. BadFrameLen
+    if (check_flen(3)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadFrameLen) return e;
+        refused += 1;
+    }
+    // 8. DigestMismatch
+    var d1: [32]u8 = @splat(1);
+    var d2: [32]u8 = @splat(9);
+    if (check_dig(&d1, &d2)) |_| return error.KernelFailed else |e| {
+        if (e != error.DigestMismatch) return e;
+        refused += 1;
+    }
+    // 9. HexLength
+    var hb: [2]u8 = undefined;
+    if (hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    if (hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("TBTS_SELFTEST_OK cap=4096 rate=1024 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) ShaperError!void {
+    const res = try run_live_shaper();
+    try write_receipt(path, &res);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "TBTS_OK frames={d} accepted={d} throttled={d} bytes={d} mono_ok=1\n",
+        .{ res.frames, res.accepted, res.throttled, res.bytes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) ShaperError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "TBTS_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "TBTS_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

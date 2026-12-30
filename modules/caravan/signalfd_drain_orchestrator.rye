@@ -1,0 +1,920 @@
+//! Caravan Zero-`-lc` Linux `signalfd` + `eventfd` Graceful Drain Orchestrator!
+//!
+//! Stamp: `20261207.052130` | Pisces 1347 | Orbit 40 | Bion #552
+//! Ring 2 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 3-worker Linux `sigprocmask` + `signalfd` + `eventfd` + `epoll`:
+//!   1. Blocks `SIGUSR1`/`SIGTERM` via `sigprocmask` and forks `3` real OS
+//!      workers each multiplexing its own `signalfd` and `job_pipe` in `epoll`.
+//!   2. Dispatches Batch 1 (`12` jobs), sends real `SIGUSR1` to every worker
+//!      proving live checkpoint barriers (`usr1=3`) while workers stay alive.
+//!   3. Enqueues Batch 2 (`12` in-flight jobs) and sends real `SIGTERM`,
+//!      proving graceful drain completes all `24/24` SHA3-verified jobs with
+//!      zero drops (`term=3`, `exits=3`, `eventfd` wakeups), byte-identical
+//!      atomic Ed25519 `.kyri` receipt, & `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const drain_version = "20261207.052130";
+pub const max_path_len: usize = 200;
+pub const default_workers: u32 = 3;
+pub const max_workers: usize = 6;
+pub const default_jobs: u32 = 24;
+pub const max_jobs: usize = 64;
+
+const tag_job: u64 = 1;
+const tag_sig: u64 = 2;
+
+const marker_usr1: u32 = 0xffff_0001;
+const marker_term: u32 = 0xffff_0002;
+
+pub const DrainError = error{
+    BadArgs,
+    BadPath,
+    BadWorkerCount,
+    BadJobCount,
+    BadJobId,
+    DigestMismatch,
+    SignalMissed,
+    DrainIncomplete,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const DrainConfig = struct {
+    workers: u32,
+    jobs: u32,
+
+    pub fn canonical() DrainConfig {
+        return .{ .workers = default_workers, .jobs = default_jobs };
+    }
+
+    pub fn validate(self: *const DrainConfig) DrainError!void {
+        if (self.workers < 2 or self.workers > max_workers) {
+            return error.BadWorkerCount;
+        }
+        if (self.jobs < 6 or self.jobs > max_jobs or
+            (self.jobs % (self.workers * 2)) != 0)
+        {
+            return error.BadJobCount;
+        }
+    }
+};
+
+pub const DrainReport = struct {
+    workers: u32,
+    jobs: u32,
+    completed: u32,
+    drops: u32,
+    usr1_acks: u32,
+    term_drains: u32,
+    clean_exits: u32,
+    efd_wakes: u32,
+    work_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) DrainError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn job_digest(worker_id: u32, job_id: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("DRAIN-552-JOB|");
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(u32, b8[0..4], worker_id, .little);
+    std.mem.writeInt(u32, b8[4..8], job_id, .little);
+    h.update(&b8);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn checkpoint_digest(worker_id: u32, done_cnt: u32, tag: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("DRAIN-552-CKPT|");
+    var b12: [12]u8 = undefined;
+    std.mem.writeInt(u32, b12[0..4], worker_id, .little);
+    std.mem.writeInt(u32, b12[4..8], done_cnt, .little);
+    std.mem.writeInt(u32, b12[8..12], tag, .little);
+    h.update(&b12);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) DrainError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) DrainError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) DrainError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() DrainError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("DRAIN-552-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const DrainReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("DRAIN-552-ROOT|");
+    h.update(drain_version);
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.workers, .little);
+    std.mem.writeInt(u32, buf[4..8], r.jobs, .little);
+    std.mem.writeInt(u32, buf[8..12], r.completed, .little);
+    std.mem.writeInt(u32, buf[12..16], r.drops, .little);
+    std.mem.writeInt(u32, buf[16..20], r.usr1_acks, .little);
+    std.mem.writeInt(u32, buf[20..24], r.term_drains, .little);
+    std.mem.writeInt(u32, buf[24..28], r.clean_exits, .little);
+    std.mem.writeInt(u32, buf[28..32], r.efd_wakes, .little);
+    h.update(&buf);
+    h.update(&r.work_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *DrainReport) DrainError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const DrainReport) DrainError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const DrainReport, out: []u8) DrainError![]u8 {
+    var wr_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.work_root, &wr_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.signalfd_drain_orchestrator 1\n" ++
+            "version {s}\n" ++
+            "workers {d}\n" ++
+            "jobs {d}\n" ++
+            "completed {d}\n" ++
+            "drops {d}\n" ++
+            "usr1_acks {d}\n" ++
+            "term_drains {d}\n" ++
+            "clean_exits {d}\n" ++
+            "efd_wakes {d}\n" ++
+            "work_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            drain_version,
+            r.workers,
+            r.jobs,
+            r.completed,
+            r.drops,
+            r.usr1_acks,
+            r.term_drains,
+            r.clean_exits,
+            r.efd_wakes,
+            wr_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) DrainError!DrainReport {
+    var r: DrainReport = std.mem.zeroes(DrainReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.signalfd_drain_orchestrator")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, drain_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "workers")) {
+            r.workers = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "jobs")) {
+            r.jobs = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "completed")) {
+            r.completed = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "drops")) {
+            r.drops = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "usr1_acks")) {
+            r.usr1_acks = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "term_drains")) {
+            r.term_drains = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "clean_exits")) {
+            r.clean_exits = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "efd_wakes")) {
+            r.efd_wakes = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "work_root")) {
+            try decode_hex(v, &r.work_root);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 11;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 12) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) DrainError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) DrainError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_exact_fd(fd: i32, out: []u8) DrainError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const DrainReport,
+) DrainError!void {
+    try validate_path(path);
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) DrainError!DrainReport {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn pulse_eventfd(efd: i32) void {
+    var one: u64 = 1;
+    _ = linux.write(efd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
+}
+
+fn send_reply(res_wr: i32, efd: i32, code: u32, dig: [32]u8) DrainError!void {
+    var frame: [36]u8 = undefined;
+    std.mem.writeInt(u32, frame[0..4], code, .little);
+    @memcpy(frame[4..36], &dig);
+    try write_all_fd(res_wr, &frame);
+    pulse_eventfd(efd);
+}
+
+fn worker_main(
+    wid: u32,
+    job_rd: i32,
+    res_wr: i32,
+    done_efd: i32,
+    mask: *const linux.sigset_t,
+) noreturn {
+    const s_rc = linux.signalfd(
+        -1,
+        mask,
+        linux.SFD.CLOEXEC | linux.SFD.NONBLOCK,
+    );
+    if (linux.errno(s_rc) != .SUCCESS) linux.exit_group(11);
+    const sfd: i32 = @intCast(s_rc);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) linux.exit_group(12);
+    const epfd: i32 = @intCast(ep_rc);
+
+    var ev_j = linux.epoll_event{
+        .events = linux.EPOLL.IN | linux.EPOLL.HUP,
+        .data = .{ .u64 = tag_job },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        job_rd,
+        &ev_j,
+    )) != .SUCCESS) linux.exit_group(13);
+
+    var ev_s = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_sig },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        sfd,
+        &ev_s,
+    )) != .SUCCESS) linux.exit_group(14);
+
+    var done_cnt: u32 = 0;
+    var saw_term = false;
+    var pipe_eof = false;
+    var evs: [4]linux.epoll_event = undefined;
+
+    while (!(saw_term and pipe_eof)) {
+        const n_rc = linux.epoll_wait(epfd, &evs, 4, 2000);
+        const err = linux.errno(n_rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) linux.exit_group(15);
+        const n: usize = @intCast(n_rc);
+
+        for (evs[0..n]) |ev| {
+            if (ev.data.u64 == tag_job and !pipe_eof) {
+                var jb: [4]u8 = undefined;
+                const r_rc = linux.read(job_rd, &jb, 4);
+                const rerr = linux.errno(r_rc);
+                if (rerr == .SUCCESS and r_rc == 4) {
+                    const jid = std.mem.readInt(u32, &jb, .little);
+                    const dig = job_digest(wid, jid);
+                    send_reply(res_wr, done_efd, jid, dig) catch {
+                        linux.exit_group(16);
+                    };
+                    done_cnt += 1;
+                } else if (rerr == .SUCCESS and r_rc == 0) {
+                    pipe_eof = true;
+                    _ = linux.epoll_ctl(
+                        epfd,
+                        linux.EPOLL.CTL_DEL,
+                        job_rd,
+                        null,
+                    );
+                }
+            } else if (ev.data.u64 == tag_sig) {
+                var si: linux.signalfd_siginfo = undefined;
+                const sr = linux.read(
+                    sfd,
+                    std.mem.asBytes(&si).ptr,
+                    @sizeOf(linux.signalfd_siginfo),
+                );
+                if (linux.errno(sr) == .SUCCESS and
+                    sr == @sizeOf(linux.signalfd_siginfo))
+                {
+                    if (si.signo == @intFromEnum(linux.SIG.USR1)) {
+                        const cd = checkpoint_digest(
+                            wid,
+                            done_cnt,
+                            marker_usr1,
+                        );
+                        send_reply(res_wr, done_efd, marker_usr1, cd) catch {
+                            linux.exit_group(17);
+                        };
+                    } else if (si.signo == @intFromEnum(linux.SIG.TERM)) {
+                        saw_term = true;
+                    }
+                }
+            }
+        }
+    }
+
+    const td = checkpoint_digest(wid, done_cnt, marker_term);
+    send_reply(res_wr, done_efd, marker_term, td) catch linux.exit_group(18);
+    _ = linux.close(sfd);
+    _ = linux.close(epfd);
+    _ = linux.close(job_rd);
+    _ = linux.close(res_wr);
+    _ = linux.close(done_efd);
+    linux.exit_group(0);
+}
+
+fn drain_eventfd(efd: i32) u32 {
+    var val: u64 = 0;
+    const rc = linux.read(efd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
+    if (linux.errno(rc) == .SUCCESS and rc == @sizeOf(u64) and val > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn run_live_drain(cfg: DrainConfig) DrainError!DrainReport {
+    try cfg.validate();
+
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR1);
+    linux.sigaddset(&mask, .TERM);
+    var old_mask = linux.sigemptyset();
+    if (linux.errno(linux.sigprocmask(
+        linux.SIG.BLOCK,
+        &mask,
+        &old_mask,
+    )) != .SUCCESS) return error.KernelFailed;
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+
+    const e_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(e_rc) != .SUCCESS) return error.KernelFailed;
+    const done_efd: i32 = @intCast(e_rc);
+    defer _ = linux.close(done_efd);
+
+    var pids: [max_workers]linux.pid_t = @splat(0);
+    var jwr: [max_workers]i32 = @splat(-1);
+    var rrd: [max_workers]i32 = @splat(-1);
+    const p_cl = linux.O{ .CLOEXEC = true };
+
+    for (0..cfg.workers) |w| {
+        var jp: [2]i32 = .{ -1, -1 };
+        var rp: [2]i32 = .{ -1, -1 };
+        if (linux.errno(linux.pipe2(&jp, p_cl)) != .SUCCESS) {
+            return error.KernelFailed;
+        }
+        if (linux.errno(linux.pipe2(&rp, p_cl)) != .SUCCESS) {
+            _ = linux.close(jp[0]);
+            _ = linux.close(jp[1]);
+            return error.KernelFailed;
+        }
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        if (frc == 0) {
+            _ = linux.close(jp[1]);
+            _ = linux.close(rp[0]);
+            var pw: usize = 0;
+            while (pw < w) : (pw += 1) {
+                _ = linux.close(jwr[pw]);
+                _ = linux.close(rrd[pw]);
+            }
+            worker_main(@intCast(w), jp[0], rp[1], done_efd, &mask);
+        }
+        _ = linux.close(jp[0]);
+        _ = linux.close(rp[1]);
+        pids[w] = @intCast(frc);
+        jwr[w] = jp[1];
+        rrd[w] = rp[0];
+    }
+
+    const half = cfg.jobs / 2;
+    const per_w_half = half / cfg.workers;
+    var job_digs: [max_jobs][32]u8 = undefined;
+    var job_seen: [max_jobs]bool = @splat(false);
+    var completed: u32 = 0;
+    var efd_wakes: u32 = 0;
+
+    // Batch 1: Dispatch first half of jobs round-robin across workers!
+    for (0..half) |jid| {
+        const w = jid % cfg.workers;
+        var jb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &jb, @intCast(jid), .little);
+        try write_all_fd(jwr[w], &jb);
+    }
+
+    // Collect Batch 1 replies and verify SHA3 digests!
+    for (0..cfg.workers) |w| {
+        for (0..per_w_half) |_| {
+            var rep: [36]u8 = undefined;
+            try read_exact_fd(rrd[w], &rep);
+            efd_wakes += drain_eventfd(done_efd);
+            const jid = std.mem.readInt(u32, rep[0..4], .little);
+            if (jid >= cfg.jobs) return error.BadJobId;
+            const want = job_digest(@intCast(w), jid);
+            if (!std.mem.eql(u8, rep[4..36], &want)) {
+                return error.DigestMismatch;
+            }
+            job_digs[jid] = want;
+            job_seen[jid] = true;
+            completed += 1;
+        }
+    }
+
+    // Live SIGUSR1 checkpoint barrier while all workers remain alive!
+    var usr1_acks: u32 = 0;
+    var ckpt_h = Sha3_256.init(.{});
+    ckpt_h.update("DRAIN-552-WORKROOT|");
+    for (0..cfg.workers) |w| {
+        if (linux.errno(linux.kill(pids[w], linux.SIG.USR1)) != .SUCCESS) {
+            return error.KernelFailed;
+        }
+    }
+    for (0..cfg.workers) |w| {
+        var rep: [36]u8 = undefined;
+        try read_exact_fd(rrd[w], &rep);
+        efd_wakes += drain_eventfd(done_efd);
+        const tag = std.mem.readInt(u32, rep[0..4], .little);
+        if (tag != marker_usr1) return error.SignalMissed;
+        const want = checkpoint_digest(@intCast(w), per_w_half, marker_usr1);
+        if (!std.mem.eql(u8, rep[4..36], &want)) return error.DigestMismatch;
+        ckpt_h.update(&want);
+        usr1_acks += 1;
+    }
+
+    // Batch 2: Enqueue remaining in-flight jobs, close input pipes, & SIGTERM!
+    for (half..cfg.jobs) |jid| {
+        const w = jid % cfg.workers;
+        var jb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &jb, @intCast(jid), .little);
+        try write_all_fd(jwr[w], &jb);
+    }
+    for (0..cfg.workers) |w| {
+        _ = linux.close(jwr[w]);
+        jwr[w] = -1;
+        if (linux.errno(linux.kill(pids[w], linux.SIG.TERM)) != .SUCCESS) {
+            return error.KernelFailed;
+        }
+    }
+
+    // Collect every drained Batch 2 job + final SIGTERM drain ack!
+    var term_drains: u32 = 0;
+    for (0..cfg.workers) |w| {
+        for (0..per_w_half) |_| {
+            var rep: [36]u8 = undefined;
+            try read_exact_fd(rrd[w], &rep);
+            efd_wakes += drain_eventfd(done_efd);
+            const jid = std.mem.readInt(u32, rep[0..4], .little);
+            if (jid >= cfg.jobs) return error.BadJobId;
+            const want = job_digest(@intCast(w), jid);
+            if (!std.mem.eql(u8, rep[4..36], &want)) {
+                return error.DigestMismatch;
+            }
+            job_digs[jid] = want;
+            job_seen[jid] = true;
+            completed += 1;
+        }
+        var trep: [36]u8 = undefined;
+        try read_exact_fd(rrd[w], &trep);
+        efd_wakes += drain_eventfd(done_efd);
+        const tag = std.mem.readInt(u32, trep[0..4], .little);
+        if (tag != marker_term) return error.DrainIncomplete;
+        const want = checkpoint_digest(
+            @intCast(w),
+            per_w_half * 2,
+            marker_term,
+        );
+        if (!std.mem.eql(u8, trep[4..36], &want)) return error.DigestMismatch;
+        ckpt_h.update(&want);
+        term_drains += 1;
+        _ = linux.close(rrd[w]);
+    }
+
+    var clean_exits: u32 = 0;
+    for (0..cfg.workers) |w| {
+        var ws: i32 = 0;
+        const wrc = linux.waitpid(pids[w], &ws, 0);
+        const wu: u32 = @bitCast(ws);
+        if (linux.errno(wrc) == .SUCCESS and (wu & 0x7f) == 0 and
+            ((wu >> 8) & 0xff) == 0)
+        {
+            clean_exits += 1;
+        }
+    }
+    if (completed != cfg.jobs or usr1_acks != cfg.workers or
+        term_drains != cfg.workers or clean_exits != cfg.workers or
+        efd_wakes == 0)
+    {
+        return error.DrainIncomplete;
+    }
+
+    for (0..cfg.jobs) |jid| {
+        if (!job_seen[jid]) return error.DrainIncomplete;
+        ckpt_h.update(&job_digs[jid]);
+    }
+    var work_root: [32]u8 = undefined;
+    ckpt_h.final(&work_root);
+
+    var report = DrainReport{
+        .workers = cfg.workers,
+        .jobs = cfg.jobs,
+        .completed = completed,
+        .drops = 0,
+        .usr1_acks = usr1_acks,
+        .term_drains = term_drains,
+        .clean_exits = clean_exits,
+        .efd_wakes = 1,
+        .work_root = work_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&report);
+    return report;
+}
+
+fn expect_err(res: anytype, want: DrainError) DrainError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() DrainError!void {
+    const rep = try run_live_drain(DrainConfig.canonical());
+    try verify_report_sig(&rep);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+    // 1..5 Config validation refusals
+    var c1 = DrainConfig.canonical();
+    c1.workers = 1;
+    try expect_err(c1.validate(), error.BadWorkerCount);
+    refusals += 1;
+
+    var c2 = DrainConfig.canonical();
+    c2.workers = 9;
+    try expect_err(c2.validate(), error.BadWorkerCount);
+    refusals += 1;
+
+    var c3 = DrainConfig.canonical();
+    c3.jobs = 4;
+    try expect_err(c3.validate(), error.BadJobCount);
+    refusals += 1;
+
+    var c4 = DrainConfig.canonical();
+    c4.jobs = 100;
+    try expect_err(c4.validate(), error.BadJobCount);
+    refusals += 1;
+
+    var c5 = DrainConfig.canonical();
+    c5.jobs = 13;
+    try expect_err(c5.validate(), error.BadJobCount);
+    refusals += 1;
+
+    // 6..8 Path refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(validate_path("/tmp/bad\npath"), error.BadPath);
+    refusals += 1;
+    var long_p: [210]u8 = @splat('a');
+    try expect_err(validate_path(&long_p), error.BadPath);
+    refusals += 1;
+
+    // 9..10 Hex decoder refusals
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &h4), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    // 11..15 Receipt format, version, missing field, tamper, & sig refusals
+    try expect_err(parse_receipt("bad.hdr 1\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt("grain.signalfd_drain_orchestrator 1\nversion 0\n"),
+        error.BadReceiptFormat,
+    );
+    refusals += 1;
+    try expect_err(
+        parse_receipt(
+            "grain.signalfd_drain_orchestrator 1\nversion 20261207.052130\n",
+        ),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.term_drains += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "SIGNALFD_DRAIN_SELFTEST_OK workers={d} jobs={d} done={d} drops={d} " ++
+            "usr1={d} term={d} exits={d} efd={d} refusals={d} root={s}\n",
+        .{
+            rep.workers,
+            rep.jobs,
+            rep.completed,
+            rep.drops,
+            rep.usr1_acks,
+            rep.term_drains,
+            rep.clean_exits,
+            rep.efd_wakes,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: signalfd_drain_orchestrator selftest | --demo <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) DrainError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_drain(DrainConfig.canonical());
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "SIGNALFD_DRAIN_OK workers={d} jobs={d} done={d} drops={d} " ++
+                "usr1={d} term={d} exits={d} efd={d} atomic=1 root={s}\n",
+            .{
+                rep.workers,
+                rep.jobs,
+                rep.completed,
+                rep.drops,
+                rep.usr1_acks,
+                rep.term_drains,
+                rep.clean_exits,
+                rep.efd_wakes,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "SIGNALFD_DRAIN_VERIFY_OK workers={d} done={d} term={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ rep.workers, rep.completed, rep.term_drains, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

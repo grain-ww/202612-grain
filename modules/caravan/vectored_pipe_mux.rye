@@ -1,0 +1,587 @@
+//! 20261214.055900-est -- Caravan Vectored Pipe Multiplexer (Ring 1).
+//!
+//! Real Linux `pipe2(O_CLOEXEC | O_NONBLOCK)` x `4` + `writev(2)` + `readv(2)`
+//! + `epoll_wait(2)` multi-stream vectored framing mux (zero `-lc`, zero heap):
+//!   1. Gathers 3-part `iovec` frames (`16 B` header + variable payload +
+//!      `32 B` SHA3-256 digest) via `writev` with partial-transfer advancement.
+//!   2. Enforces per-stream credit backpressure (`credits_max=2`) so producers
+//!      yield before saturating pipe buffers, replenishing credits as `epoll`
+//!      drains ready pipes via 3-part scatter `readv`.
+//!   3. Delivers `24` frames (`72` iovecs, `2,256` wire bytes across `4`
+//!      streams), verifies per-stream sequence and SHA3-256 parity, and emits
+//!      an atomic Ed25519 `.kyri` receipt (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const posix = std.posix;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const key_domain = "grain-caravan-vectored-pipe-mux-bion-625-v1";
+
+const frame_magic: u32 = 0x56504d58; // "VPMX"
+const max_streams: usize = 8;
+const demo_streams: u32 = 4;
+const frames_per_stream: u32 = 6;
+const demo_credits: u32 = 2;
+const hdr_len: usize = 16;
+const dig_len: usize = 32;
+const max_body: usize = 128;
+
+const MuxError = error{
+    BadArgs,
+    BadStreamCount,
+    BadCreditWindow,
+    BadStreamId,
+    BackpressureBlocked,
+    CreditUnderflow,
+    BadMagic,
+    BadSeq,
+    BodyTooLarge,
+    DigestMismatch,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const FrameHeader = struct {
+    magic: u32,
+    stream: u32,
+    seq: u32,
+    body_len: u32,
+
+    fn encode(self: FrameHeader, out: *[hdr_len]u8) void {
+        std.mem.writeInt(u32, out[0..4], self.magic, .big);
+        std.mem.writeInt(u32, out[4..8], self.stream, .big);
+        std.mem.writeInt(u32, out[8..12], self.seq, .big);
+        std.mem.writeInt(u32, out[12..16], self.body_len, .big);
+    }
+
+    fn decode(raw: *const [hdr_len]u8) MuxError!FrameHeader {
+        const magic = std.mem.readInt(u32, raw[0..4], .big);
+        if (magic != frame_magic) return error.BadMagic;
+        const stream = std.mem.readInt(u32, raw[4..8], .big);
+        const seq = std.mem.readInt(u32, raw[8..12], .big);
+        const body_len = std.mem.readInt(u32, raw[12..16], .big);
+        if (body_len == 0 or body_len > max_body) return error.BodyTooLarge;
+        return .{
+            .magic = magic,
+            .stream = stream,
+            .seq = seq,
+            .body_len = body_len,
+        };
+    }
+};
+
+const CreditWindow = struct {
+    streams: u32,
+    max_credits: u32,
+    in_flight: [max_streams]u32 = @splat(0),
+    next_rx_seq: [max_streams]u32 = @splat(0),
+    blocked_hits: u32 = 0,
+
+    fn init(streams: u32, max_credits: u32) MuxError!CreditWindow {
+        if (streams == 0 or streams > max_streams) return error.BadStreamCount;
+        if (max_credits == 0 or max_credits > 16) return error.BadCreditWindow;
+        return .{ .streams = streams, .max_credits = max_credits };
+    }
+
+    fn acquire(self: *CreditWindow, sid: u32) MuxError!void {
+        if (sid >= self.streams) return error.BadStreamId;
+        if (self.in_flight[sid] >= self.max_credits) {
+            self.blocked_hits += 1;
+            return error.BackpressureBlocked;
+        }
+        self.in_flight[sid] += 1;
+    }
+
+    fn release(self: *CreditWindow, sid: u32, seq: u32) MuxError!void {
+        if (sid >= self.streams) return error.BadStreamId;
+        if (self.in_flight[sid] == 0) return error.CreditUnderflow;
+        if (seq != self.next_rx_seq[sid]) return error.BadSeq;
+        self.in_flight[sid] -= 1;
+        self.next_rx_seq[sid] += 1;
+    }
+};
+
+fn body_len_for(sid: u32, seq: u32) usize {
+    return 24 + @as(usize, sid) * 8 + @as(usize, seq) * 4;
+}
+
+fn fill_payload(sid: u32, seq: u32, buf: []u8) void {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        const v: usize = (i * 19 + sid * 37 + seq * 53 + 11) & 0xff;
+        buf[i] = @intCast(v);
+    }
+}
+
+fn compute_frame_digest(
+    hdr: *const [hdr_len]u8,
+    body: []const u8,
+    out: *[dig_len]u8,
+) void {
+    var h = Sha3.init(.{});
+    h.update("vpmx-frame-v1|");
+    h.update(hdr);
+    h.update(body);
+    h.final(out);
+}
+
+fn writev_all(fd: i32, iovs_in: []const posix.iovec_const) MuxError!void {
+    var vecs: [4]posix.iovec_const = undefined;
+    const count = iovs_in.len;
+    @memcpy(vecs[0..count], iovs_in);
+    var first: usize = 0;
+    while (first < count) {
+        const rc = linux.writev(fd, @ptrCast(&vecs[first]), count - first);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        var adv: usize = rc;
+        while (first < count and adv > 0) {
+            if (adv >= vecs[first].len) {
+                adv -= vecs[first].len;
+                first += 1;
+            } else {
+                vecs[first].base += adv;
+                vecs[first].len -= adv;
+                adv = 0;
+            }
+        }
+    }
+}
+
+fn readv_all(fd: i32, iovs_in: []const posix.iovec) MuxError!void {
+    var vecs: [4]posix.iovec = undefined;
+    const count = iovs_in.len;
+    @memcpy(vecs[0..count], iovs_in);
+    var first: usize = 0;
+    while (first < count) {
+        const rc = linux.readv(fd, @ptrCast(&vecs[first]), count - first);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        var adv: usize = rc;
+        while (first < count and adv > 0) {
+            if (adv >= vecs[first].len) {
+                adv -= vecs[first].len;
+                first += 1;
+            } else {
+                vecs[first].base += adv;
+                vecs[first].len -= adv;
+                adv = 0;
+            }
+        }
+    }
+}
+
+const MuxResult = struct {
+    streams: u32,
+    frames: u32,
+    iovecs: u32,
+    wire_bytes: u32,
+    backpressure_hits: u32,
+    chain: [32]u8,
+};
+
+fn run_mux() MuxError!MuxResult {
+    var cw = try CreditWindow.init(demo_streams, demo_credits);
+    var pipes: [demo_streams][2]i32 = @splat(.{ -1, -1 });
+    var s_idx: usize = 0;
+    while (s_idx < demo_streams) : (s_idx += 1) {
+        const prc = linux.pipe2(
+            &pipes[s_idx],
+            .{ .CLOEXEC = true, .NONBLOCK = true },
+        );
+        if (linux.errno(prc) != .SUCCESS) return error.KernelFailed;
+    }
+    defer {
+        var c: usize = 0;
+        while (c < demo_streams) : (c += 1) {
+            if (pipes[c][0] >= 0) _ = linux.close(pipes[c][0]);
+            if (pipes[c][1] >= 0) _ = linux.close(pipes[c][1]);
+        }
+    }
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    s_idx = 0;
+    while (s_idx < demo_streams) : (s_idx += 1) {
+        var ev = linux.epoll_event{
+            .events = linux.EPOLL.IN,
+            .data = .{ .u64 = @intCast(s_idx) },
+        };
+        const crc = linux.epoll_ctl(
+            epfd,
+            linux.EPOLL.CTL_ADD,
+            pipes[s_idx][0],
+            &ev,
+        );
+        if (linux.errno(crc) != .SUCCESS) return error.KernelFailed;
+    }
+
+    var tx_seq: [demo_streams]u32 = @splat(0);
+    var stream_dig: [demo_streams][32]u8 = @splat(@splat(0));
+    var frames_rx: u32 = 0;
+    var iovecs: u32 = 0;
+    var wire_bytes: u32 = 0;
+    var epoll_wakeups: u32 = 0;
+    const total_frames: u32 = demo_streams * frames_per_stream;
+
+    var events: [8]linux.epoll_event = undefined;
+    while (frames_rx < total_frames) {
+        // Interleaved vectored writev producer pass with backpressure probes
+        var sid: u32 = 0;
+        while (sid < demo_streams) : (sid += 1) {
+            while (tx_seq[sid] < frames_per_stream) {
+                cw.acquire(sid) catch |err| {
+                    if (err == error.BackpressureBlocked) break;
+                    return err;
+                };
+                const seq = tx_seq[sid];
+                const blen = body_len_for(sid, seq);
+                var hdr_buf: [hdr_len]u8 = undefined;
+                const hdr = FrameHeader{
+                    .magic = frame_magic,
+                    .stream = sid,
+                    .seq = seq,
+                    .body_len = @intCast(blen),
+                };
+                hdr.encode(&hdr_buf);
+                var body_buf: [max_body]u8 = undefined;
+                fill_payload(sid, seq, body_buf[0..blen]);
+                var dig_buf: [dig_len]u8 = undefined;
+                compute_frame_digest(&hdr_buf, body_buf[0..blen], &dig_buf);
+
+                const vecs = [3]posix.iovec_const{
+                    .{ .base = &hdr_buf, .len = hdr_len },
+                    .{ .base = &body_buf, .len = blen },
+                    .{ .base = &dig_buf, .len = dig_len },
+                };
+                try writev_all(pipes[sid][1], &vecs);
+                tx_seq[sid] += 1;
+            }
+        }
+
+        // Drain all ready pipes via epoll_wait + 3-part scatter readv
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 1000);
+        const ne = linux.errno(nrc);
+        if (ne == .INTR) continue;
+        if (ne != .SUCCESS or nrc == 0) return error.KernelFailed;
+        epoll_wakeups += 1;
+
+        var ei: usize = 0;
+        while (ei < nrc) : (ei += 1) {
+            if ((events[ei].events & linux.EPOLL.IN) == 0) continue;
+            const rsid: u32 = @intCast(events[ei].data.u64);
+            while (cw.in_flight[rsid] > 0) {
+                var hdr_raw: [hdr_len]u8 = undefined;
+                const h_iov = [1]posix.iovec{
+                    .{ .base = &hdr_raw, .len = hdr_len },
+                };
+                try readv_all(pipes[rsid][0], &h_iov);
+                const hdr = try FrameHeader.decode(&hdr_raw);
+                if (hdr.stream != rsid) return error.BadStreamId;
+
+                var body_in: [max_body]u8 = undefined;
+                var dig_in: [dig_len]u8 = undefined;
+                const bd_iov = [2]posix.iovec{
+                    .{ .base = &body_in, .len = hdr.body_len },
+                    .{ .base = &dig_in, .len = dig_len },
+                };
+                try readv_all(pipes[rsid][0], &bd_iov);
+
+                var exp_dig: [dig_len]u8 = undefined;
+                compute_frame_digest(
+                    &hdr_raw,
+                    body_in[0..hdr.body_len],
+                    &exp_dig,
+                );
+                if (!std.mem.eql(u8, &dig_in, &exp_dig)) {
+                    return error.DigestMismatch;
+                }
+                var exp_body: [max_body]u8 = undefined;
+                fill_payload(rsid, hdr.seq, exp_body[0..hdr.body_len]);
+                if (!std.mem.eql(
+                    u8,
+                    body_in[0..hdr.body_len],
+                    exp_body[0..hdr.body_len],
+                )) {
+                    return error.DigestMismatch;
+                }
+
+                try cw.release(rsid, hdr.seq);
+                var sh = Sha3.init(.{});
+                sh.update("vpmx-stream-v1|");
+                sh.update(&stream_dig[rsid]);
+                sh.update(&dig_in);
+                sh.final(&stream_dig[rsid]);
+
+                frames_rx += 1;
+                iovecs += 3;
+                wire_bytes += @intCast(hdr_len + hdr.body_len + dig_len);
+            }
+        }
+    }
+
+    if (epoll_wakeups == 0) return error.KernelFailed;
+
+    var ch = Sha3.init(.{});
+    ch.update("vpmx-mux-root-v1|");
+    var si: usize = 0;
+    while (si < demo_streams) : (si += 1) {
+        if (cw.in_flight[si] != 0) return error.KernelFailed;
+        ch.update(&stream_dig[si]);
+    }
+    var chain: [32]u8 = undefined;
+    ch.final(&chain);
+
+    return .{
+        .streams = demo_streams,
+        .frames = frames_rx,
+        .iovecs = iovecs,
+        .wire_bytes = wire_bytes,
+        .backpressure_hits = cw.blocked_hits,
+        .chain = chain,
+    };
+}
+
+fn receipt_body(
+    streams: u32,
+    frames: u32,
+    iovecs: u32,
+    wire_bytes: u32,
+    bp_hits: u32,
+    chain_hex: []const u8,
+    buf: []u8,
+) MuxError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format caravan-vectored-pipe-mux-v1\n" ++
+            "counts {d} {d} {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{ streams, frames, iovecs, wire_bytes, bp_hits, chain_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, res: *const MuxResult) MuxError!void {
+    var ch: [64]u8 = undefined;
+    const cs = mio.hex_encode(&res.chain, &ch);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        res.streams,
+        res.frames,
+        res.iovecs,
+        res.wire_bytes,
+        res.backpressure_hits,
+        cs,
+        &bbuf,
+    );
+    try rsign.write_signed_receipt(path, body, key_domain);
+}
+
+fn verify_receipt(path: []const u8) MuxError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try mio.read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var streams: u32 = 0;
+    var frames: u32 = 0;
+    var iovecs: u32 = 0;
+    var wire_bytes: u32 = 0;
+    var bp_hits: u32 = 0;
+    var ch_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format caravan-vectored-pipe-mux-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            streams = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            frames = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            iovecs = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            wire_bytes = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            bp_hits = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "chain ")) {
+            ch_s = line[6..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or ch_s.len != 64) return error.TamperedReceipt;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        streams,
+        frames,
+        iovecs,
+        wire_bytes,
+        bp_hits,
+        ch_s,
+        &bbuf,
+    );
+    const expected_ok = (streams == 4 and frames == 24 and iovecs == 72 and
+        wire_bytes == 2256 and bp_hits == 8);
+    try rsign.verify_signed_receipt(body, pk_s, sg_s, key_domain, expected_ok);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "VPM_VERIFY_OK streams={d} frames={d} iovecs={d} " ++
+            "bytes={d} bp={d} ed25519=1\n",
+        .{ streams, frames, iovecs, wire_bytes, bp_hits },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn check_dig(a: *const [32]u8, b: *const [32]u8) MuxError!void {
+    if (!std.mem.eql(u8, a, b)) return error.DigestMismatch;
+}
+
+fn run_selftest() MuxError!void {
+    var refused: u32 = 0;
+
+    // 1. BadStreamCount
+    if (CreditWindow.init(0, 2)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadStreamCount) return e;
+        refused += 1;
+    }
+    // 2. BadCreditWindow
+    if (CreditWindow.init(4, 0)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadCreditWindow) return e;
+        refused += 1;
+    }
+    var cw = try CreditWindow.init(4, 2);
+    // 3. BadStreamId
+    if (cw.acquire(9)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadStreamId) return e;
+        refused += 1;
+    }
+    try cw.acquire(0);
+    try cw.acquire(0);
+    // 4. BackpressureBlocked
+    if (cw.acquire(0)) |_| return error.KernelFailed else |e| {
+        if (e != error.BackpressureBlocked) return e;
+        refused += 1;
+    }
+    // 5. CreditUnderflow
+    if (cw.release(1, 0)) |_| return error.KernelFailed else |e| {
+        if (e != error.CreditUnderflow) return e;
+        refused += 1;
+    }
+    // 6. BadSeq
+    if (cw.release(0, 3)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadSeq) return e;
+        refused += 1;
+    }
+    // 7. BadMagic
+    var bad_m: [hdr_len]u8 = @splat(0);
+    if (FrameHeader.decode(&bad_m)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadMagic) return e;
+        refused += 1;
+    }
+    // 8. BodyTooLarge
+    var bad_l: [hdr_len]u8 = undefined;
+    const ov = FrameHeader{
+        .magic = frame_magic,
+        .stream = 0,
+        .seq = 0,
+        .body_len = 999,
+    };
+    ov.encode(&bad_l);
+    if (FrameHeader.decode(&bad_l)) |_| return error.KernelFailed else |e| {
+        if (e != error.BodyTooLarge) return e;
+        refused += 1;
+    }
+    // 9. DigestMismatch
+    var d0: [32]u8 = @splat(1);
+    var d1: [32]u8 = @splat(2);
+    if (check_dig(&d0, &d1)) |_| return error.KernelFailed else |e| {
+        if (e != error.DigestMismatch) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    var hb: [2]u8 = undefined;
+    if (mio.hex_decode("00GG", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    mio.write_stderr("VPM_SELFTEST_OK streams=4 credits=2 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) MuxError!void {
+    const res = try run_mux();
+    try write_receipt(path, &res);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "VPM_OK streams={d} frames={d} iovecs={d} bytes={d} bp={d}\n",
+        .{
+            res.streams,
+            res.frames,
+            res.iovecs,
+            res.wire_bytes,
+            res.backpressure_hits,
+        },
+    ) catch return error.IoFailed;
+    mio.write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) MuxError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "VPM_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "VPM_REFUSED Unknown\n";
+        mio.write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

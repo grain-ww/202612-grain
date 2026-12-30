@@ -1,0 +1,897 @@
+//! modules/caravan/seccomp_bpf_sandbox.rye -- Pure Zero-`-lc` Linux
+//! `seccomp-bpf` + `PR_SET_NO_NEW_PRIVS` Syscall Sandbox Enforcer!
+//!
+//! Stamp: `20261207.005450` | Sagittarius 1299 | Orbit 37 | Bion #527
+//! Ring 1 (`modules/caravan/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Compiles a classic BPF syscall allowlist and installs it live via
+//! `prctl(PR_SET_NO_NEW_PRIVS)` + `seccomp(SECCOMP_SET_MODE_FILTER)` inside
+//! isolated forked Linux child processes on kernel `6.18.52`:
+//!   1. Child 1 (`SECCOMP_RET_ERRNO | EPERM`): blocks `openat`, `socket`,
+//!      `mkdir`, and `uname` with real kernel `-EPERM` while permitting `read`,
+//!      `write`, `close`, `getpid`, `rt_sigreturn`, and `exit_group` to
+//!      execute verified SHA3-256 compute over an anonymous OS pipe!
+//!   2. Child 2 (`SECCOMP_RET_KILL_PROCESS`): invokes forbidden `socket(2)`
+//!      and proves the kernel terminates the process with `SIGSYS` (`31`)!
+//!   3. Seals deterministic SHA3-256 + atomic Ed25519 `.kyri` receipt & 15 ref!
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const sandbox_version = "20261207.005450";
+pub const max_path_len: usize = 128;
+pub const max_allowed_syscalls: usize = 32;
+pub const max_bpf_insns: usize = 64;
+
+const bpf_ld_w_abs: u16 = 0x20;
+const bpf_jmp_jeq_k: u16 = 0x15;
+const bpf_ret_k: u16 = 0x06;
+
+const audit_arch_native: u32 = switch (builtin.cpu.arch) {
+    .x86_64 => 0xc000_003e,
+    .aarch64 => 0xc000_00b7,
+    .riscv64 => 0xc000_00f3,
+    else => @compileError("unsupported seccomp arch"),
+};
+
+pub const ret_allow: u32 = linux.SECCOMP.RET.ALLOW;
+pub const ret_kill_process: u32 = linux.SECCOMP.RET.KILL_PROCESS;
+pub const ret_errno_eperm: u32 =
+    linux.SECCOMP.RET.ERRNO | @as(u32, @intFromEnum(linux.E.PERM));
+
+pub const SockFilter = extern struct {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+};
+
+pub const SockFprog = extern struct {
+    len: u16,
+    filter: [*]const SockFilter,
+};
+
+pub const SandboxError = error{
+    BadArgs,
+    BadPath,
+    EmptyAllowlist,
+    TooManySyscalls,
+    DuplicateSyscall,
+    BadDefaultAction,
+    BadBpfBuffer,
+    PrctlFailed,
+    SeccompFailed,
+    ForkFailed,
+    PipeFailed,
+    ChildFailed,
+    BadReceiptFormat,
+    BadHexChar,
+    TamperedReceipt,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const SandboxStats = struct {
+    allowed_count: u32,
+    bpf_insns: u32,
+    blocked_eperm: u32,
+    kill_sigsys: u8,
+    nnp_ok: u8,
+    compute_ok: u8,
+    root: [32]u8,
+};
+
+pub const SandboxReceipt = struct {
+    stats: SandboxStats,
+    pk: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) SandboxError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_default_action(act: u32) SandboxError!void {
+    if (act != ret_kill_process and act != ret_errno_eperm) {
+        return error.BadDefaultAction;
+    }
+}
+
+pub fn compile_allowlist_bpf(
+    allowed: []const u32,
+    default_action: u32,
+    out: []SockFilter,
+) SandboxError![]const SockFilter {
+    if (allowed.len == 0) return error.EmptyAllowlist;
+    if (allowed.len > max_allowed_syscalls) return error.TooManySyscalls;
+    try validate_default_action(default_action);
+
+    var i: usize = 0;
+    while (i < allowed.len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < allowed.len) : (j += 1) {
+            if (allowed[i] == allowed[j]) return error.DuplicateSyscall;
+        }
+    }
+
+    const needed: usize = 4 + allowed.len + 2;
+    if (out.len < needed) return error.BadBpfBuffer;
+
+    var pos: usize = 0;
+    // 0: load seccomp_data.arch
+    out[pos] = .{
+        .code = bpf_ld_w_abs,
+        .jt = 0,
+        .jf = 0,
+        .k = @offsetOf(linux.SECCOMP.data, "arch"),
+    };
+    pos += 1;
+    // 1: if arch == native jump +1, else kill process
+    out[pos] = .{
+        .code = bpf_jmp_jeq_k,
+        .jt = 1,
+        .jf = 0,
+        .k = audit_arch_native,
+    };
+    pos += 1;
+    // 2: arch mismatch -> kill process
+    out[pos] = .{ .code = bpf_ret_k, .jt = 0, .jf = 0, .k = ret_kill_process };
+    pos += 1;
+    // 3: load seccomp_data.nr
+    out[pos] = .{
+        .code = bpf_ld_w_abs,
+        .jt = 0,
+        .jf = 0,
+        .k = @offsetOf(linux.SECCOMP.data, "nr"),
+    };
+    pos += 1;
+
+    // 4..4+n-1: check each allowed syscall -> jump to final RET ALLOW
+    for (allowed, 0..) |nr, idx| {
+        const jump_to_allow: u8 = @intCast(allowed.len - idx);
+        out[pos] = .{
+            .code = bpf_jmp_jeq_k,
+            .jt = jump_to_allow,
+            .jf = 0,
+            .k = nr,
+        };
+        pos += 1;
+    }
+
+    // Default deny action (EPERM or KILL_PROCESS)
+    out[pos] = .{ .code = bpf_ret_k, .jt = 0, .jf = 0, .k = default_action };
+    pos += 1;
+    // Allow target
+    out[pos] = .{ .code = bpf_ret_k, .jt = 0, .jf = 0, .k = ret_allow };
+    pos += 1;
+
+    return out[0..pos];
+}
+
+pub fn canonical_eperm_allowlist() [7]u32 {
+    return .{
+        @intFromEnum(linux.SYS.read),
+        @intFromEnum(linux.SYS.write),
+        @intFromEnum(linux.SYS.close),
+        @intFromEnum(linux.SYS.getpid),
+        @intFromEnum(linux.SYS.rt_sigreturn),
+        @intFromEnum(linux.SYS.exit),
+        @intFromEnum(linux.SYS.exit_group),
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) SandboxError![*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = hex[src[i] >> 4];
+        dst[i * 2 + 1] = hex[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(ch: u8) SandboxError!u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) SandboxError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn derive_kp() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-SECCOMP-BPF-527");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn make_challenge() [64]u8 {
+    var out: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        const v: u32 = (@as(u32, @intCast(i)) *% 2654435761) ^ 0x527a_1299;
+        out[i] = @truncate((v >> 8) ^ v);
+    }
+    return out;
+}
+
+pub fn compute_expected_digest(challenge: *const [64]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-SECCOMP-527|");
+    h.update(challenge);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_sandbox_root(
+    allowed_count: u32,
+    bpf_insns: u32,
+    blocked_eperm: u32,
+    kill_sigsys: u8,
+    challenge_digest: *const [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-SECCOMP-ROOT-527|");
+    var b: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, "{d}|{d}|{d}|{d}|", .{
+        allowed_count,
+        bpf_insns,
+        blocked_eperm,
+        kill_sigsys,
+    }) catch unreachable;
+    h.update(s);
+    h.update(challenge_digest);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn write_exact_fd(fd: i32, data: []const u8) SandboxError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_exact_fd(fd: i32, out: []u8) SandboxError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn install_seccomp_filter(insns: []const SockFilter) SandboxError!void {
+    const opt_nnp: i32 = @intFromEnum(linux.PR.SET_NO_NEW_PRIVS);
+    const p_rc = linux.prctl(opt_nnp, 1, 0, 0, 0);
+    if (linux.errno(p_rc) != .SUCCESS) return error.PrctlFailed;
+
+    const prog = SockFprog{
+        .len = @intCast(insns.len),
+        .filter = insns.ptr,
+    };
+    const s_rc = linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &prog);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SeccompFailed;
+}
+
+fn run_eperm_child(
+    in_fd: i32,
+    out_fd: i32,
+    insns: []const SockFilter,
+) noreturn {
+    install_seccomp_filter(insns) catch linux.exit_group(11);
+
+    // Inside live kernel seccomp-bpf sandbox: probe 4 forbidden syscalls!
+    var flags: [8]u8 = @splat(0);
+
+    // Probe 0: openat("/etc/hostname") must return kernel -EPERM
+    const o_rc = linux.openat(
+        linux.AT.FDCWD,
+        "/etc/hostname",
+        .{ .ACCMODE = .RDONLY },
+        0,
+    );
+    if (linux.errno(o_rc) == .PERM) flags[0] = 1;
+
+    // Probe 1: socket(AF_INET, SOCK_STREAM, 0) must return kernel -EPERM
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) == .PERM) flags[1] = 1;
+
+    // Probe 2: mkdir("/tmp/seccomp_527_forbidden") must return kernel -EPERM
+    const m_rc = linux.mkdir("/tmp/seccomp_527_forbidden", 0o700);
+    if (linux.errno(m_rc) == .PERM) flags[2] = 1;
+
+    // Probe 3: uname must return kernel -EPERM
+    var uts: linux.utsname = undefined;
+    const u_rc = linux.uname(&uts);
+    if (linux.errno(u_rc) == .PERM) flags[3] = 1;
+
+    // Probe 4: allowed getpid() succeeds cleanly inside the sandbox!
+    const pid_val = linux.getpid();
+    if (pid_val > 0) flags[4] = 1;
+
+    // Allowed read + SHA3-256 compute + write over pipes!
+    var chal: [64]u8 = undefined;
+    var off: usize = 0;
+    while (off < chal.len) {
+        const rrc = linux.read(in_fd, chal[off..].ptr, chal.len - off);
+        if (linux.errno(rrc) != .SUCCESS or rrc == 0) linux.exit_group(12);
+        off += rrc;
+    }
+    const dig = compute_expected_digest(&chal);
+
+    var report: [40]u8 = undefined;
+    @memcpy(report[0..32], &dig);
+    @memcpy(report[32..40], &flags);
+
+    var woff: usize = 0;
+    while (woff < report.len) {
+        const wrc = linux.write(out_fd, report[woff..].ptr, report.len - woff);
+        if (linux.errno(wrc) != .SUCCESS or wrc == 0) linux.exit_group(13);
+        woff += wrc;
+    }
+    _ = linux.close(in_fd);
+    _ = linux.close(out_fd);
+    linux.exit_group(0);
+}
+
+fn run_kill_child() noreturn {
+    const allow = [_]u32{@intFromEnum(linux.SYS.exit_group)};
+    var buf: [max_bpf_insns]SockFilter = undefined;
+    const insns = compile_allowlist_bpf(
+        &allow,
+        ret_kill_process,
+        &buf,
+    ) catch linux.exit_group(21);
+    install_seccomp_filter(insns) catch linux.exit_group(22);
+
+    // Forbidden socket(2) -> kernel IMMEDIATELY kills child with SIGSYS (31)!
+    _ = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    linux.exit_group(23);
+}
+
+pub fn run_live_sandbox() SandboxError!SandboxStats {
+    const allow = canonical_eperm_allowlist();
+    var bpf_buf: [max_bpf_insns]SockFilter = undefined;
+    const insns = try compile_allowlist_bpf(&allow, ret_errno_eperm, &bpf_buf);
+
+    var in_pipe: [2]i32 = .{ -1, -1 };
+    var out_pipe: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&in_pipe, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.PipeFailed;
+    }
+    errdefer {
+        _ = linux.close(in_pipe[0]);
+        _ = linux.close(in_pipe[1]);
+    }
+    if (linux.errno(linux.pipe2(&out_pipe, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.PipeFailed;
+    }
+    errdefer {
+        _ = linux.close(out_pipe[0]);
+        _ = linux.close(out_pipe[1]);
+    }
+
+    // 1. Fork Child 1: EPERM allowlist sandbox + live pipe SHA3 compute!
+    const f1 = linux.fork();
+    if (linux.errno(f1) != .SUCCESS) return error.ForkFailed;
+    const pid1: i32 = @intCast(f1);
+    if (pid1 == 0) {
+        _ = linux.close(in_pipe[1]);
+        _ = linux.close(out_pipe[0]);
+        run_eperm_child(in_pipe[0], out_pipe[1], insns);
+    }
+    _ = linux.close(in_pipe[0]);
+    _ = linux.close(out_pipe[1]);
+
+    const chal = make_challenge();
+    try write_exact_fd(in_pipe[1], &chal);
+    _ = linux.close(in_pipe[1]);
+
+    var report: [40]u8 = undefined;
+    try read_exact_fd(out_pipe[0], &report);
+    _ = linux.close(out_pipe[0]);
+
+    var st1: i32 = 0;
+    const w1 = linux.waitpid(pid1, &st1, 0);
+    if (linux.errno(w1) != .SUCCESS) return error.ChildFailed;
+    const st1_u: u32 = @bitCast(st1);
+    if ((st1_u & 0x7f) != 0 or ((st1_u >> 8) & 0xff) != 0) {
+        return error.ChildFailed;
+    }
+
+    const exp_dig = compute_expected_digest(&chal);
+    if (!std.mem.eql(u8, report[0..32], &exp_dig)) return error.VerifyFailed;
+
+    const blocked: u32 = @as(u32, report[32]) + @as(u32, report[33]) +
+        @as(u32, report[34]) + @as(u32, report[35]);
+    if (blocked != 4 or report[36] != 1) return error.VerifyFailed;
+
+    // 2. Fork Child 2: SECCOMP_RET_KILL_PROCESS -> verified SIGSYS (31)!
+    const f2 = linux.fork();
+    if (linux.errno(f2) != .SUCCESS) return error.ForkFailed;
+    const pid2: i32 = @intCast(f2);
+    if (pid2 == 0) {
+        run_kill_child();
+    }
+    var st2: i32 = 0;
+    const w2 = linux.waitpid(pid2, &st2, 0);
+    if (linux.errno(w2) != .SUCCESS) return error.ChildFailed;
+    const st2_u: u32 = @bitCast(st2);
+    const term_sig: u32 = st2_u & 0x7f;
+    const sigsys_num: u32 = @intFromEnum(linux.SIG.SYS);
+    if (term_sig != sigsys_num) return error.VerifyFailed;
+
+    const root = compute_sandbox_root(
+        @intCast(allow.len),
+        @intCast(insns.len),
+        blocked,
+        1,
+        &exp_dig,
+    );
+
+    return SandboxStats{
+        .allowed_count = @intCast(allow.len),
+        .bpf_insns = @intCast(insns.len),
+        .blocked_eperm = blocked,
+        .kill_sigsys = 1,
+        .nnp_ok = 1,
+        .compute_ok = 1,
+        .root = root,
+    };
+}
+
+fn write_atomic_file(path: []const u8, body: []const u8) SandboxError!void {
+    try validate_path(path);
+    var tbuf: [256]u8 = @splat(0);
+    const ts = std.fmt.bufPrint(tbuf[0..255], "{s}.tmp.{d}", .{
+        path,
+        linux.getpid(),
+    }) catch return error.BadPath;
+    const tzc: [:0]const u8 = tbuf[0..ts.len :0];
+    var pz: [256]u8 = undefined;
+    const pzc = try cstr_path(path, &pz);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const orc = linux.openat(linux.AT.FDCWD, tzc, flags, 0o644);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer {
+        _ = linux.close(fd);
+        _ = linux.unlink(tzc);
+    }
+    try write_exact_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    const rrc = linux.renameat(linux.AT.FDCWD, tzc, linux.AT.FDCWD, pzc);
+    if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_small(path: []const u8, buf: []u8) SandboxError![]const u8 {
+    var pz: [256]u8 = undefined;
+    const pzc = try cstr_path(path, &pz);
+    const flags = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const orc = linux.openat(linux.AT.FDCWD, pzc, flags, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return buf[0..total];
+}
+
+fn receipt_body(s: SandboxStats, buf: []u8) SandboxError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&s.root, &rh);
+    return std.fmt.bufPrint(
+        buf,
+        "seccomp_bpf_receipt {s}\n" ++
+            "allowed_count {d}\n" ++
+            "bpf_insns {d}\n" ++
+            "blocked_eperm {d}\n" ++
+            "kill_sigsys {d}\n" ++
+            "nnp_ok {d}\n" ++
+            "compute_ok {d}\n" ++
+            "root {s}\n",
+        .{
+            sandbox_version,
+            s.allowed_count,
+            s.bpf_insns,
+            s.blocked_eperm,
+            s.kill_sigsys,
+            s.nnp_ok,
+            s.compute_ok,
+            rs,
+        },
+    ) catch error.IoFailed;
+}
+
+pub fn format_receipt_kyri(
+    s: SandboxStats,
+    buf: []u8,
+) SandboxError![]const u8 {
+    var pbuf: [256]u8 = undefined;
+    const body = try receipt_body(s, &pbuf);
+    const kp = derive_kp();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+    return std.fmt.bufPrint(buf, "{s}pk {s}\nsig {s}\n", .{
+        body,
+        pks,
+        sigs,
+    }) catch error.IoFailed;
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) SandboxError!SandboxReceipt {
+    var allowed_count: ?u32 = null;
+    var bpf_insns: ?u32 = null;
+    var blocked_eperm: ?u32 = null;
+    var kill_sigsys: ?u8 = null;
+    var nnp_ok: ?u8 = null;
+    var compute_ok: ?u8 = null;
+    var root: ?[32]u8 = null;
+    var pk: ?[32]u8 = null;
+    var sig: ?[64]u8 = null;
+    var saw_hdr = false;
+
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "seccomp_bpf_receipt ")) {
+            saw_hdr = true;
+        } else if (std.mem.startsWith(u8, line, "allowed_count ")) {
+            allowed_count = std.fmt.parseInt(u32, line[14..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "bpf_insns ")) {
+            bpf_insns = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "blocked_eperm ")) {
+            blocked_eperm = std.fmt.parseInt(u32, line[14..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "kill_sigsys ")) {
+            kill_sigsys = std.fmt.parseInt(u8, line[12..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "nnp_ok ")) {
+            nnp_ok = std.fmt.parseInt(u8, line[7..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "compute_ok ")) {
+            compute_ok = std.fmt.parseInt(u8, line[11..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(line[5..], &tmp);
+            root = tmp;
+        } else if (std.mem.startsWith(u8, line, "pk ")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(line[3..], &tmp);
+            pk = tmp;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            var tmp: [64]u8 = undefined;
+            try hex_decode(line[4..], &tmp);
+            sig = tmp;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (!saw_hdr or allowed_count == null or bpf_insns == null or
+        blocked_eperm == null or kill_sigsys == null or nnp_ok == null or
+        compute_ok == null or root == null or pk == null or sig == null)
+    {
+        return error.BadReceiptFormat;
+    }
+    const st = SandboxStats{
+        .allowed_count = allowed_count.?,
+        .bpf_insns = bpf_insns.?,
+        .blocked_eperm = blocked_eperm.?,
+        .kill_sigsys = kill_sigsys.?,
+        .nnp_ok = nnp_ok.?,
+        .compute_ok = compute_ok.?,
+        .root = root.?,
+    };
+    if (st.allowed_count != 7 or st.blocked_eperm != 4 or
+        st.kill_sigsys != 1 or st.nnp_ok != 1 or st.compute_ok != 1)
+    {
+        return error.TamperedReceipt;
+    }
+    var pbuf: [256]u8 = undefined;
+    const body = try receipt_body(st, &pbuf);
+    const epk = Ed25519.PublicKey.fromBytes(pk.?) catch {
+        return error.TamperedReceipt;
+    };
+    const esig = Ed25519.Signature.fromBytes(sig.?);
+    esig.verify(body, epk) catch return error.TamperedReceipt;
+
+    const chal = make_challenge();
+    const dig = compute_expected_digest(&chal);
+    const exp_root = compute_sandbox_root(
+        st.allowed_count,
+        st.bpf_insns,
+        st.blocked_eperm,
+        st.kill_sigsys,
+        &dig,
+    );
+    if (!std.mem.eql(u8, &exp_root, &st.root)) return error.TamperedReceipt;
+
+    return SandboxReceipt{ .stats = st, .pk = pk.?, .sig = sig.? };
+}
+
+fn run_selftest() SandboxError!void {
+    const live = try run_live_sandbox();
+    assert(live.blocked_eperm == 4 and live.kill_sigsys == 1);
+
+    var refusals: u32 = 0;
+    var bpf_buf: [max_bpf_insns]SockFilter = undefined;
+
+    // 1. BadPath (empty)
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 2. BadPath (too long)
+    const lp: [160]u8 = @splat('s');
+    if (validate_path(&lp)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+    // 3. EmptyAllowlist
+    if (compile_allowlist_bpf(&[_]u32{}, ret_errno_eperm, &bpf_buf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.EmptyAllowlist);
+        refusals += 1;
+    }
+    // 4. TooManySyscalls
+    var big: [33]u32 = undefined;
+    for (&big, 0..) |*slot, idx| slot.* = @intCast(idx + 1);
+    if (compile_allowlist_bpf(&big, ret_errno_eperm, &bpf_buf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.TooManySyscalls);
+        refusals += 1;
+    }
+    // 5. DuplicateSyscall
+    const dup = [_]u32{ 1, 2, 1 };
+    if (compile_allowlist_bpf(&dup, ret_errno_eperm, &bpf_buf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DuplicateSyscall);
+        refusals += 1;
+    }
+    // 6. BadDefaultAction (ALLOW as default refused!)
+    const one = [_]u32{1};
+    if (compile_allowlist_bpf(&one, ret_allow, &bpf_buf)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadDefaultAction);
+        refusals += 1;
+    }
+    // 7. BadDefaultAction (arbitrary 0x1234)
+    if (validate_default_action(0x1234)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadDefaultAction);
+        refusals += 1;
+    }
+    // 8. BadBpfBuffer (output slice too small)
+    var tiny: [3]SockFilter = undefined;
+    if (compile_allowlist_bpf(&one, ret_errno_eperm, &tiny)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadBpfBuffer);
+        refusals += 1;
+    }
+    // 9. BadReceiptFormat (unknown line)
+    if (verify_receipt_kyri("bogus 1\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadReceiptFormat);
+        refusals += 1;
+    }
+    // 10. BadReceiptFormat (incomplete receipt)
+    if (verify_receipt_kyri("seccomp_bpf_receipt 1\nallowed_count 7\n")) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.BadReceiptFormat);
+        refusals += 1;
+    }
+    // 11. BadHexChar
+    var hb: [4]u8 = undefined;
+    if (hex_decode("zz112233", &hb)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexChar);
+        refusals += 1;
+    }
+    // 12. TamperedReceipt (wrong hex len)
+    if (hex_decode("00", &hb)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.TamperedReceipt);
+        refusals += 1;
+    }
+    // 13. TamperedReceipt (flipped Ed25519 signature byte)
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(live, &kbuf);
+    _ = try verify_receipt_kyri(ktxt);
+    var tbuf: [640]u8 = undefined;
+    @memcpy(tbuf[0..ktxt.len], ktxt);
+    const sidx = std.mem.indexOf(u8, tbuf[0..ktxt.len], "sig ").? + 4;
+    tbuf[sidx] = if (tbuf[sidx] == 'a') 'b' else 'a';
+    if (verify_receipt_kyri(tbuf[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.TamperedReceipt);
+        refusals += 1;
+    }
+    // 14. TamperedReceipt (blocked_eperm changed)
+    var tbuf2: [640]u8 = undefined;
+    @memcpy(tbuf2[0..ktxt.len], ktxt);
+    const bidx = std.mem.indexOf(u8, tbuf2[0..ktxt.len], "blocked_eperm ").? +
+        14;
+    tbuf2[bidx] = '3';
+    if (verify_receipt_kyri(tbuf2[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.TamperedReceipt);
+        refusals += 1;
+    }
+    // 15. IoFailed (missing receipt path)
+    var rb: [64]u8 = undefined;
+    if (read_file_small("/nonexistent/seccomp_527.kyri", &rb)) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.IoFailed);
+        refusals += 1;
+    }
+
+    assert(refusals == 15);
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&live.root, &rh);
+    print(
+        "SECCOMP_BPF_SELFTEST_OK insns={d} blocked={d} sigsys=1 " ++
+            "refusals={d} root={s}\n",
+        .{ live.bpf_insns, live.blocked_eperm, refusals, rs[0..16] },
+    );
+}
+
+fn print_refusal(e: SandboxError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const st = run_live_sandbox() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [640]u8 = undefined;
+        const ktxt = format_receipt_kyri(st, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&st.root, &rh);
+        print(
+            "SECCOMP_BPF_OK procs=3 allow={d} insns={d} eperm={d} " ++
+                "sigsys={d} atomic=1 root={s}\n",
+            .{
+                st.allowed_count,
+                st.bpf_insns,
+                st.blocked_eperm,
+                st.kill_sigsys,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&rec.stats.root, &rh);
+        print(
+            "SECCOMP_BPF_VERIFY_OK allow={d} eperm={d} sigsys={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rec.stats.allowed_count,
+                rec.stats.blocked_eperm,
+                rec.stats.kill_sigsys,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

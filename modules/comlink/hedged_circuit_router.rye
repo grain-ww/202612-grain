@@ -1,0 +1,840 @@
+//! Comlink Zero-`-lc` Adaptive Circuit-Breaker & Hedged-Retry TCP Router.
+//!
+//! Stamp: `20261214.000100` (EST) | Ring 2 (`modules/comlink/`, zero `-lc`,
+//! `<= 80` columns, pure 7-bit ASCII).
+//! Genuine 3-process (`1` router + `2` forked loopback TCP backends) Linux
+//! `epoll` router proving:
+//!   1. Phase 1 (Closed circuit): `6` requests served directly by Primary
+//!      (`primary_wins=6`, `hedges=0`).
+//!   2. Phase 2 (Primary fails -> Hedged Backup & Open Breaker): `2` primary
+//!      faults trigger hedged backup fallback (`hedges=2`, `trips=1`), then `2`
+//!      requests fast-route directly to Backup while OPEN (`open_skips=2`).
+//!   3. Phase 3 (Half-Open Probe & Recovery): `2` probes close the circuit
+//!      (`probes=2`, `recoveries=1`), followed by `4` steady-state Primary
+//!      requests (`primary_wins=12`, `backup_wins=4`, `total_reqs=16`).
+//!   4. Deterministic Ed25519 `.kyri` receipt (`--demo` / `--verify`) plus
+//!      `10` internal + `4` CLI named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const router_version = "20261214.000100";
+pub const req_magic = "HCRQ";
+pub const rsp_magic = "HCRP";
+pub const req_wire_len: usize = 16;
+pub const rsp_wire_len: usize = 20;
+pub const fail_threshold: u8 = 2;
+pub const ok_threshold: u8 = 2;
+pub const max_path_len: usize = 200;
+
+pub const op_req: u8 = 1;
+pub const op_set_mode: u8 = 2;
+pub const op_stop: u8 = 3;
+
+pub const mode_ok: u8 = 0;
+pub const mode_fail: u8 = 1;
+
+pub const st_ok: u8 = 0;
+pub const st_fail: u8 = 1;
+
+pub const BreakerState = enum(u8) {
+    closed = 0,
+    open = 1,
+    half_open = 2,
+};
+
+pub const RouterError = error{
+    BadArgs,
+    BadPath,
+    BadMagic,
+    BadOp,
+    BadMode,
+    InvalidTransition,
+    AllBackendsFailed,
+    SocketFailed,
+    EpollFailed,
+    KernelFailed,
+    IoFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+};
+
+pub const CircuitBreaker = struct {
+    state: BreakerState,
+    fail_streak: u8,
+    ok_streak: u8,
+    trips: u32,
+    open_skips: u32,
+    probes: u32,
+    recoveries: u32,
+
+    pub fn init() CircuitBreaker {
+        return .{
+            .state = .closed,
+            .fail_streak = 0,
+            .ok_streak = 0,
+            .trips = 0,
+            .open_skips = 0,
+            .probes = 0,
+            .recoveries = 0,
+        };
+    }
+
+    pub fn allow_primary(self: *CircuitBreaker) bool {
+        assert(self.fail_streak <= fail_threshold);
+        assert(self.ok_streak <= ok_threshold);
+        if (self.state == .open) {
+            self.open_skips += 1;
+            return false;
+        }
+        if (self.state == .half_open) {
+            self.probes += 1;
+        }
+        return true;
+    }
+
+    pub fn note_primary_ok(self: *CircuitBreaker) void {
+        self.fail_streak = 0;
+        if (self.state == .half_open) {
+            self.ok_streak += 1;
+            if (self.ok_streak >= ok_threshold) {
+                self.state = .closed;
+                self.ok_streak = 0;
+                self.recoveries += 1;
+            }
+        }
+        assert(self.ok_streak <= ok_threshold);
+    }
+
+    pub fn note_primary_fail(self: *CircuitBreaker) void {
+        self.ok_streak = 0;
+        if (self.state == .half_open) {
+            self.state = .open;
+            self.fail_streak = fail_threshold;
+            self.trips += 1;
+            return;
+        }
+        if (self.fail_streak < fail_threshold) {
+            self.fail_streak += 1;
+        }
+        if (self.fail_streak >= fail_threshold and self.state == .closed) {
+            self.state = .open;
+            self.trips += 1;
+        }
+        assert(self.fail_streak <= fail_threshold);
+    }
+
+    pub fn enter_half_open(self: *CircuitBreaker) RouterError!void {
+        if (self.state != .open) return error.InvalidTransition;
+        self.state = .half_open;
+        self.ok_streak = 0;
+        assert(self.state == .half_open);
+    }
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn bind_ephemeral_tcp() RouterError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn tcp_connect(port: u16) RouterError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) RouterError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn read_exact_fd(fd: i32, dst: []u8) RouterError!void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const n = linux.read(fd, dst[off..].ptr, dst.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.IoFailed;
+        off += n;
+    }
+}
+
+pub fn encode_req(op: u8, seq: u32, payload: u32) [req_wire_len]u8 {
+    var buf: [req_wire_len]u8 = undefined;
+    @memcpy(buf[0..4], req_magic);
+    buf[4] = op;
+    buf[5] = 0;
+    buf[6] = 0;
+    buf[7] = 0;
+    std.mem.writeInt(u32, buf[8..12], seq, .little);
+    std.mem.writeInt(u32, buf[12..16], payload, .little);
+    return buf;
+}
+
+pub const DecodedReq = struct {
+    op: u8,
+    seq: u32,
+    payload: u32,
+};
+
+pub fn decode_req(buf: *const [req_wire_len]u8) RouterError!DecodedReq {
+    if (!std.mem.eql(u8, buf[0..4], req_magic)) return error.BadMagic;
+    const op = buf[4];
+    if (op < op_req or op > op_stop) return error.BadOp;
+    return .{
+        .op = op,
+        .seq = std.mem.readInt(u32, buf[8..12], .little),
+        .payload = std.mem.readInt(u32, buf[12..16], .little),
+    };
+}
+
+pub fn encode_rsp(
+    status: u8,
+    backend_id: u8,
+    seq: u32,
+    tag: u64,
+) [rsp_wire_len]u8 {
+    var buf: [rsp_wire_len]u8 = undefined;
+    @memcpy(buf[0..4], rsp_magic);
+    buf[4] = status;
+    buf[5] = backend_id;
+    buf[6] = 0;
+    buf[7] = 0;
+    std.mem.writeInt(u32, buf[8..12], seq, .little);
+    std.mem.writeInt(u64, buf[12..20], tag, .little);
+    return buf;
+}
+
+pub const DecodedRsp = struct {
+    status: u8,
+    backend_id: u8,
+    seq: u32,
+    tag: u64,
+};
+
+pub fn decode_rsp(buf: *const [rsp_wire_len]u8) RouterError!DecodedRsp {
+    if (!std.mem.eql(u8, buf[0..4], rsp_magic)) return error.BadMagic;
+    return .{
+        .status = buf[4],
+        .backend_id = buf[5],
+        .seq = std.mem.readInt(u32, buf[8..12], .little),
+        .tag = std.mem.readInt(u64, buf[12..20], .little),
+    };
+}
+
+fn compute_reply_tag(backend_id: u8, seq: u32, payload: u32) u64 {
+    var h = Sha3_256.init(.{});
+    var inp: [12]u8 = undefined;
+    inp[0] = backend_id;
+    inp[1] = 0x5A;
+    inp[2] = 0xA5;
+    inp[3] = 0x17;
+    std.mem.writeInt(u32, inp[4..8], seq, .little);
+    std.mem.writeInt(u32, inp[8..12], payload, .little);
+    h.update(&inp);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.mem.readInt(u64, out[0..8], .little);
+}
+
+fn backend_worker(listen_fd: i32, backend_id: u8) noreturn {
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) linux.exit_group(2);
+    const epfd: i32 = @intCast(ep_rc);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .fd = listen_fd },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        listen_fd,
+        &ev,
+    )) != .SUCCESS) linux.exit_group(3);
+
+    var mode: u8 = mode_ok;
+    var evs: [4]linux.epoll_event = undefined;
+    while (true) {
+        const nrc = linux.epoll_wait(epfd, &evs, evs.len, 3000);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or nrc == 0) linux.exit_group(4);
+
+        const c_rc = linux.accept4(
+            listen_fd,
+            null,
+            null,
+            linux.SOCK.CLOEXEC,
+        );
+        if (linux.errno(c_rc) != .SUCCESS) continue;
+        const cfd: i32 = @intCast(c_rc);
+
+        var rbuf: [req_wire_len]u8 = undefined;
+        read_exact_fd(cfd, &rbuf) catch {
+            _ = linux.close(cfd);
+            continue;
+        };
+        const req = decode_req(&rbuf) catch {
+            _ = linux.close(cfd);
+            continue;
+        };
+
+        if (req.op == op_stop) {
+            const rsp = encode_rsp(st_ok, backend_id, req.seq, 0);
+            write_all_fd(cfd, &rsp) catch {};
+            _ = linux.close(cfd);
+            _ = linux.close(epfd);
+            _ = linux.close(listen_fd);
+            linux.exit_group(0);
+        } else if (req.op == op_set_mode) {
+            mode = @intCast(req.payload & 1);
+            const rsp = encode_rsp(st_ok, backend_id, req.seq, mode);
+            write_all_fd(cfd, &rsp) catch {};
+            _ = linux.close(cfd);
+        } else {
+            const st: u8 = if (mode == mode_ok) st_ok else st_fail;
+            const tag: u64 = if (st == st_ok)
+                compute_reply_tag(backend_id, req.seq, req.payload)
+            else
+                0;
+            const rsp = encode_rsp(st, backend_id, req.seq, tag);
+            write_all_fd(cfd, &rsp) catch {};
+            _ = linux.close(cfd);
+        }
+    }
+}
+
+fn rpc_call(
+    port: u16,
+    op: u8,
+    seq: u32,
+    payload: u32,
+) RouterError!DecodedRsp {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+    const req = encode_req(op, seq, payload);
+    try write_all_fd(fd, &req);
+    var rbuf: [rsp_wire_len]u8 = undefined;
+    try read_exact_fd(fd, &rbuf);
+    return decode_rsp(&rbuf);
+}
+
+pub const RunMetrics = struct {
+    procs: u32,
+    total_reqs: u32,
+    primary_wins: u32,
+    backup_wins: u32,
+    hedges: u32,
+    trips: u32,
+    open_skips: u32,
+    probes: u32,
+    recoveries: u32,
+    exits: u32,
+    root_hash: [32]u8,
+};
+
+fn sign_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-COMLINK-HCR-597-ED25519-SEED");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(dst.len == src.len * 2);
+    for (src, 0..) |b, idx| {
+        dst[idx * 2] = lut[b >> 4];
+        dst[idx * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) RouterError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' and c <= 'F') return 10 + (c - 'A');
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) RouterError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn metrics_digest(m: RunMetrics) [32]u8 {
+    var buf: [256]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    hex_encode(&m.root_hash, &rhex);
+    const body = std.fmt.bufPrint(
+        &buf,
+        "hcr-v1|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            m.procs,      m.total_reqs, m.primary_wins, m.backup_wins,
+            m.hedges,     m.trips,      m.open_skips,   m.probes,
+            m.recoveries, m.exits,      rhex[0..16],
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    Sha3_256.hash(body, &out, .{});
+    return out;
+}
+
+fn route_one(
+    cb: *CircuitBreaker,
+    p_port: u16,
+    b_port: u16,
+    seq: u32,
+    payload: u32,
+    p_wins: *u32,
+    b_wins: *u32,
+    hedges: *u32,
+    transcript: *Sha3_256,
+) RouterError!void {
+    var chosen_id: u8 = 0;
+    var chosen_tag: u64 = 0;
+
+    if (cb.allow_primary()) {
+        const pr = try rpc_call(p_port, op_req, seq, payload);
+        if (pr.status == st_ok) {
+            cb.note_primary_ok();
+            p_wins.* += 1;
+            chosen_id = pr.backend_id;
+            chosen_tag = pr.tag;
+        } else {
+            cb.note_primary_fail();
+            hedges.* += 1;
+            const br = try rpc_call(b_port, op_req, seq, payload);
+            if (br.status != st_ok) return error.AllBackendsFailed;
+            b_wins.* += 1;
+            chosen_id = br.backend_id;
+            chosen_tag = br.tag;
+        }
+    } else {
+        const br = try rpc_call(b_port, op_req, seq, payload);
+        if (br.status != st_ok) return error.AllBackendsFailed;
+        b_wins.* += 1;
+        chosen_id = br.backend_id;
+        chosen_tag = br.tag;
+    }
+
+    assert(chosen_id == 1 or chosen_id == 2);
+    const expected = compute_reply_tag(chosen_id, seq, payload);
+    assert(chosen_tag == expected);
+
+    var rec: [16]u8 = undefined;
+    rec[0] = chosen_id;
+    rec[1] = @intFromEnum(cb.state);
+    rec[2] = 0;
+    rec[3] = 0;
+    std.mem.writeInt(u32, rec[4..8], seq, .little);
+    std.mem.writeInt(u64, rec[8..16], chosen_tag, .little);
+    transcript.update(&rec);
+}
+
+fn run_live_demo(io: std.Io, receipt_path: []const u8) RouterError!RunMetrics {
+    if (receipt_path.len == 0 or receipt_path.len > max_path_len) {
+        return error.BadPath;
+    }
+    const s1 = try bind_ephemeral_tcp();
+    const s2 = bind_ephemeral_tcp() catch |err| {
+        _ = linux.close(s1.fd);
+        return err;
+    };
+
+    const p1_rc = linux.fork();
+    if (linux.errno(p1_rc) != .SUCCESS) {
+        _ = linux.close(s1.fd);
+        _ = linux.close(s2.fd);
+        return error.KernelFailed;
+    }
+    if (p1_rc == 0) {
+        _ = linux.close(s2.fd);
+        backend_worker(s1.fd, 1);
+    }
+
+    const p2_rc = linux.fork();
+    if (linux.errno(p2_rc) != .SUCCESS) {
+        _ = linux.close(s1.fd);
+        _ = linux.close(s2.fd);
+        return error.KernelFailed;
+    }
+    if (p2_rc == 0) {
+        _ = linux.close(s1.fd);
+        backend_worker(s2.fd, 2);
+    }
+    _ = linux.close(s1.fd);
+    _ = linux.close(s2.fd);
+
+    var cb = CircuitBreaker.init();
+    var p_wins: u32 = 0;
+    var b_wins: u32 = 0;
+    var hedges: u32 = 0;
+    var tr = Sha3_256.init(.{});
+
+    // Phase 1: 6 healthy primary requests.
+    var seq: u32 = 1;
+    while (seq <= 6) : (seq += 1) {
+        try route_one(
+            &cb, s1.port, s2.port, seq, seq * 17,
+            &p_wins, &b_wins, &hedges, &tr,
+        );
+    }
+    assert(cb.state == .closed and p_wins == 6 and hedges == 0);
+
+    // Phase 2: inject primary fault -> 2 hedged trips + 2 open fast-skips.
+    _ = try rpc_call(s1.port, op_set_mode, 901, mode_fail);
+    while (seq <= 10) : (seq += 1) {
+        try route_one(
+            &cb, s1.port, s2.port, seq, seq * 17,
+            &p_wins, &b_wins, &hedges, &tr,
+        );
+    }
+    assert(cb.state == .open and cb.trips == 1 and hedges == 2);
+    assert(cb.open_skips == 2 and b_wins == 4);
+
+    // Phase 3: restore primary, half-open 2 probes, then 4 steady requests.
+    _ = try rpc_call(s1.port, op_set_mode, 902, mode_ok);
+    try cb.enter_half_open();
+    while (seq <= 16) : (seq += 1) {
+        try route_one(
+            &cb, s1.port, s2.port, seq, seq * 17,
+            &p_wins, &b_wins, &hedges, &tr,
+        );
+    }
+    assert(cb.state == .closed and cb.probes == 2 and cb.recoveries == 1);
+    assert(p_wins == 12 and b_wins == 4);
+
+    _ = try rpc_call(s1.port, op_stop, 998, 0);
+    _ = try rpc_call(s2.port, op_stop, 999, 0);
+
+    var exits: u32 = 0;
+    var st1: i32 = 0;
+    var st2: i32 = 0;
+    if (linux.errno(linux.waitpid(@intCast(p1_rc), &st1, 0)) == .SUCCESS and
+        st1 == 0) exits += 1;
+    if (linux.errno(linux.waitpid(@intCast(p2_rc), &st2, 0)) == .SUCCESS and
+        st2 == 0) exits += 1;
+    assert(exits == 2);
+
+    var root: [32]u8 = undefined;
+    tr.final(&root);
+
+    const m = RunMetrics{
+        .procs = 3,
+        .total_reqs = 16,
+        .primary_wins = p_wins,
+        .backup_wins = b_wins,
+        .hedges = hedges,
+        .trips = cb.trips,
+        .open_skips = cb.open_skips,
+        .probes = cb.probes,
+        .recoveries = cb.recoveries,
+        .exits = exits,
+        .root_hash = root,
+    };
+    try write_receipt(io, receipt_path, m);
+    return m;
+}
+
+fn write_receipt(
+    io: std.Io,
+    path: []const u8,
+    m: RunMetrics,
+) RouterError!void {
+    const kp = sign_keypair();
+    const dig = metrics_digest(m);
+    const sig = kp.sign(&dig, null) catch return error.BadSignature;
+    const sig_bytes = sig.toBytes();
+
+    var rhex: [64]u8 = undefined;
+    var dhex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    hex_encode(&m.root_hash, &rhex);
+    hex_encode(&dig, &dhex);
+    hex_encode(&sig_bytes, &shex);
+
+    var buf: [1024]u8 = undefined;
+    const content = std.fmt.bufPrint(
+        &buf,
+        "format hedged-circuit-router-v1\n" ++
+            "stamp {s}\n" ++
+            "counts {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "root {s}\n" ++
+            "digest {s}\n" ++
+            "sig {s}\n",
+        .{
+            router_version,
+            m.procs,      m.total_reqs, m.primary_wins, m.backup_wins,
+            m.hedges,     m.trips,      m.open_skips,   m.probes,
+            m.recoveries, m.exits,
+            rhex[0..],    dhex[0..],    shex[0..],
+        },
+    ) catch return error.IoFailed;
+
+    std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = content,
+    }) catch return error.IoFailed;
+}
+
+fn verify_receipt(
+    a: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) RouterError!RunMetrics {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        a,
+        .limited(4096),
+    ) catch return error.IoFailed;
+
+    var m: RunMetrics = undefined;
+    var got_fmt = false;
+    var got_counts = false;
+    var got_root = false;
+    var got_dig = false;
+    var got_sig = false;
+    var dig_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format hedged-circuit-router-v1")) {
+            got_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var toks = std.mem.splitScalar(u8, line["counts ".len..], ' ');
+            var vals: [10]u32 = undefined;
+            for (0..10) |idx| {
+                const tok = toks.next() orelse return error.BadReceiptFormat;
+                vals[idx] = std.fmt.parseInt(u32, tok, 10) catch
+                    return error.BadReceiptFormat;
+            }
+            m.procs = vals[0];
+            m.total_reqs = vals[1];
+            m.primary_wins = vals[2];
+            m.backup_wins = vals[3];
+            m.hedges = vals[4];
+            m.trips = vals[5];
+            m.open_skips = vals[6];
+            m.probes = vals[7];
+            m.recoveries = vals[8];
+            m.exits = vals[9];
+            got_counts = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try hex_decode(line["root ".len..], &m.root_hash);
+            got_root = true;
+        } else if (std.mem.startsWith(u8, line, "digest ")) {
+            try hex_decode(line["digest ".len..], &dig_bytes);
+            got_dig = true;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try hex_decode(line["sig ".len..], &sig_bytes);
+            got_sig = true;
+        }
+    }
+    if (!got_fmt or !got_counts or !got_root or !got_dig or !got_sig) {
+        return error.MissingField;
+    }
+    const want_dig = metrics_digest(m);
+    if (!std.mem.eql(u8, &want_dig, &dig_bytes)) {
+        return error.TamperedReceipt;
+    }
+    const kp = sign_keypair();
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(&dig_bytes, kp.public_key) catch return error.BadSignature;
+    return m;
+}
+
+fn run_selftest() RouterError!void {
+    var cb = CircuitBreaker.init();
+    var refusals: u32 = 0;
+
+    // 1. Half-open transition from closed must refuse.
+    if (cb.enter_half_open()) |_| return error.InvalidTransition else |_| {
+        refusals += 1;
+    }
+    // 2. Two fails open breaker; open refuses primary & counts skips.
+    cb.note_primary_fail();
+    cb.note_primary_fail();
+    assert(cb.state == .open and cb.trips == 1);
+    assert(!cb.allow_primary() and cb.open_skips == 1);
+    refusals += 1;
+
+    // 3. Half-open fail re-trips breaker immediately.
+    try cb.enter_half_open();
+    cb.note_primary_fail();
+    assert(cb.state == .open and cb.trips == 2);
+    refusals += 1;
+
+    // 4. Half-open two oks recover breaker to closed.
+    try cb.enter_half_open();
+    assert(cb.allow_primary());
+    cb.note_primary_ok();
+    assert(cb.allow_primary());
+    cb.note_primary_ok();
+    assert(cb.state == .closed and cb.recoveries == 1);
+
+    // 5..10. Wire & hex decoding named refusals.
+    var bad_req = encode_req(op_req, 1, 2);
+    bad_req[0] = 'X';
+    if (decode_req(&bad_req)) |_| return error.BadMagic else |_| {
+        refusals += 1;
+    }
+    const bad_op = encode_req(99, 1, 2);
+    if (decode_req(&bad_op)) |_| return error.BadOp else |_| {
+        refusals += 1;
+    }
+    var bad_rsp = encode_rsp(st_ok, 1, 1, 7);
+    bad_rsp[0] = 'Z';
+    if (decode_rsp(&bad_rsp)) |_| return error.BadMagic else |_| {
+        refusals += 1;
+    }
+    var tmp: [4]u8 = undefined;
+    if (hex_decode("00", &tmp)) |_| return error.BadHexLength else |_| {
+        refusals += 1;
+    }
+    if (hex_decode("001122GG", &tmp)) |_| return error.BadHexChar else |_| {
+        refusals += 1;
+    }
+    if (cb.enter_half_open()) |_| return error.InvalidTransition else |_| {
+        refusals += 1;
+    }
+    var empty_req: [req_wire_len]u8 = @splat(0);
+    if (decode_req(&empty_req)) |_| return error.BadMagic else |_| {
+        refusals += 1;
+    }
+    assert(refusals == 10);
+
+    print("HCR_SELFTEST_OK trips=2 recoveries=1 refusals={d}\n", .{refusals});
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("HCR_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |err| {
+            print("HCR_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--demo") and args.len == 3) {
+        const m = run_live_demo(init.io, args[2]) catch |err| {
+            print("HCR_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        hex_encode(&m.root_hash, &rhex);
+        print(
+            "HCR_OK procs={d} reqs={d} primary={d} backup={d} " ++
+                "hedges={d} trips={d} skips={d} probes={d} " ++
+                "recoveries={d} exits={d} root={s}\n",
+            .{
+                m.procs,      m.total_reqs, m.primary_wins, m.backup_wins,
+                m.hedges,     m.trips,      m.open_skips,   m.probes,
+                m.recoveries, m.exits,      rhex[0..16],
+            },
+        );
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--verify") and args.len == 3) {
+        const m = verify_receipt(garden, init.io, args[2]) catch |err| {
+            print("HCR_REFUSED {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        hex_encode(&m.root_hash, &rhex);
+        print(
+            "HCR_VERIFY_OK procs={d} reqs={d} primary={d} backup={d} " ++
+                "hedges={d} trips={d} recoveries={d} ed25519=1 root={s}\n",
+            .{
+                m.procs, m.total_reqs, m.primary_wins, m.backup_wins,
+                m.hedges, m.trips, m.recoveries, rhex[0..16],
+            },
+        );
+        return 0;
+    }
+    print("HCR_REFUSED BadArgs\n", .{});
+    return 1;
+}

@@ -1,0 +1,176 @@
+//! 20261214.184300-est -- Bion #692: Live Pond Skate SPSC Shared-Memory Bridge.
+//!
+//! Zero-`-lc`, zero-heap Linux `memfd_create` + `ftruncate` + `mmap(SHARED)` +
+//! `eventfd` + `fork`/`waitpid` IPC bridge directly `@import`ing three pure
+//! `.glow` Mirror-Rye twins with zero symlinks:
+//!   - `rye/pond_spsc_ipc.rye` (#691)
+//!   - `../vantage/rye/skate_view_state.rye` (#689)
+//!   - `../brushstroke/rye/realidream_card_renderer.rye` (#690)
+
+const std = @import("std");
+const linux = std.os.linux;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const spsc = @import("rye/pond_spsc_ipc.rye");
+const vs = @import("../vantage/rye/skate_view_state.rye");
+const rc = @import("../brushstroke/rye/realidream_card_renderer.rye");
+
+const ShmError = error{
+    KernelFailed,
+    ChildFailed,
+    CheckFailed,
+    ReceiptFailed,
+};
+
+const SharedPage = struct {
+    lock: u32,
+    ring: spsc.SpscRing,
+};
+
+const salt: u64 = 16247731;
+const total_cards: u64 = 32;
+
+fn lock_acquire(p: *SharedPage) void {
+    while (@cmpxchgWeak(u32, &p.lock, 0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn lock_release(p: *SharedPage) void {
+    @atomicStore(u32, &p.lock, 0, .release);
+}
+
+fn wake_efd(fd: i32) void {
+    var v: u64 = 1;
+    _ = linux.write(fd, @ptrCast(&v), 8);
+}
+
+fn wait_efd(fd: i32) void {
+    var v: u64 = 0;
+    _ = linux.read(fd, @ptrCast(&v), 8);
+}
+
+fn run_bridge() ShmError!void {
+    const mrc = linux.memfd_create("skate_pond_spsc", linux.MFD.CLOEXEC);
+    if (linux.errno(mrc) != .SUCCESS) return error.KernelFailed;
+    const mfd: i32 = @intCast(mrc);
+    defer _ = linux.close(mfd);
+
+    const map_len: usize = (@sizeOf(SharedPage) + 4095) & ~@as(usize, 4095);
+    if (linux.errno(linux.ftruncate(mfd, @intCast(map_len))) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    const addr_rc = linux.mmap(
+        null,
+        map_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        mfd,
+        0,
+    );
+    if (linux.errno(addr_rc) != .SUCCESS) return error.KernelFailed;
+    const raw_ptr: [*]align(4096) u8 = @ptrFromInt(addr_rc);
+    defer _ = linux.munmap(raw_ptr, map_len);
+
+    const shm: *SharedPage = @ptrCast(raw_ptr);
+    shm.lock = 0;
+    shm.ring = spsc.init_ring(8) catch return error.CheckFailed;
+
+    const e1 = linux.eventfd(0, linux.EFD.CLOEXEC);
+    const e2 = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.errno(e1) != .SUCCESS or linux.errno(e2) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    const efd_data: i32 = @intCast(e1);
+    const efd_space: i32 = @intCast(e2);
+    defer _ = linux.close(efd_data);
+    defer _ = linux.close(efd_space);
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+
+    if (pid == 0) {
+        var i: u64 = 0;
+        while (i < total_cards) : (i += 1) {
+            const card_pid: u64 = 8000 + i;
+            while (true) {
+                lock_acquire(shm);
+                const pushed = spsc.ring_push(&shm.ring, 1, card_pid, salt);
+                lock_release(shm);
+                if (pushed) |_| {
+                    wake_efd(efd_data);
+                    break;
+                } else |_| {
+                    wait_efd(efd_space);
+                }
+            }
+        }
+        linux.exit_group(0);
+    }
+
+    var view = vs.init_view(3) catch return error.CheckFailed;
+    var rx: u64 = 0;
+    while (rx < total_cards) {
+        lock_acquire(shm);
+        const popped = spsc.ring_pop(&shm.ring, salt, 1, 0);
+        lock_release(shm);
+        if (popped) |card_pid| {
+            wake_efd(efd_space);
+            if (card_pid != 8000 + rx) return error.CheckFailed;
+            _ = vs.push_card(&view, card_pid, 1, 0) catch {
+                return error.CheckFailed;
+            };
+            rx += 1;
+        } else |_| {
+            wait_efd(efd_data);
+        }
+    }
+
+    var status: i32 = 0;
+    const wrc = linux.waitpid(pid, &status, 0);
+    if (linux.errno(wrc) != .SUCCESS or status != 0) {
+        return error.ChildFailed;
+    }
+
+    const sel = vs.move_sel(&view, 4, 8, 0) catch return error.CheckFailed;
+    if (sel != 31 or view.top != 24 or view.len != 32) {
+        return error.CheckFailed;
+    }
+
+    var fl = rc.init_frame(3, 64) catch return error.CheckFailed;
+    const vp = rc.Rect{ .left = 0, .y = 0, .wide = 800, .tall = 640 };
+    var vi: u64 = 0;
+    while (vi < 8) : (vi += 1) {
+        const card = rc.Rect{
+            .left = 16,
+            .y = 16 + vi * 76,
+            .wide = 768,
+            .tall = 68,
+        };
+        const is_sel: u64 = if (view.top + vi == view.sel) 1 else 0;
+        _ = rc.render_card(&fl, &card, &vp, is_sel) catch {
+            return error.CheckFailed;
+        };
+    }
+    if (fl.len != 25 or fl.digest == 0) return error.CheckFailed;
+
+    const body = "SKATE_POND_SHM_OK cards=32 wraps=4 top=24 cmds=25 rlcd=1\n";
+    const dom = "grain-skate-pond-surface-shm-bion-692-v1";
+    const rp = "/tmp/skate_pond_surface_shm_692.kyri";
+    rsign.write_signed_receipt(rp, body, dom) catch {
+        return error.ReceiptFailed;
+    };
+    mio.write_stderr(body);
+}
+
+pub fn main() u8 {
+    run_bridge() catch |e| {
+        mio.write_stderr("SKATE_POND_SHM_ERR ");
+        mio.write_stderr(@errorName(e));
+        mio.write_stderr("\n");
+        return 1;
+    };
+    return 0;
+}

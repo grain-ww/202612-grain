@@ -1,0 +1,761 @@
+//! Dimeroll Multi-Process Loopback UDP 6-Token Escrow Clearing + Atomic WAL.
+//!
+//! 20261206-183300-est | Capricorn 1225 | Milestone 100/375 J4 | Bion #489
+//! Ring 2 -> Ring 0 (`modules/market/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Conserves all 6 Mycelium tokens (`NALA/WOOD/WOV/AEGE/DAR/ORE`) across 15
+//! galaxies (`90,000,000` grand supply at exact `drift == 0`) while real OS
+//! participant & clearinghouse processes stream 88 SHA3-256 signed `48 B`
+//! settlements (`DMSC`) & `12 B` ACKs (`DMAK`) over Linux `AF_INET`
+//! `SOCK_DGRAM` loopback sockets (`127.0.0.1`) straight into Ring-0
+//! `vn_fractal_wal.save_disk_atomic` (`fsync` + `rename` + dir-`fsync`),
+//! surviving orphan `.tmp`, crash code 42 + 19 B torn tail, single-SB fault,
+//! and self-transfer/insufficient-funds/bad-token refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const clearing_version = "20261206.183300";
+pub const num_galaxies: usize = 15;
+pub const num_tokens: usize = 6; // NALA, WOOD, WOV, AEGE, DAR, ORE
+pub const init_balance: u64 = 1_000_000;
+pub const token_supply: u64 = num_galaxies * init_balance; // 15,000,000
+pub const grand_supply: u64 = num_tokens * token_supply; // 90,000,000
+pub const total_txs: u32 = 88;
+pub const tx_magic = "DMSC";
+pub const ack_magic = "DMAK";
+pub const disk_magic: [8]u8 = "DMSC0001".*;
+pub const tx_bytes: usize = 48; // exact Ring-0 Tier-0 cell payload!
+pub const ack_bytes: usize = 12;
+pub const key_prefix: u64 = 0x444D_5343_0000_0000; // "DMSC" << 32
+const nl: u8 = 0x0a;
+
+pub const ClearingError = error{
+    ConservationDrift,
+    InsufficientFunds,
+    InvalidGalaxy,
+    InvalidToken,
+    SelfTransfer,
+    ZeroAmount,
+    BadTxLen,
+    BadTxMagic,
+    BadTxTag,
+    BadAck,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    MissingTx,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const ClearingTx = struct {
+    tx_id: u32,
+    from_g: u16,
+    to_g: u16,
+    token: u8,
+    tier: u8,
+    amount: u64,
+    receipt16: [16]u8,
+};
+
+pub const Ledger = struct {
+    bal: [num_galaxies][num_tokens]u64,
+
+    pub fn init_genesis(self: *Ledger) void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                self.bal[g][t] = init_balance;
+            }
+        }
+    }
+
+    pub fn check_conservation(self: *const Ledger) ClearingError!u64 {
+        var grand: u64 = 0;
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            var s: u64 = 0;
+            var g: usize = 0;
+            while (g < num_galaxies) : (g += 1) {
+                s += self.bal[g][t];
+            }
+            if (s != token_supply) return error.ConservationDrift;
+            grand += s;
+        }
+        if (grand != grand_supply) return error.ConservationDrift;
+        return grand;
+    }
+
+    pub fn apply(self: *Ledger, tx: ClearingTx) ClearingError!void {
+        if (tx.from_g >= num_galaxies or tx.to_g >= num_galaxies) {
+            return error.InvalidGalaxy;
+        }
+        if (tx.from_g == tx.to_g) return error.SelfTransfer;
+        if (tx.token >= num_tokens) return error.InvalidToken;
+        if (tx.amount == 0) return error.ZeroAmount;
+        if (self.bal[tx.from_g][tx.token] < tx.amount) {
+            return error.InsufficientFunds;
+        }
+        self.bal[tx.from_g][tx.token] -= tx.amount;
+        self.bal[tx.to_g][tx.token] += tx.amount;
+        _ = try self.check_conservation();
+    }
+
+    pub fn digest(self: *const Ledger) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("dimeroll-sock-ledger-v1|");
+        var b: [8]u8 = undefined;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                std.mem.writeInt(u64, &b, self.bal[g][t], .little);
+                h.update(&b);
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+fn tx_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("dimeroll-sock-tx-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("dimeroll-sock-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_tx(tx_id: u32) ClearingTx {
+    const from_g: u16 = @intCast((tx_id * 7 + 1) % num_galaxies);
+    const step: u16 = @intCast(1 + (tx_id % (num_galaxies - 1)));
+    const to_g: u16 = @intCast((from_g + step) % num_galaxies);
+    const token: u8 = @intCast(tx_id % num_tokens);
+    const tier: u8 = @intCast(1 + (tx_id % 3));
+    const amount: u64 = 500 + @as(u64, tx_id) * 37;
+    var h = Sha3_256.init(.{});
+    h.update("dmsc-rcpt|");
+    var tb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tb, tx_id, .little);
+    h.update(&tb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var r16: [16]u8 = undefined;
+    @memcpy(&r16, dig[0..16]);
+    return .{
+        .tx_id = tx_id,
+        .from_g = from_g,
+        .to_g = to_g,
+        .token = token,
+        .tier = tier,
+        .amount = amount,
+        .receipt16 = r16,
+    };
+}
+
+pub fn encode_tx(tx: ClearingTx, out: *[tx_bytes]u8) void {
+    @memcpy(out[0..4], tx_magic);
+    std.mem.writeInt(u32, out[4..8], tx.tx_id, .little);
+    std.mem.writeInt(u16, out[8..10], tx.from_g, .little);
+    std.mem.writeInt(u16, out[10..12], tx.to_g, .little);
+    out[12] = tx.token;
+    out[13] = tx.tier;
+    std.mem.writeInt(u16, out[14..16], 0, .little);
+    std.mem.writeInt(u64, out[16..24], tx.amount, .little);
+    @memcpy(out[24..40], &tx.receipt16);
+    std.mem.writeInt(u32, out[40..44], 0x3750_0489, .little);
+    std.mem.writeInt(u32, out[44..48], tx_tag(out[0..44]), .little);
+}
+
+pub fn decode_tx(raw: []const u8) ClearingError!ClearingTx {
+    if (raw.len != tx_bytes) return error.BadTxLen;
+    if (!std.mem.eql(u8, raw[0..4], tx_magic)) return error.BadTxMagic;
+    if (std.mem.readInt(u32, raw[44..48], .little) != tx_tag(raw[0..44])) {
+        return error.BadTxTag;
+    }
+    var r16: [16]u8 = undefined;
+    @memcpy(&r16, raw[24..40]);
+    return .{
+        .tx_id = std.mem.readInt(u32, raw[4..8], .little),
+        .from_g = std.mem.readInt(u16, raw[8..10], .little),
+        .to_g = std.mem.readInt(u16, raw[10..12], .little),
+        .token = raw[12],
+        .tier = raw[13],
+        .amount = std.mem.readInt(u64, raw[16..24], .little),
+        .receipt16 = r16,
+    };
+}
+
+pub fn encode_ack(tx_id: u32, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u32, out[4..8], tx_id, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) ClearingError!u32 {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    if (std.mem.readInt(u32, raw[8..12], .little) != ack_tag(raw[0..8])) {
+        return error.BadAck;
+    }
+    return std.mem.readInt(u32, raw[4..8], .little);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_udp_loopback() ClearingError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&bind_a), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    var actual: linux.sockaddr.in = undefined;
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &alen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn poll_readable(fd: std.posix.fd_t, timeout_ms: i32) ClearingError!bool {
+    var pfd = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        return rc > 0;
+    }
+}
+
+fn run_participant(port: u16, start_id: u32, count: u32) !u8 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const dst = loopback_addr(port);
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const tid = start_id + i;
+        var tbuf: [tx_bytes]u8 = undefined;
+        encode_tx(make_tx(tid), &tbuf);
+
+        var acked = false;
+        var tries: u32 = 0;
+        while (!acked and tries < 40) : (tries += 1) {
+            const wrc = linux.sendto(
+                sock.fd,
+                &tbuf,
+                tx_bytes,
+                0,
+                @ptrCast(&dst),
+                @sizeOf(linux.sockaddr.in),
+            );
+            if (linux.errno(wrc) != .SUCCESS or wrc != tx_bytes) {
+                return error.SocketFailed;
+            }
+            if (try poll_readable(sock.fd, 50)) {
+                var abuf: [ack_bytes]u8 = undefined;
+                const rrc = linux.recvfrom(
+                    sock.fd,
+                    &abuf,
+                    ack_bytes,
+                    0,
+                    null,
+                    null,
+                );
+                if (linux.errno(rrc) == .SUCCESS and rrc == ack_bytes) {
+                    const got = decode_ack(&abuf) catch continue;
+                    if (got == tid) acked = true;
+                }
+            }
+        }
+        if (!acked) return error.Timeout;
+    }
+    return 0;
+}
+
+const BatchSpec = struct {
+    start_id: u32,
+    count: u32,
+};
+
+fn recv_tx_wave(
+    io: std.Io,
+    self_exe: []const u8,
+    vault: *wal.VnFractalVault,
+    ledger: *Ledger,
+    batches: []const BatchSpec,
+) !u32 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+
+    var port_buf: [16]u8 = undefined;
+    const port_s = std.fmt.bufPrint(&port_buf, "{d}", .{sock.port}) catch
+        return error.BadArgs;
+
+    var children: [4]std.process.Child = undefined;
+    var arg_bufs: [4][2][16]u8 = undefined;
+    assert(batches.len <= children.len);
+    var total_want: u32 = 0;
+    for (batches, 0..) |b, idx| {
+        total_want += b.count;
+        const s_s = std.fmt.bufPrint(
+            &arg_bufs[idx][0],
+            "{d}",
+            .{b.start_id},
+        ) catch return error.BadArgs;
+        const c_s = std.fmt.bufPrint(
+            &arg_bufs[idx][1],
+            "{d}",
+            .{b.count},
+        ) catch return error.BadArgs;
+        const argv = [_][]const u8{
+            self_exe,
+            "--participant",
+            port_s,
+            s_s,
+            c_s,
+        };
+        children[idx] = try std.process.spawn(io, .{ .argv = &argv });
+    }
+
+    var seen: [total_txs]bool = undefined;
+    @memset(&seen, false);
+    var got_n: u32 = 0;
+
+    while (got_n < total_want) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var tbuf: [tx_bytes]u8 = undefined;
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rrc = linux.recvfrom(
+            sock.fd,
+            &tbuf,
+            tx_bytes,
+            0,
+            @ptrCast(&peer),
+            &plen,
+        );
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+        const tx = try decode_tx(tbuf[0..rrc]);
+        if (tx.tx_id < total_txs and !seen[tx.tx_id]) {
+            try ledger.apply(tx);
+            seen[tx.tx_id] = true;
+            _ = try vault.put(key_prefix | @as(u64, tx.tx_id), &tbuf);
+            got_n += 1;
+        }
+        var abuf: [ack_bytes]u8 = undefined;
+        encode_ack(tx.tx_id, &abuf);
+        const src = linux.sendto(
+            sock.fd,
+            &abuf,
+            ack_bytes,
+            0,
+            @ptrCast(&peer),
+            plen,
+        );
+        if (linux.errno(src) != .SUCCESS or src != ack_bytes) {
+            return error.SocketFailed;
+        }
+    }
+
+    for (batches, 0..) |_, idx| {
+        const term = try children[idx].wait(io);
+        switch (term) {
+            .exited => |c| if (c != 0) return error.ChildFailed,
+            else => return error.ChildFailed,
+        }
+    }
+    return got_n;
+}
+
+fn rebuild_ledger(
+    store: *const ram.RamFractalGarden,
+    expect_n: u32,
+) ClearingError!struct { ledger: Ledger, volume: u64 } {
+    var by_id: [total_txs]?ClearingTx = undefined;
+    @memset(&by_id, null);
+    var count: u32 = 0;
+    var page: usize = 0;
+    while (page < ram.total_pages) : (page += 1) {
+        var mask = store.page_occ[page];
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const view = store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            }) catch return error.MissingTx;
+            const tx = try decode_tx(view);
+            if (tx.tx_id >= total_txs) return error.MissingTx;
+            by_id[tx.tx_id] = tx;
+            count += 1;
+        }
+    }
+    if (count != expect_n) return error.MissingTx;
+
+    var led: Ledger = undefined;
+    led.init_genesis();
+    var vol: u64 = 0;
+    var i: u32 = 0;
+    while (i < expect_n) : (i += 1) {
+        const tx = by_id[i] orelse return error.MissingTx;
+        try led.apply(tx);
+        vol += tx.amount;
+    }
+    return .{ .ledger = led, .volume = vol };
+}
+
+fn oracle_ledger() !struct { sha3: [32]u8, volume: u64 } {
+    var led: Ledger = undefined;
+    led.init_genesis();
+    var vol: u64 = 0;
+    var i: u32 = 0;
+    while (i < total_txs) : (i += 1) {
+        const tx = make_tx(i);
+        try led.apply(tx);
+        vol += tx.amount;
+    }
+    return .{ .sha3 = led.digest(), .volume = vol };
+}
+
+fn run_clear_crash(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    assert((try vault.recover_and_resume(store, true)) == 48);
+    var rec = try rebuild_ledger(store, 48);
+
+    const w2 = [_]BatchSpec{.{ .start_id = 48, .count = 16 }};
+    assert((try recv_tx_wave(io, self_exe, vault, &rec.ledger, &w2)) == 16);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 19, garden);
+    return 42;
+}
+
+fn run_clear_recover(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+    }
+    try store.init(raw);
+    assert((try vault.recover_and_resume(store, false)) == 64);
+    var rec = try rebuild_ledger(store, 64);
+    _ = try vault.demote_to_ram();
+    _ = try vault.promote_to_vn();
+
+    const w3 = [_]BatchSpec{.{ .start_id = 64, .count = 24 }};
+    assert((try recv_tx_wave(io, self_exe, vault, &rec.ledger, &w3)) == 24);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+    return 0;
+}
+
+fn run_clear(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        print("REFUSED PathTooLong{c}", .{nl});
+        return 1;
+    }
+
+    // Wave 1: 2 concurrent OS participants stream 48 conserved settlements!
+    const raw1 = try garden.alloc(u8, ram.garden_bytes);
+    const store1 = try garden.create(ram.RamFractalGarden);
+    try store1.init(raw1);
+    const wal1 = try garden.alloc(u8, wal.wal_buf_bytes);
+    const v1 = try garden.create(wal.VnFractalVault);
+    v1.init(store1, wal1, .vn_durable);
+    var led1: Ledger = undefined;
+    led1.init_genesis();
+    const w1 = [_]BatchSpec{
+        .{ .start_id = 0, .count = 24 },
+        .{ .start_id = 24, .count = 24 },
+    };
+    assert((try recv_tx_wave(io, self_exe, v1, &led1, &w1)) == 48);
+    _ = try v1.checkpoint();
+    _ = try v1.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+
+    // Plant pre-rename orphan `.tmp`.
+    var tmp_buf: [wal.max_disk_path_bytes + 4]u8 = undefined;
+    @memcpy(tmp_buf[0..wal_path.len], wal_path);
+    @memcpy(tmp_buf[wal_path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. wal_path.len + 4];
+    {
+        var tf = try std.Io.Dir.cwd().createFile(
+            io,
+            tmp_path,
+            .{ .truncate = true },
+        );
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN-DIMEROLL-TMP");
+    }
+
+    // Wave 2: Crashing clearinghouse child (cleans orphan, +16, exits 42).
+    const argv2 = [_][]const u8{ self_exe, "--clear-crash", wal_path };
+    var ch2 = try std.process.spawn(io, .{ .argv = &argv2 });
+    const t2 = try ch2.wait(io);
+    switch (t2) {
+        .exited => |c| if (c != 42) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Wave 3: Recovering clearinghouse child (TornFrame, compacts, +24).
+    const argv3 = [_][]const u8{ self_exe, "--clear-recover", wal_path };
+    var ch3 = try std.process.spawn(io, .{ .argv = &argv3 });
+    const t3 = try ch3.wait(io);
+    switch (t3) {
+        .exited => |c| if (c != 0) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Final Audit: cold strict load + single-SB survival + oracle parity!
+    const raw_f = try garden.alloc(u8, ram.garden_bytes);
+    const store_f = try garden.create(ram.RamFractalGarden);
+    try store_f.init(raw_f);
+    const wal_f = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vf = try garden.create(wal.VnFractalVault);
+    const dbytes = try vf.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_f,
+        store_f,
+        garden,
+    );
+    assert((try vf.recover_and_resume(store_f, true)) == total_txs);
+
+    const saved_sb0 = vf.sb[0];
+    vf.sb[0].magic ^= 0xffff;
+    assert((try vf.active_superblock()).seq > 0);
+    vf.sb[0] = saved_sb0;
+
+    const got = try rebuild_ledger(store_f, total_txs);
+    const supply = try got.ledger.check_conservation();
+    assert(supply == grand_supply);
+    const got_sha = got.ledger.digest();
+    const want = try oracle_ledger();
+    if (got.volume != want.volume or !std.mem.eql(u8, &got_sha, &want.sha3)) {
+        return error.ParityMismatch;
+    }
+
+    const hex = std.fmt.bytesToHex(got_sha[0..8], .lower);
+    print(
+        "CLEARING_OK procs=7 txs=88 supply={d} drift=0 vol={d} " ++
+            "disk_bytes={d} crash=42 orphan_cleaned=1 sb_survived=1 " ++
+            "sha3={s}{c}",
+        .{ supply, got.volume, dbytes, hex, nl },
+    );
+    return 0;
+}
+
+fn run_selftest(io: std.Io, garden: std.mem.Allocator) !u8 {
+    var refusals: u32 = 0;
+
+    // 1. Wire tx & ACK refusals (4).
+    var tbuf: [tx_bytes]u8 = undefined;
+    const tx0 = make_tx(0);
+    encode_tx(tx0, &tbuf);
+    const dec = try decode_tx(&tbuf);
+    assert(dec.tx_id == 0 and dec.amount == tx0.amount);
+
+    if (decode_tx(tbuf[0..40])) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadTxLen);
+        refusals += 1;
+    }
+    tbuf[0] ^= 0x01;
+    if (decode_tx(&tbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadTxMagic);
+        refusals += 1;
+    }
+    tbuf[0] ^= 0x01;
+    tbuf[20] ^= 0x80;
+    if (decode_tx(&tbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadTxTag);
+        refusals += 1;
+    }
+    var abuf: [ack_bytes]u8 = undefined;
+    encode_ack(0, &abuf);
+    assert((try decode_ack(&abuf)) == 0);
+    abuf[10] ^= 0x04;
+    if (decode_ack(&abuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+
+    // 2. Ledger invariant refusals (3): SelfTransfer, InvalidToken, Overdraft!
+    var led: Ledger = undefined;
+    led.init_genesis();
+    var bad = tx0;
+    bad.to_g = bad.from_g;
+    if (led.apply(bad)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.SelfTransfer);
+        refusals += 1;
+    }
+    bad = tx0;
+    bad.token = 9;
+    if (led.apply(bad)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.InvalidToken);
+        refusals += 1;
+    }
+    bad = tx0;
+    bad.amount = init_balance + 1;
+    if (led.apply(bad)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.InsufficientFunds);
+        refusals += 1;
+    }
+    assert((try led.check_conservation()) == grand_supply);
+
+    // 3. Ring-0 WAL torn tail + dual-SB refusals (2 -> 9 total).
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    encode_tx(tx0, &tbuf);
+    _ = try vault.put(key_prefix, &tbuf);
+    _ = try vault.checkpoint();
+    const st_wal = "/tmp/dimeroll_sock_st.wal";
+    _ = try vault.save_disk_atomic(io, st_wal, &disk_magic, 17, garden);
+    defer std.Io.Dir.cwd().deleteFile(io, st_wal) catch {};
+    _ = try vault.load_disk_verified(
+        io,
+        st_wal,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    try store.init(raw);
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+        refusals += 1;
+    }
+    vault.sb[0].magic ^= 0xffff;
+    vault.sb[1].magic ^= 0xffff;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        return run_selftest(io, garden);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--clear")) {
+        return run_clear(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--clear-crash")) {
+        return run_clear_crash(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--clear-recover")) {
+        return run_clear_recover(io, garden, args[0], args[2]);
+    }
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--participant")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const st = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const ct = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        if (port == 0 or ct == 0 or st + ct > total_txs) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        return run_participant(port, st, ct);
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

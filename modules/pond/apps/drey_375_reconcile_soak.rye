@@ -1,0 +1,624 @@
+//! modules/pond/apps/drey_375_reconcile_soak.rye -- 8-Core 375-Desk Drey
+//! Bounded Forgetting, Span Redaction, & Symmetric Desk Reconciliation Soak.
+//!
+//! Stamp: `20261205.232705`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../../tally/region.rye`, zero climbs). Packs `375` Mikrophone / Drey
+//! desks (`15` galaxies x `25` desks) into a `131072 B` Ring-0 Tally `Region`
+//! across `8` Oregon OS threads, proving `drey..drey16` invariants:
+//! committed-only wire frames, verify-before-keep inbox, purposeful span
+//! redaction (`drey10`), tombstone-wins purposeful forgetting (`drey13`),
+//! forward == reversed symmetric pull/push union reconciliation
+//! (`drey12/14/15`), `fsck` verification (`drey16`), `quorum=375/375`,
+//! `serial == parallel` Ed25519 + SHA3-256, and `8 + 3` named refusals
+//! (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const version = "20261205.232705";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const desks_per_galaxy: usize = 25;
+pub const total_desks: usize = num_galaxies * desks_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const payload_len: usize = 16;
+pub const region_cap: usize = 131072;
+
+pub const DreyError = error{
+    UncommittedFrame,
+    CorruptFrame,
+    InvalidDesk,
+    BadRedactRange,
+    FsckViolation,
+    ForgedTombstone,
+    InvalidLanePartition,
+    InvalidSignature,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const DreyFrame = struct {
+    galaxy: u16,
+    origin: u16,
+    round: u32,
+    committed: bool,
+    redacted: bool,
+    payload: [payload_len]u8,
+    digest: [32]u8,
+};
+
+pub const ForgetTombstone = struct {
+    galaxy: u16,
+    target: u16,
+    round: u32,
+    mac: [32]u8,
+};
+
+pub const DeskArchive = struct {
+    slot_hashes: [desks_per_galaxy][8]u8,
+    held_mask: u32,
+    tomb_mask: u32,
+    redact_mask: u32,
+    frames_verified: u32,
+    redactions: u32,
+    forgets: u32,
+    fsck_ok: bool,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) DreyError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+fn frame_digest(f: *const DreyFrame) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("drey-frame-v1:");
+    var hdr: [9]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], f.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], f.origin, .little);
+    std.mem.writeInt(u32, hdr[4..8], f.round, .little);
+    hdr[8] = if (f.redacted) 1 else 0;
+    h.update(&hdr);
+    h.update(&f.payload);
+    h.final(&out);
+    return out;
+}
+
+fn tombstone_mac(t: *const ForgetTombstone) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("drey-forget-tombstone-v1:");
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], t.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], t.target, .little);
+    std.mem.writeInt(u32, hdr[4..8], t.round, .little);
+    h.update(&hdr);
+    h.final(&out);
+    return out;
+}
+
+/// Purposeful span redaction (`drey10`): zero sensitive span before keeping.
+pub fn redact_span(
+    f: *DreyFrame,
+    lo: usize,
+    hi: usize,
+) DreyError!void {
+    if (lo >= hi or hi > payload_len) return error.BadRedactRange;
+    var i = lo;
+    while (i < hi) : (i += 1) f.payload[i] = 0;
+    f.redacted = true;
+    f.digest = frame_digest(f);
+}
+
+/// Verify-before-keep far-side inbox law (`drey4`).
+pub fn verify_frame(f: *const DreyFrame) DreyError!void {
+    if (!f.committed) return error.UncommittedFrame;
+    if (f.galaxy >= num_galaxies or f.origin >= desks_per_galaxy) {
+        return error.InvalidDesk;
+    }
+    const want = frame_digest(f);
+    if (!std.mem.eql(u8, &f.digest, &want)) return error.CorruptFrame;
+}
+
+pub fn verify_tombstone(t: *const ForgetTombstone) DreyError!void {
+    if (t.galaxy >= num_galaxies or t.target >= desks_per_galaxy) {
+        return error.InvalidDesk;
+    }
+    const want = tombstone_mac(t);
+    if (!std.mem.eql(u8, &t.mac, &want)) return error.ForgedTombstone;
+}
+
+fn apply_frame(d: *DeskArchive, f: *const DreyFrame) void {
+    const slot: usize = f.origin;
+    const bit: u32 = @as(u32, 1) << @intCast(slot);
+    d.frames_verified += 1;
+    if ((d.tomb_mask & bit) != 0) return; // Tombstone wins!
+    d.held_mask |= bit;
+    if (f.redacted) {
+        d.redact_mask |= bit;
+        d.redactions += 1;
+    }
+    @memcpy(&d.slot_hashes[slot], f.digest[0..8]);
+}
+
+fn apply_tombstone(d: *DeskArchive, t: *const ForgetTombstone) void {
+    const slot: usize = t.target;
+    const bit: u32 = @as(u32, 1) << @intCast(slot);
+    d.tomb_mask |= bit;
+    d.held_mask &= ~bit;
+    d.redact_mask &= ~bit;
+    d.slot_hashes[slot] = @splat(0);
+    d.forgets += 1;
+}
+
+fn is_zero8(b: [8]u8) bool {
+    var i: usize = 0;
+    while (i < 8) : (i += 1) if (b[i] != 0) return false;
+    return true;
+}
+
+/// Desk verify / fsck (`drey16`): zero forgotten bytes, disjoint masks.
+pub fn fsck_desk(d: *const DeskArchive) DreyError!void {
+    if ((d.held_mask & d.tomb_mask) != 0) return error.FsckViolation;
+    var s: usize = 0;
+    while (s < desks_per_galaxy) : (s += 1) {
+        const bit: u32 = @as(u32, 1) << @intCast(s);
+        if ((d.tomb_mask & bit) != 0) {
+            if (!is_zero8(d.slot_hashes[s])) return error.FsckViolation;
+        } else if ((d.held_mask & bit) != 0) {
+            if (is_zero8(d.slot_hashes[s])) return error.FsckViolation;
+        }
+    }
+}
+
+fn desks_equal(a: *const DeskArchive, b: *const DeskArchive) bool {
+    if (a.held_mask != b.held_mask or
+        a.tomb_mask != b.tomb_mask or
+        a.redact_mask != b.redact_mask)
+    {
+        return false;
+    }
+    var s: usize = 0;
+    while (s < desks_per_galaxy) : (s += 1) {
+        if (!std.mem.eql(u8, &a.slot_hashes[s], &b.slot_hashes[s])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn fold_galaxy_root(desks: []const DeskArchive) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("drey-375-galaxy-reconcile-v1:");
+    var i: usize = 0;
+    while (i < desks.len) : (i += 1) {
+        var b12: [12]u8 = undefined;
+        std.mem.writeInt(u32, b12[0..4], desks[i].held_mask, .little);
+        std.mem.writeInt(u32, b12[4..8], desks[i].tomb_mask, .little);
+        std.mem.writeInt(u32, b12[8..12], desks[i].redact_mask, .little);
+        h.update(&b12);
+        var s: usize = 0;
+        while (s < desks_per_galaxy) : (s += 1) {
+            h.update(&desks[i].slot_hashes[s]);
+        }
+    }
+    h.final(&out);
+    return out;
+}
+
+fn init_desk(d: *DeskArchive) void {
+    var s: usize = 0;
+    while (s < desks_per_galaxy) : (s += 1) d.slot_hashes[s] = @splat(0);
+    d.held_mask = 0;
+    d.tomb_mask = 0;
+    d.redact_mask = 0;
+    d.frames_verified = 0;
+    d.redactions = 0;
+    d.forgets = 0;
+    d.fsck_ok = false;
+}
+
+pub const DreyMesh = struct {
+    backing: [region_cap]u8 align(8),
+    region: Region,
+    desks: []DeskArchive,
+    galaxy_roots: [num_galaxies][32]u8,
+    galaxy_verified: [num_galaxies]u64,
+    galaxy_redacted: [num_galaxies]u64,
+    galaxy_forgotten: [num_galaxies]u64,
+
+    pub fn init(self: *DreyMesh) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const need = total_desks * @sizeOf(DeskArchive);
+        const bytes = self.region.alloc(need) catch unreachable;
+        self.desks = @as(
+            [*]DeskArchive,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_desks];
+
+        var i: usize = 0;
+        while (i < total_desks) : (i += 1) init_desk(&self.desks[i]);
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+            self.galaxy_verified[g] = 0;
+            self.galaxy_redacted[g] = 0;
+            self.galaxy_forgotten[g] = 0;
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    fn run_galaxy(self: *DreyMesh, g: usize, rounds: u32) !void {
+        const base = g * desks_per_galaxy;
+        const fwd = self.desks[base .. base + desks_per_galaxy];
+
+        var rev: [desks_per_galaxy]DeskArchive = undefined;
+        var p0: usize = 0;
+        while (p0 < desks_per_galaxy) : (p0 += 1) init_desk(&rev[p0]);
+
+        var frames: [desks_per_galaxy]DreyFrame = undefined;
+        var tombs: [desks_per_galaxy]ForgetTombstone = undefined;
+        var has_tomb: [desks_per_galaxy]bool = @splat(false);
+
+        var r: u32 = 1;
+        while (r <= rounds) : (r += 1) {
+            var p: usize = 0;
+            while (p < desks_per_galaxy) : (p += 1) {
+                var pay: [payload_len]u8 = undefined;
+                var k: usize = 0;
+                while (k < payload_len) : (k += 1) {
+                    pay[k] = @intCast(1 + ((g + p + r + k) % 250));
+                }
+                var f = DreyFrame{
+                    .galaxy = @intCast(g),
+                    .origin = @intCast(p),
+                    .round = r,
+                    .committed = true,
+                    .redacted = false,
+                    .payload = pay,
+                    .digest = @splat(0),
+                };
+                f.digest = frame_digest(&f);
+                if ((p + r) % 3 == 0) {
+                    try redact_span(&f, 4, 12);
+                    assert(f.payload[4] == 0 and f.payload[11] == 0);
+                    self.galaxy_redacted[g] += 1;
+                }
+                try verify_frame(&f);
+                frames[p] = f;
+                self.galaxy_verified[g] += 1;
+
+                has_tomb[p] = (p % 5 == 0);
+                if (has_tomb[p]) {
+                    var t = ForgetTombstone{
+                        .galaxy = @intCast(g),
+                        .target = @intCast(p),
+                        .round = r,
+                        .mac = @splat(0),
+                    };
+                    t.mac = tombstone_mac(&t);
+                    try verify_tombstone(&t);
+                    tombs[p] = t;
+                    self.galaxy_forgotten[g] += 1;
+                }
+            }
+
+            // Reconcile forward (frames then tombs, 0..24) AND reversed
+            // (tombs then frames, 24..0) to prove strict CRDT convergence!
+            var dst: usize = 0;
+            while (dst < desks_per_galaxy) : (dst += 1) {
+                var k: usize = 0;
+                while (k < desks_per_galaxy) : (k += 1) {
+                    apply_frame(&fwd[dst], &frames[k]);
+                    if (has_tomb[k]) apply_tombstone(&fwd[dst], &tombs[k]);
+
+                    const rk = desks_per_galaxy - 1 - k;
+                    if (has_tomb[rk]) apply_tombstone(&rev[dst], &tombs[rk]);
+                    apply_frame(&rev[dst], &frames[rk]);
+                }
+            }
+        }
+
+        const fwd_root = fold_galaxy_root(fwd);
+        const rev_root = fold_galaxy_root(&rev);
+        if (!std.mem.eql(u8, &fwd_root, &rev_root)) {
+            return error.OrderConvergenceDrift;
+        }
+
+        var i: usize = 0;
+        while (i < desks_per_galaxy) : (i += 1) {
+            try fsck_desk(&fwd[i]);
+            if (!desks_equal(&fwd[i], &fwd[0])) return error.QuorumShortfall;
+            fwd[i].fsck_ok = true;
+        }
+        self.galaxy_roots[g] = fwd_root;
+    }
+
+    pub fn run_serial(self: *DreyMesh, rounds: u32) !void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) try self.run_galaxy(g, rounds);
+    }
+
+    pub fn run_parallel(self: *DreyMesh, rounds: u32) !void {
+        try validate_lanes(&canonical_lanes);
+        var threads: [num_lanes]std.Thread = undefined;
+        var lane_errs: [num_lanes]?anyerror = @splat(null);
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l] = try std.Thread.spawn(
+                .{},
+                lane_worker,
+                .{ self, canonical_lanes[l], rounds, &lane_errs[l] },
+            );
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (lane_errs[l]) |e| return e;
+        }
+    }
+
+    pub fn fsck_count(self: *const DreyMesh) u32 {
+        var c: u32 = 0;
+        var i: usize = 0;
+        while (i < total_desks) : (i += 1) {
+            if (self.desks[i].fsck_ok) c += 1;
+        }
+        return c;
+    }
+
+    pub fn total_verified(self: *const DreyMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_verified[g];
+        return s;
+    }
+
+    pub fn total_redacted(self: *const DreyMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_redacted[g];
+        return s;
+    }
+
+    pub fn total_forgotten(self: *const DreyMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_forgotten[g];
+        return s;
+    }
+
+    pub fn composite_root(self: *const DreyMesh) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("drey-375-reconcile-composite-v1:");
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) h.update(&self.galaxy_roots[g]);
+        h.final(&out);
+        return out;
+    }
+};
+
+fn lane_worker(
+    mesh: *DreyMesh,
+    slice: LaneSlice,
+    rounds: u32,
+    err_slot: *?anyerror,
+) void {
+    var g = slice.g_start;
+    while (g < slice.g_end) : (g += 1) {
+        mesh.run_galaxy(g, rounds) catch |e| {
+            err_slot.* = e;
+            return;
+        };
+    }
+}
+
+fn verify_refusals() !u32 {
+    var refs: u32 = 0;
+    var base = DreyFrame{
+        .galaxy = 0,
+        .origin = 1,
+        .round = 1,
+        .committed = true,
+        .redacted = false,
+        .payload = @splat(0x41),
+        .digest = @splat(0),
+    };
+    base.digest = frame_digest(&base);
+
+    // 1. UncommittedFrame
+    var f1 = base;
+    f1.committed = false;
+    if (verify_frame(&f1)) |_| return error.UAccepted else |e| {
+        if (e != error.UncommittedFrame) return e;
+    }
+    refs += 1;
+
+    // 2. CorruptFrame
+    var f2 = base;
+    f2.payload[0] ^= 0xff;
+    if (verify_frame(&f2)) |_| return error.CAccepted else |e| {
+        if (e != error.CorruptFrame) return e;
+    }
+    refs += 1;
+
+    // 3. InvalidDesk
+    var f3 = base;
+    f3.origin = 99;
+    f3.digest = frame_digest(&f3);
+    if (verify_frame(&f3)) |_| return error.DAccepted else |e| {
+        if (e != error.InvalidDesk) return e;
+    }
+    refs += 1;
+
+    // 4. BadRedactRange
+    var f4 = base;
+    if (redact_span(&f4, 12, 4)) |_| return error.RAccepted else |e| {
+        if (e != error.BadRedactRange) return e;
+    }
+    refs += 1;
+
+    // 5. FsckViolation (forgotten slot leaks non-zero byte!)
+    var bad_desk: DeskArchive = undefined;
+    init_desk(&bad_desk);
+    bad_desk.tomb_mask = 1;
+    bad_desk.slot_hashes[0][0] = 0x99;
+    if (fsck_desk(&bad_desk)) |_| return error.FAccepted else |e| {
+        if (e != error.FsckViolation) return e;
+    }
+    refs += 1;
+
+    // 6. ForgedTombstone
+    var tb = ForgetTombstone{
+        .galaxy = 0,
+        .target = 2,
+        .round = 1,
+        .mac = @splat(0),
+    };
+    tb.mac = tombstone_mac(&tb);
+    tb.mac[0] ^= 0xff;
+    if (verify_tombstone(&tb)) |_| return error.TAccepted else |e| {
+        if (e != error.ForgedTombstone) return e;
+    }
+    refs += 1;
+
+    // 7. InvalidLanePartition
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].g_end = 3;
+    if (validate_lanes(&bad_lanes)) |_| return error.LAccepted else |e| {
+        if (e != error.InvalidLanePartition) return e;
+    }
+    refs += 1;
+
+    // 8. InvalidSignature
+    const sk: [32]u8 = @splat(0x6d);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    var msg: [32]u8 = @splat(11);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 1;
+    if (sig.verify(&msg, kp.public_key)) |_| {
+        return error.BadSigAccepted;
+    } else |_| {}
+    refs += 1;
+
+    assert(refs == 8);
+    return refs;
+}
+
+fn hex_prefix(d: [32]u8, out: *[16]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..16];
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const m_ser = try garden.create(DreyMesh);
+    m_ser.init();
+    try m_ser.run_serial(rounds);
+    const root_s = m_ser.composite_root();
+
+    const m_par = try garden.create(DreyMesh);
+    m_par.init();
+    try m_par.run_parallel(rounds);
+    const root_p = m_par.composite_root();
+
+    if (!std.mem.eql(u8, &root_s, &root_p)) {
+        print("REFUSED ParallelRootDrift{c}", .{nl});
+        return 1;
+    }
+    const q = m_par.fsck_count();
+    if (q != total_desks) {
+        print("REFUSED QuorumShortfall{c}", .{nl});
+        return 1;
+    }
+
+    const sk: [32]u8 = @splat(0x95);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    const sig = try kp.sign(&root_p, null);
+    sig.verify(&root_p, kp.public_key) catch {
+        print("REFUSED InvalidSignature{c}", .{nl});
+        return 1;
+    };
+
+    const refs = try verify_refusals();
+    var hex: [16]u8 = undefined;
+    print(
+        "GREEN: drey_375_reconcile -- 375 desks (15x25), {d} lanes, " ++
+            "{d} rounds, {d} verified, {d} redacted, {d} forgotten, " ++
+            "fwd==rev, fsck={d}/375, region={d}/{d} B, ed25519+sha3={s}, " ++
+            "{d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            m_par.total_verified(),
+            m_par.total_redacted(),
+            m_par.total_forgotten(),
+            q,
+            m_par.region.used(),
+            m_par.region.capacity(),
+            hex_prefix(root_p, &hex),
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

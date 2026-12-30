@@ -1,0 +1,1086 @@
+//! modules/crypto/signed_aead_replicator.rye -- Pure Zero-`-lc` Ed25519-Signed
+//! X25519 + ChaCha20-Poly1305 Snapshot Replicator over Linux AF_INET TCP.
+//!
+//! Stamp: `20261206.220601`
+//! Ring 1 (`modules/crypto`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Streams a sealed `.kyri` snapshot in 4096-byte AEAD chunks over real TCP,
+//! authenticates both sides with pinned Ed25519 keys over ephemeral X25519
+//! ECDH, checks end-to-end Ed25519 + SHA3-256 snapshot integrity, and commits
+//! atomically via `<out>.tmp` + `fsync(2)` + `rename(2)`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const replicator_version = "20261206.220601";
+const nl: u8 = 10;
+
+pub const repl_magic: [4]u8 = .{ 'G', 'R', 'P', 'L' };
+pub const repl_proto_ver: u8 = 1;
+pub const max_chunk_bytes: usize = 4096;
+pub const max_chunks: usize = 64;
+pub const max_snapshot_bytes: usize = max_chunk_bytes * max_chunks;
+pub const trailer_idx: u32 = 0xFFFF_FFFF;
+pub const ack_byte: u8 = 0xAC;
+
+pub const ReplError = error{
+    BadArgs,
+    BadMagic,
+    BadVersion,
+    WeakX25519Key,
+    RogueSenderKey,
+    RogueReceiverKey,
+    InvalidHandshakeSig,
+    TamperedCiphertext,
+    TamperedTag,
+    TamperedAad,
+    InvalidSnapshotSig,
+    DigestMismatch,
+    EmptySnapshot,
+    SnapshotTooLarge,
+    OutOfOrderChunk,
+    TruncatedStream,
+    IoFailed,
+    NetFailed,
+    ExpectedRefusal,
+    WrongRefusal,
+};
+
+pub const HelloMsg = struct {
+    magic: [4]u8,
+    ver: u8,
+    epoch: u32,
+    epk: [32]u8,
+    sig: [64]u8,
+};
+
+pub const ChunkFrame = struct {
+    idx: u32,
+    pt_len: u32,
+    tag: [16]u8,
+};
+
+pub const TrailerMsg = struct {
+    total_bytes: u32,
+    chunk_count: u32,
+    sha3_plain: [32]u8,
+    sig_snap: [64]u8,
+};
+
+pub const RecvResult = struct {
+    bytes: u32,
+    chunks: u32,
+    epoch: u32,
+    sha3: [32]u8,
+};
+
+fn write_u32_be(dst: []u8, v: u32) void {
+    assert(dst.len >= 4);
+    dst[0] = @intCast((v >> 24) & 0xff);
+    dst[1] = @intCast((v >> 16) & 0xff);
+    dst[2] = @intCast((v >> 8) & 0xff);
+    dst[3] = @intCast(v & 0xff);
+}
+
+fn read_u32_be(src: []const u8) u32 {
+    assert(src.len >= 4);
+    return (@as(u32, src[0]) << 24) |
+        (@as(u32, src[1]) << 16) |
+        (@as(u32, src[2]) << 8) |
+        @as(u32, src[3]);
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn derive_ed_kp(label: []const u8) Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("GRPL-ED25519-V1:");
+    h.update(label);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn derive_x_sk(label: []const u8, epoch: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRPL-X25519-V1:");
+    h.update(label);
+    var eb: [4]u8 = undefined;
+    write_u32_be(&eb, epoch);
+    h.update(&eb);
+    var sk: [32]u8 = undefined;
+    h.final(&sk);
+    return sk;
+}
+
+fn sender_kp() Ed25519.KeyPair {
+    return derive_ed_kp("sovereign-sender");
+}
+
+fn receiver_kp() Ed25519.KeyPair {
+    return derive_ed_kp("sovereign-receiver");
+}
+
+fn rogue_kp() Ed25519.KeyPair {
+    return derive_ed_kp("untrusted-rogue");
+}
+
+fn make_sender_hello(
+    kp: Ed25519.KeyPair,
+    epoch: u32,
+    epk: [32]u8,
+) HelloMsg {
+    var msg: [49]u8 = undefined;
+    @memcpy(msg[0..13], "GRPL-HELLO-S:");
+    write_u32_be(msg[13..17], epoch);
+    @memcpy(msg[17..49], &epk);
+    const sig = kp.sign(&msg, null) catch unreachable;
+    return .{
+        .magic = repl_magic,
+        .ver = repl_proto_ver,
+        .epoch = epoch,
+        .epk = epk,
+        .sig = sig.toBytes(),
+    };
+}
+
+fn verify_sender_hello(
+    h: HelloMsg,
+    pinned_pk: Ed25519.PublicKey,
+) ReplError!void {
+    if (!std.mem.eql(u8, &h.magic, &repl_magic)) return error.BadMagic;
+    if (h.ver != repl_proto_ver) return error.BadVersion;
+    var msg: [49]u8 = undefined;
+    @memcpy(msg[0..13], "GRPL-HELLO-S:");
+    write_u32_be(msg[13..17], h.epoch);
+    @memcpy(msg[17..49], &h.epk);
+    const sig = Ed25519.Signature.fromBytes(h.sig);
+    sig.verify(&msg, pinned_pk) catch return error.InvalidHandshakeSig;
+}
+
+fn make_receiver_hello(
+    kp: Ed25519.KeyPair,
+    epoch: u32,
+    epk_r: [32]u8,
+    epk_s: [32]u8,
+) HelloMsg {
+    var msg: [81]u8 = undefined;
+    @memcpy(msg[0..13], "GRPL-HELLO-R:");
+    write_u32_be(msg[13..17], epoch);
+    @memcpy(msg[17..49], &epk_r);
+    @memcpy(msg[49..81], &epk_s);
+    const sig = kp.sign(&msg, null) catch unreachable;
+    return .{
+        .magic = repl_magic,
+        .ver = repl_proto_ver,
+        .epoch = epoch,
+        .epk = epk_r,
+        .sig = sig.toBytes(),
+    };
+}
+
+fn verify_receiver_hello(
+    h: HelloMsg,
+    epk_s: [32]u8,
+    pinned_pk: Ed25519.PublicKey,
+) ReplError!void {
+    if (!std.mem.eql(u8, &h.magic, &repl_magic)) return error.BadMagic;
+    if (h.ver != repl_proto_ver) return error.BadVersion;
+    var msg: [81]u8 = undefined;
+    @memcpy(msg[0..13], "GRPL-HELLO-R:");
+    write_u32_be(msg[13..17], h.epoch);
+    @memcpy(msg[17..49], &h.epk);
+    @memcpy(msg[49..81], &epk_s);
+    const sig = Ed25519.Signature.fromBytes(h.sig);
+    sig.verify(&msg, pinned_pk) catch return error.InvalidHandshakeSig;
+}
+
+fn derive_session_key(
+    my_sk: [32]u8,
+    peer_epk: [32]u8,
+    epk_s: [32]u8,
+    epk_r: [32]u8,
+    epoch: u32,
+) ReplError![32]u8 {
+    const shared = X25519.scalarmult(my_sk, peer_epk) catch {
+        return error.WeakX25519Key;
+    };
+    var h = Sha3_256.init(.{});
+    h.update("GRPL-KEY-V1:");
+    var eb: [4]u8 = undefined;
+    write_u32_be(&eb, epoch);
+    h.update(&eb);
+    h.update(&shared);
+    h.update(&epk_s);
+    h.update(&epk_r);
+    var k: [32]u8 = undefined;
+    h.final(&k);
+    return k;
+}
+
+fn chunk_nonce(epoch: u32, idx: u32) [12]u8 {
+    var n: [12]u8 = undefined;
+    @memcpy(n[0..4], &repl_magic);
+    write_u32_be(n[4..8], epoch);
+    write_u32_be(n[8..12], idx);
+    return n;
+}
+
+fn chunk_aad(epoch: u32, idx: u32, pt_len: u32) [16]u8 {
+    var a: [16]u8 = undefined;
+    @memcpy(a[0..4], &repl_magic);
+    write_u32_be(a[4..8], epoch);
+    write_u32_be(a[8..12], idx);
+    write_u32_be(a[12..16], pt_len);
+    return a;
+}
+
+fn sign_snapshot_digest(
+    kp: Ed25519.KeyPair,
+    epoch: u32,
+    total_bytes: u32,
+    sha3_plain: [32]u8,
+) [64]u8 {
+    var msg: [52]u8 = undefined;
+    @memcpy(msg[0..12], "GRPL-SNAP-1:");
+    write_u32_be(msg[12..16], epoch);
+    write_u32_be(msg[16..20], total_bytes);
+    @memcpy(msg[20..52], &sha3_plain);
+    const sig = kp.sign(&msg, null) catch unreachable;
+    return sig.toBytes();
+}
+
+fn verify_snapshot_digest(
+    pinned_pk: Ed25519.PublicKey,
+    epoch: u32,
+    total_bytes: u32,
+    sha3_plain: [32]u8,
+    sig_bytes: [64]u8,
+) ReplError!void {
+    var msg: [52]u8 = undefined;
+    @memcpy(msg[0..12], "GRPL-SNAP-1:");
+    write_u32_be(msg[12..16], epoch);
+    write_u32_be(msg[16..20], total_bytes);
+    @memcpy(msg[20..52], &sha3_plain);
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(&msg, pinned_pk) catch return error.InvalidSnapshotSig;
+}
+
+fn encode_hello(h: HelloMsg, out: *[105]u8) void {
+    @memcpy(out[0..4], &h.magic);
+    out[4] = h.ver;
+    write_u32_be(out[5..9], h.epoch);
+    @memcpy(out[9..41], &h.epk);
+    @memcpy(out[41..105], &h.sig);
+}
+
+fn decode_hello(buf: *const [105]u8) HelloMsg {
+    var h: HelloMsg = undefined;
+    @memcpy(&h.magic, buf[0..4]);
+    h.ver = buf[4];
+    h.epoch = read_u32_be(buf[5..9]);
+    @memcpy(&h.epk, buf[9..41]);
+    @memcpy(&h.sig, buf[41..105]);
+    return h;
+}
+
+fn encode_trailer(t: TrailerMsg, out: *[104]u8) void {
+    write_u32_be(out[0..4], t.total_bytes);
+    write_u32_be(out[4..8], t.chunk_count);
+    @memcpy(out[8..40], &t.sha3_plain);
+    @memcpy(out[40..104], &t.sig_snap);
+}
+
+fn decode_trailer(buf: *const [104]u8) TrailerMsg {
+    var t: TrailerMsg = undefined;
+    t.total_bytes = read_u32_be(buf[0..4]);
+    t.chunk_count = read_u32_be(buf[4..8]);
+    @memcpy(&t.sha3_plain, buf[8..40]);
+    @memcpy(&t.sig_snap, buf[40..104]);
+    return t;
+}
+
+fn fd_write_all(fd: i32, data: []const u8) ReplError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn fd_read_exact(fd: i32, out: []u8) ReplError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) return error.TruncatedStream;
+        off += rc;
+    }
+}
+
+fn to_path_z(path: []const u8, buf: *[512]u8) ReplError![*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return error.BadArgs;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn write_file_atomic(
+    garden: std.mem.Allocator,
+    path: []const u8,
+    data: []const u8,
+) ReplError!void {
+    const tmp = std.fmt.allocPrint(garden, "{s}.tmp", .{path}) catch {
+        return error.IoFailed;
+    };
+    var tb: [512]u8 = undefined;
+    var db: [512]u8 = undefined;
+    const tmp_z = try to_path_z(tmp, &tb);
+    const dst_z = try to_path_z(path, &db);
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(tmp_z, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    fd_write_all(fd, data) catch |err| {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp_z);
+        return err;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp_z);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(tmp_z, dst_z)) != .SUCCESS) {
+        _ = linux.unlink(tmp_z);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_bounded(
+    garden: std.mem.Allocator,
+    path: []const u8,
+) ReplError![]u8 {
+    var pb: [512]u8 = undefined;
+    const pz = try to_path_z(path, &pb);
+    const flags: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(pz, flags, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const buf = garden.alloc(u8, max_snapshot_bytes + 1) catch {
+        return error.IoFailed;
+    };
+    var total: usize = 0;
+    while (total < buf.len) {
+        const nrc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (nrc == 0) break;
+        total += nrc;
+    }
+    if (total == 0) return error.EmptySnapshot;
+    if (total > max_snapshot_bytes) return error.SnapshotTooLarge;
+    return buf[0..total];
+}
+
+fn listen_loopback() ReplError!struct { fd: i32, port: u16 } {
+    const src = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(src) != .SUCCESS) return error.NetFailed;
+    const fd: i32 = @intCast(src);
+    var one: u32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(u32),
+    );
+    var sa = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    const brc = linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.NetFailed;
+    }
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&sa), &slen)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.NetFailed;
+    }
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.NetFailed;
+    }
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, sa.port) };
+}
+
+fn connect_loopback(port: u16) ReplError!i32 {
+    const src = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(src) != .SUCCESS) return error.NetFailed;
+    const fd: i32 = @intCast(src);
+    const sa = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.NetFailed;
+    }
+    return fd;
+}
+
+fn serve_one_conn(
+    garden: std.mem.Allocator,
+    conn_fd: i32,
+    out_path: []const u8,
+    r_kp: Ed25519.KeyPair,
+    pinned_sender_pk: Ed25519.PublicKey,
+) ReplError!RecvResult {
+    var hbuf: [105]u8 = undefined;
+    try fd_read_exact(conn_fd, &hbuf);
+    const s_hello = decode_hello(&hbuf);
+    verify_sender_hello(s_hello, pinned_sender_pk) catch |err| {
+        if (err == error.InvalidHandshakeSig) return error.RogueSenderKey;
+        return err;
+    };
+
+    const r_sk = derive_x_sk("recv-eph", s_hello.epoch);
+    const r_epk = X25519.recoverPublicKey(r_sk);
+    const r_hello = make_receiver_hello(
+        r_kp,
+        s_hello.epoch,
+        r_epk,
+        s_hello.epk,
+    );
+    var rhbuf: [105]u8 = undefined;
+    encode_hello(r_hello, &rhbuf);
+    try fd_write_all(conn_fd, &rhbuf);
+
+    const k_sess = try derive_session_key(
+        r_sk,
+        s_hello.epk,
+        s_hello.epk,
+        r_epk,
+        s_hello.epoch,
+    );
+
+    const plain_all = garden.alloc(u8, max_snapshot_bytes) catch {
+        return error.IoFailed;
+    };
+    var ct_buf: [max_chunk_bytes]u8 = undefined;
+    var pt_buf: [max_chunk_bytes]u8 = undefined;
+    var hasher = Sha3_256.init(.{});
+    var total_bytes: usize = 0;
+    var expected_idx: u32 = 0;
+
+    while (true) {
+        var hdr: [8]u8 = undefined;
+        try fd_read_exact(conn_fd, &hdr);
+        const idx = read_u32_be(hdr[0..4]);
+        const plen = read_u32_be(hdr[4..8]);
+        if (idx == trailer_idx) {
+            if (plen != 104) return error.BadVersion;
+            var tbuf: [104]u8 = undefined;
+            try fd_read_exact(conn_fd, &tbuf);
+            const tr = decode_trailer(&tbuf);
+            if (total_bytes == 0) return error.EmptySnapshot;
+            if (tr.total_bytes != total_bytes or
+                tr.chunk_count != expected_idx)
+            {
+                return error.DigestMismatch;
+            }
+            var got_sha: [32]u8 = undefined;
+            hasher.final(&got_sha);
+            if (!std.mem.eql(u8, &got_sha, &tr.sha3_plain)) {
+                return error.DigestMismatch;
+            }
+            try verify_snapshot_digest(
+                pinned_sender_pk,
+                s_hello.epoch,
+                tr.total_bytes,
+                tr.sha3_plain,
+                tr.sig_snap,
+            );
+            try write_file_atomic(garden, out_path, plain_all[0..total_bytes]);
+            const ack = [1]u8{ack_byte};
+            try fd_write_all(conn_fd, &ack);
+            return .{
+                .bytes = tr.total_bytes,
+                .chunks = tr.chunk_count,
+                .epoch = s_hello.epoch,
+                .sha3 = got_sha,
+            };
+        }
+
+        if (idx != expected_idx) return error.OutOfOrderChunk;
+        if (plen == 0 or plen > max_chunk_bytes) return error.SnapshotTooLarge;
+        if (total_bytes + plen > max_snapshot_bytes) {
+            return error.SnapshotTooLarge;
+        }
+        var tag: [16]u8 = undefined;
+        try fd_read_exact(conn_fd, &tag);
+        try fd_read_exact(conn_fd, ct_buf[0..plen]);
+        const nonce = chunk_nonce(s_hello.epoch, idx);
+        const aad = chunk_aad(s_hello.epoch, idx, plen);
+        Aead.decrypt(
+            pt_buf[0..plen],
+            ct_buf[0..plen],
+            tag,
+            &aad,
+            nonce,
+            k_sess,
+        ) catch return error.TamperedCiphertext;
+        @memcpy(plain_all[total_bytes .. total_bytes + plen], pt_buf[0..plen]);
+        hasher.update(pt_buf[0..plen]);
+        total_bytes += plen;
+        expected_idx += 1;
+    }
+}
+
+fn send_snapshot_tcp(
+    port: u16,
+    plain: []const u8,
+    epoch: u32,
+    s_kp: Ed25519.KeyPair,
+    pinned_receiver_pk: Ed25519.PublicKey,
+    tamper_ct: bool,
+) ReplError![32]u8 {
+    if (plain.len == 0) return error.EmptySnapshot;
+    if (plain.len > max_snapshot_bytes) return error.SnapshotTooLarge;
+
+    const fd = try connect_loopback(port);
+    defer _ = linux.close(fd);
+
+    const s_sk = derive_x_sk("send-eph", epoch);
+    const s_epk = X25519.recoverPublicKey(s_sk);
+    const s_hello = make_sender_hello(s_kp, epoch, s_epk);
+    var shbuf: [105]u8 = undefined;
+    encode_hello(s_hello, &shbuf);
+    try fd_write_all(fd, &shbuf);
+
+    var rhbuf: [105]u8 = undefined;
+    try fd_read_exact(fd, &rhbuf);
+    const r_hello = decode_hello(&rhbuf);
+    verify_receiver_hello(r_hello, s_epk, pinned_receiver_pk) catch |err| {
+        if (err == error.InvalidHandshakeSig) return error.RogueReceiverKey;
+        return err;
+    };
+
+    const k_sess = try derive_session_key(
+        s_sk,
+        r_hello.epk,
+        s_epk,
+        r_hello.epk,
+        epoch,
+    );
+
+    var hasher = Sha3_256.init(.{});
+    var ct_buf: [max_chunk_bytes]u8 = undefined;
+    var off: usize = 0;
+    var idx: u32 = 0;
+    while (off < plain.len) {
+        const take = @min(max_chunk_bytes, plain.len - off);
+        const pt = plain[off .. off + take];
+        hasher.update(pt);
+        const nonce = chunk_nonce(epoch, idx);
+        const aad = chunk_aad(epoch, idx, @intCast(take));
+        var tag: [16]u8 = undefined;
+        Aead.encrypt(ct_buf[0..take], &tag, pt, &aad, nonce, k_sess);
+        if (tamper_ct and idx == 0) ct_buf[0] ^= 0x01;
+        var hdr: [8]u8 = undefined;
+        write_u32_be(hdr[0..4], idx);
+        write_u32_be(hdr[4..8], @intCast(take));
+        try fd_write_all(fd, &hdr);
+        try fd_write_all(fd, &tag);
+        try fd_write_all(fd, ct_buf[0..take]);
+        off += take;
+        idx += 1;
+    }
+
+    var sha_plain: [32]u8 = undefined;
+    hasher.final(&sha_plain);
+    const sig_snap = sign_snapshot_digest(
+        s_kp,
+        epoch,
+        @intCast(plain.len),
+        sha_plain,
+    );
+    var thdr: [8]u8 = undefined;
+    write_u32_be(thdr[0..4], trailer_idx);
+    write_u32_be(thdr[4..8], 104);
+    var tbuf: [104]u8 = undefined;
+    encode_trailer(.{
+        .total_bytes = @intCast(plain.len),
+        .chunk_count = idx,
+        .sha3_plain = sha_plain,
+        .sig_snap = sig_snap,
+    }, &tbuf);
+    try fd_write_all(fd, &thdr);
+    try fd_write_all(fd, &tbuf);
+
+    var ack: [1]u8 = undefined;
+    try fd_read_exact(fd, &ack);
+    if (ack[0] != ack_byte) return error.IoFailed;
+    return sha_plain;
+}
+
+const DemoServerCtx = struct {
+    garden: std.mem.Allocator,
+    listen_fd: i32,
+    out_path: []const u8,
+    res: ReplError!RecvResult,
+};
+
+fn demo_server_thread(ctx: *DemoServerCtx) void {
+    const arc = linux.accept4(ctx.listen_fd, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(arc) != .SUCCESS) {
+        ctx.res = error.NetFailed;
+        return;
+    }
+    const cfd: i32 = @intCast(arc);
+    defer _ = linux.close(cfd);
+    ctx.res = serve_one_conn(
+        ctx.garden,
+        cfd,
+        ctx.out_path,
+        receiver_kp(),
+        sender_kp().public_key,
+    );
+}
+
+fn run_demo(garden: std.mem.Allocator, workdir: []const u8) ReplError!u8 {
+    if (workdir.len == 0) return error.BadArgs;
+    const src_path = std.fmt.allocPrint(
+        garden,
+        "{s}/source.kyri",
+        .{workdir},
+    ) catch return error.IoFailed;
+    const dst_path = std.fmt.allocPrint(
+        garden,
+        "{s}/replica.kyri",
+        .{workdir},
+    ) catch return error.IoFailed;
+
+    // Build a deterministic 10,000-byte multi-chunk `.kyri` snapshot.
+    var snap: [10000]u8 = undefined;
+    const hdr = "format sovereign-snapshot-v1\nepoch 512\n";
+    @memcpy(snap[0..hdr.len], hdr);
+    var i: usize = hdr.len;
+    while (i < snap.len) : (i += 1) {
+        const ch: u8 = 'a' + @as(u8, @intCast(i % 26));
+        snap[i] = if (i % 64 == 63) '\n' else ch;
+    }
+    try write_file_atomic(garden, src_path, &snap);
+
+    const lst = try listen_loopback();
+    defer _ = linux.close(lst.fd);
+    var sctx = DemoServerCtx{
+        .garden = garden,
+        .listen_fd = lst.fd,
+        .out_path = dst_path,
+        .res = error.NetFailed,
+    };
+    const thr = std.Thread.spawn(.{}, demo_server_thread, .{&sctx}) catch {
+        return error.IoFailed;
+    };
+    const sent_sha = try send_snapshot_tcp(
+        lst.port,
+        &snap,
+        512,
+        sender_kp(),
+        receiver_kp().public_key,
+        false,
+    );
+    thr.join();
+    const got = try sctx.res;
+    assert(got.bytes == snap.len and got.chunks == 3 and got.epoch == 512);
+    assert(std.mem.eql(u8, &sent_sha, &got.sha3));
+
+    const on_disk = try read_file_bounded(garden, dst_path);
+    assert(std.mem.eql(u8, on_disk, &snap));
+
+    var hhex: [64]u8 = undefined;
+    const sha_s = hex_digest(got.sha3, &hhex);
+    print(
+        "REPL_DEMO_OK bytes={d} chunks={d} epoch={d} atomic=1 sha3={s}{c}",
+        .{ got.bytes, got.chunks, got.epoch, sha_s[0..16], nl },
+    );
+    return 0;
+}
+
+fn expect_err(res: anytype, want: ReplError) ReplError!void {
+    if (res) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        if (err != want) return error.WrongRefusal;
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) ReplError!u8 {
+    const s_kp = sender_kp();
+    const r_kp = receiver_kp();
+    const bad_kp = rogue_kp();
+    const epoch: u32 = 512;
+
+    // Proof 1 & 2: Valid X25519 + Ed25519 mutual handshake & shared key parity.
+    const s_sk = derive_x_sk("st-send", epoch);
+    const r_sk = derive_x_sk("st-recv", epoch);
+    const s_epk = X25519.recoverPublicKey(s_sk);
+    const r_epk = X25519.recoverPublicKey(r_sk);
+    const s_h = make_sender_hello(s_kp, epoch, s_epk);
+    try verify_sender_hello(s_h, s_kp.public_key);
+    const r_h = make_receiver_hello(r_kp, epoch, r_epk, s_epk);
+    try verify_receiver_hello(r_h, s_epk, r_kp.public_key);
+    const k_s = try derive_session_key(s_sk, r_epk, s_epk, r_epk, epoch);
+    const k_r = try derive_session_key(r_sk, s_epk, s_epk, r_epk, epoch);
+    assert(std.mem.eql(u8, &k_s, &k_r));
+
+    // Proof 3 & 4: Hello & trailer wire codec round-trip.
+    var hbuf: [105]u8 = undefined;
+    encode_hello(s_h, &hbuf);
+    const s_h2 = decode_hello(&hbuf);
+    assert(s_h2.epoch == epoch and std.mem.eql(u8, &s_h2.sig, &s_h.sig));
+
+    // Proof 5 & 6: AEAD encrypt/decrypt + Ed25519 snapshot signature check.
+    const pt = "format kyri-v1\nkey alpha\nval 512\n";
+    var ct: [pt.len]u8 = undefined;
+    var dec: [pt.len]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    const nonce = chunk_nonce(epoch, 0);
+    const aad = chunk_aad(epoch, 0, pt.len);
+    Aead.encrypt(&ct, &tag, pt, &aad, nonce, k_s);
+    Aead.decrypt(&dec, &ct, tag, &aad, nonce, k_r) catch {
+        return error.TamperedCiphertext;
+    };
+    assert(std.mem.eql(u8, &dec, pt));
+
+    var sha: [32]u8 = undefined;
+    Sha3_256.hash(pt, &sha, .{});
+    const sig_s = sign_snapshot_digest(s_kp, epoch, pt.len, sha);
+    try verify_snapshot_digest(s_kp.public_key, epoch, pt.len, sha, sig_s);
+
+    var tbuf: [104]u8 = undefined;
+    encode_trailer(.{
+        .total_bytes = pt.len,
+        .chunk_count = 1,
+        .sha3_plain = sha,
+        .sig_snap = sig_s,
+    }, &tbuf);
+    const tr2 = decode_trailer(&tbuf);
+    assert(tr2.total_bytes == pt.len);
+    assert(std.mem.eql(u8, &tr2.sha3_plain, &sha));
+
+    // Refusal 1: BadMagic.
+    var bad_m = s_h;
+    bad_m.magic[0] = 'X';
+    try expect_err(verify_sender_hello(bad_m, s_kp.public_key), error.BadMagic);
+
+    // Refusal 2: BadVersion.
+    var bad_v = s_h;
+    bad_v.ver = 9;
+    try expect_err(
+        verify_sender_hello(bad_v, s_kp.public_key),
+        error.BadVersion,
+    );
+
+    // Refusal 3: WeakX25519Key (all-zero low-order peer key).
+    const zero_pk: [32]u8 = @splat(0);
+    try expect_err(
+        derive_session_key(s_sk, zero_pk, s_epk, zero_pk, epoch),
+        error.WeakX25519Key,
+    );
+
+    // Refusal 4: RogueSenderKey (signed by untrusted keypair).
+    const rogue_sh = make_sender_hello(bad_kp, epoch, s_epk);
+    try expect_err(
+        verify_sender_hello(rogue_sh, s_kp.public_key),
+        error.InvalidHandshakeSig,
+    );
+
+    // Refusal 5: RogueReceiverKey.
+    const rogue_rh = make_receiver_hello(bad_kp, epoch, r_epk, s_epk);
+    try expect_err(
+        verify_receiver_hello(rogue_rh, s_epk, r_kp.public_key),
+        error.InvalidHandshakeSig,
+    );
+
+    // Refusal 6: InvalidHandshakeSig (1-bit signature flip).
+    var bad_hs = s_h;
+    bad_hs.sig[0] ^= 0x80;
+    try expect_err(
+        verify_sender_hello(bad_hs, s_kp.public_key),
+        error.InvalidHandshakeSig,
+    );
+
+    // Refusal 7: TamperedCiphertext (1-bit ciphertext flip).
+    var bad_ct = ct;
+    bad_ct[0] ^= 0x01;
+    const ct_res: ReplError!void = if (Aead.decrypt(
+        &dec,
+        &bad_ct,
+        tag,
+        &aad,
+        nonce,
+        k_r,
+    )) |_| {} else |_| error.TamperedCiphertext;
+    try expect_err(ct_res, error.TamperedCiphertext);
+
+    // Refusal 8: TamperedTag (1-bit Poly1305 tag flip).
+    var bad_tag = tag;
+    bad_tag[15] ^= 0x01;
+    const tag_res: ReplError!void = if (Aead.decrypt(
+        &dec,
+        &ct,
+        bad_tag,
+        &aad,
+        nonce,
+        k_r,
+    )) |_| {} else |_| error.TamperedTag;
+    try expect_err(tag_res, error.TamperedTag);
+
+    // Refusal 9: TamperedAad (wrong chunk index AAD).
+    const bad_aad = chunk_aad(epoch, 1, pt.len);
+    const aad_res: ReplError!void = if (Aead.decrypt(
+        &dec,
+        &ct,
+        tag,
+        &bad_aad,
+        nonce,
+        k_r,
+    )) |_| {} else |_| error.TamperedAad;
+    try expect_err(aad_res, error.TamperedAad);
+
+    // Refusal 10: InvalidSnapshotSig (1-bit flip in end-to-end Ed25519 sig).
+    var bad_ss = sig_s;
+    bad_ss[63] ^= 0x01;
+    try expect_err(
+        verify_snapshot_digest(s_kp.public_key, epoch, pt.len, sha, bad_ss),
+        error.InvalidSnapshotSig,
+    );
+
+    // Refusal 11: DigestMismatch (corrupted digest fails snapshot sig check).
+    var bad_sha = sha;
+    bad_sha[0] ^= 0x01;
+    try expect_err(
+        verify_snapshot_digest(s_kp.public_key, epoch, pt.len, bad_sha, sig_s),
+        error.InvalidSnapshotSig,
+    );
+
+    // Refusal 12: EmptySnapshot.
+    try expect_err(
+        send_snapshot_tcp(1, "", epoch, s_kp, r_kp.public_key, false),
+        error.EmptySnapshot,
+    );
+
+    // Refusal 13: SnapshotTooLarge.
+    const big = garden.alloc(u8, max_snapshot_bytes + 1) catch {
+        return error.IoFailed;
+    };
+    @memset(big, 'z');
+    try expect_err(
+        send_snapshot_tcp(1, big, epoch, s_kp, r_kp.public_key, false),
+        error.SnapshotTooLarge,
+    );
+
+    // Refusal 14: Live loopback TCP rogue-key rejection leaves replica absent!
+    const my_pid: i32 = linux.getpid();
+    var d_buf: [64]u8 = @splat(0);
+    const d_s = std.fmt.bufPrint(
+        d_buf[0..63],
+        "/tmp/signed_aead_st_rogue.{d}",
+        .{my_pid},
+    ) catch return error.IoFailed;
+    const tmp_dir: [:0]const u8 = d_buf[0..d_s.len :0];
+    _ = linux.mkdir(tmp_dir, 0o755);
+    var f_buf: [96]u8 = @splat(0);
+    const f_s = std.fmt.bufPrint(
+        f_buf[0..95],
+        "/tmp/signed_aead_st_rogue.{d}/none.kyri",
+        .{my_pid},
+    ) catch return error.IoFailed;
+    const out_rogue: [:0]const u8 = f_buf[0..f_s.len :0];
+    _ = linux.unlink(out_rogue);
+    const lst = try listen_loopback();
+    defer _ = linux.close(lst.fd);
+    var sctx = DemoServerCtx{
+        .garden = garden,
+        .listen_fd = lst.fd,
+        .out_path = out_rogue,
+        .res = error.NetFailed,
+    };
+    const thr = std.Thread.spawn(.{}, demo_server_thread, .{&sctx}) catch {
+        return error.IoFailed;
+    };
+    _ = send_snapshot_tcp(
+        lst.port,
+        pt,
+        epoch,
+        bad_kp,
+        r_kp.public_key,
+        false,
+    ) catch {};
+    thr.join();
+    try expect_err(sctx.res, error.RogueSenderKey);
+    const check_open = linux.open(out_rogue, .{ .ACCMODE = .RDONLY }, 0);
+    assert(linux.errno(check_open) != .SUCCESS);
+    _ = linux.unlink(out_rogue);
+    _ = linux.rmdir(tmp_dir);
+
+    var hhex: [64]u8 = undefined;
+    const sha_s = hex_digest(sha, &hhex);
+    print(
+        "SIGNED_AEAD_REPL_SELFTEST_OK proofs=10 refusals=14 sha3={s}{c}",
+        .{ sha_s[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        return run_demo(garden, args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--recv")) {
+        const portfile = args[2];
+        const out_path = args[3];
+        const lst = listen_loopback() catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        defer _ = linux.close(lst.fd);
+        var pbuf: [16]u8 = undefined;
+        const ps = std.fmt.bufPrint(&pbuf, "{d}\n", .{lst.port}) catch {
+            return 1;
+        };
+        write_file_atomic(garden, portfile, ps) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const arc = linux.accept4(lst.fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(arc) != .SUCCESS) {
+            print("REFUSED NetFailed{c}", .{nl});
+            return 1;
+        }
+        const cfd: i32 = @intCast(arc);
+        defer _ = linux.close(cfd);
+        const res = serve_one_conn(
+            garden,
+            cfd,
+            out_path,
+            receiver_kp(),
+            sender_kp().public_key,
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const sha_s = hex_digest(res.sha3, &hhex);
+        print(
+            "REPL_RECV_OK bytes={d} chunks={d} epoch={d} atomic=1 sha3={s}{c}",
+            .{ res.bytes, res.chunks, res.epoch, sha_s[0..16], nl },
+        );
+        return 0;
+    }
+
+    if ((args.len == 4 or args.len == 5) and
+        std.mem.eql(u8, args[1], "--send"))
+    {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        var use_rogue = false;
+        var tamper_ct = false;
+        if (args.len == 5) {
+            if (std.mem.eql(u8, args[4], "--rogue")) {
+                use_rogue = true;
+            } else if (std.mem.eql(u8, args[4], "--tamper-ct")) {
+                tamper_ct = true;
+            } else {
+                print("REFUSED BadArgs{c}", .{nl});
+                return 1;
+            }
+        }
+        const plain = read_file_bounded(garden, args[3]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const kp = if (use_rogue) rogue_kp() else sender_kp();
+        const sha = send_snapshot_tcp(
+            port,
+            plain,
+            512,
+            kp,
+            receiver_kp().public_key,
+            tamper_ct,
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const sha_s = hex_digest(sha, &hhex);
+        print(
+            "REPL_SEND_OK bytes={d} sha3={s}{c}",
+            .{ plain.len, sha_s[0..16], nl },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

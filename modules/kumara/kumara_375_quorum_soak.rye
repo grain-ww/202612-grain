@@ -1,0 +1,660 @@
+//! modules/kumara/kumara_375_quorum_soak.rye -- 8-Core 375-Peer Kumara
+//! Ed25519 Main->Descendant Delegation, Key Rotation & Redirect Map Soak.
+//!
+//! Stamp: `20261206.024200`
+//! Ring 2 (`modules/kumara`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Galaxies x `25` Contacts
+//! (`375` contacts total) inside a `131,072 B` Ring-0 Tally `Region` across
+//! `8` Oregon OS threads, proving real Ed25519 cold-main -> live-descendant
+//! delegation, invariant-main key rotation, bounded `8`-entry domain->target
+//! redirect portfolios & ghost-miss resolution, `fwd == rev` contact folds,
+//! `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts, and
+//! `8 + 3` named refusals (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.024200";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const contacts_per_galaxy: usize = 25;
+pub const total_contacts: usize = num_galaxies * contacts_per_galaxy; // 375
+pub const redirect_cap: usize = 8;
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const KumaraSoakError = error{
+    SelfDelegationRefused,
+    InvalidDelegationSig,
+    MainKeyMutated,
+    StaleDescendantKey,
+    RedirectTableFull,
+    DuplicateDomain,
+    ResolveMismatch,
+    AccountingDrift,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const Delegation = struct {
+    main_pub: [32]u8,
+    desc_pub: [32]u8,
+    sig: [64]u8,
+};
+
+pub const KumaraContact = struct {
+    main_pub: [32]u8,
+    desc_pub: [32]u8,
+    deleg_sig: [64]u8,
+    domains: [redirect_cap]u32,
+    targets: [redirect_cap]u32,
+    rotations: u32,
+    resolves: u32,
+    galaxy: u16,
+    contact_id: u16,
+    redirect_count: u8,
+    pad: [3]u8,
+};
+
+pub const GalaxyBook = struct {
+    galaxy: u16,
+    rotations_total: u32,
+    resolves_total: u32,
+    contacts_done: u32,
+    deleg_fold: [32]u8,
+    galaxy_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) KumaraSoakError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+fn seed_from_tag(tag: []const u8, a: u64, b: u64) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(tag);
+    mix_u64_le(&h, a);
+    mix_u64_le(&h, b);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn summary_keypair() Ed25519.KeyPair {
+    const s = seed_from_tag("grain-kumara-375-summary-ed25519-v1", 375, 1);
+    return Ed25519.KeyPair.generateDeterministic(s) catch unreachable;
+}
+
+pub fn create_delegation(
+    main_seed: [32]u8,
+    desc_seed: [32]u8,
+) KumaraSoakError!Delegation {
+    if (std.mem.eql(u8, &main_seed, &desc_seed)) {
+        return error.SelfDelegationRefused;
+    }
+    const main_kp = Ed25519.KeyPair.generateDeterministic(main_seed) catch
+        return error.InvalidDelegationSig;
+    const desc_kp = Ed25519.KeyPair.generateDeterministic(desc_seed) catch
+        return error.InvalidDelegationSig;
+    if (std.mem.eql(
+        u8,
+        &main_kp.public_key.bytes,
+        &desc_kp.public_key.bytes,
+    )) {
+        return error.SelfDelegationRefused;
+    }
+    const sig = main_kp.sign(&desc_kp.public_key.bytes, null) catch
+        return error.InvalidDelegationSig;
+    return .{
+        .main_pub = main_kp.public_key.bytes,
+        .desc_pub = desc_kp.public_key.bytes,
+        .sig = sig.toBytes(),
+    };
+}
+
+pub fn verify_delegation(d: Delegation) KumaraSoakError!void {
+    if (std.mem.eql(u8, &d.main_pub, &d.desc_pub)) {
+        return error.SelfDelegationRefused;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(d.main_pub) catch
+        return error.InvalidDelegationSig;
+    const sig = Ed25519.Signature.fromBytes(d.sig);
+    sig.verify(&d.desc_pub, pk) catch return error.InvalidDelegationSig;
+}
+
+pub fn apply_verified_rotation(
+    c: *KumaraContact,
+    next: Delegation,
+) KumaraSoakError!void {
+    if (!std.mem.eql(u8, &c.main_pub, &next.main_pub)) {
+        return error.MainKeyMutated;
+    }
+    if (std.mem.eql(u8, &c.desc_pub, &next.desc_pub)) {
+        return error.StaleDescendantKey;
+    }
+    c.desc_pub = next.desc_pub;
+    c.deleg_sig = next.sig;
+    c.rotations += 1;
+}
+
+pub fn rotate_contact(
+    c: *KumaraContact,
+    next: Delegation,
+) KumaraSoakError!void {
+    try verify_delegation(next);
+    try apply_verified_rotation(c, next);
+}
+
+pub fn add_redirect(
+    c: *KumaraContact,
+    domain: u32,
+    target: u32,
+) KumaraSoakError!void {
+    var i: usize = 0;
+    while (i < c.redirect_count) : (i += 1) {
+        if (c.domains[i] == domain) return error.DuplicateDomain;
+    }
+    if (c.redirect_count >= redirect_cap) return error.RedirectTableFull;
+    const idx = c.redirect_count;
+    c.domains[idx] = domain;
+    c.targets[idx] = target;
+    c.redirect_count += 1;
+}
+
+pub fn resolve_redirect(c: *const KumaraContact, domain: u32) ?u32 {
+    var i: usize = 0;
+    while (i < c.redirect_count) : (i += 1) {
+        if (c.domains[i] == domain) return c.targets[i];
+    }
+    return null;
+}
+
+fn contact_round_digest(
+    galaxy_idx: usize,
+    contact_idx: usize,
+    round: u32,
+    desc_pub: [32]u8,
+    domain: u32,
+    target: u32,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("grain-kumara-contact-round-v1");
+    mix_u64_le(&h, galaxy_idx);
+    mix_u64_le(&h, contact_idx);
+    mix_u64_le(&h, round);
+    mix_u64_le(&h, domain);
+    mix_u64_le(&h, target);
+    h.update(&desc_pub);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn init_galaxy(
+    galaxy_idx: usize,
+    contacts: []KumaraContact,
+    book: *GalaxyBook,
+    init_deleg: Delegation,
+) void {
+    assert(contacts.len == contacts_per_galaxy);
+    var p: usize = 0;
+    while (p < contacts_per_galaxy) : (p += 1) {
+        contacts[p] = .{
+            .main_pub = init_deleg.main_pub,
+            .desc_pub = init_deleg.desc_pub,
+            .deleg_sig = init_deleg.sig,
+            .domains = @splat(0),
+            .targets = @splat(0),
+            .rotations = 0,
+            .resolves = 0,
+            .galaxy = @intCast(galaxy_idx),
+            .contact_id = @intCast(galaxy_idx * contacts_per_galaxy + p),
+            .redirect_count = 0,
+            .pad = .{ 0, 0, 0 },
+        };
+    }
+    book.* = .{
+        .galaxy = @intCast(galaxy_idx),
+        .rotations_total = 0,
+        .resolves_total = 0,
+        .contacts_done = 0,
+        .deleg_fold = @splat(0),
+        .galaxy_root = @splat(0),
+    };
+}
+
+fn run_galaxy(
+    galaxy_idx: usize,
+    contacts: []KumaraContact,
+    book: *GalaxyBook,
+    rounds: u32,
+) KumaraSoakError!void {
+    assert(contacts.len == contacts_per_galaxy);
+    const main_seed = seed_from_tag("grain-kumara-main-v1", galaxy_idx, 0);
+    const d0_seed = seed_from_tag("grain-kumara-desc-v1", galaxy_idx, 0);
+    const d0 = try create_delegation(main_seed, d0_seed);
+    try verify_delegation(d0);
+    init_galaxy(galaxy_idx, contacts, book, d0);
+
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+    var round_descs: [max_rounds][32]u8 = undefined;
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        const next_seed = seed_from_tag(
+            "grain-kumara-desc-v1",
+            galaxy_idx,
+            r + 1,
+        );
+        const next_d = try create_delegation(main_seed, next_seed);
+        try verify_delegation(next_d);
+        round_descs[r] = next_d.desc_pub;
+
+        var p: usize = 0;
+        while (p < contacts_per_galaxy) : (p += 1) {
+            try apply_verified_rotation(&contacts[p], next_d);
+            // Reset redirect window every 8 rounds to exercise bounded cap.
+            if ((r % redirect_cap) == 0) {
+                contacts[p].redirect_count = 0;
+            }
+            const dom: u32 = @intCast(
+                (galaxy_idx * 10000) + (p * 100) + r + 1,
+            );
+            const tgt: u32 = @intCast(
+                (galaxy_idx * 1000) + (p * 17) + (r * 3) + 7,
+            );
+            try add_redirect(&contacts[p], dom, tgt);
+            const got = resolve_redirect(&contacts[p], dom) orelse
+                return error.ResolveMismatch;
+            if (got != tgt) return error.ResolveMismatch;
+            if (resolve_redirect(&contacts[p], 9999999) != null) {
+                return error.ResolveMismatch;
+            }
+            contacts[p].resolves += 2;
+            const dig = contact_round_digest(
+                galaxy_idx,
+                p,
+                r,
+                next_d.desc_pub,
+                dom,
+                tgt,
+            );
+            xor_fold(&fwd_fold, dig);
+        }
+    }
+
+    // Reverse-order independent verification proving fwd == rev.
+    r = rounds;
+    while (r > 0) {
+        r -= 1;
+        var p: usize = contacts_per_galaxy;
+        while (p > 0) {
+            p -= 1;
+            const dom: u32 = @intCast(
+                (galaxy_idx * 10000) + (p * 100) + r + 1,
+            );
+            const tgt: u32 = @intCast(
+                (galaxy_idx * 1000) + (p * 17) + (r * 3) + 7,
+            );
+            const dig = contact_round_digest(
+                galaxy_idx,
+                p,
+                r,
+                round_descs[r],
+                dom,
+                tgt,
+            );
+            xor_fold(&rev_fold, dig);
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+
+    var rot_sum: u32 = 0;
+    var res_sum: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-kumara-galaxy-root-v1");
+    mix_u64_le(&h, galaxy_idx);
+    h.update(&d0.main_pub);
+    h.update(&fwd_fold);
+
+    var p: usize = 0;
+    while (p < contacts_per_galaxy) : (p += 1) {
+        if (!std.mem.eql(u8, &contacts[p].main_pub, &d0.main_pub)) {
+            return error.MainKeyMutated;
+        }
+        rot_sum += contacts[p].rotations;
+        res_sum += contacts[p].resolves;
+        mix_u64_le(&h, contacts[p].contact_id);
+        mix_u64_le(&h, contacts[p].rotations);
+        mix_u64_le(&h, contacts[p].resolves);
+    }
+
+    book.rotations_total = rot_sum;
+    book.resolves_total = res_sum;
+    book.contacts_done = @intCast(contacts_per_galaxy);
+    book.deleg_fold = fwd_fold;
+    h.final(&book.galaxy_root);
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    contacts: []KumaraContact,
+    books: []GalaxyBook,
+    rounds: u32,
+    err: ?KumaraSoakError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var g: usize = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * contacts_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.contacts[base .. base + contacts_per_galaxy],
+            &ctx.books[g],
+            ctx.rounds,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakSummary = struct {
+    rotations_total: u64,
+    resolves_total: u64,
+    quorum_contacts: u32,
+    region_used: usize,
+    summary_root: [32]u8,
+};
+
+pub fn run_soak(rounds: u32, parallel: bool) KumaraSoakError!SoakSummary {
+    try validate_lanes(&canonical_lanes);
+    const kp = summary_keypair();
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    const book_bytes = reg.alloc(num_galaxies * @sizeOf(GalaxyBook)) catch
+        return error.AccountingDrift;
+    const contact_bytes = reg.alloc(
+        total_contacts * @sizeOf(KumaraContact),
+    ) catch return error.AccountingDrift;
+    const books: []GalaxyBook = @alignCast(
+        std.mem.bytesAsSlice(GalaxyBook, book_bytes),
+    );
+    const contacts: []KumaraContact = @alignCast(
+        std.mem.bytesAsSlice(KumaraContact, contact_bytes),
+    );
+    const region_used = reg.used();
+
+    var ctxs: [num_lanes]WorkerCtx = undefined;
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        ctxs[i] = .{
+            .slice = canonical_lanes[i],
+            .contacts = contacts,
+            .books = books,
+            .rounds = rounds,
+            .err = null,
+        };
+    }
+
+    if (parallel) {
+        var threads: [num_lanes]std.Thread = undefined;
+        var sp: usize = 0;
+        while (sp < num_lanes) : (sp += 1) {
+            threads[sp] = std.Thread.spawn(
+                .{},
+                worker_main,
+                .{&ctxs[sp]},
+            ) catch return error.InvalidLanePartition;
+        }
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            threads[j].join();
+        }
+    } else {
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            worker_main(&ctxs[j]);
+        }
+    }
+
+    var k: usize = 0;
+    while (k < num_lanes) : (k += 1) {
+        if (ctxs[k].err) |e| return e;
+    }
+
+    var rot_total: u64 = 0;
+    var res_total: u64 = 0;
+    var quorum_contacts: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-kumara-375-quorum-summary-v1");
+    mix_u64_le(&h, rounds);
+
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        rot_total += books[g].rotations_total;
+        res_total += books[g].resolves_total;
+        h.update(&books[g].galaxy_root);
+        var p: usize = 0;
+        while (p < contacts_per_galaxy) : (p += 1) {
+            if (contacts[g * contacts_per_galaxy + p].rotations == rounds) {
+                quorum_contacts += 1;
+            }
+        }
+    }
+    if (quorum_contacts != total_contacts) return error.QuorumShortfall;
+
+    var summary_root: [32]u8 = undefined;
+    h.final(&summary_root);
+
+    const sig = kp.sign(&summary_root, null) catch
+        return error.InvalidReceiptSig;
+    sig.verify(&summary_root, kp.public_key) catch
+        return error.InvalidReceiptSig;
+
+    return .{
+        .rotations_total = rot_total,
+        .resolves_total = res_total,
+        .quorum_contacts = quorum_contacts,
+        .region_used = region_used,
+        .summary_root = summary_root,
+    };
+}
+
+fn expect_err(res: anytype, want: KumaraSoakError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |got| {
+        if (got != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    const m1 = seed_from_tag("ref-main-1", 1, 0);
+    const m2 = seed_from_tag("ref-main-2", 2, 0);
+    const d1 = seed_from_tag("ref-desc-1", 1, 1);
+
+    // 1. Self-delegation (main == desc) refused as SelfDelegationRefused.
+    try expect_err(create_delegation(m1, m1), error.SelfDelegationRefused);
+    refusals += 1;
+
+    // 2. 1-bit tamper on delegation desc_pub refused as InvalidDelegationSig.
+    const good = try create_delegation(m1, d1);
+    var bad = good;
+    bad.desc_pub[0] ^= 0x01;
+    try expect_err(verify_delegation(bad), error.InvalidDelegationSig);
+    refusals += 1;
+
+    // 3. Rotation changing main_pub refused as MainKeyMutated.
+    var c = KumaraContact{
+        .main_pub = good.main_pub,
+        .desc_pub = good.desc_pub,
+        .deleg_sig = good.sig,
+        .domains = @splat(0),
+        .targets = @splat(0),
+        .rotations = 0,
+        .resolves = 0,
+        .galaxy = 0,
+        .contact_id = 0,
+        .redirect_count = 0,
+        .pad = .{ 0, 0, 0 },
+    };
+    const other = try create_delegation(m2, d1);
+    try expect_err(rotate_contact(&c, other), error.MainKeyMutated);
+    refusals += 1;
+
+    // 4. Rotation reusing identical desc_pub refused as StaleDescendantKey.
+    try expect_err(rotate_contact(&c, good), error.StaleDescendantKey);
+    refusals += 1;
+
+    // 5. Duplicate domain entry refused as DuplicateDomain.
+    try add_redirect(&c, 10, 100);
+    try expect_err(add_redirect(&c, 10, 200), error.DuplicateDomain);
+    refusals += 1;
+
+    // 6. 9th redirect into 8-slot portfolio refused as RedirectTableFull.
+    var dom: u32 = 11;
+    while (c.redirect_count < redirect_cap) : (dom += 1) {
+        try add_redirect(&c, dom, dom * 10);
+    }
+    try expect_err(add_redirect(&c, 999, 9990), error.RedirectTableFull);
+    refusals += 1;
+
+    // 7. Broken 8-lane galaxy partition refused as InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].g_end = 1;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. 1-bit tamper on Ed25519 receipt sig refused as InvalidReceiptSig.
+    const kp = summary_keypair();
+    var msg: [32]u8 = @splat(0x89);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: KumaraSoakError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch
+            break :blk error.InvalidReceiptSig;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidReceiptSig);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.rotations_total != par.rotations_total or
+        ser.resolves_total != par.resolves_total)
+    {
+        print("REFUSED AccountingDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: kumara_375_quorum_soak -- 375 contacts (15x25), {d} lanes, " ++
+            "{d} rounds, {d} rotations, {d} resolves, region={d}/{d} B, " ++
+            "fwd==rev, quorum={d}/375, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.rotations_total,
+            par.resolves_total,
+            par.region_used,
+            region_cap,
+            par.quorum_contacts,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

@@ -1,0 +1,588 @@
+//! Conifer `con` Multi-Process Loopback UDP Collaborative Cursor Sync + WAL.
+//!
+//! 20261206-184100-est | Pisces 1227 | Bion #491
+//! Ring 1 -> Ring 0 (`modules/pond/apps/` -> `../../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Spawns real OS Conifer `con` peer processes streaming SHA3-256 signed 48 B
+//! Kakoune edit operations (`CONO`) & `12 B` ACKs (`COAK`) over Linux `AF_INET`
+//! `SOCK_DGRAM` loopback sockets (`127.0.0.1`) into a live `ConState`
+//! coordinator persisting every collaborative checkpoint atomically via Ring-0
+//! `con_wal.append_state_to_disk_wal` (`fsync` + `rename` + dir-`fsync`),
+//! surviving pre-rename orphan `.tmp` & cold coordinator resumption with
+//! bit-exact `24 x 80` Vantage SHA3-256 parity against a clean oracle!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ck = @import("./con_kak.rye");
+const cs = @import("./con_surface.rye");
+const cw = @import("./con_wal.rye");
+const ram = @import("../../tally/ram_fractal_store.rye");
+const wal = @import("../../tally/vn_fractal_wal.rye");
+
+pub const collab_version = "20261206.184100";
+pub const op_magic = "CONO";
+pub const ack_magic = "COAK";
+pub const op_bytes: usize = 48; // 4+4+2+1+1+32+4 = exact Ring-0 cell!
+pub const ack_bytes: usize = 12;
+pub const max_script_len: usize = 32;
+pub const max_ops: usize = 16;
+const init_doc = "fn(alpha)\nfn(beta)\nfn(gamma)\n";
+const nl: u8 = 0x0a;
+
+pub const CollabError = error{
+    BadOpLen,
+    BadOpMagic,
+    BadOpTag,
+    EmptyScript,
+    ScriptTooLong,
+    BadAck,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const CollabOp = struct {
+    op_seq: u32,
+    peer_id: u16,
+    script: [max_script_len]u8,
+    script_len: u8,
+
+    pub fn script_slice(self: *const CollabOp) []const u8 {
+        return self.script[0..self.script_len];
+    }
+};
+
+fn op_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("con-collab-op-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("con-collab-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_op(
+    op_seq: u32,
+    peer_id: u16,
+    script: []const u8,
+) CollabError!CollabOp {
+    if (script.len == 0) return error.EmptyScript;
+    if (script.len > max_script_len) return error.ScriptTooLong;
+    var buf: [max_script_len]u8 = std.mem.zeroes([max_script_len]u8);
+    @memcpy(buf[0..script.len], script);
+    return .{
+        .op_seq = op_seq,
+        .peer_id = peer_id,
+        .script = buf,
+        .script_len = @intCast(script.len),
+    };
+}
+
+pub fn encode_op(op: CollabOp, out: *[op_bytes]u8) void {
+    @memset(out, 0);
+    @memcpy(out[0..4], op_magic);
+    std.mem.writeInt(u32, out[4..8], op.op_seq, .little);
+    std.mem.writeInt(u16, out[8..10], op.peer_id, .little);
+    out[10] = op.script_len;
+    out[11] = 0;
+    @memcpy(out[12..44], &op.script);
+    std.mem.writeInt(u32, out[44..48], op_tag(out[0..44]), .little);
+}
+
+pub fn decode_op(raw: []const u8) CollabError!CollabOp {
+    if (raw.len != op_bytes) return error.BadOpLen;
+    if (!std.mem.eql(u8, raw[0..4], op_magic)) return error.BadOpMagic;
+    if (std.mem.readInt(u32, raw[44..48], .little) != op_tag(raw[0..44])) {
+        return error.BadOpTag;
+    }
+    const slen = raw[10];
+    if (slen == 0) return error.EmptyScript;
+    if (slen > max_script_len) return error.ScriptTooLong;
+    var s: [max_script_len]u8 = undefined;
+    @memcpy(&s, raw[12..44]);
+    return .{
+        .op_seq = std.mem.readInt(u32, raw[4..8], .little),
+        .peer_id = std.mem.readInt(u16, raw[8..10], .little),
+        .script = s,
+        .script_len = slen,
+    };
+}
+
+pub fn encode_ack(seq: u32, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u32, out[4..8], seq, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) CollabError!u32 {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    if (std.mem.readInt(u32, raw[8..12], .little) != ack_tag(raw[0..8])) {
+        return error.BadAck;
+    }
+    return std.mem.readInt(u32, raw[4..8], .little);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_udp_loopback() CollabError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&bind_a), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    var actual: linux.sockaddr.in = undefined;
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &alen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn poll_readable(fd: std.posix.fd_t, timeout_ms: i32) CollabError!bool {
+    var pfd = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        return rc > 0;
+    }
+}
+
+fn run_peer(port: u16, op_seq: u32, peer_id: u16, script: []const u8) !u8 {
+    const op = try make_op(op_seq, peer_id, script);
+    var obuf: [op_bytes]u8 = undefined;
+    encode_op(op, &obuf);
+
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const dst = loopback_addr(port);
+
+    var acked = false;
+    var tries: u32 = 0;
+    while (!acked and tries < 40) : (tries += 1) {
+        const wrc = linux.sendto(
+            sock.fd,
+            &obuf,
+            op_bytes,
+            0,
+            @ptrCast(&dst),
+            @sizeOf(linux.sockaddr.in),
+        );
+        if (linux.errno(wrc) != .SUCCESS or wrc != op_bytes) {
+            return error.SocketFailed;
+        }
+        if (try poll_readable(sock.fd, 50)) {
+            var abuf: [ack_bytes]u8 = undefined;
+            const rrc = linux.recvfrom(
+                sock.fd,
+                &abuf,
+                ack_bytes,
+                0,
+                null,
+                null,
+            );
+            if (linux.errno(rrc) == .SUCCESS and rrc == ack_bytes) {
+                const got = decode_ack(&abuf) catch continue;
+                if (got == op_seq) acked = true;
+            }
+        }
+    }
+    if (!acked) return error.Timeout;
+    return 0;
+}
+
+const PeerTask = struct {
+    op_seq: u32,
+    peer_id: u16,
+    script: []const u8,
+};
+
+/// Spawn concurrent OS peer processes over loopback UDP, collect all ops,
+/// apply in canonical `op_seq` order to `st`, & journal each op to Ring-0 WAL!
+fn recv_and_journal_ops(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    st: *ck.ConState,
+    wal_path: []const u8,
+    tasks: []const PeerTask,
+) !u16 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+
+    var port_buf: [16]u8 = undefined;
+    const port_s = std.fmt.bufPrint(&port_buf, "{d}", .{sock.port}) catch
+        return error.BadArgs;
+
+    var children: [4]std.process.Child = undefined;
+    var arg_bufs: [4][2][16]u8 = undefined;
+    assert(tasks.len <= children.len);
+
+    var base_seq: u32 = tasks[0].op_seq;
+    for (tasks, 0..) |t, idx| {
+        if (t.op_seq < base_seq) base_seq = t.op_seq;
+        const s_seq = std.fmt.bufPrint(
+            &arg_bufs[idx][0],
+            "{d}",
+            .{t.op_seq},
+        ) catch return error.BadArgs;
+        const s_pid = std.fmt.bufPrint(
+            &arg_bufs[idx][1],
+            "{d}",
+            .{t.peer_id},
+        ) catch return error.BadArgs;
+        const argv = [_][]const u8{
+            self_exe,
+            "--peer",
+            port_s,
+            s_seq,
+            s_pid,
+            t.script,
+        };
+        children[idx] = try std.process.spawn(io, .{ .argv = &argv });
+    }
+
+    var ops: [max_ops]?CollabOp = undefined;
+    @memset(&ops, null);
+    var got_n: usize = 0;
+
+    while (got_n < tasks.len) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var obuf: [op_bytes]u8 = undefined;
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rrc = linux.recvfrom(
+            sock.fd,
+            &obuf,
+            op_bytes,
+            0,
+            @ptrCast(&peer),
+            &plen,
+        );
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+        const op = try decode_op(obuf[0..rrc]);
+        if (op.op_seq < max_ops and ops[op.op_seq] == null) {
+            ops[op.op_seq] = op;
+            got_n += 1;
+        }
+        var abuf: [ack_bytes]u8 = undefined;
+        encode_ack(op.op_seq, &abuf);
+        const src = linux.sendto(
+            sock.fd,
+            &abuf,
+            ack_bytes,
+            0,
+            @ptrCast(&peer),
+            plen,
+        );
+        if (linux.errno(src) != .SUCCESS or src != ack_bytes) {
+            return error.SocketFailed;
+        }
+    }
+
+    for (tasks, 0..) |_, idx| {
+        const term = try children[idx].wait(io);
+        switch (term) {
+            .exited => |c| if (c != 0) return error.ChildFailed,
+            else => return error.ChildFailed,
+        }
+    }
+
+    var last_ckpt: u16 = 0;
+    var i: usize = 0;
+    while (i < tasks.len) : (i += 1) {
+        const seq = base_seq + @as(u32, @intCast(i));
+        const op = ops[seq] orelse return error.ParityMismatch;
+        try st.replay(op.script_slice());
+        const rcpt = try cw.append_state_to_disk_wal(io, wal_path, st, garden);
+        last_ckpt = rcpt.ckpt_id;
+    }
+    return last_ckpt;
+}
+
+fn run_collab_resume(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    // 1. Clean planted pre-rename orphan `.tmp`, leaving ckpt 3 untouched!
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+
+    // 2. Cold-load ckpt 3 from Ring-0 `con_wal`!
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    try cw.load_wal_disk(io, wal_path, wal_mem, vault, store, garden);
+    _ = try vault.recover_and_resume(store, true);
+    const latest = try cw.latest_ckpt_id(store);
+    assert(latest == 3);
+
+    const st = try garden.create(ck.ConState);
+    st.init();
+    _ = try cw.load_checkpoint(store, latest, st);
+    assert(std.mem.eql(u8, st.text(), "fn(ring0)\nfn(conifer)\nfn(wal)\n"));
+
+    // 3. Receive Peer 3's final op (`:sort<ret>`) over loopback UDP -> ckpt 4!
+    const r2 = [_]PeerTask{
+        .{ .op_seq = 3, .peer_id = 3, .script = ":sort<ret>" },
+    };
+    const ckpt4 = try recv_and_journal_ops(
+        io,
+        garden,
+        self_exe,
+        st,
+        wal_path,
+        &r2,
+    );
+    assert(ckpt4 == 4);
+    return 0;
+}
+
+fn run_collab(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        print("REFUSED PathTooLong{c}", .{nl});
+        return 1;
+    }
+    std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
+
+    // Round 1: 3 concurrent OS peer processes stream 3 Kakoune ops over UDP!
+    const st = try garden.create(ck.ConState);
+    st.init();
+    try st.load(init_doc);
+    const r1 = [_]PeerTask{
+        .{ .op_seq = 0, .peer_id = 0, .script = "ggf(l<a-i>(cring0<esc>" },
+        .{ .op_seq = 1, .peer_id = 1, .script = "ggjf(l<a-i>(cconifer<esc>" },
+        .{ .op_seq = 2, .peer_id = 2, .script = "ggjjf(l<a-i>(cwal<esc>" },
+    };
+    const ckpt3 = try recv_and_journal_ops(
+        io,
+        garden,
+        self_exe,
+        st,
+        wal_path,
+        &r1,
+    );
+    assert(ckpt3 == 3);
+
+    // Plant pre-rename orphan `.tmp` before cold coordinator resumption.
+    var tmp_buf: [wal.max_disk_path_bytes + 4]u8 = undefined;
+    @memcpy(tmp_buf[0..wal_path.len], wal_path);
+    @memcpy(tmp_buf[wal_path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. wal_path.len + 4];
+    {
+        var tf = try std.Io.Dir.cwd().createFile(
+            io,
+            tmp_path,
+            .{ .truncate = true },
+        );
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN-CON-COLLAB-TMP");
+    }
+
+    // Round 2: Cold coordinator child resumes ckpt 3, receives Peer 3 -> ckpt 4
+    const argv2 = [_][]const u8{ self_exe, "--collab-resume", wal_path };
+    var ch2 = try std.process.spawn(io, .{ .argv = &argv2 });
+    const t2 = try ch2.wait(io);
+    switch (t2) {
+        .exited => |c| if (c != 0) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Final Audit: cold-load ckpt 4, prove single-SB survival + Vantage SHA3!
+    const raw_f = try garden.alloc(u8, ram.garden_bytes);
+    const store_f = try garden.create(ram.RamFractalGarden);
+    try store_f.init(raw_f);
+    const wal_f = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vf = try garden.create(wal.VnFractalVault);
+    try cw.load_wal_disk(io, wal_path, wal_f, vf, store_f, garden);
+    _ = try vf.recover_and_resume(store_f, true);
+    assert((try cw.latest_ckpt_id(store_f)) == 4);
+
+    const saved_sb0 = vf.sb[0];
+    vf.sb[0].magic ^= 0xffff;
+    assert((try vf.active_superblock()).seq > 0);
+    vf.sb[0] = saved_sb0;
+
+    const cold_st = try garden.create(ck.ConState);
+    cold_st.init();
+    _ = try cw.load_checkpoint(store_f, 4, cold_st);
+    const want_txt = "fn(conifer)\nfn(ring0)\nfn(wal)\n";
+    if (!std.mem.eql(u8, cold_st.text(), want_txt)) {
+        return error.ParityMismatch;
+    }
+
+    // Single-process clean oracle check (both text AND 24x80 Vantage SHA3!).
+    const ora_st = try garden.create(ck.ConState);
+    ora_st.init();
+    try ora_st.load(init_doc);
+    for (r1) |t| try ora_st.replay(t.script);
+    try ora_st.replay(":sort<ret>");
+    const fr_cold = try garden.create(cs.ConFrame);
+    const fr_ora = try garden.create(cs.ConFrame);
+    cs.render_vantage(cold_st, "collab.rye", fr_cold);
+    cs.render_vantage(ora_st, "collab.rye", fr_ora);
+    const d_cold = fr_cold.sha3_256();
+    const d_ora = fr_ora.sha3_256();
+    if (!std.mem.eql(u8, &d_cold, &d_ora)) return error.ParityMismatch;
+
+    const hex = std.fmt.bytesToHex(d_cold[0..8], .lower);
+    print(
+        "CON_COLLAB_OK procs=6 peers=4 ops=4 ckpts=4 orphan_cleaned=1 " ++
+            "sb_survived=1 vantage_sha3={s}{c}",
+        .{ hex, nl },
+    );
+    return 0;
+}
+
+fn run_selftest(io: std.Io, garden: std.mem.Allocator) !u8 {
+    var refusals: u32 = 0;
+
+    // 1. Wire op & ACK refusals (6).
+    const op0 = try make_op(0, 1, "ggd");
+    var obuf: [op_bytes]u8 = undefined;
+    encode_op(op0, &obuf);
+    const dec = try decode_op(&obuf);
+    assert(dec.op_seq == 0 and std.mem.eql(u8, dec.script_slice(), "ggd"));
+
+    if (decode_op(obuf[0..40])) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadOpLen);
+        refusals += 1;
+    }
+    obuf[0] ^= 0x01;
+    if (decode_op(&obuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadOpMagic);
+        refusals += 1;
+    }
+    obuf[0] ^= 0x01;
+    obuf[12] ^= 0x80;
+    if (decode_op(&obuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadOpTag);
+        refusals += 1;
+    }
+    if (make_op(0, 0, "")) |_| return error.ParityMismatch else |e| {
+        assert(e == error.EmptyScript);
+        refusals += 1;
+    }
+    const too_long = "012345678901234567890123456789012";
+    if (make_op(0, 0, too_long)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.ScriptTooLong);
+        refusals += 1;
+    }
+    var abuf: [ack_bytes]u8 = undefined;
+    encode_ack(0, &abuf);
+    assert((try decode_ack(&abuf)) == 0);
+    abuf[10] ^= 0x04;
+    if (decode_ack(&abuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+
+    // 2. Ring-0 WAL torn tail + dual-SB refusals (2 -> 8 total).
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    encode_op(op0, &obuf);
+    _ = try vault.put(0x434F_4E4F_0000_0000, &obuf);
+    _ = try vault.checkpoint();
+    const st_wal = "/tmp/con_collab_st.wal";
+    _ = try vault.save_disk_atomic(io, st_wal, cw.disk_magic[0..8], 13, garden);
+    defer std.Io.Dir.cwd().deleteFile(io, st_wal) catch {};
+    try cw.load_wal_disk(io, st_wal, wal_mem, vault, store, garden);
+    try store.init(raw);
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+        refusals += 1;
+    }
+    vault.sb[0].magic ^= 0xffff;
+    vault.sb[1].magic ^= 0xffff;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        return run_selftest(io, garden);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--collab")) {
+        return run_collab(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--collab-resume")) {
+        return run_collab_resume(io, garden, args[0], args[2]);
+    }
+    if (args.len == 6 and std.mem.eql(u8, args[1], "--peer")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const seq = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const pid = std.fmt.parseInt(u16, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        if (port == 0 or seq >= max_ops or args[5].len == 0) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        return run_peer(port, seq, pid, args[5]);
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

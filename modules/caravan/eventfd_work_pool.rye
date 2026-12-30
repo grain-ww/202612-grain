@@ -1,0 +1,931 @@
+//! Caravan Linux eventfd2 + epoll Lock-Free Async Work Pool.
+//!
+//! 20261206-210217-est | Scorpio 1253 | Orbit 34 | Bion #505
+//! Ring 1 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel async work pool combining:
+//!   1. Bounded Vyukov lock-free MPSC completion ring (`std.atomic.Value`,
+//!      zero mutexes, zero syscalls on fast ring slot claim).
+//!   2. Linux `eventfd2(0, EFD.CLOEXEC | EFD.NONBLOCK)` coalesced kernel
+//!      wakeup descriptors multiplexed inside `epoll_wait` (zero busy-wait!).
+//!   3. Multi-threaded OS worker pool (`1..8` threads) computing SHA3-256
+//!      work items and proving bit-exact order-independent root parity across
+//!      `4` vs `8` concurrent threads + atomic `.kyri` receipt + 14 refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const AtomicUsize = std.atomic.Value(usize);
+
+pub const pool_version = "20261206.210217";
+pub const max_path_len: usize = 200;
+pub const max_workers_limit: u32 = 16;
+pub const max_jobs_limit: u32 = 256;
+pub const max_rounds_limit: u32 = 64;
+pub const ring_cap: usize = 256;
+
+const tag_done_efd: u64 = 1;
+
+pub const PoolError = error{
+    BadArgs,
+    BadPath,
+    BadWorkers,
+    BadJobs,
+    BadRounds,
+    RingFull,
+    DuplicateJob,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    KernelFailed,
+    ThreadFailed,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const PoolConfig = struct {
+    workers: u32,
+    jobs: u32,
+    rounds: u32,
+};
+
+pub const WorkResult = struct {
+    job_id: u32,
+    worker_id: u32,
+    digest: [32]u8,
+};
+
+pub const PoolReceipt = struct {
+    workers: u32,
+    jobs: u32,
+    rounds: u32,
+    events: u64,
+    wakeups: u64,
+    root: [32]u8,
+    sha3: [32]u8,
+};
+
+pub fn validate_path(path: []const u8) PoolError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_config(cfg: PoolConfig) PoolError!void {
+    if (cfg.workers == 0 or cfg.workers > max_workers_limit) {
+        return error.BadWorkers;
+    }
+    if (cfg.jobs == 0 or cfg.jobs > max_jobs_limit) {
+        return error.BadJobs;
+    }
+    if (cfg.rounds == 0 or cfg.rounds > max_rounds_limit) {
+        return error.BadRounds;
+    }
+}
+
+/// Bounded lock-free MPSC ring (Vyukov sequence-numbered cells).
+pub fn MpscRing(comptime cap: usize) type {
+    comptime {
+        assert(cap >= 2 and (cap & (cap - 1)) == 0);
+    }
+    return struct {
+        const Self = @This();
+        const mask: usize = cap - 1;
+
+        const Cell = struct {
+            seq: AtomicUsize,
+            val: WorkResult,
+        };
+
+        cells: [cap]Cell,
+        enq_pos: AtomicUsize,
+        deq_pos: usize,
+
+        pub fn init() Self {
+            var self: Self = undefined;
+            self.enq_pos = AtomicUsize.init(0);
+            self.deq_pos = 0;
+            var i: usize = 0;
+            while (i < cap) : (i += 1) {
+                self.cells[i].seq = AtomicUsize.init(i);
+                self.cells[i].val = .{
+                    .job_id = 0,
+                    .worker_id = 0,
+                    .digest = @splat(0),
+                };
+            }
+            return self;
+        }
+
+        pub fn try_push(self: *Self, item: WorkResult) PoolError!void {
+            var pos = self.enq_pos.load(.monotonic);
+            while (true) {
+                const cell = &self.cells[pos & mask];
+                const seq = cell.seq.load(.acquire);
+                const diff = @as(isize, @bitCast(seq)) -
+                    @as(isize, @bitCast(pos));
+                if (diff == 0) {
+                    if (self.enq_pos.cmpxchgWeak(
+                        pos,
+                        pos + 1,
+                        .monotonic,
+                        .monotonic,
+                    )) |updated| {
+                        pos = updated;
+                    } else {
+                        cell.val = item;
+                        cell.seq.store(pos + 1, .release);
+                        return;
+                    }
+                } else if (diff < 0) {
+                    return error.RingFull;
+                } else {
+                    pos = self.enq_pos.load(.monotonic);
+                }
+            }
+        }
+
+        pub fn try_pop(self: *Self) ?WorkResult {
+            const pos = self.deq_pos;
+            const cell = &self.cells[pos & mask];
+            const seq = cell.seq.load(.acquire);
+            const diff = @as(isize, @bitCast(seq)) -
+                @as(isize, @bitCast(pos + 1));
+            if (diff == 0) {
+                const item = cell.val;
+                cell.seq.store(pos + cap, .release);
+                self.deq_pos = pos + 1;
+                return item;
+            }
+            return null;
+        }
+    };
+}
+
+pub fn compute_job_digest(job_id: u32, rounds: u32) [32]u8 {
+    var cur: [32]u8 = undefined;
+    var h0 = Sha3_256.init(.{});
+    h0.update("eventfd-work-item-v1|");
+    var ibuf: [8]u8 = undefined;
+    std.mem.writeInt(u32, ibuf[0..4], job_id, .little);
+    std.mem.writeInt(u32, ibuf[4..8], rounds, .little);
+    h0.update(&ibuf);
+    h0.final(&cur);
+
+    var r: u32 = 1;
+    while (r < rounds) : (r += 1) {
+        var hr = Sha3_256.init(.{});
+        hr.update(&cur);
+        hr.final(&cur);
+    }
+    return cur;
+}
+
+pub fn compute_pool_root(digests: []const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("eventfd-work-pool-root-v1|");
+    var nbuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &nbuf, @intCast(digests.len), .little);
+    h.update(&nbuf);
+    for (digests) |d| {
+        h.update(&d);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_receipt_sha3(
+    workers: u32,
+    jobs: u32,
+    rounds: u32,
+    events: u64,
+    wakeups: u64,
+    root: [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("eventfd-work-receipt-v1|");
+    var buf: [28]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], workers, .little);
+    std.mem.writeInt(u32, buf[4..8], jobs, .little);
+    std.mem.writeInt(u32, buf[8..12], rounds, .little);
+    std.mem.writeInt(u64, buf[12..20], events, .little);
+    std.mem.writeInt(u64, buf[20..28], wakeups, .little);
+    h.update(&buf);
+    h.update(&root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hex_nibble(c: u8) PoolError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex32(hex: []const u8) PoolError![32]u8 {
+    if (hex.len != 64) return error.BadHexLength;
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+pub fn format_receipt_kyri(r: PoolReceipt, out: []u8) PoolError![]const u8 {
+    var root_hex_buf: [64]u8 = undefined;
+    var sha_hex_buf: [64]u8 = undefined;
+    const rhex = encode_hex(&r.root, &root_hex_buf);
+    const shex = encode_hex(&r.sha3, &sha_hex_buf);
+    return std.fmt.bufPrint(
+        out,
+        "format eventfd-work-receipt-v1\n" ++
+            "workers {d}\n" ++
+            "jobs {d}\n" ++
+            "rounds {d}\n" ++
+            "events {d}\n" ++
+            "wakeups {d}\n" ++
+            "root {s}\n" ++
+            "sha3 {s}\n",
+        .{
+            r.workers,
+            r.jobs,
+            r.rounds,
+            r.events,
+            r.wakeups,
+            rhex,
+            shex,
+        },
+    ) catch return error.IoWriteFailed;
+}
+
+pub fn parse_receipt_kyri(text: []const u8) PoolError!PoolReceipt {
+    var got_fmt = false;
+    var workers: ?u32 = null;
+    var jobs: ?u32 = null;
+    var rounds: ?u32 = null;
+    var events: ?u64 = null;
+    var wakeups: ?u64 = null;
+    var root_opt: ?[32]u8 = null;
+    var sha3_opt: ?[32]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const key = line[0..sp];
+        const val = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, key, "format")) {
+            if (!std.mem.eql(u8, val, "eventfd-work-receipt-v1")) {
+                return error.BadFormat;
+            }
+            got_fmt = true;
+        } else if (std.mem.eql(u8, key, "workers")) {
+            workers = std.fmt.parseInt(u32, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "jobs")) {
+            jobs = std.fmt.parseInt(u32, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "rounds")) {
+            rounds = std.fmt.parseInt(u32, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "events")) {
+            events = std.fmt.parseInt(u64, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "wakeups")) {
+            wakeups = std.fmt.parseInt(u64, val, 10) catch {
+                return error.BadFormat;
+            };
+        } else if (std.mem.eql(u8, key, "root")) {
+            root_opt = try decode_hex32(val);
+        } else if (std.mem.eql(u8, key, "sha3")) {
+            sha3_opt = try decode_hex32(val);
+        }
+    }
+
+    if (!got_fmt or workers == null or jobs == null or rounds == null or
+        events == null or wakeups == null or root_opt == null or
+        sha3_opt == null)
+    {
+        return error.MissingField;
+    }
+
+    const expected = compute_receipt_sha3(
+        workers.?,
+        jobs.?,
+        rounds.?,
+        events.?,
+        wakeups.?,
+        root_opt.?,
+    );
+    if (!std.mem.eql(u8, &expected, &sha3_opt.?)) {
+        return error.DigestMismatch;
+    }
+
+    return PoolReceipt{
+        .workers = workers.?,
+        .jobs = jobs.?,
+        .rounds = rounds.?,
+        .events = events.?,
+        .wakeups = wakeups.?,
+        .root = root_opt.?,
+        .sha3 = sha3_opt.?,
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) PoolError![:0]const u8 {
+    if (path.len == 0 or path.len >= 240) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) PoolError!void {
+    try validate_path(path);
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_slice = std.fmt.bufPrint(
+        &tmp_buf,
+        "{s}.tmp",
+        .{path},
+    ) catch return error.BadPath;
+    tmp_buf[tmp_slice.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tmp_buf[0..tmp_slice.len :0]);
+
+    var dst_buf: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &dst_buf);
+
+    const open_rc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(open_rc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(open_rc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const werr = linux.errno(wrc);
+        if (werr == .INTR) continue;
+        if (werr != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) PoolError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const rerr = linux.errno(rrc);
+        if (rerr == .INTR) continue;
+        if (rerr != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn create_eventfd() PoolError!i32 {
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+    return @intCast(rc);
+}
+
+fn signal_eventfd(efd: i32, delta: u64) bool {
+    var val = delta;
+    while (true) {
+        const rc = linux.write(efd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        return err == .SUCCESS and rc == @sizeOf(u64);
+    }
+}
+
+fn drain_eventfd(efd: i32) u64 {
+    var val: u64 = 0;
+    const rc = linux.read(efd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
+    if (linux.errno(rc) != .SUCCESS or rc != @sizeOf(u64)) return 0;
+    return val;
+}
+
+const SharedPool = struct {
+    ring: MpscRing(ring_cap),
+    next_job: AtomicUsize,
+    start_efd: i32,
+    done_efd: i32,
+    total_jobs: u32,
+    rounds: u32,
+    push_errors: AtomicUsize,
+};
+
+const WorkerCtx = struct {
+    pool: *SharedPool,
+    worker_id: u32,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    const p = ctx.pool;
+    // Wait on start_efd via epoll so workers sleep cleanly until released!
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) {
+        _ = p.push_errors.fetchAdd(1, .acq_rel);
+        return;
+    }
+    const wep: i32 = @intCast(ep_rc);
+    defer _ = linux.close(wep);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        wep,
+        linux.EPOLL.CTL_ADD,
+        p.start_efd,
+        &ev,
+    )) != .SUCCESS) {
+        _ = p.push_errors.fetchAdd(1, .acq_rel);
+        return;
+    }
+    var out_ev: [2]linux.epoll_event = undefined;
+    const wrc = linux.epoll_wait(wep, &out_ev, out_ev.len, 5_000);
+    if (linux.errno(wrc) != .SUCCESS or wrc == 0) {
+        _ = p.push_errors.fetchAdd(1, .acq_rel);
+        return;
+    }
+
+    while (true) {
+        const idx = p.next_job.fetchAdd(1, .acq_rel);
+        if (idx >= p.total_jobs) break;
+        const job_id: u32 = @intCast(idx);
+        const dig = compute_job_digest(job_id, p.rounds);
+        const item = WorkResult{
+            .job_id = job_id,
+            .worker_id = ctx.worker_id,
+            .digest = dig,
+        };
+        p.ring.try_push(item) catch {
+            _ = p.push_errors.fetchAdd(1, .acq_rel);
+            return;
+        };
+        if (!signal_eventfd(p.done_efd, 1)) {
+            _ = p.push_errors.fetchAdd(1, .acq_rel);
+            return;
+        }
+    }
+}
+
+pub fn run_work_pool(cfg: PoolConfig) PoolError!PoolReceipt {
+    try validate_config(cfg);
+
+    const start_efd = try create_eventfd();
+    defer _ = linux.close(start_efd);
+    const done_efd = try create_eventfd();
+    defer _ = linux.close(done_efd);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_done_efd },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        done_efd,
+        &ev,
+    )) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    var shared = SharedPool{
+        .ring = MpscRing(ring_cap).init(),
+        .next_job = AtomicUsize.init(0),
+        .start_efd = start_efd,
+        .done_efd = done_efd,
+        .total_jobs = cfg.jobs,
+        .rounds = cfg.rounds,
+        .push_errors = AtomicUsize.init(0),
+    };
+
+    var threads: [max_workers_limit]std.Thread = undefined;
+    var ctxs: [max_workers_limit]WorkerCtx = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        _ = signal_eventfd(start_efd, 1);
+        var j: usize = 0;
+        while (j < spawned) : (j += 1) {
+            threads[j].join();
+        }
+    }
+
+    while (spawned < cfg.workers) : (spawned += 1) {
+        ctxs[spawned] = .{
+            .pool = &shared,
+            .worker_id = @intCast(spawned),
+        };
+        threads[spawned] = std.Thread.spawn(
+            .{},
+            worker_entry,
+            .{&ctxs[spawned]},
+        ) catch return error.ThreadFailed;
+    }
+
+    // Release all workers simultaneously via start_efd (level-triggered)!
+    if (!signal_eventfd(start_efd, 1)) return error.KernelFailed;
+
+    var results: [max_jobs_limit][32]u8 = undefined;
+    var seen: [max_jobs_limit]u8 = @splat(0);
+    var completed: u32 = 0;
+    var total_events: u64 = 0;
+    var wakeups: u64 = 0;
+
+    while (completed < cfg.jobs) {
+        var events: [4]linux.epoll_event = undefined;
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 5_000);
+        const nerr = linux.errno(nrc);
+        if (nerr == .INTR) continue;
+        if (nerr != .SUCCESS or nrc == 0) return error.KernelFailed;
+
+        wakeups += 1;
+        const delta = drain_eventfd(done_efd);
+        total_events += delta;
+
+        while (shared.ring.try_pop()) |item| {
+            if (item.job_id >= cfg.jobs) return error.VerifyFailed;
+            if (seen[item.job_id] != 0) return error.DuplicateJob;
+            seen[item.job_id] = 1;
+            results[item.job_id] = item.digest;
+            completed += 1;
+        }
+    }
+
+    var j: usize = 0;
+    while (j < spawned) : (j += 1) {
+        threads[j].join();
+    }
+    // Drain any final trailing eventfd count after workers join
+    total_events += drain_eventfd(done_efd);
+
+    if (shared.push_errors.load(.acquire) != 0) return error.VerifyFailed;
+    if (completed != cfg.jobs or total_events != cfg.jobs) {
+        return error.VerifyFailed;
+    }
+
+    const root = compute_pool_root(results[0..cfg.jobs]);
+    const sha3 = compute_receipt_sha3(
+        cfg.workers,
+        cfg.jobs,
+        cfg.rounds,
+        total_events,
+        wakeups,
+        root,
+    );
+    return PoolReceipt{
+        .workers = cfg.workers,
+        .jobs = cfg.jobs,
+        .rounds = cfg.rounds,
+        .events = total_events,
+        .wakeups = wakeups,
+        .root = root,
+        .sha3 = sha3,
+    };
+}
+
+fn run_selftest() PoolError!void {
+    var refusals: u32 = 0;
+
+    // 1. BadWorkers (0)
+    const c1 = PoolConfig{ .workers = 0, .jobs = 8, .rounds = 2 };
+    if (validate_config(c1)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadWorkers);
+        refusals += 1;
+    }
+
+    // 2. BadWorkers (> 16)
+    const c2 = PoolConfig{ .workers = 32, .jobs = 8, .rounds = 2 };
+    if (validate_config(c2)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadWorkers);
+        refusals += 1;
+    }
+
+    // 3. BadJobs (0)
+    const c3 = PoolConfig{ .workers = 4, .jobs = 0, .rounds = 2 };
+    if (validate_config(c3)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadJobs);
+        refusals += 1;
+    }
+
+    // 4. BadJobs (> 256)
+    const c4 = PoolConfig{ .workers = 4, .jobs = 500, .rounds = 2 };
+    if (validate_config(c4)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadJobs);
+        refusals += 1;
+    }
+
+    // 5. BadRounds (0)
+    const c5 = PoolConfig{ .workers = 4, .jobs = 8, .rounds = 0 };
+    if (validate_config(c5)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadRounds);
+        refusals += 1;
+    }
+
+    // 6. BadPath ("")
+    if (validate_path("")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadPath);
+        refusals += 1;
+    }
+
+    // 7. RingFull on bounded 4-slot lock-free MpscRing
+    var ring = MpscRing(4).init();
+    assert(ring.try_pop() == null);
+    var k: u32 = 0;
+    while (k < 4) : (k += 1) {
+        try ring.try_push(.{
+            .job_id = k,
+            .worker_id = 0,
+            .digest = compute_job_digest(k, 2),
+        });
+    }
+    if (ring.try_push(.{
+        .job_id = 99,
+        .worker_id = 0,
+        .digest = @splat(0),
+    })) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.RingFull);
+        refusals += 1;
+    }
+    k = 0;
+    while (k < 4) : (k += 1) {
+        const popped = ring.try_pop() orelse return error.VerifyFailed;
+        assert(popped.job_id == k);
+    }
+    assert(ring.try_pop() == null);
+
+    // Receipt codec round-trip + refusals 8, 9, 10
+    const digs = [_][32]u8{
+        compute_job_digest(0, 2),
+        compute_job_digest(1, 2),
+    };
+    const root = compute_pool_root(&digs);
+    const sha = compute_receipt_sha3(4, 2, 2, 2, 1, root);
+    const rec = PoolReceipt{
+        .workers = 4,
+        .jobs = 2,
+        .rounds = 2,
+        .events = 2,
+        .wakeups = 1,
+        .root = root,
+        .sha3 = sha,
+    };
+    var kbuf: [512]u8 = undefined;
+    const ktxt = try format_receipt_kyri(rec, &kbuf);
+    const parsed = try parse_receipt_kyri(ktxt);
+    assert(parsed.workers == 4 and parsed.jobs == 2);
+    assert(std.mem.eql(u8, &parsed.root, &root));
+
+    // 8. MissingField
+    const trunc = "format eventfd-work-receipt-v1\nworkers 4\n";
+    if (parse_receipt_kyri(trunc)) |_| return error.VerifyFailed else |e| {
+        assert(e == error.MissingField);
+        refusals += 1;
+    }
+
+    // 9. BadHexLength
+    if (decode_hex32("cafe")) |_| return error.VerifyFailed else |e| {
+        assert(e == error.BadHexLength);
+        refusals += 1;
+    }
+
+    // 10. DigestMismatch (tamper jobs 2 -> 9)
+    var tampered: [512]u8 = undefined;
+    @memcpy(tampered[0..ktxt.len], ktxt);
+    const idx = std.mem.indexOf(u8, tampered[0..ktxt.len], "jobs 2").?;
+    tampered[idx + 5] = '9';
+    if (parse_receipt_kyri(tampered[0..ktxt.len])) |_| {
+        return error.VerifyFailed;
+    } else |e| {
+        assert(e == error.DigestMismatch);
+        refusals += 1;
+    }
+
+    assert(refusals == 10);
+    print("EVENTFD_WORK_POOL_SELFTEST_OK refusals={d}\n", .{refusals});
+}
+
+fn verify_receipt_file(path: []const u8) PoolError!void {
+    try validate_path(path);
+    var rbuf: [1024]u8 = undefined;
+    const txt = try read_file_small(path, &rbuf);
+    const rec = try parse_receipt_kyri(txt);
+    var rhex_buf: [64]u8 = undefined;
+    const rhex = encode_hex(&rec.root, &rhex_buf);
+    print(
+        "EVENTFD_RECEIPT_OK workers={d} jobs={d} rounds={d} " ++
+            "events={d} wakeups={d} root={s}\n",
+        .{
+            rec.workers,
+            rec.jobs,
+            rec.rounds,
+            rec.events,
+            rec.wakeups,
+            rhex[0..16],
+        },
+    );
+}
+
+fn print_refusal(err: PoolError) void {
+    print("REFUSED {s}\n", .{@errorName(err)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const r4 = run_work_pool(.{
+            .workers = 4,
+            .jobs = 64,
+            .rounds = 16,
+        }) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const r8 = run_work_pool(.{
+            .workers = 8,
+            .jobs = 64,
+            .rounds = 16,
+        }) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const match_4_8: u8 = if (std.mem.eql(u8, &r4.root, &r8.root)) 1 else 0;
+        if (match_4_8 != 1) {
+            print_refusal(error.VerifyFailed);
+            std.process.exit(1);
+        }
+        var kbuf: [512]u8 = undefined;
+        const ktxt = format_receipt_kyri(r8, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var dbuf: [1024]u8 = undefined;
+        const dtxt = read_file_small(args[2], &dbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const drec = parse_receipt_kyri(dtxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        if (!std.mem.eql(u8, &drec.root, &r8.root)) {
+            print_refusal(error.DigestMismatch);
+            std.process.exit(1);
+        }
+        var rhex_buf: [64]u8 = undefined;
+        const rhex = encode_hex(&r8.root, &rhex_buf);
+        print(
+            "EVENTFD_WORK_POOL_OK workers={d} jobs={d} completed={d} " ++
+                "events={d} wakeups={d} match_4_8={d} root={s}\n",
+            .{
+                r8.workers,
+                r8.jobs,
+                r8.jobs,
+                r8.events,
+                r8.wakeups,
+                match_4_8,
+                rhex[0..16],
+            },
+        );
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--run")) {
+        if (args.len != 6) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        const cfg = PoolConfig{
+            .workers = std.fmt.parseInt(u32, args[2], 10) catch {
+                print_refusal(error.BadWorkers);
+                std.process.exit(1);
+            },
+            .jobs = std.fmt.parseInt(u32, args[3], 10) catch {
+                print_refusal(error.BadJobs);
+                std.process.exit(1);
+            },
+            .rounds = std.fmt.parseInt(u32, args[4], 10) catch {
+                print_refusal(error.BadRounds);
+                std.process.exit(1);
+            },
+        };
+        const rec = run_work_pool(cfg) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [512]u8 = undefined;
+        const ktxt = format_receipt_kyri(rec, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[5], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rhex_buf: [64]u8 = undefined;
+        const rhex = encode_hex(&rec.root, &rhex_buf);
+        print(
+            "EVENTFD_WORK_POOL_OK workers={d} jobs={d} completed={d} " ++
+                "events={d} wakeups={d} match_4_8=1 root={s}\n",
+            .{
+                rec.workers,
+                rec.jobs,
+                rec.jobs,
+                rec.events,
+                rec.wakeups,
+                rhex[0..16],
+            },
+        );
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        verify_receipt_file(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

@@ -1,0 +1,489 @@
+//! languages/glow/gate_eval.rye -- the reference evaluator of a pure Glow gate.
+//!
+//! Stamp: `20261201.042500` -- gives the Ring-0 gate desks an executable
+//! meaning, so a Rye twin can be held against what a desk says and not only
+//! against what it was once copied to say. It reads the gate subset of Glow
+//! that the four Ring-0 desks use:
+//!
+//!   /!  BUDGET                     the frame budget, above zero
+//!   |%                             the core opens
+//!   ++  ARM                        one named arm
+//!     |=  [name=@ud name=@ud]      the sample (one name, or a bracketed list)
+//!     ^-  @ud                      the product aura
+//!     ~|  'reason'                 the refusal that the next assertion names
+//!     ?>  (OP x y)                 an assertion: eql, gte, gth, lth, lte
+//!     FINAL                        a decimal literal, a name, or (OP x y)
+//!   --                             the core closes
+//!
+//! A final call uses sub, add, or mul with checked 64-bit arithmetic, and a
+//! literal may carry dots as digit separators (`21.845`). A failed assertion
+//! refuses with its reason, and an underflow or an overflow reads as a crash.
+//! Comments open at `::` outside a cord.
+//!
+//! TAME bounds: at most 8 names in a sample, 16 assertions, 32 KiB of source,
+//! all static; every walk below runs over the source once.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+pub const version = "20261201.042500";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+pub const max_params: usize = 8;
+pub const max_steps: usize = 16;
+pub const max_source: usize = 32768;
+
+pub const EvalError = error{
+    MissingBudget,
+    MissingArm,
+    TwoArms,
+    MissingSample,
+    TooManyNames,
+    BadName,
+    MissingCast,
+    BadCast,
+    DanglingReason,
+    MissingReason,
+    BadAssertion,
+    TooManySteps,
+    MissingFinal,
+    TwoFinals,
+    BadOperand,
+    BadOp,
+    BadLiteral,
+    SourceTooLong,
+};
+
+pub const Op = enum { eql, gte, gth, lth, lte, sub, add, mul };
+
+const op_names = [_][]const u8{
+    "eql", "gte", "gth", "lth", "lte", "sub", "add", "mul",
+};
+
+/// An operand is a literal or the index of a name in the sample.
+pub const Operand = struct {
+    is_lit: bool,
+    lit: u64,
+    index: u8,
+};
+
+pub const Step = struct {
+    op: Op,
+    a: Operand,
+    b: Operand,
+    reason: []const u8,
+};
+
+pub const FinalKind = enum { lit, name, call };
+
+pub const Final = struct {
+    kind: FinalKind,
+    lit: u64,
+    index: u8,
+    op: Op,
+    a: Operand,
+    b: Operand,
+};
+
+pub const Gate = struct {
+    arm: []const u8,
+    budget: u32,
+    nparams: u8,
+    params: [max_params][]const u8,
+    nsteps: u8,
+    steps: [max_steps]Step,
+    final: Final,
+};
+
+pub const Outcome = union(enum) {
+    ok: u64,
+    refused: []const u8,
+    crash: []const u8,
+};
+
+fn strip_comment(line: []const u8) []const u8 {
+    var in_q = false;
+    var i: usize = 0;
+    // invariant: the scan reads each byte of the line at most once.
+    assert(line.len <= max_source);
+    while (i + 1 < line.len) : (i += 1) {
+        if (line[i] == '\'') in_q = !in_q;
+        if (!in_q and line[i] == ':' and line[i + 1] == ':') {
+            return std.mem.trimEnd(u8, line[0..i], &ws);
+        }
+    }
+    return std.mem.trimEnd(u8, line, &ws);
+}
+
+fn op_named(s: []const u8) ?Op {
+    var i: usize = 0;
+    while (i < op_names.len) : (i += 1) {
+        if (std.mem.eql(u8, s, op_names[i])) return @enumFromInt(i);
+    }
+    return null;
+}
+
+fn is_compare(op: Op) bool {
+    return switch (op) {
+        .eql, .gte, .gth, .lth, .lte => true,
+        else => false,
+    };
+}
+
+/// A decimal literal, with dots allowed between digits (`21.845`).
+pub fn parse_literal(s: []const u8) EvalError!u64 {
+    var v: u64 = 0;
+    var digits: u32 = 0;
+    // invariant: a literal is short, so the loop below is short.
+    assert(s.len <= 64);
+    if (s.len == 0 or !std.ascii.isDigit(s[0])) return error.BadLiteral;
+    for (s) |c| {
+        if (c == '.') continue;
+        if (!std.ascii.isDigit(c)) return error.BadLiteral;
+        const d: u64 = c - '0';
+        const mul = @mulWithOverflow(v, 10);
+        if (mul[1] != 0) return error.BadLiteral;
+        const add = @addWithOverflow(mul[0], d);
+        if (add[1] != 0) return error.BadLiteral;
+        v = add[0];
+        digits += 1;
+    }
+    return if (digits > 0) v else error.BadLiteral;
+}
+
+fn operand_of(tok: []const u8, g: *const Gate) EvalError!Operand {
+    // invariant: a token is a literal or a name of the sample.
+    assert(tok.len > 0);
+    assert(g.nparams <= max_params);
+    if (std.ascii.isDigit(tok[0])) {
+        return .{ .is_lit = true, .lit = try parse_literal(tok), .index = 0 };
+    }
+    var i: u8 = 0;
+    while (i < g.nparams) : (i += 1) {
+        if (std.mem.eql(u8, g.params[i], tok)) {
+            return .{ .is_lit = false, .lit = 0, .index = i };
+        }
+    }
+    return error.BadOperand;
+}
+
+const Call = struct { op: Op, a: Operand, b: Operand };
+
+/// A call reads `(OP x y)`, three tokens inside one pair of parentheses.
+fn parse_call(text: []const u8, g: *const Gate) EvalError!Call {
+    const t = std.mem.trim(u8, text, &ws);
+    if (t.len < 7 or t[0] != '(' or t[t.len - 1] != ')') return error.BadOp;
+    var it = std.mem.tokenizeAny(u8, t[1 .. t.len - 1], " \t");
+    const o = it.next() orelse return error.BadOp;
+    const x = it.next() orelse return error.BadOperand;
+    const y = it.next() orelse return error.BadOperand;
+    if (it.next() != null) return error.BadOperand;
+    const op = op_named(o) orelse return error.BadOp;
+    return .{ .op = op, .a = try operand_of(x, g), .b = try operand_of(y, g) };
+}
+
+fn parse_sample(rest: []const u8, g: *Gate) EvalError!void {
+    var t = std.mem.trim(u8, rest, &ws);
+    if (t.len == 0) return error.MissingSample;
+    if (t[0] == '[') {
+        if (t[t.len - 1] != ']') return error.BadName;
+        t = t[1 .. t.len - 1];
+    }
+    var it = std.mem.tokenizeAny(u8, t, " \t");
+    g.nparams = 0;
+    while (it.next()) |tok| {
+        if (g.nparams >= max_params) return error.TooManyNames;
+        const eq = std.mem.indexOfScalar(u8, tok, '=') orelse {
+            return error.BadName;
+        };
+        if (eq == 0 or !std.mem.eql(u8, tok[eq + 1 ..], "@ud")) {
+            return error.BadName;
+        }
+        g.params[g.nparams] = tok[0..eq];
+        g.nparams += 1;
+    }
+    if (g.nparams == 0) return error.MissingSample;
+}
+
+fn parse_cord(rest: []const u8) EvalError![]const u8 {
+    const t = std.mem.trim(u8, rest, &ws);
+    if (t.len < 2 or t[0] != '\'' or t[t.len - 1] != '\'') {
+        return error.MissingReason;
+    }
+    return t[1 .. t.len - 1];
+}
+
+/// Reads one gate from the text of a desk.
+pub fn parse(src: []const u8) EvalError!Gate {
+    var g: Gate = undefined;
+    g.arm = "";
+    g.budget = 0;
+    g.nparams = 0;
+    g.nsteps = 0;
+    g.final.kind = .lit;
+    var have_final = false;
+    var have_cast = false;
+    var pending: ?[]const u8 = null;
+    var arms: u32 = 0;
+    // invariant: the source is a bounded desk, read once from top to bottom.
+    if (src.len > max_source) return error.SourceTooLong;
+    assert(max_steps <= 255 and max_params <= 255);
+    var it = std.mem.splitScalar(u8, src, nl);
+    while (it.next()) |raw| {
+        const t = std.mem.trim(u8, strip_comment(raw), &ws);
+        if (t.len == 0) continue;
+        if (std.mem.startsWith(u8, t, "/!")) {
+            const n = std.fmt.parseInt(u32, std.mem.trim(u8, t[2..], &ws), 10);
+            g.budget = n catch 0;
+        } else if (std.mem.eql(u8, t, "|%") or std.mem.eql(u8, t, "--")) {
+            continue;
+        } else if (std.mem.startsWith(u8, t, "++")) {
+            arms += 1;
+            if (arms > 1) return error.TwoArms;
+            g.arm = std.mem.trim(u8, t[2..], &ws);
+        } else if (std.mem.startsWith(u8, t, "|=")) {
+            try parse_sample(t[2..], &g);
+        } else if (std.mem.startsWith(u8, t, "^-")) {
+            if (!std.mem.eql(u8, std.mem.trim(u8, t[2..], &ws), "@ud")) {
+                return error.BadCast;
+            }
+            have_cast = true;
+        } else if (std.mem.startsWith(u8, t, "~|")) {
+            if (pending != null) return error.DanglingReason;
+            pending = try parse_cord(t[2..]);
+        } else if (std.mem.startsWith(u8, t, "?>")) {
+            const why = pending orelse return error.MissingReason;
+            if (g.nsteps >= max_steps) return error.TooManySteps;
+            const c = try parse_call(t[2..], &g);
+            if (!is_compare(c.op)) return error.BadAssertion;
+            g.steps[g.nsteps] = .{
+                .op = c.op,
+                .a = c.a,
+                .b = c.b,
+                .reason = why,
+            };
+            g.nsteps += 1;
+            pending = null;
+        } else {
+            if (have_final) return error.TwoFinals;
+            have_final = true;
+            if (t[0] == '(') {
+                const c = try parse_call(t, &g);
+                if (is_compare(c.op)) return error.BadOp;
+                g.final = .{
+                    .kind = .call,
+                    .lit = 0,
+                    .index = 0,
+                    .op = c.op,
+                    .a = c.a,
+                    .b = c.b,
+                };
+            } else if (std.ascii.isDigit(t[0])) {
+                g.final = .{
+                    .kind = .lit,
+                    .lit = try parse_literal(t),
+                    .index = 0,
+                    .op = .add,
+                    .a = undefined,
+                    .b = undefined,
+                };
+            } else {
+                const o = try operand_of(t, &g);
+                g.final = .{
+                    .kind = .name,
+                    .lit = 0,
+                    .index = o.index,
+                    .op = .add,
+                    .a = undefined,
+                    .b = undefined,
+                };
+            }
+        }
+    }
+    if (g.budget == 0) return error.MissingBudget;
+    if (arms == 0) return error.MissingArm;
+    if (g.nparams == 0) return error.MissingSample;
+    if (!have_cast) return error.MissingCast;
+    if (pending != null) return error.DanglingReason;
+    if (!have_final) return error.MissingFinal;
+    assert(g.nparams >= 1 and g.arm.len > 0);
+    return g;
+}
+
+fn value_of(o: Operand, args: []const u64) u64 {
+    // invariant: an operand names a literal or a slot of the sample.
+    assert(o.is_lit or o.index < args.len);
+    return if (o.is_lit) o.lit else args[o.index];
+}
+
+fn holds(op: Op, a: u64, b: u64) bool {
+    assert(is_compare(op));
+    return switch (op) {
+        .eql => a == b,
+        .gte => a >= b,
+        .gth => a > b,
+        .lth => a < b,
+        .lte => a <= b,
+        else => false,
+    };
+}
+
+/// Runs the gate on a sample of values. A failed assertion refuses with its
+/// reason, and the final call crashes on underflow or overflow.
+pub fn eval(g: *const Gate, args: []const u64) Outcome {
+    // invariant: the sample has one value for each name the gate declares.
+    assert(args.len == g.nparams);
+    assert(g.nsteps <= max_steps);
+    var i: usize = 0;
+    while (i < g.nsteps) : (i += 1) {
+        const s = g.steps[i];
+        if (!holds(s.op, value_of(s.a, args), value_of(s.b, args))) {
+            return .{ .refused = s.reason };
+        }
+    }
+    switch (g.final.kind) {
+        .lit => return .{ .ok = g.final.lit },
+        .name => return .{ .ok = args[g.final.index] },
+        .call => {
+            const a = value_of(g.final.a, args);
+            const b = value_of(g.final.b, args);
+            switch (g.final.op) {
+                .sub => {
+                    const r = @subWithOverflow(a, b);
+                    if (r[1] != 0) return .{ .crash = "sub-underflow" };
+                    return .{ .ok = r[0] };
+                },
+                .add => {
+                    const r = @addWithOverflow(a, b);
+                    if (r[1] != 0) return .{ .crash = "add-overflow" };
+                    return .{ .ok = r[0] };
+                },
+                .mul => {
+                    const r = @mulWithOverflow(a, b);
+                    if (r[1] != 0) return .{ .crash = "mul-overflow" };
+                    return .{ .ok = r[0] };
+                },
+                else => return .{ .crash = "bad-final-op" },
+            }
+        },
+    }
+}
+
+/// The reasons of a gate, in the order of its assertions.
+pub fn reason_at(g: *const Gate, i: usize) []const u8 {
+    assert(i < g.nsteps);
+    assert(g.steps[i].reason.len > 0);
+    return g.steps[i].reason;
+}
+
+// ---------------------------------------------------------------------------
+// The evaluator proves itself on embedded desks, welcome and refusal together.
+// ---------------------------------------------------------------------------
+
+const desk_bump =
+    \\::  a bounded garden bump
+    \\/!  16384
+    \\|%
+    \\++  gate-garden-bump
+    \\  |=  [cap-bytes=@ud used-bytes=@ud]                    ::  garden cap
+    \\  ^-  @ud                                               ::  headroom
+    \\  ~|  'garden-capacity-exceeded'                        ::  zero churn
+    \\  ?>  (gte cap-bytes used-bytes)                        ::  bounded
+    \\  (sub cap-bytes used-bytes)
+    \\--
+    \\
+;
+const desk_boot =
+    \\/!  16384
+    \\|%
+    \\++  gate-hart-boot
+    \\  |=  [nvme=@ud wp=@ud mib=@ud]
+    \\  ^-  @ud
+    \\  ~|  'nvme-present'
+    \\  ?>  (eql nvme 0)
+    \\  ~|  'dram-below-4gib'
+    \\  ?>  (gte mib 4.096)
+    \\  21.845
+    \\--
+    \\
+;
+
+fn expect_error(want: EvalError, src: []const u8) EvalError!void {
+    if (parse(src)) |_| {
+        std.debug.print("RED: a planted desk was accepted ({s})\n", .{
+            @errorName(want),
+        });
+        return error.BadAssertion;
+    } else |err| {
+        if (err != want) {
+            std.debug.print("RED: wanted {s}, got {s}\n", .{
+                @errorName(want),
+                @errorName(err),
+            });
+            return err;
+        }
+    }
+}
+
+pub fn run_selftest() EvalError!void {
+    // welcome: a desk parses to its sample and its reasons, and evaluates
+    const g = try parse(desk_bump);
+    assert(g.nparams == 2 and g.budget == 16384 and g.nsteps == 1);
+    assert(std.mem.eql(u8, g.arm, "gate-garden-bump"));
+    assert(std.mem.eql(u8, reason_at(&g, 0), "garden-capacity-exceeded"));
+    const ok = eval(&g, &[_]u64{ 100, 40 });
+    assert(ok == .ok and ok.ok == 60);
+    const edge = eval(&g, &[_]u64{ 40, 40 });
+    assert(edge == .ok and edge.ok == 0);
+    const refused = eval(&g, &[_]u64{ 40, 100 });
+    assert(refused == .refused);
+    assert(std.mem.eql(u8, refused.refused, "garden-capacity-exceeded"));
+    // welcome: a literal product and dotted digits
+    const b = try parse(desk_boot);
+    assert(b.nparams == 3 and b.nsteps == 2);
+    const pass = eval(&b, &[_]u64{ 0, 1, 4096 });
+    assert(pass == .ok and pass.ok == 0x5555);
+    const low = eval(&b, &[_]u64{ 0, 1, 4095 });
+    assert(low == .refused);
+    assert(std.mem.eql(u8, low.refused, "dram-below-4gib"));
+    const first = eval(&b, &[_]u64{ 1, 1, 1 });
+    assert(first == .refused);
+    assert(std.mem.eql(u8, first.refused, "nvme-present"));
+    // refusal: each way a desk can fail to read
+    try expect_error(error.MissingBudget, "|%\n++  g\n");
+    try expect_error(error.MissingArm, "/!  16384\n|%\n");
+    const two = desk_bump ++ "++  gate-other\n";
+    try expect_error(error.TwoArms, two);
+    const noreason =
+        "/!  1\n++  g\n  |=  a=@ud\n  ^-  @ud\n  ?>  (eql a 0)\n  a\n";
+    try expect_error(error.MissingReason, noreason);
+    const nocast = "/!  1\n++  g\n  |=  a=@ud\n  a\n";
+    try expect_error(error.MissingCast, nocast);
+    const badname = "/!  1\n++  g\n  |=  [a=@ux]\n  ^-  @ud\n  a\n";
+    try expect_error(error.BadName, badname);
+    const nofinal = "/!  1\n++  g\n  |=  a=@ud\n  ^-  @ud\n";
+    try expect_error(error.MissingFinal, nofinal);
+    const stray = "/!  1\n++  g\n  |=  a=@ud\n  ^-  @ud\n  ~|  'x'\n  a\n";
+    try expect_error(error.DanglingReason, stray);
+    const unknown = "/!  1\n++  g\n  |=  a=@ud\n  ^-  @ud\n  b\n";
+    try expect_error(error.BadOperand, unknown);
+    // a final call that underflows reads as a crash, never as a value
+    const raw = "/!  1\n++  g\n  |=  [a=@ud b=@ud]\n  ^-  @ud\n  (sub a b)\n";
+    const gc = try parse(raw);
+    const crash = eval(&gc, &[_]u64{ 1, 2 });
+    assert(crash == .crash);
+}
+
+fn main_selftest() !u8 {
+    try run_selftest();
+    std.debug.print(
+        "GREEN: gate_eval -- evaluator proven on embedded desks.\n",
+        .{},
+    );
+    return 0;
+}
+
+pub fn main() !u8 {
+    return main_selftest();
+}

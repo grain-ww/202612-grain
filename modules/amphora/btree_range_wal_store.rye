@@ -1,0 +1,1268 @@
+//! Amphora Zero-`-lc` Disk-Backed B+Tree Range-Scan & WAL Store (#578)
+//!
+//! Stamp: `20261207.103300` | Taurus 1397 | Orbit 44 | Bion #578
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine disk-backed ordered B+Tree KV + range/prefix scan + crash-safe WAL:
+//!   1. Fixed `512 B` disk pages (`meta`, `internal`, `leaf`) with trailing
+//!      `32 B` SHA3-256 per-page checksums and ascending `next_leaf` links.
+//!   2. Scrambled inserts trigger real B+Tree leaf splits and root promotion
+//!      (`height=2`), followed by in-place updates, deletes, and atomic
+//!      `btree.db` checkpointing (`fsync` + `rename`).
+//!   3. Post-checkpoint writes append authenticated SHA3-256 records to
+//!      `btree.wal`; cold reload verifies every `btree.db` page and replays
+//!      only `lsn > checkpoint_lsn` records (`cold=1`), proving ordered range
+//!      scans (`[lo..hi]`), prefix scans (`prefix/*`), and live 1-bit disk
+//!      page + WAL corruption refusals (`CorruptPage`, `CorruptWal`), sealing
+//!      an atomic Ed25519 `.kyri` receipt & `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const store_version = "20261207.103300";
+pub const max_path_len: usize = 200;
+pub const page_size: usize = 512;
+pub const page_hdr_len: usize = 16;
+pub const page_csum_len: usize = 32;
+pub const page_body_len: usize = page_size - page_hdr_len - page_csum_len;
+pub const max_pages: usize = 32;
+pub const max_key_len: usize = 20;
+pub const max_val_len: usize = 32;
+pub const leaf_cap: usize = 8;
+pub const int_cap: usize = 16;
+pub const wal_rec_len: usize = 104;
+
+const page_kind_leaf: u8 = 1;
+const page_kind_internal: u8 = 2;
+const page_kind_meta: u8 = 3;
+
+const wal_op_put: u8 = 1;
+const wal_op_del: u8 = 2;
+
+pub const BTreeError = error{
+    BadArgs,
+    BadPath,
+    BadKey,
+    BadValue,
+    BadRange,
+    KeyMissing,
+    TreeFull,
+    BadPageMagic,
+    BadPageKind,
+    CorruptPage,
+    CorruptWal,
+    BadWalMagic,
+    BadWalOp,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const Entry = struct {
+    klen: u8,
+    vlen: u8,
+    key: [max_key_len]u8,
+    val: [max_val_len]u8,
+
+    pub fn key_slice(self: *const Entry) []const u8 {
+        return self.key[0..self.klen];
+    }
+
+    pub fn val_slice(self: *const Entry) []const u8 {
+        return self.val[0..self.vlen];
+    }
+};
+
+pub const SepKey = struct {
+    klen: u8,
+    key: [max_key_len]u8,
+
+    pub fn slice(self: *const SepKey) []const u8 {
+        return self.key[0..self.klen];
+    }
+};
+
+pub const Page = struct {
+    kind: u8,
+    page_id: u32,
+    next_leaf: u32,
+    count: u16,
+    lsn: u64,
+    entries: [leaf_cap]Entry,
+    seps: [int_cap]SepKey,
+    children: [int_cap + 1]u32,
+};
+
+pub const BTreeStore = struct {
+    pages: [max_pages]Page,
+    page_count: u32,
+    root_page: u32,
+    first_leaf: u32,
+    height: u32,
+    total_keys: u32,
+    lsn: u64,
+    checkpoint_lsn: u64,
+    splits: u32,
+
+    pub fn init() BTreeStore {
+        var s: BTreeStore = std.mem.zeroes(BTreeStore);
+        // Page 0 is reserved for meta on disk; Page 1 is initial root leaf.
+        s.pages[0].kind = page_kind_meta;
+        s.pages[0].page_id = 0;
+        s.pages[1].kind = page_kind_leaf;
+        s.pages[1].page_id = 1;
+        s.pages[1].next_leaf = 0;
+        s.page_count = 2;
+        s.root_page = 1;
+        s.first_leaf = 1;
+        s.height = 1;
+        s.total_keys = 0;
+        s.lsn = 0;
+        s.checkpoint_lsn = 0;
+        s.splits = 0;
+        return s;
+    }
+
+    fn alloc_page(self: *BTreeStore, kind: u8) BTreeError!u32 {
+        if (self.page_count >= max_pages) return error.TreeFull;
+        const pid = self.page_count;
+        self.page_count += 1;
+        self.pages[pid] = std.mem.zeroes(Page);
+        self.pages[pid].kind = kind;
+        self.pages[pid].page_id = pid;
+        return pid;
+    }
+
+    fn find_leaf(self: *const BTreeStore, key: []const u8) u32 {
+        var pid = self.root_page;
+        while (self.pages[pid].kind == page_kind_internal) {
+            const p = &self.pages[pid];
+            var ci: usize = 0;
+            while (ci < p.count) : (ci += 1) {
+                if (std.mem.order(u8, key, p.seps[ci].slice()) == .lt) break;
+            }
+            pid = p.children[ci];
+        }
+        return pid;
+    }
+
+    pub fn get(self: *const BTreeStore, key: []const u8) BTreeError!Entry {
+        try validate_key(key);
+        const lpid = self.find_leaf(key);
+        const leaf = &self.pages[lpid];
+        for (0..leaf.count) |i| {
+            if (std.mem.eql(u8, leaf.entries[i].key_slice(), key)) {
+                return leaf.entries[i];
+            }
+        }
+        return error.KeyMissing;
+    }
+
+    pub fn put(
+        self: *BTreeStore,
+        key: []const u8,
+        val: []const u8,
+    ) BTreeError!bool {
+        try validate_key(key);
+        try validate_val(val);
+        self.lsn += 1;
+
+        var entry: Entry = std.mem.zeroes(Entry);
+        entry.klen = @intCast(key.len);
+        entry.vlen = @intCast(val.len);
+        @memcpy(entry.key[0..key.len], key);
+        @memcpy(entry.val[0..val.len], val);
+
+        const lpid = self.find_leaf(key);
+        var leaf = &self.pages[lpid];
+
+        // Find sorted position or existing key.
+        var pos: usize = 0;
+        while (pos < leaf.count) : (pos += 1) {
+            const ord = std.mem.order(u8, key, leaf.entries[pos].key_slice());
+            if (ord == .eq) {
+                leaf.entries[pos] = entry;
+                leaf.lsn = self.lsn;
+                return false; // update in place
+            }
+            if (ord == .lt) break;
+        }
+
+        if (leaf.count < leaf_cap) {
+            var j: usize = leaf.count;
+            while (j > pos) : (j -= 1) {
+                leaf.entries[j] = leaf.entries[j - 1];
+            }
+            leaf.entries[pos] = entry;
+            leaf.count += 1;
+            leaf.lsn = self.lsn;
+            self.total_keys += 1;
+            return true;
+        }
+
+        // Leaf is full: split into left (4) + right (5) entries!
+        var tmp: [leaf_cap + 1]Entry = undefined;
+        for (0..pos) |i| tmp[i] = leaf.entries[i];
+        tmp[pos] = entry;
+        for (pos..leaf_cap) |i| tmp[i + 1] = leaf.entries[i];
+
+        const rpid = try self.alloc_page(page_kind_leaf);
+        // Re-fetch left pointer after alloc_page.
+        leaf = &self.pages[lpid];
+        var rleaf = &self.pages[rpid];
+        const mid: usize = (leaf_cap + 1) / 2; // 4 left, 5 right
+        leaf.count = @intCast(mid);
+        for (0..mid) |i| leaf.entries[i] = tmp[i];
+        rleaf.count = @intCast((leaf_cap + 1) - mid);
+        for (0..rleaf.count) |i| rleaf.entries[i] = tmp[mid + i];
+        rleaf.next_leaf = leaf.next_leaf;
+        leaf.next_leaf = rpid;
+        leaf.lsn = self.lsn;
+        rleaf.lsn = self.lsn;
+        self.splits += 1;
+        self.total_keys += 1;
+
+        var sep: SepKey = std.mem.zeroes(SepKey);
+        sep.klen = rleaf.entries[0].klen;
+        @memcpy(sep.key[0..sep.klen], rleaf.entries[0].key_slice());
+
+        if (lpid == self.root_page) {
+            const npid = try self.alloc_page(page_kind_internal);
+            var root = &self.pages[npid];
+            root.count = 1;
+            root.seps[0] = sep;
+            root.children[0] = lpid;
+            root.children[1] = rpid;
+            root.lsn = self.lsn;
+            self.root_page = npid;
+            self.height = 2;
+        } else {
+            var root = &self.pages[self.root_page];
+            if (root.count >= int_cap) return error.TreeFull;
+            var ipos: usize = 0;
+            while (ipos < root.count) : (ipos += 1) {
+                if (std.mem.order(u8, sep.slice(), root.seps[ipos].slice()) ==
+                    .lt)
+                {
+                    break;
+                }
+            }
+            var k: usize = root.count;
+            while (k > ipos) : (k -= 1) {
+                root.seps[k] = root.seps[k - 1];
+                root.children[k + 1] = root.children[k];
+            }
+            root.seps[ipos] = sep;
+            root.children[ipos + 1] = rpid;
+            root.count += 1;
+            root.lsn = self.lsn;
+        }
+        return true;
+    }
+
+    pub fn del(self: *BTreeStore, key: []const u8) BTreeError!void {
+        try validate_key(key);
+        const lpid = self.find_leaf(key);
+        var leaf = &self.pages[lpid];
+        var found: ?usize = null;
+        for (0..leaf.count) |i| {
+            if (std.mem.eql(u8, leaf.entries[i].key_slice(), key)) {
+                found = i;
+                break;
+            }
+        }
+        const idx = found orelse return error.KeyMissing;
+        self.lsn += 1;
+        var j = idx;
+        while (j + 1 < leaf.count) : (j += 1) {
+            leaf.entries[j] = leaf.entries[j + 1];
+        }
+        leaf.count -= 1;
+        leaf.lsn = self.lsn;
+        self.total_keys -= 1;
+    }
+
+    pub fn range_scan(
+        self: *const BTreeStore,
+        lo: []const u8,
+        hi: []const u8,
+        out: []Entry,
+    ) BTreeError!usize {
+        try validate_key(lo);
+        try validate_key(hi);
+        if (std.mem.order(u8, lo, hi) == .gt) return error.BadRange;
+        var pid = self.find_leaf(lo);
+        var n: usize = 0;
+        while (pid != 0) {
+            const leaf = &self.pages[pid];
+            for (0..leaf.count) |i| {
+                const k = leaf.entries[i].key_slice();
+                if (std.mem.order(u8, k, lo) == .lt) continue;
+                if (std.mem.order(u8, k, hi) == .gt) return n;
+                if (n >= out.len) return error.TreeFull;
+                out[n] = leaf.entries[i];
+                n += 1;
+            }
+            pid = leaf.next_leaf;
+        }
+        return n;
+    }
+
+    pub fn prefix_scan(
+        self: *const BTreeStore,
+        prefix: []const u8,
+        out: []Entry,
+    ) BTreeError!usize {
+        try validate_key(prefix);
+        var pid = self.find_leaf(prefix);
+        var n: usize = 0;
+        while (pid != 0) {
+            const leaf = &self.pages[pid];
+            for (0..leaf.count) |i| {
+                const k = leaf.entries[i].key_slice();
+                if (std.mem.startsWith(u8, k, prefix)) {
+                    if (n >= out.len) return error.TreeFull;
+                    out[n] = leaf.entries[i];
+                    n += 1;
+                } else if (std.mem.order(u8, k, prefix) == .gt) {
+                    return n;
+                }
+            }
+            pid = leaf.next_leaf;
+        }
+        return n;
+    }
+
+    pub fn leaf_count(self: *const BTreeStore) u32 {
+        var c: u32 = 0;
+        var pid = self.first_leaf;
+        while (pid != 0) {
+            c += 1;
+            pid = self.pages[pid].next_leaf;
+        }
+        return c;
+    }
+};
+
+pub fn validate_path(path: []const u8) BTreeError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn validate_key(k: []const u8) BTreeError!void {
+    if (k.len == 0 or k.len > max_key_len) return error.BadKey;
+    for (k) |c| {
+        if (c < 0x20 or c > 0x7e) return error.BadKey;
+    }
+}
+
+pub fn validate_val(v: []const u8) BTreeError!void {
+    if (v.len == 0 or v.len > max_val_len) return error.BadValue;
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn ed_keypair(label: []const u8) BTreeError!Ed25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn encode_page(
+    s: *const BTreeStore,
+    pid: u32,
+    out: *[page_size]u8,
+) void {
+    @memset(out, 0);
+    if (pid == 0) {
+        @memcpy(out[0..4], "BTM1");
+        out[4] = page_kind_meta;
+        std.mem.writeInt(u32, out[8..12], 0, .little);
+        std.mem.writeInt(u32, out[12..16], 0, .little);
+        std.mem.writeInt(u32, out[16..20], s.root_page, .little);
+        std.mem.writeInt(u32, out[20..24], s.first_leaf, .little);
+        std.mem.writeInt(u32, out[24..28], s.page_count, .little);
+        std.mem.writeInt(u32, out[28..32], s.height, .little);
+        std.mem.writeInt(u32, out[32..36], s.total_keys, .little);
+        std.mem.writeInt(u32, out[36..40], s.splits, .little);
+        std.mem.writeInt(u64, out[40..48], s.checkpoint_lsn, .little);
+    } else {
+        const p = &s.pages[pid];
+        @memcpy(out[0..4], "BTP1");
+        out[4] = p.kind;
+        std.mem.writeInt(u16, out[6..8], p.count, .little);
+        std.mem.writeInt(u32, out[8..12], p.page_id, .little);
+        std.mem.writeInt(u32, out[12..16], p.next_leaf, .little);
+        std.mem.writeInt(u64, out[16..24], p.lsn, .little);
+        if (p.kind == page_kind_leaf) {
+            var off: usize = 24;
+            for (0..p.count) |i| {
+                const e = &p.entries[i];
+                out[off] = e.klen;
+                out[off + 1] = e.vlen;
+                @memcpy(out[off + 2 .. off + 2 + max_key_len], &e.key);
+                @memcpy(
+                    out[off + 2 + max_key_len .. off + 2 + max_key_len +
+                        max_val_len],
+                    &e.val,
+                );
+                off += 2 + max_key_len + max_val_len;
+            }
+        } else {
+            var off: usize = 24;
+            for (0..p.count) |i| {
+                out[off] = p.seps[i].klen;
+                @memcpy(out[off + 1 .. off + 1 + max_key_len], &p.seps[i].key);
+                off += 1 + max_key_len;
+            }
+            for (0..@as(usize, p.count) + 1) |i| {
+                std.mem.writeInt(u32, out[off..][0..4], p.children[i], .little);
+                off += 4;
+            }
+        }
+    }
+    const csum = sha3_bytes(out[0 .. page_size - page_csum_len]);
+    @memcpy(out[page_size - page_csum_len .. page_size], &csum);
+}
+
+pub fn verify_page_csum(raw: *const [page_size]u8) BTreeError!void {
+    const want = sha3_bytes(raw[0 .. page_size - page_csum_len]);
+    if (!std.mem.eql(u8, &want, raw[page_size - page_csum_len .. page_size])) {
+        return error.CorruptPage;
+    }
+}
+
+pub fn decode_page(raw: *const [page_size]u8) BTreeError!Page {
+    try verify_page_csum(raw);
+    if (!std.mem.eql(u8, raw[0..4], "BTP1")) return error.BadPageMagic;
+    const kind = raw[4];
+    if (kind != page_kind_leaf and kind != page_kind_internal) {
+        return error.BadPageKind;
+    }
+    var p: Page = std.mem.zeroes(Page);
+    p.kind = kind;
+    p.count = std.mem.readInt(u16, raw[6..8], .little);
+    p.page_id = std.mem.readInt(u32, raw[8..12], .little);
+    p.next_leaf = std.mem.readInt(u32, raw[12..16], .little);
+    p.lsn = std.mem.readInt(u64, raw[16..24], .little);
+    if (kind == page_kind_leaf) {
+        if (p.count > leaf_cap) return error.CorruptPage;
+        var off: usize = 24;
+        for (0..p.count) |i| {
+            p.entries[i].klen = raw[off];
+            p.entries[i].vlen = raw[off + 1];
+            if (p.entries[i].klen > max_key_len or
+                p.entries[i].vlen > max_val_len) return error.CorruptPage;
+            @memcpy(&p.entries[i].key, raw[off + 2 .. off + 2 + max_key_len]);
+            @memcpy(
+                &p.entries[i].val,
+                raw[off + 2 + max_key_len .. off + 2 + max_key_len +
+                    max_val_len],
+            );
+            off += 2 + max_key_len + max_val_len;
+        }
+    } else {
+        if (p.count > int_cap) return error.CorruptPage;
+        var off: usize = 24;
+        for (0..p.count) |i| {
+            p.seps[i].klen = raw[off];
+            if (p.seps[i].klen > max_key_len) return error.CorruptPage;
+            @memcpy(&p.seps[i].key, raw[off + 1 .. off + 1 + max_key_len]);
+            off += 1 + max_key_len;
+        }
+        for (0..@as(usize, p.count) + 1) |i| {
+            p.children[i] = std.mem.readInt(u32, raw[off..][0..4], .little);
+            off += 4;
+        }
+    }
+    return p;
+}
+
+pub const WalRecord = struct {
+    lsn: u64,
+    op: u8,
+    klen: u8,
+    vlen: u8,
+    key: [max_key_len]u8,
+    val: [max_val_len]u8,
+};
+
+pub fn encode_wal_rec(rec: *const WalRecord, out: *[wal_rec_len]u8) void {
+    @memset(out, 0);
+    @memcpy(out[0..4], "BTW1");
+    std.mem.writeInt(u64, out[4..12], rec.lsn, .little);
+    out[12] = rec.op;
+    out[13] = rec.klen;
+    out[14] = rec.vlen;
+    @memcpy(out[16 .. 16 + max_key_len], &rec.key);
+    @memcpy(out[16 + max_key_len .. 16 + max_key_len + max_val_len], &rec.val);
+    const csum = sha3_bytes(out[0 .. wal_rec_len - 32]);
+    @memcpy(out[wal_rec_len - 32 .. wal_rec_len], &csum);
+}
+
+pub fn decode_wal_rec(raw: *const [wal_rec_len]u8) BTreeError!WalRecord {
+    if (!std.mem.eql(u8, raw[0..4], "BTW1")) return error.BadWalMagic;
+    const want = sha3_bytes(raw[0 .. wal_rec_len - 32]);
+    if (!std.mem.eql(u8, &want, raw[wal_rec_len - 32 .. wal_rec_len])) {
+        return error.CorruptWal;
+    }
+    const op = raw[12];
+    if (op != wal_op_put and op != wal_op_del) return error.BadWalOp;
+    const klen = raw[13];
+    const vlen = raw[14];
+    if (klen == 0 or klen > max_key_len or vlen > max_val_len) {
+        return error.CorruptWal;
+    }
+    var r: WalRecord = std.mem.zeroes(WalRecord);
+    r.lsn = std.mem.readInt(u64, raw[4..12], .little);
+    r.op = op;
+    r.klen = klen;
+    r.vlen = vlen;
+    @memcpy(&r.key, raw[16 .. 16 + max_key_len]);
+    @memcpy(&r.val, raw[16 + max_key_len .. 16 + max_key_len + max_val_len]);
+    return r;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) BTreeError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn path_to_z(path: []const u8, buf: []u8) BTreeError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) BTreeError!void {
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_buf(path: []const u8, buf: []u8) BTreeError!usize {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return total;
+}
+
+fn append_wal(
+    wal_path: []const u8,
+    lsn: u64,
+    op: u8,
+    key: []const u8,
+    val: []const u8,
+) BTreeError!void {
+    var rec: WalRecord = std.mem.zeroes(WalRecord);
+    rec.lsn = lsn;
+    rec.op = op;
+    rec.klen = @intCast(key.len);
+    rec.vlen = @intCast(val.len);
+    @memcpy(rec.key[0..key.len], key);
+    if (val.len > 0) @memcpy(rec.val[0..val.len], val);
+    var raw: [wal_rec_len]u8 = undefined;
+    encode_wal_rec(&rec, &raw);
+
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(wal_path, &zbuf);
+    const orc = linux.open(
+        zpath,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    try write_all_fd(fd, &raw);
+    _ = linux.fsync(fd);
+}
+
+pub fn checkpoint_db(s: *BTreeStore, db_path: []const u8) BTreeError!void {
+    s.checkpoint_lsn = s.lsn;
+    var buf: [max_pages * page_size]u8 = undefined;
+    const total = @as(usize, s.page_count) * page_size;
+    for (0..s.page_count) |p| {
+        const pid: u32 = @intCast(p);
+        encode_page(s, pid, buf[p * page_size ..][0..page_size]);
+    }
+    try write_file_atomic(db_path, buf[0..total]);
+}
+
+pub fn load_db_and_replay_wal(
+    db_path: []const u8,
+    wal_path: []const u8,
+    replayed_out: *u32,
+) BTreeError!BTreeStore {
+    var buf: [max_pages * page_size]u8 = undefined;
+    const n = try read_file_buf(db_path, &buf);
+    if (n < page_size * 2 or (n % page_size) != 0) return error.CorruptPage;
+
+    const meta = buf[0..page_size];
+    try verify_page_csum(meta);
+    if (!std.mem.eql(u8, meta[0..4], "BTM1")) return error.BadPageMagic;
+    if (meta[4] != page_kind_meta) return error.BadPageKind;
+
+    var s = BTreeStore.init();
+    s.root_page = std.mem.readInt(u32, meta[16..20], .little);
+    s.first_leaf = std.mem.readInt(u32, meta[20..24], .little);
+    s.page_count = std.mem.readInt(u32, meta[24..28], .little);
+    s.height = std.mem.readInt(u32, meta[28..32], .little);
+    s.total_keys = std.mem.readInt(u32, meta[32..36], .little);
+    s.splits = std.mem.readInt(u32, meta[36..40], .little);
+    s.checkpoint_lsn = std.mem.readInt(u64, meta[40..48], .little);
+    s.lsn = s.checkpoint_lsn;
+
+    if (s.page_count < 2 or s.page_count > max_pages or
+        @as(usize, s.page_count) * page_size != n)
+    {
+        return error.CorruptPage;
+    }
+    for (1..s.page_count) |p| {
+        s.pages[p] = try decode_page(buf[p * page_size ..][0..page_size]);
+    }
+
+    var wbuf: [64 * wal_rec_len]u8 = undefined;
+    const wn = try read_file_buf(wal_path, &wbuf);
+    if ((wn % wal_rec_len) != 0) return error.CorruptWal;
+    const wcount = wn / wal_rec_len;
+    var rep: u32 = 0;
+    for (0..wcount) |i| {
+        const rec = try decode_wal_rec(
+            wbuf[i * wal_rec_len ..][0..wal_rec_len],
+        );
+        if (rec.lsn <= s.checkpoint_lsn) continue;
+        if (rec.op == wal_op_put) {
+            _ = try s.put(rec.key[0..rec.klen], rec.val[0..rec.vlen]);
+        } else {
+            try s.del(rec.key[0..rec.klen]);
+        }
+        rep += 1;
+    }
+    replayed_out.* = rep;
+    return s;
+}
+
+pub const StoreReport = struct {
+    pages: u32,
+    leaves: u32,
+    height: u32,
+    splits: u32,
+    keys: u32,
+    wal_replayed: u32,
+    range_hits: u32,
+    prefix_hits: u32,
+    cold_ok: u32,
+    page_tamper: u32,
+    wal_tamper: u32,
+    state_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+fn encode_hex(src: []const u8, dst: []u8) void {
+    const hex = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) BTreeError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(src: []const u8, dst: []u8) BTreeError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nib(src[i * 2]);
+        const lo = try hex_nib(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_report_root(r: *const StoreReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("BTREE-WAL-578-V1|");
+    var buf: [160]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|",
+        .{
+            r.pages,
+            r.leaves,
+            r.height,
+            r.splits,
+            r.keys,
+            r.wal_replayed,
+            r.range_hits,
+            r.prefix_hits,
+            r.cold_ok,
+            r.page_tamper,
+            r.wal_tamper,
+        },
+    ) catch unreachable;
+    h.update(line);
+    h.update(&r.state_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *StoreReport) BTreeError!void {
+    const kp = try ed_keypair("BT-578-RECEIPT-KEY");
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const StoreReport) BTreeError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const StoreReport, out: []u8) BTreeError![]const u8 {
+    var sr_hex: [64]u8 = undefined;
+    var rt_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sg_hex: [128]u8 = undefined;
+    encode_hex(&r.state_root, &sr_hex);
+    encode_hex(&r.root, &rt_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sg_hex);
+    return std.fmt.bufPrint(
+        out,
+        "format btree-range-wal-v1\n" ++
+            "stamp {s}\n" ++
+            "tree {d} {d} {d} {d} {d}\n" ++
+            "scan {d} {d} {d} {d} {d} {d}\n" ++
+            "state_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            store_version,
+            r.pages,
+            r.leaves,
+            r.height,
+            r.splits,
+            r.keys,
+            r.wal_replayed,
+            r.range_hits,
+            r.prefix_hits,
+            r.cold_ok,
+            r.page_tamper,
+            r.wal_tamper,
+            sr_hex,
+            rt_hex,
+            pk_hex,
+            sg_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_tok(tok: []const u8) BTreeError!u32 {
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) BTreeError!StoreReport {
+    var r: StoreReport = std.mem.zeroes(StoreReport);
+    var seen: u32 = 0;
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "btree-range-wal-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "stamp")) {
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "tree")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.pages = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.leaves = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.height = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.splits = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.keys = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "scan")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.wal_replayed = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.range_hits = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.prefix_hits = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.cold_ok = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.page_tamper = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.wal_tamper = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "state_root")) {
+            try decode_hex(v, &r.state_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+pub fn read_and_verify_receipt(path: []const u8) BTreeError!StoreReport {
+    var buf: [2048]u8 = undefined;
+    const n = try read_file_buf(path, &buf);
+    const r = try parse_receipt(buf[0..n]);
+    try verify_report(&r);
+    return r;
+}
+
+fn do_put_wal(
+    s: *BTreeStore,
+    wal_path: []const u8,
+    k: []const u8,
+    v: []const u8,
+) BTreeError!void {
+    _ = try s.put(k, v);
+    try append_wal(wal_path, s.lsn, wal_op_put, k, v);
+}
+
+fn do_del_wal(
+    s: *BTreeStore,
+    wal_path: []const u8,
+    k: []const u8,
+) BTreeError!void {
+    try s.del(k);
+    try append_wal(wal_path, s.lsn, wal_op_del, k, "");
+}
+
+pub fn run_demo(
+    dir_path: []const u8,
+    receipt_path: []const u8,
+) BTreeError!void {
+    try validate_path(dir_path);
+    try validate_path(receipt_path);
+
+    var db_buf: [max_path_len]u8 = undefined;
+    var wal_buf: [max_path_len]u8 = undefined;
+    var bdb_buf: [max_path_len]u8 = undefined;
+    var bwal_buf: [max_path_len]u8 = undefined;
+    const db_p = std.fmt.bufPrint(&db_buf, "{s}/btree.db", .{dir_path}) catch
+        return error.BadPath;
+    const wal_p = std.fmt.bufPrint(&wal_buf, "{s}/btree.wal", .{dir_path}) catch
+        return error.BadPath;
+    const bdb_p = std.fmt.bufPrint(&bdb_buf, "{s}/bad.db", .{dir_path}) catch
+        return error.BadPath;
+    const bwal_p = std.fmt.bufPrint(&bwal_buf, "{s}/bad.wal", .{dir_path}) catch
+        return error.BadPath;
+
+    var zwal: [max_path_len + 1]u8 = undefined;
+    _ = linux.unlink(try path_to_z(wal_p, &zwal));
+
+    var s = BTreeStore.init();
+
+    // 1. Scrambled 18 inserts across alpha/, grain/, orbit/ -> B+Tree splits!
+    const init_keys = [_][]const u8{
+        "orbit/04", "alpha/03", "grain/06", "alpha/01", "orbit/01", "grain/02",
+        "alpha/06", "orbit/06", "grain/04", "alpha/02", "orbit/02", "grain/01",
+        "orbit/05", "alpha/05", "grain/03", "alpha/04", "orbit/03", "grain/05",
+    };
+    for (init_keys) |k| {
+        var vbuf: [24]u8 = undefined;
+        const v = std.fmt.bufPrint(&vbuf, "val:{s}", .{k}) catch
+            return error.IoFailed;
+        try do_put_wal(&s, wal_p, k, v);
+    }
+    // 2. Updates + deletes ahead of checkpoint!
+    try do_put_wal(&s, wal_p, "grain/03", "val:grain/03:v2");
+    try do_put_wal(&s, wal_p, "orbit/01", "val:orbit/01:v2");
+    try do_del_wal(&s, wal_p, "alpha/06");
+    try do_del_wal(&s, wal_p, "orbit/06");
+
+    // 3. Atomic checkpoint of btree.db (SHA3-256 on every 512 B page)!
+    try checkpoint_db(&s, db_p);
+
+    // 4. Simulate 4 uncheckpointed WAL writes (3 zebra/ puts + 1 alpha/ del)!
+    try append_wal(wal_p, s.lsn + 1, wal_op_put, "zebra/02", "val:zebra/02");
+    try append_wal(wal_p, s.lsn + 2, wal_op_put, "zebra/01", "val:zebra/01");
+    try append_wal(wal_p, s.lsn + 3, wal_op_put, "zebra/03", "val:zebra/03");
+    try append_wal(wal_p, s.lsn + 4, wal_op_del, "alpha/02", "");
+
+    // 5. Cold disk reload + WAL crash recovery!
+    var replayed: u32 = 0;
+    const cold = try load_db_and_replay_wal(db_p, wal_p, &replayed);
+    if (replayed != 4 or cold.total_keys != 18) return error.VerifyFailed;
+    const g3 = try cold.get("grain/03");
+    if (!std.mem.eql(u8, g3.val_slice(), "val:grain/03:v2")) {
+        return error.VerifyFailed;
+    }
+    const z2 = try cold.get("zebra/02");
+    if (!std.mem.eql(u8, z2.val_slice(), "val:zebra/02")) {
+        return error.VerifyFailed;
+    }
+    if (cold.get("alpha/02")) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.KeyMissing) return error.VerifyFailed;
+    }
+
+    // 6. Ordered range scan ["grain/02" .. "orbit/04"] & prefix scan "zebra/"!
+    var r_out: [32]Entry = undefined;
+    const rn = try cold.range_scan("grain/02", "orbit/04", &r_out);
+    if (rn != 9) return error.VerifyFailed;
+    for (1..rn) |i| {
+        if (std.mem.order(
+            u8,
+            r_out[i - 1].key_slice(),
+            r_out[i].key_slice(),
+        ) != .lt) return error.VerifyFailed;
+    }
+
+    var p_out: [16]Entry = undefined;
+    const pn = try cold.prefix_scan("zebra/", &p_out);
+    if (pn != 3) return error.VerifyFailed;
+    if (!std.mem.eql(u8, p_out[0].key_slice(), "zebra/01")) {
+        return error.VerifyFailed;
+    }
+    if (!std.mem.eql(u8, p_out[2].key_slice(), "zebra/03")) {
+        return error.VerifyFailed;
+    }
+
+    // 7. Live 1-bit disk page corruption & WAL corruption refusals!
+    var raw_db: [max_pages * page_size]u8 = undefined;
+    const db_n = try read_file_buf(db_p, &raw_db);
+    raw_db[page_size + 40] ^= 0x01;
+    try write_file_atomic(bdb_p, raw_db[0..db_n]);
+    var dummy_rep: u32 = 0;
+    var page_tamper: u32 = 0;
+    if (load_db_and_replay_wal(bdb_p, wal_p, &dummy_rep)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptPage) return error.VerifyFailed;
+        page_tamper = 1;
+    }
+
+    var raw_wal: [64 * wal_rec_len]u8 = undefined;
+    const wal_n = try read_file_buf(wal_p, &raw_wal);
+    raw_wal[wal_n - 40] ^= 0x02;
+    try write_file_atomic(bwal_p, raw_wal[0..wal_n]);
+    var wal_tamper: u32 = 0;
+    if (load_db_and_replay_wal(db_p, bwal_p, &dummy_rep)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptWal) return error.VerifyFailed;
+        wal_tamper = 1;
+    }
+
+    // Compute canonical SHA3-256 state root across full ordered leaf walk!
+    var all_out: [32]Entry = undefined;
+    const all_n = try cold.range_scan("a", "zzzzzzzz", &all_out);
+    if (all_n != cold.total_keys) return error.VerifyFailed;
+    var st_h = Sha3_256.init(.{});
+    st_h.update("BTREE-578-STATE|");
+    for (0..all_n) |i| {
+        st_h.update(all_out[i].key_slice());
+        st_h.update("=");
+        st_h.update(all_out[i].val_slice());
+        st_h.update("\n");
+    }
+    var state_root: [32]u8 = undefined;
+    st_h.final(&state_root);
+
+    var rep = StoreReport{
+        .pages = cold.page_count,
+        .leaves = cold.leaf_count(),
+        .height = cold.height,
+        .splits = cold.splits,
+        .keys = cold.total_keys,
+        .wal_replayed = replayed,
+        .range_hits = @intCast(rn),
+        .prefix_hits = @intCast(pn),
+        .cold_ok = 1,
+        .page_tamper = page_tamper,
+        .wal_tamper = wal_tamper,
+        .state_root = state_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &txt_buf);
+    try write_file_atomic(receipt_path, txt);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "BTREE_WAL_OK pages={d} leaves={d} h={d} splits={d} keys={d} " ++
+            "wal={d} range={d} pfx={d} cold={d} ptamp={d} wtamp={d} " ++
+            "atomic=1 root={s}\n",
+        .{
+            rep.pages,
+            rep.leaves,
+            rep.height,
+            rep.splits,
+            rep.keys,
+            rep.wal_replayed,
+            rep.range_hits,
+            rep.prefix_hits,
+            rep.cold_ok,
+            rep.page_tamper,
+            rep.wal_tamper,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: BTreeError) BTreeError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() BTreeError!void {
+    var s = BTreeStore.init();
+    var refusals: u32 = 0;
+
+    // 1..5 Key/Value/Range/Missing/Path refusals
+    try expect_err(s.put("", "v"), error.BadKey);
+    refusals += 1;
+    try expect_err(s.put("k", ""), error.BadValue);
+    refusals += 1;
+    try expect_err(s.get("absent"), error.KeyMissing);
+    refusals += 1;
+    try expect_err(s.del("absent"), error.KeyMissing);
+    refusals += 1;
+    var ro: [4]Entry = undefined;
+    try expect_err(s.range_scan("z", "a", &ro), error.BadRange);
+    refusals += 1;
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // 7..9 Page magic, kind, checksum refusals
+    _ = try s.put("k1", "v1");
+    var pbuf: [page_size]u8 = undefined;
+    encode_page(&s, 1, &pbuf);
+    var p_bad_csum = pbuf;
+    p_bad_csum[30] ^= 0x01;
+    try expect_err(decode_page(&p_bad_csum), error.CorruptPage);
+    refusals += 1;
+
+    var p_bad_mag = pbuf;
+    p_bad_mag[0] = 'X';
+    const mc = sha3_bytes(p_bad_mag[0 .. page_size - page_csum_len]);
+    @memcpy(p_bad_mag[page_size - page_csum_len .. page_size], &mc);
+    try expect_err(decode_page(&p_bad_mag), error.BadPageMagic);
+    refusals += 1;
+
+    var p_bad_kind = pbuf;
+    p_bad_kind[4] = 9;
+    const kc = sha3_bytes(p_bad_kind[0 .. page_size - page_csum_len]);
+    @memcpy(p_bad_kind[page_size - page_csum_len .. page_size], &kc);
+    try expect_err(decode_page(&p_bad_kind), error.BadPageKind);
+    refusals += 1;
+
+    // 10..12 WAL magic, checksum, op refusals
+    var wr: WalRecord = std.mem.zeroes(WalRecord);
+    wr.lsn = 1;
+    wr.op = wal_op_put;
+    wr.klen = 2;
+    wr.vlen = 2;
+    @memcpy(wr.key[0..2], "k1");
+    @memcpy(wr.val[0..2], "v1");
+    var wraw: [wal_rec_len]u8 = undefined;
+    encode_wal_rec(&wr, &wraw);
+
+    var w_bad_m = wraw;
+    w_bad_m[0] = 'Z';
+    try expect_err(decode_wal_rec(&w_bad_m), error.BadWalMagic);
+    refusals += 1;
+    var w_bad_c = wraw;
+    w_bad_c[20] ^= 0x80;
+    try expect_err(decode_wal_rec(&w_bad_c), error.CorruptWal);
+    refusals += 1;
+    var w_bad_o = wraw;
+    w_bad_o[12] = 9;
+    const wc = sha3_bytes(w_bad_o[0 .. wal_rec_len - 32]);
+    @memcpy(w_bad_o[wal_rec_len - 32 .. wal_rec_len], &wc);
+    try expect_err(decode_wal_rec(&w_bad_o), error.BadWalOp);
+    refusals += 1;
+
+    // 13..15 Hex & Receipt refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("badline\n"), error.BadReceiptFormat);
+    refusals += 1;
+
+    var rep = StoreReport{
+        .pages = 6,
+        .leaves = 4,
+        .height = 2,
+        .splits = 3,
+        .keys = 18,
+        .wal_replayed = 4,
+        .range_hits = 9,
+        .prefix_hits = 3,
+        .cold_ok = 1,
+        .page_tamper = 1,
+        .wal_tamper = 1,
+        .state_root = sha3_bytes("SELFTEST-578"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "BTREE_WAL_SELFTEST_OK page={d} leaf_cap={d} refusals={d} root={s}\n",
+        .{ page_size, leaf_cap, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) BTreeError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        return run_demo(args[2], args[3]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "BTREE_WAL_VERIFY_OK pages={d} splits={d} keys={d} wal={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ r.pages, r.splits, r.keys, r.wal_replayed, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: btree_range_wal_store --selftest | --demo <dir> <rcpt> " ++
+                "| --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("BTREE_WAL_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("BTREE_WAL_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

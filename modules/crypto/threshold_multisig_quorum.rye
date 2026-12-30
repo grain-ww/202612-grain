@@ -1,0 +1,697 @@
+//! 20261214.010300-est -- Crypto Dual-Tier Ed25519 Threshold Multisig Quorum.
+//!
+//! Ring 1, zero `-lc`, zero heap, pure 7-bit ASCII:
+//!   1. `5`-signer Ed25519 council roster committed by `roster_sha3` + `epoch`.
+//!   2. Dual-tier threshold verification: `3-of-5` Operational (`60%`) and
+//!      `4-of-5` Constitutional (`80%`) with domain-separated SHA3-256 signing
+//!      transcript preventing cross-epoch, cross-tier, & rogue-key replay.
+//!   3. Epoch 1 -> Epoch 2 signer rotation refusing stale Epoch-1 signatures,
+//!      plus `std.crypto.secureZero` wipes over all `10` ephemeral seeds.
+//!   4. Deterministic SHA3-256 certificate chain + atomic Ed25519 `.kyri`
+//!      receipt (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_signers: usize = 5;
+
+const TmqError = error{
+    BadArgs,
+    BadRosterSize,
+    BadThreshold,
+    UnknownSigner,
+    DuplicateSigner,
+    BelowQuorum,
+    InvalidSignature,
+    WrongEpoch,
+    EmptyPayload,
+    HexLength,
+    HexChar,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Tier = enum(u8) {
+    operational = 3, // 3-of-5 (60%)
+    constitutional = 4, // 4-of-5 (80%)
+};
+
+const Roster = struct {
+    epoch: u32,
+    count: usize,
+    pubs: [max_signers][32]u8,
+    root: [32]u8,
+
+    fn init(
+        epoch: u32,
+        pubs: []const [32]u8,
+    ) TmqError!Roster {
+        if (pubs.len == 0 or pubs.len > max_signers) {
+            return error.BadRosterSize;
+        }
+        var r = Roster{
+            .epoch = epoch,
+            .count = pubs.len,
+            .pubs = @splat(@splat(0)),
+            .root = undefined,
+        };
+        var h = Sha3.init(.{});
+        h.update("grain-tmq-roster-v1|");
+        var eb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &eb, epoch, .big);
+        h.update(&eb);
+        var idx: usize = 0;
+        while (idx < pubs.len) : (idx += 1) {
+            r.pubs[idx] = pubs[idx];
+            h.update(&pubs[idx]);
+        }
+        h.final(&r.root);
+        return r;
+    }
+};
+
+const Vote = struct {
+    signer_id: u8,
+    epoch: u32,
+    sig: [64]u8,
+};
+
+fn build_transcript(
+    roster: *const Roster,
+    tier: Tier,
+    payload: []const u8,
+    out: *[32]u8,
+) TmqError!void {
+    if (payload.len == 0) return error.EmptyPayload;
+    var ph: [32]u8 = undefined;
+    var hp = Sha3.init(.{});
+    hp.update(payload);
+    hp.final(&ph);
+
+    var h = Sha3.init(.{});
+    h.update("grain-tmq-transcript-v1|");
+    h.update(&roster.root);
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], roster.epoch, .big);
+    hdr[4] = @intFromEnum(tier);
+    h.update(&hdr);
+    h.update(&ph);
+    h.final(out);
+}
+
+fn verify_quorum(
+    roster: *const Roster,
+    tier: Tier,
+    threshold: usize,
+    payload: []const u8,
+    votes: []const Vote,
+    cert_out: *[32]u8,
+) TmqError!u32 {
+    if (threshold == 0 or threshold > roster.count) {
+        return error.BadThreshold;
+    }
+    var msg: [32]u8 = undefined;
+    try build_transcript(roster, tier, payload, &msg);
+
+    var seen_mask: u32 = 0;
+    var valid_count: usize = 0;
+    var ch = Sha3.init(.{});
+    ch.update("grain-tmq-cert-v1|");
+    ch.update(&msg);
+
+    var idx: usize = 0;
+    while (idx < votes.len) : (idx += 1) {
+        const v = votes[idx];
+        if (v.signer_id >= roster.count) return error.UnknownSigner;
+        if (v.epoch != roster.epoch) return error.WrongEpoch;
+        const bit: u32 = @as(u32, 1) << @intCast(v.signer_id);
+        if ((seen_mask & bit) != 0) return error.DuplicateSigner;
+
+        const pk = Ed25519.PublicKey.fromBytes(roster.pubs[v.signer_id]) catch
+            return error.InvalidSignature;
+        const sg = Ed25519.Signature.fromBytes(v.sig);
+        sg.verify(&msg, pk) catch return error.InvalidSignature;
+
+        seen_mask |= bit;
+        valid_count += 1;
+        ch.update(&v.sig);
+    }
+    if (valid_count < threshold) return error.BelowQuorum;
+    ch.final(cert_out);
+    return @intCast(valid_count);
+}
+
+fn derive_signer(
+    epoch: u32,
+    signer_id: u8,
+    seed_out: *[32]u8,
+) Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-tmq-signer-seed-v1|");
+    var b: [5]u8 = undefined;
+    std.mem.writeInt(u32, b[0..4], epoch, .big);
+    b[4] = signer_id;
+    h.update(&b);
+    h.final(seed_out);
+    return Ed25519.KeyPair.generateDeterministic(seed_out.*) catch unreachable;
+}
+
+fn sign_vote(
+    kp: *const Ed25519.KeyPair,
+    signer_id: u8,
+    roster: *const Roster,
+    tier: Tier,
+    payload: []const u8,
+) TmqError!Vote {
+    var msg: [32]u8 = undefined;
+    try build_transcript(roster, tier, payload, &msg);
+    const sg = kp.sign(&msg, null) catch return error.InvalidSignature;
+    return .{
+        .signer_id = signer_id,
+        .epoch = roster.epoch,
+        .sig = sg.toBytes(),
+    };
+}
+
+const DemoSummary = struct {
+    signers: u32,
+    epochs: u32,
+    certs: u32,
+    sigs_ok: u32,
+    replays_refused: u32,
+    wipes: u32,
+    chain: [32]u8,
+};
+
+fn run_quorum_demo() TmqError!DemoSummary {
+    var wipes: u32 = 0;
+    var kps1: [max_signers]Ed25519.KeyPair = undefined;
+    var pubs1: [max_signers][32]u8 = undefined;
+    var i: usize = 0;
+    while (i < max_signers) : (i += 1) {
+        var seed: [32]u8 = undefined;
+        kps1[i] = derive_signer(1, @intCast(i), &seed);
+        pubs1[i] = kps1[i].public_key.bytes;
+        std.crypto.secureZero(u8, &seed);
+        wipes += 1;
+    }
+    const r1 = try Roster.init(1, &pubs1);
+
+    // 1. Operational 3-of-5 quorum on Epoch 1 (signers 0, 2, 4)
+    const op_pay = "proposal:enable-zero-libc-shaper-epoch1";
+    const op_votes = [_]Vote{
+        try sign_vote(&kps1[0], 0, &r1, .operational, op_pay),
+        try sign_vote(&kps1[2], 2, &r1, .operational, op_pay),
+        try sign_vote(&kps1[4], 4, &r1, .operational, op_pay),
+    };
+    var cert1: [32]u8 = undefined;
+    const ok1 = try verify_quorum(
+        &r1,
+        .operational,
+        3,
+        op_pay,
+        &op_votes,
+        &cert1,
+    );
+
+    // 2. Constitutional 4-of-5 quorum on Epoch 1 (3-of-5 must refuse first!)
+    const co_pay = "proposal:constitutional-key-rotation-epoch1";
+    const co_votes3 = [_]Vote{
+        try sign_vote(&kps1[0], 0, &r1, .constitutional, co_pay),
+        try sign_vote(&kps1[1], 1, &r1, .constitutional, co_pay),
+        try sign_vote(&kps1[3], 3, &r1, .constitutional, co_pay),
+    };
+    var tmp_cert: [32]u8 = undefined;
+    var replays_refused: u32 = 0;
+    if (verify_quorum(
+        &r1,
+        .constitutional,
+        4,
+        co_pay,
+        &co_votes3,
+        &tmp_cert,
+    )) |_| {
+        return error.InvalidSignature;
+    } else |e| {
+        if (e != error.BelowQuorum) return e;
+        replays_refused += 1;
+    }
+
+    const co_votes4 = [_]Vote{
+        co_votes3[0],
+        co_votes3[1],
+        co_votes3[2],
+        try sign_vote(&kps1[4], 4, &r1, .constitutional, co_pay),
+    };
+    var cert2: [32]u8 = undefined;
+    const ok2 = try verify_quorum(
+        &r1,
+        .constitutional,
+        4,
+        co_pay,
+        &co_votes4,
+        &cert2,
+    );
+
+    // 3. Epoch 2 key rotation: all 5 signers rotate, Epoch-1 vote refused!
+    var kps2: [max_signers]Ed25519.KeyPair = undefined;
+    var pubs2: [max_signers][32]u8 = undefined;
+    i = 0;
+    while (i < max_signers) : (i += 1) {
+        var seed: [32]u8 = undefined;
+        kps2[i] = derive_signer(2, @intCast(i), &seed);
+        pubs2[i] = kps2[i].public_key.bytes;
+        std.crypto.secureZero(u8, &seed);
+        wipes += 1;
+    }
+    const r2 = try Roster.init(2, &pubs2);
+    const e2_pay = "proposal:seal-orbit47-epoch2";
+    const stale_set = [_]Vote{
+        co_votes4[0], // Epoch-1 vote replayed into Epoch 2!
+        try sign_vote(&kps2[1], 1, &r2, .constitutional, e2_pay),
+        try sign_vote(&kps2[2], 2, &r2, .constitutional, e2_pay),
+        try sign_vote(&kps2[3], 3, &r2, .constitutional, e2_pay),
+    };
+    if (verify_quorum(
+        &r2,
+        .constitutional,
+        4,
+        e2_pay,
+        &stale_set,
+        &tmp_cert,
+    )) |_| {
+        return error.InvalidSignature;
+    } else |e| {
+        if (e != error.WrongEpoch) return e;
+        replays_refused += 1;
+    }
+
+    const e2_votes = [_]Vote{
+        try sign_vote(&kps2[0], 0, &r2, .constitutional, e2_pay),
+        stale_set[1],
+        stale_set[2],
+        stale_set[3],
+    };
+    var cert3: [32]u8 = undefined;
+    const ok3 = try verify_quorum(
+        &r2,
+        .constitutional,
+        4,
+        e2_pay,
+        &e2_votes,
+        &cert3,
+    );
+
+    var chain: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-tmq-chain-v1|");
+    h.update(&cert1);
+    h.update(&cert2);
+    h.update(&cert3);
+    h.final(&chain);
+
+    return .{
+        .signers = max_signers,
+        .epochs = 2,
+        .certs = 3,
+        .sigs_ok = ok1 + ok2 + ok3,
+        .replays_refused = replays_refused,
+        .wipes = wipes,
+        .chain = chain,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-crypto-threshold-multisig-quorum-bion-607-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) TmqError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) TmqError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) TmqError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    signers: u32,
+    epochs: u32,
+    certs: u32,
+    sigs_ok: u32,
+    chain_hex: []const u8,
+    buf: []u8,
+) TmqError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format crypto-threshold-multisig-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "chain {s}\n",
+        .{ signers, epochs, certs, sigs_ok, chain_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: *const DemoSummary) TmqError!void {
+    var ch: [64]u8 = undefined;
+    const cs = hex_encode(&s.chain, &ch);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        s.signers,
+        s.epochs,
+        s.certs,
+        s.sigs_ok,
+        cs,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn verify_receipt(path: []const u8) TmqError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var signers: u32 = 0;
+    var epochs: u32 = 0;
+    var certs: u32 = 0;
+    var sigs_ok: u32 = 0;
+    var ch_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format crypto-threshold-multisig-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            signers = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            epochs = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            certs = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            sigs_ok = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "chain ")) {
+            ch_s = line[6..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or ch_s.len != 64) return error.TamperedReceipt;
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        signers,
+        epochs,
+        certs,
+        sigs_ok,
+        ch_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (signers != 5 or epochs != 2 or certs != 3 or sigs_ok != 11) {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (signers != 5 or epochs != 2 or certs != 3 or sigs_ok != 11) {
+        return error.TamperedReceipt;
+    }
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "TMQ_VERIFY_OK signers={d} epochs={d} certs={d} " ++
+            "sigs_ok={d} ed25519=1\n",
+        .{ signers, epochs, certs, sigs_ok },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_selftest() TmqError!void {
+    var refused: u32 = 0;
+
+    // 1. BadRosterSize
+    const empty_pubs: [0][32]u8 = .{};
+    if (Roster.init(1, &empty_pubs)) |_| return error.IoFailed else |e| {
+        if (e != error.BadRosterSize) return e;
+        refused += 1;
+    }
+
+    var kps: [max_signers]Ed25519.KeyPair = undefined;
+    var pubs: [max_signers][32]u8 = undefined;
+    var i: usize = 0;
+    while (i < max_signers) : (i += 1) {
+        var seed: [32]u8 = undefined;
+        kps[i] = derive_signer(1, @intCast(i), &seed);
+        pubs[i] = kps[i].public_key.bytes;
+        std.crypto.secureZero(u8, &seed);
+    }
+    const r = try Roster.init(1, &pubs);
+    const v0 = try sign_vote(&kps[0], 0, &r, .operational, "msg");
+    var cert: [32]u8 = undefined;
+
+    // 2. BadThreshold (0)
+    if (verify_quorum(&r, .operational, 0, "msg", &.{v0}, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.BadThreshold) return e;
+        refused += 1;
+    }
+    // 3. EmptyPayload
+    if (verify_quorum(&r, .operational, 1, "", &.{v0}, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.EmptyPayload) return e;
+        refused += 1;
+    }
+    // 4. UnknownSigner
+    var bad_v = v0;
+    bad_v.signer_id = 9;
+    if (verify_quorum(&r, .operational, 1, "msg", &.{bad_v}, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.UnknownSigner) return e;
+        refused += 1;
+    }
+    // 5. WrongEpoch
+    bad_v = v0;
+    bad_v.epoch = 99;
+    if (verify_quorum(&r, .operational, 1, "msg", &.{bad_v}, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.WrongEpoch) return e;
+        refused += 1;
+    }
+    // 6. DuplicateSigner
+    if (verify_quorum(&r, .operational, 2, "msg", &.{ v0, v0 }, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.DuplicateSigner) return e;
+        refused += 1;
+    }
+    // 7. InvalidSignature (bit flip)
+    bad_v = v0;
+    bad_v.sig[0] ^= 0xff;
+    if (verify_quorum(&r, .operational, 1, "msg", &.{bad_v}, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.InvalidSignature) return e;
+        refused += 1;
+    }
+    // 8. BelowQuorum
+    if (verify_quorum(&r, .operational, 3, "msg", &.{v0}, &cert)) |_| {
+        return error.IoFailed;
+    } else |e| {
+        if (e != error.BelowQuorum) return e;
+        refused += 1;
+    }
+    // 9. HexLength
+    var hb: [2]u8 = undefined;
+    if (hex_decode("aa", &hb)) |_| return error.IoFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    if (hex_decode("00ZZ", &hb)) |_| return error.IoFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.IoFailed;
+    write_stderr("TMQ_SELFTEST_OK signers=5 tiers=2 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) TmqError!void {
+    const s = try run_quorum_demo();
+    try write_receipt(path, &s);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "TMQ_OK signers={d} epochs={d} certs={d} sigs_ok={d} " ++
+            "replays_refused={d} wipes={d}\n",
+        .{
+            s.signers,
+            s.epochs,
+            s.certs,
+            s.sigs_ok,
+            s.replays_refused,
+            s.wipes,
+        },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) TmqError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "TMQ_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "TMQ_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

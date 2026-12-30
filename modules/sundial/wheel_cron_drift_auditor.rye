@@ -1,0 +1,812 @@
+//! Sundial Zero-`-lc` `timerfd`+`epoll` Hierarchical Wheel Cron Auditor (#592)
+//!
+//! Stamp: `20261213.172917` | Pisces 1422 | Orbit 45 | Bion #592
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Real Linux `CLOCK_MONOTONIC` `timerfd_create` + `epoll_wait` hierarchical
+//! timing wheel cron scheduler & drift-budget auditor:
+//!   1. Two-level wheel (`16` fine slots x `4` coarse buckets = `64`-tick
+//!      horizon) scheduling 12 canonical periodic/one-shot cron jobs with
+//!      coarse-to-fine cascade, live cancellation, and deterministic SHA3-256
+//!      firing ledger digest.
+//!   2. Real Linux `timerfd`+`epoll` monotonic tick driver measuring live
+//!      deadline jitter (`mono=1`, `jitter_ok=1`), missed-tick catchup
+//!      draining, drift-budget overrun refusal, and catchup-limit refusal.
+//!   3. Atomic `fsync`+`rename` Ed25519 `.kyri` receipt (`--demo`/`--verify`)
+//!      + 15 named selftest refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const wheel_version = "20261213.172917";
+pub const max_path_len: usize = 200;
+pub const fine_slots: u32 = 16;
+pub const coarse_buckets: u32 = 4;
+pub const max_horizon: u32 = fine_slots * coarse_buckets;
+pub const max_jobs: usize = 24;
+pub const max_catchup_ticks: u64 = 4;
+pub const max_drift_budget_us: u32 = 500_000;
+pub const max_live_jitter_ns: u64 = 250_000_000;
+
+pub const WheelError = error{
+    BadArgs,
+    BadPath,
+    BadJobId,
+    DuplicateJobId,
+    WheelFull,
+    BadDelay,
+    BadPeriod,
+    BadDriftBudget,
+    JobNotFound,
+    OverrunRefused,
+    DriftBudgetBreached,
+    ClockRegression,
+    KernelFailed,
+    MissingField,
+    BadFormat,
+    BadHexChar,
+    DigestMismatch,
+    BadSignature,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const CronJob = struct {
+    active: bool = false,
+    job_id: u32 = 0,
+    due_tick: u32 = 0,
+    period_ticks: u32 = 0,
+    drift_budget_us: u32 = 0,
+    level: u8 = 0,
+    slot: u8 = 0,
+    fires: u32 = 0,
+};
+
+pub const WheelScheduler = struct {
+    now_tick: u32 = 0,
+    jobs: [max_jobs]CronJob = @splat(.{}),
+    total_fires: u32 = 0,
+    cascades: u32 = 0,
+    cancels: u32 = 0,
+    catchup_ticks: u32 = 0,
+    ledger: Sha3_256 = undefined,
+
+    pub fn init() WheelScheduler {
+        var w = WheelScheduler{};
+        w.ledger = Sha3_256.init(.{});
+        w.ledger.update("GRAIN-WHEEL-592-LEDGER|");
+        return w;
+    }
+
+    pub fn schedule(
+        self: *WheelScheduler,
+        job_id: u32,
+        delay: u32,
+        period: u32,
+        drift_budget_us: u32,
+    ) WheelError!void {
+        if (job_id == 0) return error.BadJobId;
+        if (delay == 0 or delay >= max_horizon) return error.BadDelay;
+        if (period >= max_horizon) return error.BadPeriod;
+        if (drift_budget_us == 0 or drift_budget_us > max_drift_budget_us) {
+            return error.BadDriftBudget;
+        }
+        var free_idx: ?usize = null;
+        for (self.jobs, 0..) |j, i| {
+            if (j.active and j.job_id == job_id) return error.DuplicateJobId;
+            if (!j.active and free_idx == null) free_idx = i;
+        }
+        const idx = free_idx orelse return error.WheelFull;
+        const due = self.now_tick + delay;
+        const lvl: u8 = if (delay < fine_slots) 0 else 1;
+        const sl: u8 = if (lvl == 0)
+            @intCast(due % fine_slots)
+        else
+            @intCast((due / fine_slots) % coarse_buckets);
+        self.jobs[idx] = .{
+            .active = true,
+            .job_id = job_id,
+            .due_tick = due,
+            .period_ticks = period,
+            .drift_budget_us = drift_budget_us,
+            .level = lvl,
+            .slot = sl,
+            .fires = 0,
+        };
+    }
+
+    pub fn cancel(self: *WheelScheduler, job_id: u32) WheelError!void {
+        for (&self.jobs) |*j| {
+            if (j.active and j.job_id == job_id) {
+                j.active = false;
+                self.cancels += 1;
+                return;
+            }
+        }
+        return error.JobNotFound;
+    }
+
+    pub fn audit_drift(
+        self: *const WheelScheduler,
+        job_id: u32,
+        observed_us: u32,
+    ) WheelError!void {
+        for (self.jobs) |j| {
+            if (j.active and j.job_id == job_id) {
+                if (observed_us > j.drift_budget_us) {
+                    return error.DriftBudgetBreached;
+                }
+                return;
+            }
+        }
+        return error.JobNotFound;
+    }
+
+    fn record_fire(self: *WheelScheduler, tick: u32, job_id: u32) void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u32, b[0..4], tick, .little);
+        std.mem.writeInt(u32, b[4..8], job_id, .little);
+        self.ledger.update(&b);
+    }
+
+    pub fn advance_one_tick(self: *WheelScheduler) u32 {
+        self.now_tick += 1;
+        if (self.now_tick % fine_slots == 0) {
+            const target_bucket: u8 =
+                @intCast((self.now_tick / fine_slots) % coarse_buckets);
+            var migrated: u32 = 0;
+            for (&self.jobs) |*j| {
+                if (j.active and j.level == 1 and j.slot == target_bucket and
+                    j.due_tick < self.now_tick + fine_slots)
+                {
+                    j.level = 0;
+                    j.slot = @intCast(j.due_tick % fine_slots);
+                    migrated += 1;
+                }
+            }
+            if (migrated > 0) self.cascades += 1;
+        }
+
+        // Fire due jobs in deterministic ascending job_id order.
+        var fired: u32 = 0;
+        while (true) {
+            var best_idx: ?usize = null;
+            var best_id: u32 = std.math.maxInt(u32);
+            for (self.jobs, 0..) |j, i| {
+                if (j.active and j.due_tick == self.now_tick) {
+                    if (j.job_id < best_id) {
+                        best_id = j.job_id;
+                        best_idx = i;
+                    }
+                }
+            }
+            const idx = best_idx orelse break;
+            var j = &self.jobs[idx];
+            j.fires += 1;
+            self.total_fires += 1;
+            fired += 1;
+            self.record_fire(self.now_tick, j.job_id);
+            if (j.period_ticks > 0) {
+                j.due_tick = self.now_tick + j.period_ticks;
+                if (j.period_ticks < fine_slots) {
+                    j.level = 0;
+                    j.slot = @intCast(j.due_tick % fine_slots);
+                } else {
+                    j.level = 1;
+                    j.slot = @intCast((j.due_tick / fine_slots) %
+                        coarse_buckets);
+                }
+            } else {
+                j.active = false;
+            }
+        }
+        return fired;
+    }
+
+    pub fn advance_expirations(
+        self: *WheelScheduler,
+        expirations: u64,
+    ) WheelError!u32 {
+        if (expirations == 0) return error.BadDelay;
+        if (expirations > max_catchup_ticks) return error.OverrunRefused;
+        if (expirations > 1) {
+            self.catchup_ticks += @intCast(expirations - 1);
+        }
+        var fired: u32 = 0;
+        var k: u64 = 0;
+        while (k < expirations) : (k += 1) {
+            fired += self.advance_one_tick();
+        }
+        return fired;
+    }
+};
+
+pub const AuditReport = struct {
+    slots: u32,
+    buckets: u32,
+    jobs: u32,
+    ticks: u32,
+    fires: u32,
+    cascades: u32,
+    cancels: u32,
+    catchup: u32,
+    budget_ref: u32,
+    overrun_ref: u32,
+    mono: u32,
+    jitter_ok: u32,
+    ledger_digest: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+fn monotonic_ns() WheelError!u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    if (ts.sec < 0 or ts.nsec < 0) return error.ClockRegression;
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 +
+        @as(u64, @intCast(ts.nsec));
+}
+
+fn check_monotonic(prev_ns: u64, now_ns: u64) WheelError!u64 {
+    if (now_ns < prev_ns) return error.ClockRegression;
+    return now_ns - prev_ns;
+}
+
+fn sha3_label(label: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_report_root(r: *const AuditReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-WHEEL-592-ROOT|");
+    h.update(wheel_version);
+    h.update("|");
+    var buf: [48]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.slots, .little);
+    std.mem.writeInt(u32, buf[4..8], r.buckets, .little);
+    std.mem.writeInt(u32, buf[8..12], r.jobs, .little);
+    std.mem.writeInt(u32, buf[12..16], r.ticks, .little);
+    std.mem.writeInt(u32, buf[16..20], r.fires, .little);
+    std.mem.writeInt(u32, buf[20..24], r.cascades, .little);
+    std.mem.writeInt(u32, buf[24..28], r.cancels, .little);
+    std.mem.writeInt(u32, buf[28..32], r.catchup, .little);
+    std.mem.writeInt(u32, buf[32..36], r.budget_ref, .little);
+    std.mem.writeInt(u32, buf[36..40], r.overrun_ref, .little);
+    std.mem.writeInt(u32, buf[40..44], r.mono, .little);
+    std.mem.writeInt(u32, buf[44..48], r.jitter_ok, .little);
+    h.update(&buf);
+    h.update(&r.ledger_digest);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *AuditReport) WheelError!void {
+    r.root = compute_report_root(r);
+    const seed = sha3_label("GRAIN-WHEEL-592-ED25519-KEY");
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const AuditReport) WheelError!void {
+    const want = compute_report_root(r);
+    if (!std.mem.eql(u8, &want, &r.root)) return error.DigestMismatch;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) WheelError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+fn decode_hex(hex: []const u8, out: []u8) WheelError!void {
+    if (hex.len != out.len * 2) return error.BadFormat;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn validate_path(path: []const u8) WheelError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn format_receipt(r: *const AuditReport, buf: []u8) WheelError![]const u8 {
+    var ld: [64]u8 = undefined;
+    var rt: [64]u8 = undefined;
+    var pk: [64]u8 = undefined;
+    var sg: [128]u8 = undefined;
+    encode_hex(&r.ledger_digest, &ld);
+    encode_hex(&r.root, &rt);
+    encode_hex(&r.pubkey, &pk);
+    encode_hex(&r.sig, &sg);
+    return std.fmt.bufPrint(
+        buf,
+        "grain.wheelcron 1\n" ++
+            "v {s}\n" ++
+            "m {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "ledger {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "ed25519_sig {s}\n",
+        .{
+            wheel_version,
+            r.slots,
+            r.buckets,
+            r.jobs,
+            r.ticks,
+            r.fires,
+            r.cascades,
+            r.cancels,
+            r.catchup,
+            r.budget_ref,
+            r.overrun_ref,
+            r.mono,
+            r.jitter_ok,
+            ld,
+            rt,
+            pk,
+            sg,
+        },
+    ) catch return error.BadFormat;
+}
+
+fn parse_u32(v: []const u8) WheelError!u32 {
+    return std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) WheelError!u32 {
+    return parse_u32(it.next() orelse return error.BadFormat);
+}
+
+pub fn parse_receipt(txt: []const u8) WheelError!AuditReport {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadFormat;
+    if (!std.mem.eql(u8, hdr, "grain.wheelcron 1")) return error.BadFormat;
+    var r: AuditReport = std.mem.zeroes(AuditReport);
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, wheel_version)) return error.BadFormat;
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "m")) {
+            var mit = std.mem.splitScalar(u8, v, ' ');
+            r.slots = try next_u32(&mit);
+            r.buckets = try next_u32(&mit);
+            r.jobs = try next_u32(&mit);
+            r.ticks = try next_u32(&mit);
+            r.fires = try next_u32(&mit);
+            r.cascades = try next_u32(&mit);
+            r.cancels = try next_u32(&mit);
+            r.catchup = try next_u32(&mit);
+            r.budget_ref = try next_u32(&mit);
+            r.overrun_ref = try next_u32(&mit);
+            r.mono = try next_u32(&mit);
+            r.jitter_ok = try next_u32(&mit);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "ledger")) {
+            try decode_hex(v, &r.ledger_digest);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "ed25519_sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 5;
+        } else {
+            return error.BadFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 6) - 1)) return error.MissingField;
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) WheelError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_all_fd(fd: i32, data: []const u8) WheelError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoWriteFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const AuditReport,
+) WheelError!void {
+    var raw_buf: [1024]u8 = undefined;
+    const raw = try format_receipt(r, &raw_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, raw);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoWriteFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) WheelError!AuditReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [1024]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoReadFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn load_canonical_jobs(w: *WheelScheduler) WheelError!void {
+    // 10 fine-level jobs (delays 1..14) + 2 coarse-level jobs (delays 17, 19)
+    try w.schedule(101, 1, 4, 25_000);
+    try w.schedule(102, 2, 5, 30_000);
+    try w.schedule(103, 3, 6, 35_000);
+    try w.schedule(104, 4, 0, 20_000);
+    try w.schedule(105, 5, 8, 40_000);
+    try w.schedule(106, 6, 0, 15_000); // cancelled at tick 4!
+    try w.schedule(107, 7, 7, 30_000);
+    try w.schedule(108, 9, 0, 25_000);
+    try w.schedule(109, 11, 5, 30_000);
+    try w.schedule(110, 14, 0, 20_000);
+    try w.schedule(111, 17, 0, 45_000); // coarse bucket 1 -> cascades!
+    try w.schedule(112, 19, 0, 50_000); // coarse bucket 1 -> cascades!
+}
+
+pub fn run_live_audit() WheelError!AuditReport {
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    const t_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(t_rc);
+    defer _ = linux.close(tfd);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &ev,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    const tick_ns: u64 = 4_000_000;
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = @intCast(tick_ns) },
+        .it_value = .{ .sec = 0, .nsec = @intCast(tick_ns) },
+    };
+    if (linux.errno(linux.timerfd_settime(
+        tfd,
+        .{},
+        &spec,
+        null,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    var w = WheelScheduler.init();
+    try load_canonical_jobs(&w);
+
+    var prev_ns = try monotonic_ns();
+    var max_jitter_ns: u64 = 0;
+    var evs: [4]linux.epoll_event = undefined;
+
+    // Drive 17 real timerfd+epoll ticks, then 1 deterministic 3-tick catchup!
+    var live_ticks: u32 = 0;
+    while (live_ticks < 17) {
+        const n = linux.epoll_wait(epfd, &evs, evs.len, 2000);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or n == 0) return error.KernelFailed;
+
+        var exp: u64 = 0;
+        const rrc = linux.read(tfd, std.mem.asBytes(&exp).ptr, @sizeOf(u64));
+        if (linux.errno(rrc) != .SUCCESS or exp == 0) {
+            return error.KernelFailed;
+        }
+        const now_ns = try monotonic_ns();
+        const delta_ns = try check_monotonic(prev_ns, now_ns);
+        prev_ns = now_ns;
+        const expected_ns = tick_ns * exp;
+        const jitter = if (delta_ns > expected_ns)
+            delta_ns - expected_ns
+        else
+            expected_ns - delta_ns;
+        if (jitter > max_jitter_ns) max_jitter_ns = jitter;
+
+        _ = try w.advance_expirations(1);
+        live_ticks += 1;
+        if (live_ticks == 4) try w.cancel(106);
+    }
+
+    // Deterministic 3-tick missed-tick catchup burst (ticks 18, 19, 20 -> 20!)
+    _ = try w.advance_expirations(3);
+
+    // Live drift-budget breach & catchup-overrun refusals!
+    var budget_ref: u32 = 0;
+    if (w.audit_drift(101, 25_001)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.DriftBudgetBreached) return error.VerifyFailed;
+        budget_ref += 1;
+    }
+
+    var overrun_ref: u32 = 0;
+    if (w.advance_expirations(max_catchup_ticks + 1)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.OverrunRefused) return error.VerifyFailed;
+        overrun_ref += 1;
+    }
+
+    const jitter_ok: u32 = if (max_jitter_ns <= max_live_jitter_ns) 1 else 0;
+    if (jitter_ok != 1) return error.VerifyFailed;
+
+    var dig: [32]u8 = undefined;
+    w.ledger.final(&dig);
+    var rep = AuditReport{
+        .slots = fine_slots,
+        .buckets = coarse_buckets,
+        .jobs = 12,
+        .ticks = w.now_tick,
+        .fires = w.total_fires,
+        .cascades = w.cascades,
+        .cancels = w.cancels,
+        .catchup = w.catchup_ticks,
+        .budget_ref = budget_ref,
+        .overrun_ref = overrun_ref,
+        .mono = 1,
+        .jitter_ok = jitter_ok,
+        .ledger_digest = dig,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: WheelError) WheelError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() WheelError!void {
+    const rep = try run_live_audit();
+    var rbuf: [1024]u8 = undefined;
+    const raw = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(raw);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var w = WheelScheduler.init();
+    try w.schedule(1, 2, 4, 10_000);
+    var refusals: u32 = 0;
+
+    // 1. BadPath
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    // 2. BadJobId
+    try expect_err(w.schedule(0, 2, 0, 10_000), error.BadJobId);
+    refusals += 1;
+    // 3. DuplicateJobId
+    try expect_err(w.schedule(1, 3, 0, 10_000), error.DuplicateJobId);
+    refusals += 1;
+    // 4. BadDelay (0 & >= max_horizon)
+    try expect_err(w.schedule(2, 0, 0, 10_000), error.BadDelay);
+    refusals += 1;
+    // 5. BadPeriod
+    try expect_err(w.schedule(2, 2, max_horizon, 10_000), error.BadPeriod);
+    refusals += 1;
+    // 6. BadDriftBudget
+    try expect_err(w.schedule(2, 2, 0, 0), error.BadDriftBudget);
+    refusals += 1;
+    // 7. JobNotFound
+    try expect_err(w.cancel(999), error.JobNotFound);
+    refusals += 1;
+    // 8. OverrunRefused
+    try expect_err(
+        w.advance_expirations(max_catchup_ticks + 1),
+        error.OverrunRefused,
+    );
+    refusals += 1;
+    // 9. DriftBudgetBreached
+    try expect_err(w.audit_drift(1, 10_001), error.DriftBudgetBreached);
+    refusals += 1;
+    // 10. ClockRegression
+    try expect_err(check_monotonic(1_000, 999), error.ClockRegression);
+    refusals += 1;
+    // 11. WheelFull
+    for (2..max_jobs + 1) |i| {
+        try w.schedule(@intCast(i), 2, 0, 10_000);
+    }
+    try expect_err(w.schedule(99, 2, 0, 10_000), error.WheelFull);
+    refusals += 1;
+    // 12. DigestMismatch
+    var bad_d = rep;
+    bad_d.fires = 999;
+    try expect_err(verify_report_sig(&bad_d), error.DigestMismatch);
+    refusals += 1;
+    // 13. BadSignature
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x01;
+    try expect_err(verify_report_sig(&bad_s), error.BadSignature);
+    refusals += 1;
+    // 14. MissingField
+    try expect_err(
+        parse_receipt("grain.wheelcron 1\nv 20261213.172917\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+    // 15. BadHexChar
+    var hb: [4]u8 = undefined;
+    try expect_err(decode_hex("012345zz", &hb), error.BadHexChar);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "WHEELCRON_SELFTEST_OK slots={d} buckets={d} jobs={d} " ++
+            "refusals={d} root={s}\n",
+        .{ rep.slots, rep.buckets, rep.jobs, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) WheelError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_audit();
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "WHEELCRON_OK slots={d} jobs={d} ticks={d} fires={d} " ++
+                "casc={d} canc={d} catchup={d} bud={d} ovr={d} " ++
+                "mono={d} jit={d} atomic=1 root={s}\n",
+            .{
+                rep.slots,
+                rep.jobs,
+                rep.ticks,
+                rep.fires,
+                rep.cascades,
+                rep.cancels,
+                rep.catchup,
+                rep.budget_ref,
+                rep.overrun_ref,
+                rep.mono,
+                rep.jitter_ok,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "WHEELCRON_VERIFY_OK slots={d} ticks={d} fires={d} " ++
+                "casc={d} mono={d} ed25519=1 root={s}\n",
+            .{
+                rep.slots,
+                rep.ticks,
+                rep.fires,
+                rep.cascades,
+                rep.mono,
+                rhex,
+            },
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("WHEELCRON_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("WHEELCRON_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

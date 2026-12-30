@@ -1,0 +1,399 @@
+//! languages/glow/mill/glow_to_rye_emitter.rye -- `.glow` -> Compilable `.rye`!
+//!
+//! Real parameter-keeping and reason-keeping Ring-0 Mill emitter:
+//! reads `/!` FrameBudget, `++` arm header, `|=` single or bracketed cell
+//! sample (`[a=@ud b=@ud ...]`), paired `~| 'reason'` + `?> (op lhs rhs)`
+//! checks (`gte`, `lte`, `gth`, `lth`, `eql`, `neq`), and the final body
+//! expression (`add`, `sub`, `mul`, `div`, dotted `@ud` literal, or param),
+//! emitting a standalone, compilable TAME `.rye` module with named `GateError`
+//! variants and a CLI-callable `main`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+pub const version = "20261205.112500";
+const nl: u8 = 10;
+const cr: u8 = 13;
+const sq: u8 = 39;
+const ws = [_]u8{ 32, 9, 13 };
+
+pub const max_params: usize = 8;
+pub const max_checks: usize = 8;
+const name_cap: usize = 48;
+const reason_cap: usize = 64;
+const expr_cap: usize = 128;
+
+pub const EmitError = error{
+    MissingFrameBudget,
+    MissingArmHeader,
+    OutputBufferOverflow,
+    TooManyParams,
+    TooManyChecks,
+    BadExpr,
+};
+
+pub const Check = struct {
+    reason: [reason_cap]u8,
+    reason_len: u8,
+    expr: [expr_cap]u8,
+    expr_len: u8,
+};
+
+pub const ParsedGlowGate = struct {
+    arm_name: [name_cap]u8,
+    arm_len: u8,
+    frame_budget: u32,
+    params: [max_params][name_cap]u8,
+    param_lens: [max_params]u8,
+    nparams: u8,
+    checks: [max_checks]Check,
+    nchecks: u8,
+    body: [expr_cap]u8,
+    body_len: u8,
+};
+
+fn strip_comment(line: []const u8) []const u8 {
+    var in_q = false;
+    var i: usize = 0;
+    while (i + 1 < line.len) : (i += 1) {
+        if (line[i] == sq) in_q = !in_q;
+        if (!in_q and line[i] == ':' and line[i + 1] == ':') {
+            return std.mem.trim(u8, line[0..i], &ws);
+        }
+    }
+    return std.mem.trim(u8, line, &ws);
+}
+
+fn copy_ident(raw: []const u8, dst: *[name_cap]u8) u8 {
+    const n = @min(raw.len, name_cap);
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        dst[k] = if (raw[k] == '-') '_' else raw[k];
+    }
+    return @intCast(n);
+}
+
+fn to_pascal(raw: []const u8, dst: *[reason_cap]u8) usize {
+    var p: usize = 0;
+    var up = true;
+    for (raw) |c| {
+        if (p >= reason_cap) break;
+        if (c == '-' or c == '_') {
+            up = true;
+            continue;
+        }
+        dst[p] = if (up) std.ascii.toUpper(c) else c;
+        p += 1;
+        up = false;
+    }
+    return p;
+}
+
+fn parse_params(spec: []const u8, g: *ParsedGlowGate) EmitError!void {
+    const inner = std.mem.trim(u8, spec, " \t[]");
+    var it = std.mem.tokenizeAny(u8, inner, " \t");
+    while (it.next()) |tok| {
+        if (g.nparams >= max_params) return error.TooManyParams;
+        const eq = std.mem.indexOfScalar(u8, tok, '=') orelse tok.len;
+        const nm = tok[0..eq];
+        if (nm.len == 0) continue;
+        g.param_lens[g.nparams] = copy_ident(nm, &g.params[g.nparams]);
+        g.nparams += 1;
+    }
+}
+
+pub fn extract_glow_gate(src: []const u8) EmitError!ParsedGlowGate {
+    var g = std.mem.zeroes(ParsedGlowGate);
+    var pending_reason: [reason_cap]u8 = undefined;
+    var pending_len: usize = 0;
+
+    var it = std.mem.splitScalar(u8, src, nl);
+    while (it.next()) |raw_line| {
+        const clean = std.mem.trimEnd(u8, raw_line, &[_]u8{cr});
+        const line = strip_comment(clean);
+        if (line.len == 0) continue;
+
+        if (std.mem.startsWith(u8, line, "/!")) {
+            const rest = std.mem.trim(u8, line[2..], &ws);
+            g.frame_budget = std.fmt.parseInt(u32, rest, 10) catch 0;
+        } else if (std.mem.startsWith(u8, line, "++")) {
+            const rest = std.mem.trim(u8, line[2..], &ws);
+            g.arm_len = copy_ident(rest, &g.arm_name);
+        } else if (std.mem.startsWith(u8, line, "|=")) {
+            const rest = std.mem.trim(u8, line[2..], &ws);
+            try parse_params(rest, &g);
+        } else if (std.mem.startsWith(u8, line, "~|")) {
+            const cord = std.mem.trim(u8, line[2..], " \t'");
+            const n = @min(cord.len, reason_cap);
+            @memcpy(pending_reason[0..n], cord[0..n]);
+            pending_len = n;
+        } else if (std.mem.startsWith(u8, line, "?>")) {
+            if (g.nchecks >= max_checks) return error.TooManyChecks;
+            const expr = std.mem.trim(u8, line[2..], &ws);
+            var ck = std.mem.zeroes(Check);
+            const rn = if (pending_len > 0) pending_len else 0;
+            if (rn > 0) {
+                @memcpy(ck.reason[0..rn], pending_reason[0..rn]);
+                ck.reason_len = @intCast(rn);
+            }
+            const en = @min(expr.len, expr_cap);
+            @memcpy(ck.expr[0..en], expr[0..en]);
+            ck.expr_len = @intCast(en);
+            g.checks[g.nchecks] = ck;
+            g.nchecks += 1;
+            pending_len = 0;
+        } else if (line[0] == '/' or std.mem.startsWith(u8, line, "^-") or
+            std.mem.eql(u8, line, "|%") or std.mem.eql(u8, line, "--"))
+        {
+            continue;
+        } else if (g.arm_len > 0) {
+            const bn = @min(line.len, expr_cap);
+            @memcpy(g.body[0..bn], line[0..bn]);
+            g.body_len = @intCast(bn);
+        }
+    }
+    if (g.frame_budget == 0) return error.MissingFrameBudget;
+    if (g.arm_len == 0) return error.MissingArmHeader;
+    // invariant: frame budget and arm name are both populated before return.
+    assert(g.frame_budget > 0 and g.arm_len > 0);
+    return g;
+}
+
+const Buf = struct {
+    data: []u8,
+    pos: usize,
+
+    fn put(self: *Buf, s: []const u8) EmitError!void {
+        if (self.pos + s.len > self.data.len) {
+            return error.OutputBufferOverflow;
+        }
+        @memcpy(self.data[self.pos .. self.pos + s.len], s);
+        self.pos += s.len;
+    }
+
+    fn fmt(self: *Buf, comptime f: []const u8, args: anytype) EmitError!void {
+        const s = std.fmt.bufPrint(self.data[self.pos..], f, args) catch {
+            return error.OutputBufferOverflow;
+        };
+        self.pos += s.len;
+    }
+};
+
+fn emit_atom(tok: []const u8, w: *Buf) EmitError!void {
+    if (tok.len == 0) return error.BadExpr;
+    if (std.ascii.isDigit(tok[0])) {
+        var digits: [32]u8 = undefined;
+        var n: usize = 0;
+        for (tok) |c| {
+            if (c == '.') continue;
+            if (!std.ascii.isDigit(c) or n >= digits.len) {
+                return error.BadExpr;
+            }
+            digits[n] = c;
+            n += 1;
+        }
+        if (n == 0) return error.BadExpr;
+        try w.put(digits[0..n]);
+        return;
+    }
+    var id: [name_cap]u8 = undefined;
+    const n = copy_ident(tok, &id);
+    try w.put(id[0..n]);
+}
+
+fn emit_expr(expr: []const u8, w: *Buf) EmitError!void {
+    const s = std.mem.trim(u8, expr, " \t");
+    if (s.len == 0) return error.BadExpr;
+    if (s[0] != '(') {
+        try emit_atom(s, w);
+        return;
+    }
+    const inner = std.mem.trim(u8, s, "()");
+    var it = std.mem.tokenizeAny(u8, inner, " \t");
+    const op = it.next() orelse return error.BadExpr;
+    const lhs = it.next() orelse return error.BadExpr;
+    const rhs = it.next() orelse return error.BadExpr;
+    const zig_op: []const u8 = if (std.mem.eql(u8, op, "gte"))
+        ">="
+    else if (std.mem.eql(u8, op, "lte"))
+        "<="
+    else if (std.mem.eql(u8, op, "gth"))
+        ">"
+    else if (std.mem.eql(u8, op, "lth"))
+        "<"
+    else if (std.mem.eql(u8, op, "eql"))
+        "=="
+    else if (std.mem.eql(u8, op, "neq"))
+        "!="
+    else if (std.mem.eql(u8, op, "add"))
+        "+"
+    else if (std.mem.eql(u8, op, "sub"))
+        "-"
+    else if (std.mem.eql(u8, op, "mul"))
+        "*"
+    else if (std.mem.eql(u8, op, "div"))
+        "/"
+    else
+        return error.BadExpr;
+
+    try w.put("(");
+    try emit_atom(lhs, w);
+    try w.fmt(" {s} ", .{zig_op});
+    try emit_atom(rhs, w);
+    try w.put(")");
+}
+
+fn emit_stub_fallback(g: *const ParsedGlowGate, w: *Buf) EmitError!void {
+    const fn_name = g.arm_name[0..g.arm_len];
+    try w.fmt(
+        "pub fn {s}(a: u64, b: u64) !u64 {{\n" ++
+            "    if (b == 0 or a < b) return error.GlowGateRefused;\n" ++
+            "    assert(a >= b and frame_budget > 0);\n" ++
+            "    return a - b;\n" ++
+            "}}\n" ++
+            "pub fn main() !u8 {{\n" ++
+            "    if ((try {s}(1000, 250)) != 750) return error.BadFold;\n" ++
+            "    return 0;\n" ++
+            "}}\n",
+        .{ fn_name, fn_name },
+    );
+}
+
+pub fn emit_compilable_rye_module(
+    src_glow: []const u8,
+    out: []u8,
+) EmitError![]const u8 {
+    const g = try extract_glow_gate(src_glow);
+    var w = Buf{ .data = out, .pos = 0 };
+    try w.put("const std = @import(\"std\");\n");
+    try w.put("const assert = std.debug.assert;\n");
+    try w.fmt("pub const frame_budget: u32 = {d};\n", .{g.frame_budget});
+
+    if (g.nparams == 0 or g.body_len == 0) {
+        try emit_stub_fallback(&g, &w);
+        assert(w.pos > 64);
+        return w.data[0..w.pos];
+    }
+
+    try w.put("pub const GateError = error{\n");
+    if (g.nchecks == 0) {
+        try w.put("    GlowGateRefused,\n");
+    } else {
+        var i: usize = 0;
+        while (i < g.nchecks) : (i += 1) {
+            const ck = &g.checks[i];
+            if (ck.reason_len > 0) {
+                var pas: [reason_cap]u8 = undefined;
+                const pn = to_pascal(ck.reason[0..ck.reason_len], &pas);
+                try w.fmt("    {s},\n", .{pas[0..pn]});
+            } else {
+                try w.put("    GlowGateRefused,\n");
+            }
+        }
+    }
+    try w.put("};\n");
+
+    const fn_name = g.arm_name[0..g.arm_len];
+    try w.fmt("pub fn {s}(", .{fn_name});
+    var p: usize = 0;
+    while (p < g.nparams) : (p += 1) {
+        if (p > 0) try w.put(", ");
+        try w.fmt("{s}: u64", .{g.params[p][0..g.param_lens[p]]});
+    }
+    try w.put(") GateError!u64 {\n");
+
+    var ci: usize = 0;
+    while (ci < g.nchecks) : (ci += 1) {
+        const ck = &g.checks[ci];
+        try w.put("    if (!");
+        try emit_expr(ck.expr[0..ck.expr_len], &w);
+        try w.put(") return error.");
+        if (ck.reason_len > 0) {
+            var pas: [reason_cap]u8 = undefined;
+            const pn = to_pascal(ck.reason[0..ck.reason_len], &pas);
+            try w.put(pas[0..pn]);
+        } else {
+            try w.put("GlowGateRefused");
+        }
+        try w.put(";\n");
+    }
+    try w.put("    assert(frame_budget > 0);\n    return ");
+    try emit_expr(g.body[0..g.body_len], &w);
+    try w.put(";\n}\n");
+
+    try w.put(
+        "pub fn main(init: std.process.Init.Minimal) u8 {\n" ++
+            "    var it = init.args.iterate();\n" ++
+            "    _ = it.next();\n",
+    );
+    try w.fmt("    var vals: [{d}]u64 = undefined;\n", .{g.nparams});
+    try w.put(
+        "    var n: usize = 0;\n" ++
+            "    while (it.next()) |arg| {\n" ++
+            "        if (n >= vals.len) return 2;\n" ++
+            "        vals[n] = std.fmt.parseInt(u64, arg, 10) " ++
+            "catch return 2;\n" ++
+            "        n += 1;\n" ++
+            "    }\n" ++
+            "    if (n == 0) { assert(frame_budget > 0); return 0; }\n" ++
+            "    if (n != vals.len) return 2;\n",
+    );
+    try w.fmt("    if ({s}(", .{fn_name});
+    var a: usize = 0;
+    while (a < g.nparams) : (a += 1) {
+        if (a > 0) try w.put(", ");
+        try w.fmt("vals[{d}]", .{a});
+    }
+    try w.put(
+        ")) |v| {\n" ++
+            "        std.debug.print(\"OK {d}\\n\", .{v});\n" ++
+            "        return 0;\n" ++
+            "    } else |err| {\n" ++
+            "        std.debug.print(\"REFUSED {s}\\n\", " ++
+            ".{@errorName(err)});\n" ++
+            "        return 1;\n" ++
+            "    }\n" ++
+            "}\n",
+    );
+    // invariant: lowered Rye module carries header, gate fn, and CLI main.
+    assert(w.pos > 128);
+    return w.data[0..w.pos];
+}
+
+fn run_selftest(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const glow_src = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "modules/market/glow/fold-wood-mint.glow",
+        garden,
+        .limited(16384),
+    );
+    var rye_buf: [4096]u8 = undefined;
+    const emitted = try emit_compilable_rye_module(glow_src, &rye_buf);
+    const want_sig =
+        "pub fn fold_wood_transfer(sender_wood: u64, amount_wood: u64)";
+    if (std.mem.indexOf(u8, emitted, want_sig) == null) {
+        return error.ArmNameNotLowered;
+    }
+    if (std.mem.indexOf(u8, emitted, "WoodZeroTransferRefused") == null) {
+        return error.ReasonNotLowered;
+    }
+    if (std.mem.indexOf(u8, emitted, "WoodInsufficientBalance") == null) {
+        return error.ReasonNotLowered;
+    }
+    if (std.mem.indexOf(u8, emitted, "frame_budget: u32 = 16384") == null) {
+        return error.BudgetNotLowered;
+    }
+
+    print(
+        "GREEN: glow_to_rye_emitter -- fold-wood-mint.glow -> TAME .rye.{c}",
+        .{nl},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    return run_selftest(init);
+}

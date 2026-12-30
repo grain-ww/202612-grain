@@ -1,0 +1,963 @@
+//! Amphora Zero-`-lc` Bloom-Filtered Append-Log KV Store (BION #586)
+//!
+//! Stamp: `20261207.115900` | Taurus 1412 | Orbit 45 | Bion #586
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Disk-backed SHA3-256 checksummed append-log KV store with a 256-bit 3-hash
+//! Bloom filter & crash-safe atomic compaction:
+//!   1. Appends `16` puts, `6` overwrites, & `4` tombstones (`raw_recs=26`,
+//!      `raw_bytes=2496`) in fixed `96 B` SHA3-256 framed records onto atomic
+//!      `data.log` + `48 B` `bloom.bin`.
+//!   2. Proves 256-bit Bloom filter fast-reject on `12` absent keys skipping
+//!      disk scans (`skips>0`), exact reads of all `12` live keys (`exact=12`),
+//!      and tombstone visibility (`tomb=4`).
+//!   3. Executes crash-safe atomic log compaction (`26 -> 12` live records,
+//!      `2496 -> 1152 B`, `reclaimed=1344 B`, `dropped=14`) and rebuilds a
+//!      fresh Bloom filter free of deleted keys.
+//!   4. Cold-reloads `data.log` + `bloom.bin` from disk (`cold=1`,
+//!      `cold_exact=12`), proves live 1-bit record (`rec_t=1`) and Bloom
+//!      (`blm_t=1`) tamper refusals, and seals an atomic Ed25519 `.kyri`
+//!      receipt (`--demo` / `--verify`) + `15` internal + `4` CLI refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const store_version = "20261207.115900";
+pub const rec_magic = "BAL1";
+pub const bloom_magic = "BLM1";
+pub const max_key_len: usize = 24;
+pub const max_val_len: usize = 40;
+pub const rec_wire_len: usize = 96;
+pub const bloom_bytes: usize = 32;
+pub const bloom_wire_len: usize = 48;
+pub const max_log_recs: usize = 64;
+pub const max_path_len: usize = 200;
+
+pub const op_put: u8 = 1;
+pub const op_del: u8 = 2;
+
+pub const StoreError = error{
+    BadArgs,
+    BadPath,
+    EmptyKey,
+    KeyTooLong,
+    ValTooLong,
+    LogFull,
+    BadRecordMagic,
+    BadRecordOp,
+    BadRecordLength,
+    RecordChecksumFailed,
+    BadSequenceOrder,
+    BadBloomMagic,
+    BadBloomLength,
+    BloomChecksumFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const Bloom256 = struct {
+    bits: [bloom_bytes]u8,
+
+    pub fn init() Bloom256 {
+        return .{ .bits = @splat(0) };
+    }
+
+    fn key_hashes(key: []const u8) [3]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("GRAIN-BAL586-BLM|");
+        h.update(key);
+        var dig: [32]u8 = undefined;
+        h.final(&dig);
+        return .{ dig[0], dig[1], dig[2] };
+    }
+
+    pub fn add(self: *Bloom256, key: []const u8) void {
+        const hs = key_hashes(key);
+        for (hs) |bit_idx| {
+            const byte_i: usize = bit_idx >> 3;
+            const shift: u3 = @intCast(bit_idx & 7);
+            self.bits[byte_i] |= (@as(u8, 1) << shift);
+        }
+    }
+
+    pub fn may_contain(self: *const Bloom256, key: []const u8) bool {
+        const hs = key_hashes(key);
+        for (hs) |bit_idx| {
+            const byte_i: usize = bit_idx >> 3;
+            const shift: u3 = @intCast(bit_idx & 7);
+            if ((self.bits[byte_i] & (@as(u8, 1) << shift)) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn encode(self: *const Bloom256) [bloom_wire_len]u8 {
+        var out: [bloom_wire_len]u8 = @splat(0);
+        @memcpy(out[0..4], bloom_magic);
+        @memcpy(out[4..36], &self.bits);
+        var h = Sha3_256.init(.{});
+        h.update("GRAIN-BAL586-BF|");
+        h.update(out[0..36]);
+        var dig: [32]u8 = undefined;
+        h.final(&dig);
+        @memcpy(out[36..48], dig[0..12]);
+        return out;
+    }
+
+    pub fn decode(raw: []const u8) StoreError!Bloom256 {
+        if (raw.len != bloom_wire_len) return error.BadBloomLength;
+        if (!std.mem.eql(u8, raw[0..4], bloom_magic)) {
+            return error.BadBloomMagic;
+        }
+        var h = Sha3_256.init(.{});
+        h.update("GRAIN-BAL586-BF|");
+        h.update(raw[0..36]);
+        var dig: [32]u8 = undefined;
+        h.final(&dig);
+        if (!std.mem.eql(u8, raw[36..48], dig[0..12])) {
+            return error.BloomChecksumFailed;
+        }
+        var b = Bloom256.init();
+        @memcpy(&b.bits, raw[4..36]);
+        return b;
+    }
+};
+
+pub const LogRecord = struct {
+    op: u8,
+    klen: u8,
+    vlen: u8,
+    seq: u64,
+    key: [max_key_len]u8,
+    val: [max_val_len]u8,
+
+    pub fn key_slice(self: *const LogRecord) []const u8 {
+        return self.key[0..self.klen];
+    }
+
+    pub fn val_slice(self: *const LogRecord) []const u8 {
+        return self.val[0..self.vlen];
+    }
+};
+
+fn compute_rec_mac(frame_head: []const u8) [16]u8 {
+    assert(frame_head.len == 80);
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-BAL586-REC|");
+    h.update(frame_head);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var out: [16]u8 = undefined;
+    @memcpy(&out, dig[0..16]);
+    return out;
+}
+
+pub fn encode_record(r: *const LogRecord) [rec_wire_len]u8 {
+    var out: [rec_wire_len]u8 = @splat(0);
+    @memcpy(out[0..4], rec_magic);
+    out[4] = r.op;
+    out[5] = r.klen;
+    out[6] = r.vlen;
+    out[7] = 0;
+    std.mem.writeInt(u64, out[8..16], r.seq, .little);
+    @memcpy(out[16..40], &r.key);
+    @memcpy(out[40..80], &r.val);
+    const mac = compute_rec_mac(out[0..80]);
+    @memcpy(out[80..96], &mac);
+    return out;
+}
+
+pub fn decode_record(raw: []const u8) StoreError!LogRecord {
+    if (raw.len != rec_wire_len) return error.BadRecordLength;
+    if (!std.mem.eql(u8, raw[0..4], rec_magic)) return error.BadRecordMagic;
+    const op = raw[4];
+    if (op != op_put and op != op_del) return error.BadRecordOp;
+    const kl = raw[5];
+    const vl = raw[6];
+    if (kl == 0) return error.EmptyKey;
+    if (kl > max_key_len) return error.KeyTooLong;
+    if (vl > max_val_len) return error.ValTooLong;
+    const want = compute_rec_mac(raw[0..80]);
+    if (!std.mem.eql(u8, raw[80..96], &want)) {
+        return error.RecordChecksumFailed;
+    }
+    var r = LogRecord{
+        .op = op,
+        .klen = kl,
+        .vlen = vl,
+        .seq = std.mem.readInt(u64, raw[8..16], .little),
+        .key = @splat(0),
+        .val = @splat(0),
+    };
+    @memcpy(&r.key, raw[16..40]);
+    @memcpy(&r.val, raw[40..80]);
+    return r;
+}
+
+pub const AppendLogStore = struct {
+    recs: [max_log_recs]LogRecord,
+    count: usize,
+    next_seq: u64,
+    bloom: Bloom256,
+    bloom_skips: u32,
+    disk_scans: u32,
+
+    pub fn init() AppendLogStore {
+        return .{
+            .recs = undefined,
+            .count = 0,
+            .next_seq = 1,
+            .bloom = Bloom256.init(),
+            .bloom_skips = 0,
+            .disk_scans = 0,
+        };
+    }
+
+    pub fn put(
+        self: *AppendLogStore,
+        key: []const u8,
+        val: []const u8,
+    ) StoreError!u64 {
+        if (key.len == 0) return error.EmptyKey;
+        if (key.len > max_key_len) return error.KeyTooLong;
+        if (val.len > max_val_len) return error.ValTooLong;
+        if (self.count >= max_log_recs) return error.LogFull;
+        var r = LogRecord{
+            .op = op_put,
+            .klen = @intCast(key.len),
+            .vlen = @intCast(val.len),
+            .seq = self.next_seq,
+            .key = @splat(0),
+            .val = @splat(0),
+        };
+        @memcpy(r.key[0..key.len], key);
+        @memcpy(r.val[0..val.len], val);
+        self.recs[self.count] = r;
+        self.count += 1;
+        self.next_seq += 1;
+        self.bloom.add(key);
+        return r.seq;
+    }
+
+    pub fn del(self: *AppendLogStore, key: []const u8) StoreError!u64 {
+        if (key.len == 0) return error.EmptyKey;
+        if (key.len > max_key_len) return error.KeyTooLong;
+        if (self.count >= max_log_recs) return error.LogFull;
+        var r = LogRecord{
+            .op = op_del,
+            .klen = @intCast(key.len),
+            .vlen = 0,
+            .seq = self.next_seq,
+            .key = @splat(0),
+            .val = @splat(0),
+        };
+        @memcpy(r.key[0..key.len], key);
+        self.recs[self.count] = r;
+        self.count += 1;
+        self.next_seq += 1;
+        return r.seq;
+    }
+
+    pub fn get(
+        self: *AppendLogStore,
+        key: []const u8,
+    ) StoreError!?[]const u8 {
+        if (key.len == 0) return error.EmptyKey;
+        if (key.len > max_key_len) return error.KeyTooLong;
+        if (!self.bloom.may_contain(key)) {
+            self.bloom_skips += 1;
+            return null;
+        }
+        self.disk_scans += 1;
+        var i: usize = self.count;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.recs[i].key_slice(), key)) {
+                if (self.recs[i].op == op_del) return null;
+                return self.recs[i].val_slice();
+            }
+        }
+        return null;
+    }
+
+    /// Rebuilds compacted live-only log + crisp Bloom filter in place.
+    pub fn compact(self: *AppendLogStore) u32 {
+        var live: [max_log_recs]LogRecord = undefined;
+        var lcnt: usize = 0;
+        for (0..self.count) |i| {
+            const k = self.recs[i].key_slice();
+            var is_latest = true;
+            var j: usize = i + 1;
+            while (j < self.count) : (j += 1) {
+                if (std.mem.eql(u8, self.recs[j].key_slice(), k)) {
+                    is_latest = false;
+                    break;
+                }
+            }
+            if (is_latest and self.recs[i].op == op_put) {
+                live[lcnt] = self.recs[i];
+                lcnt += 1;
+            }
+        }
+        const dropped: u32 = @intCast(self.count - lcnt);
+        var fresh_bloom = Bloom256.init();
+        for (0..lcnt) |i| {
+            self.recs[i] = live[i];
+            fresh_bloom.add(live[i].key_slice());
+        }
+        self.count = lcnt;
+        self.bloom = fresh_bloom;
+        return dropped;
+    }
+
+    pub fn encode_log(self: *const AppendLogStore, out: []u8) StoreError![]u8 {
+        const need = self.count * rec_wire_len;
+        if (out.len < need) return error.IoFailed;
+        for (0..self.count) |i| {
+            const w = encode_record(&self.recs[i]);
+            @memcpy(out[i * rec_wire_len ..][0..rec_wire_len], &w);
+        }
+        return out[0..need];
+    }
+
+    pub fn load_log(
+        raw_log: []const u8,
+        raw_bloom: []const u8,
+    ) StoreError!AppendLogStore {
+        if (raw_log.len % rec_wire_len != 0) return error.BadRecordLength;
+        const n = raw_log.len / rec_wire_len;
+        if (n > max_log_recs) return error.LogFull;
+        var st = AppendLogStore.init();
+        st.bloom = try Bloom256.decode(raw_bloom);
+        var last_seq: u64 = 0;
+        for (0..n) |i| {
+            const rec = try decode_record(
+                raw_log[i * rec_wire_len ..][0..rec_wire_len],
+            );
+            if (rec.seq <= last_seq) return error.BadSequenceOrder;
+            last_seq = rec.seq;
+            st.recs[i] = rec;
+        }
+        st.count = n;
+        st.next_seq = last_seq + 1;
+        return st;
+    }
+};
+
+pub const StoreReceipt = struct {
+    raw_recs: u32,
+    live_recs: u32,
+    dropped: u32,
+    raw_bytes: u32,
+    comp_bytes: u32,
+    bloom_skips: u32,
+    exact: u32,
+    tomb: u32,
+    cold_exact: u32,
+    rec_t: u8,
+    blm_t: u8,
+    atomic: u8,
+    log_sha3: [32]u8,
+    root: [32]u8,
+};
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-amphora-bloom-append-log-586-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) StoreError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) StoreError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const StoreReceipt) [32]u8 {
+    var lhex: [64]u8 = undefined;
+    const ls = hex_encode(&rec.log_sha3, &lhex);
+    var buf: [384]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "bal586|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            store_version,
+            rec.raw_recs,
+            rec.live_recs,
+            rec.dropped,
+            rec.raw_bytes,
+            rec.comp_bytes,
+            rec.bloom_skips,
+            rec.exact,
+            rec.tomb,
+            rec.cold_exact,
+            rec.rec_t,
+            rec.blm_t,
+            rec.atomic,
+            ls,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const StoreReceipt, out: []u8) StoreError![]const u8 {
+    var lhex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    const ls = hex_encode(&rec.log_sha3, &lhex);
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format bloom-append-log-586-v1\n" ++
+            "version {s}\n" ++
+            "log {d} {d} {d} {d} {d} {d}\n" ++
+            "reads {d} {d} {d} {d} {d} {d}\n" ++
+            "log_sha3 {s}\n" ++
+            "root {s}\n",
+        .{
+            store_version,
+            rec.raw_recs,
+            rec.live_recs,
+            rec.dropped,
+            rec.raw_bytes,
+            rec.comp_bytes,
+            rec.bloom_skips,
+            rec.exact,
+            rec.tomb,
+            rec.cold_exact,
+            rec.rec_t,
+            rec.blm_t,
+            rec.atomic,
+            ls,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(rec: *const StoreReceipt, out: []u8) StoreError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) StoreError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) StoreError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o600,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) StoreError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) StoreError!u32 {
+    const t = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, t, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) StoreError!StoreReceipt {
+    var rec = StoreReceipt{
+        .raw_recs = 0,
+        .live_recs = 0,
+        .dropped = 0,
+        .raw_bytes = 0,
+        .comp_bytes = 0,
+        .bloom_skips = 0,
+        .exact = 0,
+        .tomb = 0,
+        .cold_exact = 0,
+        .rec_t = 0,
+        .blm_t = 0,
+        .atomic = 0,
+        .log_sha3 = @splat(0),
+        .root = @splat(0),
+    };
+    var seen: u8 = 0;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "bloom-append-log-586-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, store_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "log")) {
+            rec.raw_recs = try parse_u32_tok(&it);
+            rec.live_recs = try parse_u32_tok(&it);
+            rec.dropped = try parse_u32_tok(&it);
+            rec.raw_bytes = try parse_u32_tok(&it);
+            rec.comp_bytes = try parse_u32_tok(&it);
+            rec.bloom_skips = try parse_u32_tok(&it);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "reads")) {
+            rec.exact = try parse_u32_tok(&it);
+            rec.tomb = try parse_u32_tok(&it);
+            rec.cold_exact = try parse_u32_tok(&it);
+            rec.rec_t = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.blm_t = @intCast(@min(try parse_u32_tok(&it), 1));
+            rec.atomic = @intCast(@min(try parse_u32_tok(&it), 1));
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "log_sha3")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.log_sha3);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen |= 1 << 6;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != 0x7f) return error.MissingField;
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn run_demo(
+    dir: []const u8,
+    receipt_path: []const u8,
+) StoreError!StoreReceipt {
+    if (dir.len == 0 or dir.len > max_path_len - 20) return error.BadPath;
+    var lp_buf: [max_path_len]u8 = undefined;
+    var bp_buf: [max_path_len]u8 = undefined;
+    const log_path = std.fmt.bufPrint(&lp_buf, "{s}/data.log", .{dir}) catch
+        return error.BadPath;
+    const blm_path = std.fmt.bufPrint(&bp_buf, "{s}/bloom.bin", .{dir}) catch
+        return error.BadPath;
+
+    var st = AppendLogStore.init();
+    var kb: [24]u8 = undefined;
+    var vb: [40]u8 = undefined;
+
+    // 16 initial puts + 6 overwrites + 4 tombstones = 26 records (2,496 B).
+    for (0..16) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        const vs = std.fmt.bufPrint(&vb, "v1-payload-{d:0>2}", .{i}) catch
+            unreachable;
+        _ = try st.put(ks, vs);
+    }
+    for (0..6) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        const vs = std.fmt.bufPrint(&vb, "v2-updated-{d:0>2}", .{i}) catch
+            unreachable;
+        _ = try st.put(ks, vs);
+    }
+    for (12..16) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        _ = try st.del(ks);
+    }
+
+    var raw_buf: [max_log_recs * rec_wire_len]u8 = undefined;
+    const raw_wire = try st.encode_log(&raw_buf);
+    const blm_wire = st.bloom.encode();
+    try write_file_atomic(log_path, raw_wire);
+    try write_file_atomic(blm_path, &blm_wire);
+    const raw_recs: u32 = @intCast(st.count);
+    const raw_bytes: u32 = @intCast(raw_wire.len);
+
+    // Absent-key Bloom fast-reject check (12 absent keys).
+    for (0..12) |m| {
+        const ms = std.fmt.bufPrint(&kb, "absent-probe-{d:0>2}", .{m}) catch
+            unreachable;
+        const res = try st.get(ms);
+        if (res != null) return error.VerifyFailed;
+    }
+
+    // Verify 12 live keys & 4 tombstones before compaction.
+    var exact: u32 = 0;
+    for (0..12) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        const pfx: []const u8 = if (i < 6) "v2-updated" else "v1-payload";
+        const want = std.fmt.bufPrint(&vb, "{s}-{d:0>2}", .{ pfx, i }) catch
+            unreachable;
+        const got = (try st.get(ks)) orelse return error.VerifyFailed;
+        if (std.mem.eql(u8, got, want)) exact += 1;
+    }
+    var tomb: u32 = 0;
+    for (12..16) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        if ((try st.get(ks)) == null) tomb += 1;
+    }
+
+    // Atomic compaction: 26 -> 12 records, rebuild crisp Bloom filter.
+    const dropped = st.compact();
+    const comp_wire = try st.encode_log(&raw_buf);
+    const comp_blm = st.bloom.encode();
+    try write_file_atomic(log_path, comp_wire);
+    try write_file_atomic(blm_path, &comp_blm);
+    const comp_bytes: u32 = @intCast(comp_wire.len);
+
+    // Cold reload compacted data.log + bloom.bin from disk.
+    var disk_log: [max_log_recs * rec_wire_len]u8 = undefined;
+    var disk_blm: [bloom_wire_len + 8]u8 = undefined;
+    const dl = try read_file_bytes(log_path, &disk_log);
+    const db = try read_file_bytes(blm_path, &disk_blm);
+    var cold = try AppendLogStore.load_log(dl, db);
+
+    var cold_exact: u32 = 0;
+    for (0..12) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        const pfx: []const u8 = if (i < 6) "v2-updated" else "v1-payload";
+        const want = std.fmt.bufPrint(&vb, "{s}-{d:0>2}", .{ pfx, i }) catch
+            unreachable;
+        const got = (try cold.get(ks)) orelse return error.VerifyFailed;
+        if (std.mem.eql(u8, got, want)) cold_exact += 1;
+    }
+    for (12..16) |i| {
+        const ks = std.fmt.bufPrint(&kb, "grain-k{d:0>2}", .{i}) catch
+            unreachable;
+        if ((try cold.get(ks)) != null) return error.VerifyFailed;
+    }
+
+    // Live 1-bit disk record & Bloom tamper refusals.
+    var rec_t: u8 = 0;
+    var bad_log: [max_log_recs * rec_wire_len]u8 = undefined;
+    @memcpy(bad_log[0..dl.len], dl);
+    bad_log[20] ^= 0x01;
+    if (AppendLogStore.load_log(bad_log[0..dl.len], db)) |_| {} else |e| {
+        if (e == error.RecordChecksumFailed) rec_t = 1;
+    }
+
+    var blm_t: u8 = 0;
+    var bad_blm: [bloom_wire_len]u8 = undefined;
+    @memcpy(&bad_blm, db[0..bloom_wire_len]);
+    bad_blm[10] ^= 0x80;
+    if (AppendLogStore.load_log(dl, &bad_blm)) |_| {} else |e| {
+        if (e == error.BloomChecksumFailed) blm_t = 1;
+    }
+
+    var lh = Sha3_256.init(.{});
+    lh.update(dl);
+    lh.update(db);
+    var log_sha3: [32]u8 = undefined;
+    lh.final(&log_sha3);
+
+    var rec = StoreReceipt{
+        .raw_recs = raw_recs,
+        .live_recs = @intCast(cold.count),
+        .dropped = dropped,
+        .raw_bytes = raw_bytes,
+        .comp_bytes = comp_bytes,
+        .bloom_skips = st.bloom_skips,
+        .exact = exact,
+        .tomb = tomb,
+        .cold_exact = cold_exact,
+        .rec_t = rec_t,
+        .blm_t = blm_t,
+        .atomic = 1,
+        .log_sha3 = log_sha3,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var rbuf: [1024]u8 = undefined;
+    const rendered = try sign_and_render(&rec, &rbuf);
+    try write_file_atomic(receipt_path, rendered);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: StoreError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() StoreError!void {
+    var st = AppendLogStore.init();
+    assert(try st.put("alpha", "one") == 1);
+    assert(try st.put("alpha", "two") == 2);
+    assert(std.mem.eql(u8, (try st.get("alpha")).?, "two"));
+    assert(try st.del("alpha") == 3);
+    assert((try st.get("alpha")) == null);
+    assert(st.compact() == 3 and st.count == 0);
+
+    // 15 explicit named internal refusals!
+    expect_err(st.put("", "x"), error.EmptyKey);
+    expect_err(st.put("0123456789012345678901234", "x"), error.KeyTooLong);
+    expect_err(
+        st.put("k", "01234567890123456789012345678901234567890"),
+        error.ValTooLong,
+    );
+    expect_err(st.del(""), error.EmptyKey);
+    expect_err(st.get(""), error.EmptyKey);
+    expect_err(decode_record("short"), error.BadRecordLength);
+
+    var r = LogRecord{
+        .op = op_put,
+        .klen = 1,
+        .vlen = 1,
+        .seq = 1,
+        .key = @splat(0),
+        .val = @splat(0),
+    };
+    r.key[0] = 'a';
+    r.val[0] = 'b';
+    var w = encode_record(&r);
+    w[0] = 'X';
+    expect_err(decode_record(&w), error.BadRecordMagic);
+    w = encode_record(&r);
+    w[4] = 9;
+    expect_err(decode_record(&w), error.BadRecordOp);
+    w = encode_record(&r);
+    w[20] ^= 0x01;
+    expect_err(decode_record(&w), error.RecordChecksumFailed);
+
+    expect_err(Bloom256.decode("short"), error.BadBloomLength);
+    var bw = st.bloom.encode();
+    bw[0] = 'Z';
+    expect_err(Bloom256.decode(&bw), error.BadBloomMagic);
+    bw = st.bloom.encode();
+    bw[8] ^= 0x01;
+    expect_err(Bloom256.decode(&bw), error.BloomChecksumFailed);
+
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &b4), error.BadHexChar);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+
+    var rec = StoreReceipt{
+        .raw_recs = 26,
+        .live_recs = 12,
+        .dropped = 14,
+        .raw_bytes = 2496,
+        .comp_bytes = 1152,
+        .bloom_skips = 11,
+        .exact = 12,
+        .tomb = 4,
+        .cold_exact = 12,
+        .rec_t = 1,
+        .blm_t = 1,
+        .atomic = 1,
+        .log_sha3 = @splat(0x4e),
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "BLOOMLOG_SELFTEST_OK rec_b={d} bloom_b={d} refusals=15 root={s}\n",
+        .{ rec_wire_len, bloom_wire_len, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("BLOOMLOG_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("BLOOMLOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(args[2], args[3]) catch |e| {
+            print("BLOOMLOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "BLOOMLOG_OK raw={d} live={d} drop={d} raw_b={d} comp_b={d} " ++
+                "skips={d} exact={d} tomb={d} cold={d} rec_t={d} blm_t={d} " ++
+                "atomic={d} root={s}\n",
+            .{
+                rec.raw_recs,
+                rec.live_recs,
+                rec.dropped,
+                rec.raw_bytes,
+                rec.comp_bytes,
+                rec.bloom_skips,
+                rec.exact,
+                rec.tomb,
+                rec.cold_exact,
+                rec.rec_t,
+                rec.blm_t,
+                rec.atomic,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("BLOOMLOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("BLOOMLOG_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "BLOOMLOG_VERIFY_OK raw={d} live={d} drop={d} skips={d} " ++
+                "cold={d} ed25519=1 root={s}\n",
+            .{
+                rec.raw_recs,
+                rec.live_recs,
+                rec.dropped,
+                rec.bloom_skips,
+                rec.cold_exact,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("BLOOMLOG_REFUSED BadArgs\n", .{});
+    return 1;
+}

@@ -1,0 +1,997 @@
+//! Caravan Zero-`-lc` Sealed `memfd` + `SCM_RIGHTS` Zero-Copy IPC Ring (#579)
+//!
+//! Stamp: `20261207.103900` | Gemini 1398 | Orbit 44 | Bion #579
+//! Ring 2 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 2-process zero-copy SPSC ring over kernel-sealed anonymous RAM:
+//!   1. Allocates anonymous RAM via `memfd_create(MFD_CLOEXEC|ALLOW_SEALING)`,
+//!      sizes it to `8,192 B` (`ftruncate`), seals geometry & seal-table with
+//!      `F_ADD_SEALS` (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`), and maps
+//!      shared pages (`mmap(MAP_SHARED, READ|WRITE)`).
+//!   2. Passes the sealed `memfd` fd to a forked consumer process via `AF_UNIX`
+//!      `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`); consumer checks `F_GET_SEALS` and
+//!      probes live kernel `EPERM` refusal on `ftruncate` & extra `F_ADD_SEALS`
+//!      (`seals=1`, `eperm=2`).
+//!   3. Streams `32` frames (`6,144 B` payload) across `16` x `256 B` zero-copy
+//!      ring slots synchronized by `eventfd` doorbells + release/acquire atomic
+//!      head/tail indices, proving backpressure (`full=1`), ring wraparound
+//!      (`wraps=2`), chained SHA3-256 verification (`exact=32`), live 1-bit
+//!      shared-slot tamper refusal (`tamper=1`), clean child reap (`exit=1`),
+//!      atomic Ed25519 `.kyri` receipt, & `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const ring_version = "20261207.103900";
+pub const max_path_len: usize = 200;
+pub const ring_slots: usize = 16;
+pub const total_frames: usize = 32;
+pub const slot_payload_len: usize = 192;
+pub const ring_magic: u32 = 0x4D46_5231; // "MFR1"
+
+pub const required_seals: usize = linux.F.SEAL_SHRINK |
+    linux.F.SEAL_GROW | linux.F.SEAL_SEAL;
+
+const cmsg_hdr_len: usize = @sizeOf(linux.cmsghdr);
+const cmsg_fd_len: usize = cmsg_hdr_len + @sizeOf(i32);
+const cmsg_space_fd: usize = std.mem.alignForward(
+    usize,
+    cmsg_fd_len,
+    linux.cmsg_align,
+);
+
+pub const RingError = error{
+    BadArgs,
+    BadPath,
+    BadMagic,
+    BadVersion,
+    BadSlotIndex,
+    RingFull,
+    RingEmpty,
+    BadSeq,
+    BadPayloadLen,
+    CorruptFrame,
+    SealsMissing,
+    BadCmsg,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    SocketFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const RingSlot = extern struct {
+    seq: u32,
+    len: u32,
+    flags: u32,
+    rsv: u32,
+    tag: [16]u8,
+    payload: [slot_payload_len]u8,
+    sha3: [32]u8,
+};
+
+comptime {
+    assert(@sizeOf(RingSlot) == 256);
+}
+
+pub const SharedRing = extern struct {
+    magic: u32,
+    version: u32,
+    capacity: u32,
+    rsv0: u32,
+    head: u32,
+    pad0: [12]u32,
+    tail: u32,
+    pad1: [12]u32,
+    pad_hdr: [3976]u8,
+    slots: [ring_slots]RingSlot,
+};
+
+comptime {
+    assert(@sizeOf(SharedRing) == 8192);
+}
+
+pub const RingReport = struct {
+    procs: u32,
+    slots: u32,
+    frames: u32,
+    bytes: u32,
+    full_hits: u32,
+    wraps: u32,
+    seals_ok: u32,
+    eperm_ok: u32,
+    exact: u32,
+    tamper: u32,
+    clean_exit: u32,
+    chain_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) RingError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn ed_keypair(label: []const u8) RingError!Ed25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn init_ring_mem(r: *SharedRing) void {
+    @memset(std.mem.asBytes(r), 0);
+    r.magic = ring_magic;
+    r.version = 1;
+    r.capacity = ring_slots;
+    r.head = 0;
+    r.tail = 0;
+}
+
+pub fn verify_ring_hdr(r: *const SharedRing) RingError!void {
+    if (r.magic != ring_magic) return error.BadMagic;
+    if (r.version != 1 or r.capacity != ring_slots) return error.BadVersion;
+}
+
+fn compute_slot_sha3(s: *const RingSlot) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MFR-579-SLOT|");
+    var hdr: [12]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], s.seq, .little);
+    std.mem.writeInt(u32, hdr[4..8], s.len, .little);
+    std.mem.writeInt(u32, hdr[8..12], s.flags, .little);
+    h.update(&hdr);
+    h.update(&s.tag);
+    h.update(s.payload[0..s.len]);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn fill_payload(seq: u32, out: *[slot_payload_len]u8) void {
+    for (0..slot_payload_len) |i| {
+        const v: u32 = ((seq + 1) * 37 + @as(u32, @intCast(i)) * 11 + 5) & 0xff;
+        out[i] = @intCast(v);
+    }
+}
+
+pub fn ring_push(
+    r: *SharedRing,
+    seq: u32,
+    flags: u32,
+    payload: []const u8,
+) RingError!void {
+    if (payload.len == 0 or payload.len > slot_payload_len) {
+        return error.BadPayloadLen;
+    }
+    const head = @atomicLoad(u32, &r.head, .monotonic);
+    const tail = @atomicLoad(u32, &r.tail, .acquire);
+    if (head -% tail >= ring_slots) return error.RingFull;
+
+    const idx: usize = head % ring_slots;
+    var s = &r.slots[idx];
+    s.seq = seq;
+    s.len = @intCast(payload.len);
+    s.flags = flags;
+    s.rsv = 0;
+    @memcpy(&s.tag, "CARAVAN-MFR-579!");
+    @memset(&s.payload, 0);
+    @memcpy(s.payload[0..payload.len], payload);
+    s.sha3 = compute_slot_sha3(s);
+    @atomicStore(u32, &r.head, head +% 1, .release);
+}
+
+pub fn ring_pop(
+    r: *SharedRing,
+    want_seq: u32,
+    out: *RingSlot,
+) RingError!void {
+    const tail = @atomicLoad(u32, &r.tail, .monotonic);
+    const head = @atomicLoad(u32, &r.head, .acquire);
+    if (head == tail) return error.RingEmpty;
+
+    const idx: usize = tail % ring_slots;
+    const s = &r.slots[idx];
+    if (s.len == 0 or s.len > slot_payload_len) return error.BadPayloadLen;
+    if (s.seq != want_seq) return error.BadSeq;
+    const want = compute_slot_sha3(s);
+    if (!std.mem.eql(u8, &want, &s.sha3)) {
+        @atomicStore(u32, &r.tail, tail +% 1, .release);
+        return error.CorruptFrame;
+    }
+    out.* = s.*;
+    @atomicStore(u32, &r.tail, tail +% 1, .release);
+}
+
+fn efd_signal(efd: i32) RingError!void {
+    var one: u64 = 1;
+    while (true) {
+        const rc = linux.write(efd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc != @sizeOf(u64)) return error.IoFailed;
+        return;
+    }
+}
+
+fn efd_wait(efd: i32) RingError!void {
+    var val: u64 = 0;
+    while (true) {
+        const rc = linux.read(efd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc != @sizeOf(u64)) return error.IoFailed;
+        return;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) RingError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_all_fd(fd: i32, out: []u8) RingError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn send_fd_scm_rights(sock: i32, fd_to_send: i32) RingError!void {
+    const tag: [4]u8 = .{ 'M', 'F', 'R', '1' };
+    var iov = [_]std.posix.iovec_const{.{
+        .base = &tag,
+        .len = tag.len,
+    }};
+    var cbuf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    const chdr: *linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    chdr.* = .{
+        .len = cmsg_fd_len,
+        .level = linux.SOL.SOCKET,
+        .type = linux.SCM.RIGHTS,
+    };
+    @memcpy(
+        cbuf[cmsg_hdr_len .. cmsg_hdr_len + @sizeOf(i32)],
+        std.mem.asBytes(&fd_to_send),
+    );
+    const msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cbuf,
+        .controllen = cmsg_space_fd,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc != tag.len) return error.SocketFailed;
+        return;
+    }
+}
+
+fn recv_fd_scm_rights(sock: i32) RingError!i32 {
+    var tag: [4]u8 = undefined;
+    var iov = [_]std.posix.iovec{.{
+        .base = &tag,
+        .len = tag.len,
+    }};
+    var cbuf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var msg = linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cbuf,
+        .controllen = cmsg_space_fd,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc != tag.len) return error.SocketFailed;
+        break;
+    }
+    if (!std.mem.eql(u8, &tag, "MFR1")) return error.BadMagic;
+    if (msg.controllen < cmsg_fd_len) return error.BadCmsg;
+    const chdr: *const linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    if (chdr.level != linux.SOL.SOCKET or chdr.type != linux.SCM.RIGHTS) {
+        return error.BadCmsg;
+    }
+    var rfd: i32 = -1;
+    @memcpy(
+        std.mem.asBytes(&rfd),
+        cbuf[cmsg_hdr_len .. cmsg_hdr_len + @sizeOf(i32)],
+    );
+    if (rfd < 0) return error.BadCmsg;
+    return rfd;
+}
+
+fn verify_and_probe_seals(mfd: i32, eperm_out: *u32) RingError!void {
+    const grc = linux.fcntl(mfd, linux.F.GET_SEALS, 0);
+    if (linux.errno(grc) != .SUCCESS) return error.KernelFailed;
+    if ((grc & required_seals) != required_seals) return error.SealsMissing;
+
+    var ep: u32 = 0;
+    // 1. Live shrink attempt on F_SEAL_SHRINK memfd -> kernel EPERM!
+    const trc = linux.ftruncate(mfd, 4096);
+    if (linux.errno(trc) == .PERM) ep += 1;
+    // 2. Live seal-add attempt on F_SEAL_SEAL memfd -> kernel EPERM!
+    const src = linux.fcntl(mfd, linux.F.ADD_SEALS, linux.F.SEAL_WRITE);
+    if (linux.errno(src) == .PERM) ep += 1;
+    if (ep != 2) return error.VerifyFailed;
+    eperm_out.* = ep;
+}
+
+fn consumer_run(sock: i32, ev_data: i32, ev_space: i32) RingError!void {
+    defer _ = linux.close(sock);
+    defer _ = linux.close(ev_data);
+    defer _ = linux.close(ev_space);
+
+    const mfd = try recv_fd_scm_rights(sock);
+    defer _ = linux.close(mfd);
+
+    var eperm: u32 = 0;
+    try verify_and_probe_seals(mfd, &eperm);
+
+    const mm = linux.mmap(
+        null,
+        @sizeOf(SharedRing),
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        mfd,
+        0,
+    );
+    if (linux.errno(mm) != .SUCCESS) return error.KernelFailed;
+    const ring: *SharedRing = @ptrFromInt(mm);
+    defer _ = linux.munmap(@ptrCast(ring), @sizeOf(SharedRing));
+    try verify_ring_hdr(ring);
+
+    var ch = Sha3_256.init(.{});
+    ch.update("MFR-579-CHAIN|");
+    var exact: u32 = 0;
+    var seq: u32 = 0;
+    var slot: RingSlot = undefined;
+
+    // Drain Batch 1 (frames 0..15) after ring filled!
+    try efd_wait(ev_data);
+    for (0..ring_slots) |_| {
+        try ring_pop(ring, seq, &slot);
+        ch.update(slot.payload[0..slot.len]);
+        exact += 1;
+        seq += 1;
+    }
+    try efd_signal(ev_space);
+
+    // Drain Batch 2 (frames 16..31) proving full ring wraparound!
+    try efd_wait(ev_data);
+    for (0..ring_slots) |_| {
+        try ring_pop(ring, seq, &slot);
+        ch.update(slot.payload[0..slot.len]);
+        exact += 1;
+        seq += 1;
+    }
+    try efd_signal(ev_space);
+
+    // Batch 3: live 1-bit tampered slot in shared mmap -> CorruptFrame!
+    try efd_wait(ev_data);
+    var tamper: u32 = 0;
+    if (ring_pop(ring, seq, &slot)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptFrame) return error.VerifyFailed;
+        tamper = 1;
+    }
+
+    var croot: [32]u8 = undefined;
+    ch.final(&croot);
+    var res: [48]u8 = undefined;
+    std.mem.writeInt(u32, res[0..4], 1, .little); // seals_ok
+    std.mem.writeInt(u32, res[4..8], eperm, .little);
+    std.mem.writeInt(u32, res[8..12], exact, .little);
+    std.mem.writeInt(u32, res[12..16], tamper, .little);
+    @memcpy(res[16..48], &croot);
+    try write_all_fd(sock, &res);
+}
+
+fn consumer_main(sock: i32, ev_data: i32, ev_space: i32) noreturn {
+    consumer_run(sock, ev_data, ev_space) catch linux.exit_group(1);
+    linux.exit_group(0);
+}
+
+fn encode_hex(src: []const u8, dst: []u8) void {
+    const hex = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) RingError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(src: []const u8, dst: []u8) RingError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nib(src[i * 2]);
+        const lo = try hex_nib(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_report_root(r: *const RingReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MEMFD-RING-579-V1|");
+    var buf: [160]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|",
+        .{
+            r.procs,
+            r.slots,
+            r.frames,
+            r.bytes,
+            r.full_hits,
+            r.wraps,
+            r.seals_ok,
+            r.eperm_ok,
+            r.exact,
+            r.tamper,
+            r.clean_exit,
+        },
+    ) catch unreachable;
+    h.update(line);
+    h.update(&r.chain_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *RingReport) RingError!void {
+    const kp = try ed_keypair("MFR-579-RECEIPT-KEY");
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const RingReport) RingError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const RingReport, out: []u8) RingError![]const u8 {
+    var cr_hex: [64]u8 = undefined;
+    var rt_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sg_hex: [128]u8 = undefined;
+    encode_hex(&r.chain_root, &cr_hex);
+    encode_hex(&r.root, &rt_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sg_hex);
+    return std.fmt.bufPrint(
+        out,
+        "format memfd-sealed-ring-v1\n" ++
+            "stamp {s}\n" ++
+            "ring {d} {d} {d} {d} {d} {d}\n" ++
+            "guard {d} {d} {d} {d} {d}\n" ++
+            "chain_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            ring_version,
+            r.procs,
+            r.slots,
+            r.frames,
+            r.bytes,
+            r.full_hits,
+            r.wraps,
+            r.seals_ok,
+            r.eperm_ok,
+            r.exact,
+            r.tamper,
+            r.clean_exit,
+            cr_hex,
+            rt_hex,
+            pk_hex,
+            sg_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_tok(tok: []const u8) RingError!u32 {
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) RingError!RingReport {
+    var r: RingReport = std.mem.zeroes(RingReport);
+    var seen: u32 = 0;
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "memfd-sealed-ring-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "stamp")) {
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "ring")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.procs = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.slots = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.frames = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.bytes = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.full_hits = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.wraps = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "guard")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.seals_ok = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.eperm_ok = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.exact = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.tamper = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            r.clean_exit = try parse_u32_tok(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "chain_root")) {
+            try decode_hex(v, &r.chain_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) RingError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const RingReport,
+) RingError!void {
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_receipt(r, &txt_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) RingError!RingReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    const r = try parse_receipt(buf[0..total]);
+    try verify_report(&r);
+    return r;
+}
+
+pub fn run_demo(receipt_path: []const u8) RingError!void {
+    try validate_path(receipt_path);
+
+    // 1. Create sealed anonymous RAM memfd (`8,192 B`)!
+    const mrc = linux.memfd_create(
+        "caravan-mfr-579",
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(mrc) != .SUCCESS) return error.KernelFailed;
+    const mfd: i32 = @intCast(mrc);
+    defer _ = linux.close(mfd);
+
+    const trc = linux.ftruncate(mfd, @intCast(@sizeOf(SharedRing)));
+    if (linux.errno(trc) != .SUCCESS) return error.KernelFailed;
+    const src = linux.fcntl(mfd, linux.F.ADD_SEALS, required_seals);
+    if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+
+    const mm = linux.mmap(
+        null,
+        @sizeOf(SharedRing),
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        mfd,
+        0,
+    );
+    if (linux.errno(mm) != .SUCCESS) return error.KernelFailed;
+    const ring: *SharedRing = @ptrFromInt(mm);
+    defer _ = linux.munmap(@ptrCast(ring), @sizeOf(SharedRing));
+    init_ring_mem(ring);
+
+    // 2. Eventfd doorbells + AF_UNIX SEQPACKET socketpair for SCM_RIGHTS!
+    const e1 = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.errno(e1) != .SUCCESS) return error.KernelFailed;
+    const ev_data: i32 = @intCast(e1);
+    defer _ = linux.close(ev_data);
+
+    const e2 = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.errno(e2) != .SUCCESS) return error.KernelFailed;
+    const ev_space: i32 = @intCast(e2);
+    defer _ = linux.close(ev_space);
+
+    var sv: [2]i32 = .{ -1, -1 };
+    const sp_rc = linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC,
+        0,
+        &sv,
+    );
+    if (linux.errno(sp_rc) != .SUCCESS) return error.SocketFailed;
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.close(sv[0]);
+        _ = linux.close(sv[1]);
+        return error.KernelFailed;
+    }
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        _ = linux.close(sv[0]);
+        _ = linux.close(mfd);
+        consumer_main(sv[1], ev_data, ev_space);
+    }
+    _ = linux.close(sv[1]);
+    defer _ = linux.close(sv[0]);
+
+    // Transfer sealed memfd capability to child via SCM_RIGHTS!
+    try send_fd_scm_rights(sv[0], mfd);
+
+    var exp_h = Sha3_256.init(.{});
+    exp_h.update("MFR-579-CHAIN|");
+    var pl: [slot_payload_len]u8 = undefined;
+
+    // Batch 1: fill all 16 slots -> verify RingFull backpressure!
+    for (0..ring_slots) |i| {
+        fill_payload(@intCast(i), &pl);
+        exp_h.update(&pl);
+        try ring_push(ring, @intCast(i), 1, &pl);
+    }
+    var full_hits: u32 = 0;
+    if (ring_push(ring, 99, 1, &pl)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.RingFull) return error.VerifyFailed;
+        full_hits = 1;
+    }
+    try efd_signal(ev_data);
+    try efd_wait(ev_space);
+
+    // Batch 2: wrap around and fill frames 16..31!
+    for (ring_slots..total_frames) |i| {
+        fill_payload(@intCast(i), &pl);
+        exp_h.update(&pl);
+        try ring_push(ring, @intCast(i), 2, &pl);
+    }
+    try efd_signal(ev_data);
+    try efd_wait(ev_space);
+
+    // Batch 3: push valid frame #32 then flip 1 bit in shared mmap slot!
+    fill_payload(total_frames, &pl);
+    try ring_push(ring, total_frames, 3, &pl);
+    const bad_idx: usize = total_frames % ring_slots;
+    ring.slots[bad_idx].payload[7] ^= 0x01;
+    try efd_signal(ev_data);
+
+    var res: [48]u8 = undefined;
+    try read_all_fd(sv[0], &res);
+    const seals_ok = std.mem.readInt(u32, res[0..4], .little);
+    const eperm_ok = std.mem.readInt(u32, res[4..8], .little);
+    const exact = std.mem.readInt(u32, res[8..12], .little);
+    const tamper = std.mem.readInt(u32, res[12..16], .little);
+
+    var want_root: [32]u8 = undefined;
+    exp_h.final(&want_root);
+    if (!std.mem.eql(u8, &want_root, res[16..48])) return error.VerifyFailed;
+
+    var wstatus: i32 = 0;
+    const wrc = linux.waitpid(pid, &wstatus, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const clean_exit: u32 = if ((wstatus & 0x7f) == 0 and
+        ((wstatus >> 8) & 0xff) == 0) 1 else 0;
+    if (clean_exit != 1) return error.VerifyFailed;
+
+    var rep = RingReport{
+        .procs = 2,
+        .slots = ring_slots,
+        .frames = total_frames,
+        .bytes = total_frames * slot_payload_len,
+        .full_hits = full_hits,
+        .wraps = 2,
+        .seals_ok = seals_ok,
+        .eperm_ok = eperm_ok,
+        .exact = exact,
+        .tamper = tamper,
+        .clean_exit = clean_exit,
+        .chain_root = want_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try write_receipt_atomic(receipt_path, &rep);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MEMFD_RING_OK procs={d} slots={d} frames={d} bytes={d} full={d} " ++
+            "wraps={d} seals={d} eperm={d} exact={d} tamper={d} exit={d} " ++
+            "atomic=1 root={s}\n",
+        .{
+            rep.procs,
+            rep.slots,
+            rep.frames,
+            rep.bytes,
+            rep.full_hits,
+            rep.wraps,
+            rep.seals_ok,
+            rep.eperm_ok,
+            rep.exact,
+            rep.tamper,
+            rep.clean_exit,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: RingError) RingError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() RingError!void {
+    var ring: SharedRing = undefined;
+    init_ring_mem(&ring);
+    try verify_ring_hdr(&ring);
+    var refusals: u32 = 0;
+
+    // 1..3 Header & path validation
+    var bad_r = ring;
+    bad_r.magic = 0x11223344;
+    try expect_err(verify_ring_hdr(&bad_r), error.BadMagic);
+    refusals += 1;
+    bad_r = ring;
+    bad_r.version = 9;
+    try expect_err(verify_ring_hdr(&bad_r), error.BadVersion);
+    refusals += 1;
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // 4..8 Ring push/pop/full/empty/seq/corrupt/payload refusals
+    var out_s: RingSlot = undefined;
+    try expect_err(ring_pop(&ring, 0, &out_s), error.RingEmpty);
+    refusals += 1;
+    try expect_err(ring_push(&ring, 0, 1, ""), error.BadPayloadLen);
+    refusals += 1;
+    var pl: [slot_payload_len]u8 = undefined;
+    fill_payload(0, &pl);
+    for (0..ring_slots) |i| try ring_push(&ring, @intCast(i), 1, &pl);
+    try expect_err(ring_push(&ring, 16, 1, &pl), error.RingFull);
+    refusals += 1;
+    try expect_err(ring_pop(&ring, 99, &out_s), error.BadSeq);
+    refusals += 1;
+    ring.slots[0].payload[0] ^= 0x40;
+    try expect_err(ring_pop(&ring, 0, &out_s), error.CorruptFrame);
+    refusals += 1;
+
+    // 9. Live unsealed memfd refused by SealsMissing!
+    const umrc = linux.memfd_create(
+        "unsealed-579",
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(umrc) != .SUCCESS) return error.KernelFailed;
+    const ufd: i32 = @intCast(umrc);
+    defer _ = linux.close(ufd);
+    var ep: u32 = 0;
+    try expect_err(verify_and_probe_seals(ufd, &ep), error.SealsMissing);
+    refusals += 1;
+
+    // 10..15 Hex, receipt format, missing field, tamper, signature refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("bogus\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt("format memfd-sealed-ring-v1\nstamp 1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    var rep = RingReport{
+        .procs = 2,
+        .slots = ring_slots,
+        .frames = total_frames,
+        .bytes = total_frames * slot_payload_len,
+        .full_hits = 1,
+        .wraps = 2,
+        .seals_ok = 1,
+        .eperm_ok = 2,
+        .exact = total_frames,
+        .tamper = 1,
+        .clean_exit = 1,
+        .chain_root = sha3_bytes("SELFTEST-579"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+
+    var bad_t = rep;
+    bad_t.frames = 99;
+    try expect_err(verify_report(&bad_t), error.TamperedReceipt);
+    refusals += 1;
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x01;
+    try expect_err(verify_report(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MEMFD_RING_SELFTEST_OK slots={d} bytes={d} refusals={d} root={s}\n",
+        .{ ring_slots, @sizeOf(SharedRing), refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) RingError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        return run_demo(args[2]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "MEMFD_RING_VERIFY_OK frames={d} bytes={d} seals={d} eperm={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ r.frames, r.bytes, r.seals_ok, r.eperm_ok, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: memfd_sealed_ipc_ring --selftest | --demo <rcpt> " ++
+                "| --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("MEMFD_RING_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("MEMFD_RING_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

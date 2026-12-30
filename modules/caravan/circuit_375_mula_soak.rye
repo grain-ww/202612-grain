@@ -1,0 +1,605 @@
+//! modules/caravan/circuit_375_mula_soak.rye -- BION #449 (UNRUN < 1000!)
+//! 8-Core 375-Turn Ring-1 Caravan Phase, Queue, & Reclaim Soak!
+//!
+//! Stamp: `20261206.131130`
+//! Ring 1 (`modules/caravan`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Phases x `25` Turns
+//! (`375` Caravan Phase lanes) inside a `131,072 B` Ring-0 Tally `Region`
+//! across `8` Oregon OS threads, proving:
+//!   - Exact phase magic (`0xC449`), turn class (`1..6`: harvest, phases,
+//!     precede, queue, recant, reclaim), bounded cap span (`32..4096`),
+//!     phase-boundary isolation, monotonic turn epoch, & SHA3-256 seals,
+//!   - Exact conservation across phase pool (`52,500,000`) + turn reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.131130";
+const nl: u8 = 10;
+
+pub const num_phases: usize = 15;
+pub const turns_per_phs: usize = 25;
+pub const total_turns: usize = num_phases * turns_per_phs; // 375
+pub const mula_magic: u16 = 0xC449;
+pub const init_phs_pool: u64 = 1_000_000;
+pub const init_phs_res: u64 = 500_000;
+pub const init_trn_pool: u64 = 100_000;
+pub const init_trn_res: u64 = 50_000;
+pub const expected_pool: u64 = 52_500_000;
+pub const expected_res: u64 = 26_250_000;
+pub const total_supply: u64 = expected_pool + expected_res; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const CircuitMulaError = error{
+    PhaseBoundaryViolation,
+    PhaseMagicMismatch,
+    TurnClassOutOfBounds,
+    CapSpanOutOfBounds,
+    TurnEpochRegression,
+    InsufficientPhasePool,
+    TurnSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const TurnOp = struct {
+    phase_id: u16,
+    turn_id: u16,
+    magic: u16,
+    turn_class: u16,
+    turn_epoch: u32,
+    cap_span: u32,
+    phase_grant: u64,
+    turn_dues: u64,
+    turn_seal: [32]u8,
+};
+
+pub const PhaseDesk = struct {
+    phase_id: u16,
+    pad: [2]u8,
+    turns_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_caps: u64,
+    phase_pool: u64,
+    turn_reserve: u64,
+    turn_fold: [32]u8,
+    phase_root: [32]u8,
+};
+
+pub const TurnState = struct {
+    pool_bal: u64,
+    res_bal: u64,
+    last_epoch: u32,
+    turns_ok: u32,
+    guard_hits: u32,
+    phase_id: u16,
+    turn_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    p_start: usize,
+    p_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .p_start = 0, .p_end = 2 },
+    .{ .p_start = 2, .p_end = 4 },
+    .{ .p_start = 4, .p_end = 6 },
+    .{ .p_start = 6, .p_end = 8 },
+    .{ .p_start = 8, .p_end = 10 },
+    .{ .p_start = 10, .p_end = 12 },
+    .{ .p_start = 12, .p_end = 14 },
+    .{ .p_start = 14, .p_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) CircuitMulaError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].p_start != next or
+            slices[idx].p_end <= slices[idx].p_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].p_end;
+    }
+    if (next != num_phases) return error.InvalidLanePartition;
+}
+
+fn compute_turn_seal(op: *const TurnOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.phase_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.turn_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.turn_class, .little);
+    std.mem.writeInt(u32, buf[8..12], op.turn_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.cap_span, .little);
+    std.mem.writeInt(u64, buf[16..24], op.phase_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.turn_dues, .little);
+    h.update("CIRCUIT.375.MULA.449.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_turn_op(
+    p_idx: usize,
+    t_idx: usize,
+    round: u32,
+) TurnOp {
+    const cls: u16 = @intCast(1 + ((p_idx + t_idx + round) % 6));
+    const span: u32 = @intCast(
+        32 + ((p_idx * 293 + t_idx * 211 + round * 131) % 4064),
+    );
+    const grant: u64 = 240 +
+        ((p_idx * 23 + t_idx * 17 + round * 7) % 390);
+    const dues: u64 = 120 +
+        ((p_idx * 17 + t_idx * 11 + round * 5) % 195);
+    var op: TurnOp = .{
+        .phase_id = @intCast(p_idx),
+        .turn_id = @intCast(t_idx),
+        .magic = mula_magic,
+        .turn_class = cls,
+        .turn_epoch = round + 1,
+        .cap_span = span,
+        .phase_grant = grant,
+        .turn_dues = dues,
+        .turn_seal = @splat(0),
+    };
+    op.turn_seal = compute_turn_seal(&op);
+    return op;
+}
+
+pub fn admit_turn_op(
+    desk: *PhaseDesk,
+    st: *TurnState,
+    op: *const TurnOp,
+) CircuitMulaError!void {
+    if (op.phase_id != desk.phase_id or op.phase_id != st.phase_id) {
+        return error.PhaseBoundaryViolation;
+    }
+    if (op.magic != mula_magic) {
+        return error.PhaseMagicMismatch;
+    }
+    if (op.turn_class == 0 or op.turn_class > 6) {
+        return error.TurnClassOutOfBounds;
+    }
+    if (op.cap_span < 32 or op.cap_span > 4096) {
+        return error.CapSpanOutOfBounds;
+    }
+    if (op.turn_epoch <= st.last_epoch) {
+        return error.TurnEpochRegression;
+    }
+    if (desk.phase_pool < op.phase_grant or st.res_bal < op.turn_dues) {
+        return error.InsufficientPhasePool;
+    }
+
+    const expected = compute_turn_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.turn_seal)) {
+        return error.TurnSealMismatch;
+    }
+
+    desk.phase_pool -= op.phase_grant;
+    st.pool_bal += op.phase_grant;
+    st.res_bal -= op.turn_dues;
+    desk.turn_reserve += op.turn_dues;
+
+    // Commutative XOR-of-SHA3-256 turn fold into PhaseDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.phase_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.turn_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.turn_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.cap_span, .little);
+    h.update("CIRCUIT.375.MULA.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.turn_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    st.last_epoch = op.turn_epoch;
+    st.turns_ok += 1;
+    st.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.turns_ok += 1;
+    desk.total_caps += op.cap_span;
+}
+
+pub fn run_phase(
+    desk: *PhaseDesk,
+    turns: []TurnState,
+    p_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < turns_per_phs) : (step += 1) {
+            const x = if (reverse) turns_per_phs - 1 - step else step;
+            const op = make_turn_op(p_idx, x, r);
+            if ((x + r) % 5 == 0) {
+                var bad = op;
+                const kind = (p_idx + x + r) % 4;
+                if (kind == 0) {
+                    bad.magic = 0x0B0B;
+                } else if (kind == 1) {
+                    bad.turn_class = 9;
+                } else if (kind == 2) {
+                    bad.cap_span = 8;
+                } else {
+                    bad.turn_seal[0] ^= 0xEE;
+                }
+                const res = admit_turn_op(desk, &turns[x], &bad);
+                assert(res == error.PhaseMagicMismatch or
+                    res == error.TurnClassOutOfBounds or
+                    res == error.CapSpanOutOfBounds or
+                    res == error.TurnSealMismatch);
+                desk.guard_refusals += 1;
+                turns[x].guard_hits += 1;
+            }
+            admit_turn_op(desk, &turns[x], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.phase_id, .little);
+    std.mem.writeInt(u16, buf[2..4], mula_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.turns_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_caps, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.phase_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.turn_reserve, .little);
+    h.update("CIRCUIT.375.MULA.DESK.V1:");
+    h.update(&buf);
+    h.update(&desk.turn_fold);
+    h.final(&desk.phase_root);
+}
+
+const WorkerCtx = struct {
+    desks: []PhaseDesk,
+    turns: []TurnState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var p = ctx.slice.p_start;
+    while (p < ctx.slice.p_end) : (p += 1) {
+        const base = p * turns_per_phs;
+        run_phase(
+            &ctx.desks[p],
+            ctx.turns[base .. base + turns_per_phs],
+            p,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    turns_ok: u64,
+    guard_refusals: u64,
+    total_caps: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []PhaseDesk, turns: []TurnState } {
+    const d_bytes = region.alloc(
+        @intCast(num_phases * @sizeOf(PhaseDesk)),
+    ) catch unreachable;
+    const t_bytes = region.alloc(
+        @intCast(total_turns * @sizeOf(TurnState)),
+    ) catch unreachable;
+    const desks: []PhaseDesk = @alignCast(
+        std.mem.bytesAsSlice(PhaseDesk, d_bytes),
+    );
+    const turns: []TurnState = @alignCast(
+        std.mem.bytesAsSlice(TurnState, t_bytes),
+    );
+
+    var p: usize = 0;
+    while (p < num_phases) : (p += 1) {
+        desks[p] = .{
+            .phase_id = @intCast(p),
+            .pad = .{ 0, 0 },
+            .turns_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_caps = 0,
+            .phase_pool = init_phs_pool,
+            .turn_reserve = init_phs_res,
+            .turn_fold = @splat(0),
+            .phase_root = @splat(0),
+        };
+        var x: usize = 0;
+        while (x < turns_per_phs) : (x += 1) {
+            turns[p * turns_per_phs + x] = .{
+                .pool_bal = init_trn_pool,
+                .res_bal = init_trn_res,
+                .last_epoch = 0,
+                .turns_ok = 0,
+                .guard_hits = 0,
+                .phase_id = @intCast(p),
+                .turn_id = @intCast(x),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .turns = turns };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) CircuitMulaError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .turns = world.turns,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var p: usize = 0;
+        while (p < num_phases) : (p += 1) {
+            const base = p * turns_per_phs;
+            run_phase(
+                &world.desks[p],
+                world.turns[base .. base + turns_per_phs],
+                p,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var turns_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var cap_sum: u64 = 0;
+    var pool_sum: u64 = 0;
+    var res_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("CIRCUIT.375.MULA.ROOT.V1:");
+    for (world.desks) |dk| {
+        turns_ok += dk.turns_ok;
+        guard_ref += dk.guard_refusals;
+        cap_sum += dk.total_caps;
+        pool_sum += dk.phase_pool;
+        res_sum += dk.turn_reserve;
+        gh.update(&dk.phase_root);
+    }
+    for (world.turns) |st| {
+        if (st.turns_ok == rounds) quorum += 1;
+        pool_sum += st.pool_bal;
+        res_sum += st.res_bal;
+    }
+
+    if (quorum != total_turns) return error.QuorumShortfall;
+    const supply_sum = pool_sum + res_sum;
+    if (pool_sum != expected_pool or res_sum != expected_res or
+        supply_sum != total_supply or turns_ok != total_turns * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .turns_ok = turns_ok,
+        .guard_refusals = guard_ref,
+        .total_caps = cap_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: CircuitMulaError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. PhaseBoundaryViolation
+    var w1 = make_turn_op(0, 0, 0);
+    w1.phase_id = 4;
+    expect_err(
+        admit_turn_op(&world.desks[0], &world.turns[0], &w1),
+        error.PhaseBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. PhaseMagicMismatch
+    var w2 = make_turn_op(0, 0, 0);
+    w2.magic = 0x7777;
+    expect_err(
+        admit_turn_op(&world.desks[0], &world.turns[0], &w2),
+        error.PhaseMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. TurnClassOutOfBounds
+    var w3 = make_turn_op(0, 0, 0);
+    w3.turn_class = 0;
+    expect_err(
+        admit_turn_op(&world.desks[0], &world.turns[0], &w3),
+        error.TurnClassOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientPhasePool
+    var w4 = make_turn_op(0, 0, 0);
+    w4.phase_grant = init_phs_pool + 1;
+    expect_err(
+        admit_turn_op(&world.desks[0], &world.turns[0], &w4),
+        error.InsufficientPhasePool,
+    );
+    ref += 1;
+
+    // 5. TurnSealMismatch
+    var w5 = make_turn_op(0, 0, 0);
+    w5.turn_seal[0] ^= 0xff;
+    expect_err(
+        admit_turn_op(&world.desks[0], &world.turns[0], &w5),
+        error.TurnSealMismatch,
+    );
+    ref += 1;
+
+    // 6. TurnEpochRegression
+    const w6 = make_turn_op(0, 0, 0);
+    admit_turn_op(&world.desks[0], &world.turns[0], &w6) catch unreachable;
+    expect_err(
+        admit_turn_op(&world.desks[0], &world.turns[0], &w6),
+        error.TurnEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].p_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "CIRCUIT.375.MULA.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: CircuitMulaError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("CIRCUIT.375.MULA.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: circuit_375_mula_soak -- 375 turns (15x25), 8 " ++
+            "workers, {d} rounds, {d} turns ({d} caps, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.turns_ok,
+            par_fwd.total_caps,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

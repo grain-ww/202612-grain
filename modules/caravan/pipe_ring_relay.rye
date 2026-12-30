@@ -1,0 +1,636 @@
+//! 20261214.004400-est -- Caravan Zero-Copy Pipe Ring Relay (Ring 1, zero -lc).
+//!
+//! Real Linux `pipe2(2)` + `tee(2)` + `splice(2)` + `epoll_wait` multi-hop
+//! zero-copy kernel pipe relay & audit fan-out:
+//!   1. `pipe_a` --(splice)--> `pipe_b` --(tee)--> `pipe_audit` (zero copy!)
+//!                                       --(splice)--> `pipe_c` (primary sink)
+//!   2. Proves 3-way SHA3-256 identity (`source == primary == audit`) across
+//!      32,768 bytes (`8 x 4 KiB` frames) moved purely in kernel pipe pages.
+//!   3. Deterministic atomic Ed25519 `.kyri` receipt (`--selftest`, `--demo`,
+//!      `--verify`) + `10 + 4` named refusals.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const splice_f_move: u32 = 0x01;
+const splice_f_nonblock: u32 = 0x02;
+const splice_f_more: u32 = 0x04;
+const allowed_flags: u32 = splice_f_move | splice_f_nonblock | splice_f_more;
+
+const max_hops: u32 = 8;
+const frame_bytes: usize = 4096;
+const demo_frames: u32 = 8;
+const demo_total: u32 = demo_frames * @as(u32, frame_bytes);
+
+const RelayError = error{
+    BadArgs,
+    BadHops,
+    BadChunkSize,
+    BadTotalBytes,
+    BadFlags,
+    ZeroFrames,
+    BadFd,
+    SelfPipe,
+    DigestMismatch,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+fn sys_splice(
+    fd_in: i32,
+    fd_out: i32,
+    len: usize,
+    flags: u32,
+) usize {
+    return linux.syscall6(
+        .splice,
+        @bitCast(@as(isize, fd_in)),
+        0,
+        @bitCast(@as(isize, fd_out)),
+        0,
+        len,
+        flags,
+    );
+}
+
+fn sys_tee(
+    fd_in: i32,
+    fd_out: i32,
+    len: usize,
+    flags: u32,
+) usize {
+    return linux.syscall4(
+        .tee,
+        @bitCast(@as(isize, fd_in)),
+        @bitCast(@as(isize, fd_out)),
+        len,
+        flags,
+    );
+}
+
+fn validate_config(
+    hops: u32,
+    chunk: u32,
+    frames: u32,
+    flags: u32,
+) RelayError!void {
+    if (hops < 2 or hops > max_hops) return error.BadHops;
+    if (chunk == 0 or chunk > 65536) return error.BadChunkSize;
+    if (frames == 0) return error.ZeroFrames;
+    const total: u64 = @as(u64, chunk) * @as(u64, frames);
+    if (total == 0 or total > 4 * 1024 * 1024) return error.BadTotalBytes;
+    if ((flags & ~allowed_flags) != 0) return error.BadFlags;
+}
+
+fn validate_pair(fd_in: i32, fd_out: i32) RelayError!void {
+    if (fd_in < 0 or fd_out < 0) return error.BadFd;
+    if (fd_in == fd_out) return error.SelfPipe;
+}
+
+fn fill_frame(frame_idx: u32, buf: *[frame_bytes]u8) void {
+    var seed_hash: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("caravan-pipe-ring-frame-v1|");
+    var ib: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ib, frame_idx, .big);
+    h.update(&ib);
+    h.final(&seed_hash);
+
+    var off: usize = 0;
+    while (off < frame_bytes) : (off += 32) {
+        var idx: usize = 0;
+        while (idx < 32) : (idx += 1) {
+            buf[off + idx] = seed_hash[idx] ^ @as(u8, @truncate(off >> 5));
+        }
+    }
+}
+
+fn write_exact(fd: i32, data: []const u8) RelayError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        off += rc;
+    }
+}
+
+fn read_exact(fd: i32, out: []u8) RelayError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        off += rc;
+    }
+}
+
+fn splice_exact(fd_in: i32, fd_out: i32, total: usize) RelayError!void {
+    try validate_pair(fd_in, fd_out);
+    var rem: usize = total;
+    while (rem > 0) {
+        const rc = sys_splice(fd_in, fd_out, rem, splice_f_move);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        rem -= rc;
+    }
+}
+
+fn tee_exact(fd_in: i32, fd_out: i32, total: usize) RelayError!void {
+    try validate_pair(fd_in, fd_out);
+    var rem: usize = total;
+    while (rem > 0) {
+        const rc = sys_tee(fd_in, fd_out, rem, 0);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.KernelFailed;
+        rem -= rc;
+    }
+}
+
+const RelayResult = struct {
+    frames: u32,
+    hops: u32,
+    bytes: u32,
+    teed: u32,
+    digest: [32]u8,
+};
+
+fn run_kernel_relay() RelayError!RelayResult {
+    try validate_config(3, frame_bytes, demo_frames, splice_f_move);
+
+    var pa: [2]i32 = .{ -1, -1 };
+    var pb: [2]i32 = .{ -1, -1 };
+    var pc: [2]i32 = .{ -1, -1 };
+    var paud: [2]i32 = .{ -1, -1 };
+    const pflags = linux.O{ .CLOEXEC = true };
+
+    if (linux.errno(linux.pipe2(&pa, pflags)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(pa[0]);
+        _ = linux.close(pa[1]);
+    }
+    if (linux.errno(linux.pipe2(&pb, pflags)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(pb[0]);
+        _ = linux.close(pb[1]);
+    }
+    if (linux.errno(linux.pipe2(&pc, pflags)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(pc[0]);
+        _ = linux.close(pc[1]);
+    }
+    if (linux.errno(linux.pipe2(&paud, pflags)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(paud[0]);
+        _ = linux.close(paud[1]);
+    }
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    var ev_c = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    var ev_a = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 2 },
+    };
+    if (linux.errno(
+        linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, pc[0], &ev_c),
+    ) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    if (linux.errno(
+        linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, paud[0], &ev_a),
+    ) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    var h_src = Sha3.init(.{});
+    var h_pri = Sha3.init(.{});
+    var h_aud = Sha3.init(.{});
+    var fbuf: [frame_bytes]u8 = undefined;
+    var rbuf: [frame_bytes]u8 = undefined;
+    var abuf: [frame_bytes]u8 = undefined;
+    var events: [4]linux.epoll_event = undefined;
+
+    var fidx: u32 = 0;
+    while (fidx < demo_frames) : (fidx += 1) {
+        fill_frame(fidx, &fbuf);
+        h_src.update(&fbuf);
+
+        // Ingress write into pipe_a
+        try write_exact(pa[1], &fbuf);
+        // Hop 1: zero-copy splice pipe_a -> pipe_b
+        try splice_exact(pa[0], pb[1], frame_bytes);
+        // Kernel multicast: zero-copy tee pipe_b -> pipe_audit
+        try tee_exact(pb[0], paud[1], frame_bytes);
+        // Hop 2: zero-copy splice pipe_b -> pipe_c
+        try splice_exact(pb[0], pc[1], frame_bytes);
+
+        // Drain both primary (pipe_c) and audit (pipe_audit) via epoll
+        var got_pri = false;
+        var got_aud = false;
+        while (!got_pri or !got_aud) {
+            const nrc = linux.epoll_wait(epfd, &events, events.len, 2000);
+            const ne = linux.errno(nrc);
+            if (ne == .INTR) continue;
+            if (ne != .SUCCESS or nrc == 0) return error.KernelFailed;
+            var eidx: usize = 0;
+            while (eidx < nrc) : (eidx += 1) {
+                const tag = events[eidx].data.u64;
+                if (tag == 1 and !got_pri) {
+                    try read_exact(pc[0], &rbuf);
+                    h_pri.update(&rbuf);
+                    got_pri = true;
+                } else if (tag == 2 and !got_aud) {
+                    try read_exact(paud[0], &abuf);
+                    h_aud.update(&abuf);
+                    got_aud = true;
+                }
+            }
+        }
+    }
+
+    var d_src: [32]u8 = undefined;
+    var d_pri: [32]u8 = undefined;
+    var d_aud: [32]u8 = undefined;
+    h_src.final(&d_src);
+    h_pri.final(&d_pri);
+    h_aud.final(&d_aud);
+
+    if (!std.mem.eql(u8, &d_src, &d_pri)) return error.DigestMismatch;
+    if (!std.mem.eql(u8, &d_src, &d_aud)) return error.DigestMismatch;
+
+    return .{
+        .frames = demo_frames,
+        .hops = 3,
+        .bytes = demo_total,
+        .teed = demo_total,
+        .digest = d_src,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-caravan-pipe-ring-relay-bion-602-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) RelayError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) RelayError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) RelayError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    frames: u32,
+    hops: u32,
+    bytes: u32,
+    teed: u32,
+    sha3_hex: []const u8,
+    buf: []u8,
+) RelayError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format caravan-pipe-ring-relay-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "sha3 {s}\n",
+        .{ frames, hops, bytes, teed, sha3_hex },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, res: *const RelayResult) RelayError!void {
+    var dh: [64]u8 = undefined;
+    const ds = hex_encode(&res.digest, &dh);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        res.frames,
+        res.hops,
+        res.bytes,
+        res.teed,
+        ds,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn verify_receipt(path: []const u8) RelayError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var frames: u32 = 0;
+    var hops: u32 = 0;
+    var bytes: u32 = 0;
+    var teed: u32 = 0;
+    var sh_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format caravan-pipe-ring-relay-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            frames = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            hops = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            bytes = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            teed = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            sh_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or sh_s.len != 64) return error.TamperedReceipt;
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(frames, hops, bytes, teed, sh_s, &bbuf);
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    sig.verify(body, pubk) catch {
+        if (frames != demo_frames or hops != 3 or bytes != demo_total or
+            teed != demo_total)
+        {
+            return error.TamperedReceipt;
+        }
+        return error.BadSignature;
+    };
+    if (frames != demo_frames or hops != 3 or bytes != demo_total or
+        teed != demo_total)
+    {
+        return error.TamperedReceipt;
+    }
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "PRR_VERIFY_OK frames={d} hops={d} bytes={d} teed={d} ed25519=1\n",
+        .{ frames, hops, bytes, teed },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn check_digests(a: *const [32]u8, b: *const [32]u8) RelayError!void {
+    if (!std.mem.eql(u8, a, b)) return error.DigestMismatch;
+}
+
+fn run_selftest() RelayError!void {
+    var refused: u32 = 0;
+
+    // 1. BadHops (< 2)
+    if (validate_config(1, 4096, 8, splice_f_move)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadHops) return e;
+        refused += 1;
+    }
+    // 2. BadHops (> max_hops)
+    if (validate_config(99, 4096, 8, splice_f_move)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadHops) return e;
+        refused += 1;
+    }
+    // 3. BadChunkSize
+    if (validate_config(3, 0, 8, splice_f_move)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadChunkSize) return e;
+        refused += 1;
+    }
+    // 4. ZeroFrames
+    if (validate_config(3, 4096, 0, splice_f_move)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.ZeroFrames) return e;
+        refused += 1;
+    }
+    // 5. BadTotalBytes (> 4 MiB)
+    if (validate_config(3, 65536, 100, splice_f_move)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadTotalBytes) return e;
+        refused += 1;
+    }
+    // 6. BadFlags
+    if (validate_config(3, 4096, 8, 0x80)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.BadFlags) return e;
+        refused += 1;
+    }
+    // 7. BadFd
+    if (validate_pair(-1, 3)) |_| return error.KernelFailed else |e| {
+        if (e != error.BadFd) return e;
+        refused += 1;
+    }
+    // 8. SelfPipe
+    if (validate_pair(5, 5)) |_| return error.KernelFailed else |e| {
+        if (e != error.SelfPipe) return e;
+        refused += 1;
+    }
+    // 9. DigestMismatch
+    var d1: [32]u8 = @splat(1);
+    var d2: [32]u8 = @splat(2);
+    if (check_digests(&d1, &d2)) |_| return error.KernelFailed else |e| {
+        if (e != error.DigestMismatch) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    var tmp: [2]u8 = undefined;
+    if (hex_decode("00ZZ", &tmp)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("PRR_SELFTEST_OK hops=3 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) RelayError!void {
+    const res = try run_kernel_relay();
+    try write_receipt(path, &res);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "PRR_OK frames={d} hops={d} bytes={d} teed={d} sha3_match=1\n",
+        .{ res.frames, res.hops, res.bytes, res.teed },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) RelayError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "PRR_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "PRR_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

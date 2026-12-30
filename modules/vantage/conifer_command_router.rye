@@ -1,0 +1,757 @@
+//! 20261214.011726-est -- Vantage Conifer Command Router (Ring 4, zero -lc).
+//!
+//! Zero-libc, zero-heap Kakoune-inspired `:` command-prompt parser & bounded
+//! 16-buffer tab router for Conifer (`con`) over Caravan/Tally:
+//!   1. Commands: `:e`/`:edit`, `:b`/`:buffer`, `:bn`, `:bp`, `:bd`, `:bd!`,
+//!      `:w`/`:write`, `:q`/`:quit`, `:q!`, `:wq`, `:grep`, `:fmt`, `:set`.
+//!   2. Enforces dirty-buffer exit/close guards (`UnsavedBuffers`), read-only
+//!      protection (`ReadOnlyBuffer`), bounded 16-buffer table capacity, and
+//!      validated `:set` options (`tabstop`, `wrap_cols`, `readonly`).
+//!   3. Deterministic SHA3-256 command + buffer chain + atomic Ed25519 `.kyri`
+//!      receipt (`--selftest`, `--demo <receipt>`, `--verify <receipt>`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_bufs: usize = 16;
+const max_name: usize = 48;
+const max_text: usize = 512;
+
+const ConError = error{
+    BadArgs,
+    BadCommand,
+    UnknownCommand,
+    EmptyPath,
+    PathTooLong,
+    BufferTableFull,
+    UnknownBuffer,
+    NoOpenBuffers,
+    UnsavedBuffers,
+    ReadOnlyBuffer,
+    EmptyNeedle,
+    UnknownOption,
+    BadOptionValue,
+    TextTooLong,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Buffer = struct {
+    active: bool = false,
+    name_len: usize = 0,
+    name: [max_name]u8 = @splat(0),
+    text_len: usize = 0,
+    text: [max_text]u8 = @splat(0),
+    dirty: bool = false,
+    readonly: bool = false,
+    writes: u32 = 0,
+
+    fn name_slice(self: *const Buffer) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    fn text_slice(self: *const Buffer) []const u8 {
+        return self.text[0..self.text_len];
+    }
+
+    fn set_text(
+        self: *Buffer,
+        data: []const u8,
+        mark_dirty: bool,
+    ) ConError!void {
+        if (data.len > max_text) return error.TextTooLong;
+        @memcpy(self.text[0..data.len], data);
+        self.text_len = data.len;
+        if (mark_dirty) self.dirty = true;
+    }
+
+    fn clear(self: *Buffer) void {
+        self.active = false;
+        self.name_len = 0;
+        self.text_len = 0;
+        self.dirty = false;
+        self.readonly = false;
+        self.writes = 0;
+    }
+};
+
+const Router = struct {
+    bufs: [max_bufs]Buffer = @splat(.{}),
+    active_idx: ?usize = null,
+    open_count: u32 = 0,
+    tabstop: u32 = 4,
+    wrap_cols: u32 = 80,
+    commands: u32 = 0,
+    writes: u32 = 0,
+    fmts: u32 = 0,
+    grep_hits: u32 = 0,
+    closed_clean: bool = false,
+    chain: [32]u8 = @splat(0),
+
+    fn fold(self: *Router, tag: []const u8, arg: []const u8, n: u32) void {
+        var h = Sha3.init(.{});
+        h.update("con-cmd-v1|");
+        h.update(&self.chain);
+        h.update("|");
+        h.update(tag);
+        h.update("|");
+        h.update(arg);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, n, .big);
+        h.update(&b);
+        h.final(&self.chain);
+    }
+
+    fn find_by_name(self: *const Router, name: []const u8) ?usize {
+        var i: usize = 0;
+        while (i < max_bufs) : (i += 1) {
+            if (self.bufs[i].active and
+                std.mem.eql(u8, self.bufs[i].name_slice(), name))
+            {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    fn any_dirty(self: *const Router) bool {
+        var i: usize = 0;
+        while (i < max_bufs) : (i += 1) {
+            if (self.bufs[i].active and self.bufs[i].dirty) return true;
+        }
+        return false;
+    }
+
+    fn open_buf(self: *Router, name: []const u8) ConError!usize {
+        if (name.len == 0) return error.EmptyPath;
+        if (name.len > max_name) return error.PathTooLong;
+        if (self.find_by_name(name)) |idx| {
+            self.active_idx = idx;
+            self.fold("edit_switch", name, @intCast(idx));
+            return idx;
+        }
+        var i: usize = 0;
+        while (i < max_bufs) : (i += 1) {
+            if (!self.bufs[i].active) {
+                self.bufs[i].clear();
+                self.bufs[i].active = true;
+                @memcpy(self.bufs[i].name[0..name.len], name);
+                self.bufs[i].name_len = name.len;
+                self.active_idx = i;
+                self.open_count += 1;
+                self.fold("edit_open", name, @intCast(i));
+                return i;
+            }
+        }
+        return error.BufferTableFull;
+    }
+
+    fn current_mut(self: *Router) ConError!*Buffer {
+        const idx = self.active_idx orelse return error.NoOpenBuffers;
+        if (!self.bufs[idx].active) return error.NoOpenBuffers;
+        return &self.bufs[idx];
+    }
+
+    fn step_buf(self: *Router, forward: bool) ConError!usize {
+        if (self.open_count == 0) return error.NoOpenBuffers;
+        const start = self.active_idx orelse 0;
+        var step: usize = 1;
+        while (step <= max_bufs) : (step += 1) {
+            const idx = if (forward)
+                (start + step) % max_bufs
+            else
+                (start + max_bufs - (step % max_bufs)) % max_bufs;
+            if (self.bufs[idx].active) {
+                self.active_idx = idx;
+                const tag = if (forward) "bn" else "bp";
+                self.fold(tag, self.bufs[idx].name_slice(), @intCast(idx));
+                return idx;
+            }
+        }
+        return error.NoOpenBuffers;
+    }
+
+    fn write_active(self: *Router) ConError!void {
+        const b = try self.current_mut();
+        if (b.readonly) return error.ReadOnlyBuffer;
+        b.dirty = false;
+        b.writes += 1;
+        self.writes += 1;
+        var h = Sha3.init(.{});
+        h.update(b.text_slice());
+        var dig: [32]u8 = undefined;
+        h.final(&dig);
+        self.fold("write", b.name_slice(), b.writes);
+        self.fold("write_hash", &dig, @intCast(b.text_len));
+    }
+
+    fn delete_active(self: *Router, force: bool) ConError!void {
+        const idx = self.active_idx orelse return error.NoOpenBuffers;
+        const b = &self.bufs[idx];
+        if (!b.active) return error.NoOpenBuffers;
+        if (b.dirty and !force) return error.UnsavedBuffers;
+        var nm: [max_name]u8 = undefined;
+        const nlen = b.name_len;
+        @memcpy(nm[0..nlen], b.name[0..nlen]);
+        b.clear();
+        self.open_count -= 1;
+        self.active_idx = null;
+        var i: usize = 0;
+        while (i < max_bufs) : (i += 1) {
+            if (self.bufs[i].active) {
+                self.active_idx = i;
+                break;
+            }
+        }
+        self.fold(if (force) "bd!" else "bd", nm[0..nlen], self.open_count);
+    }
+
+    fn format_active(self: *Router) ConError!u32 {
+        const b = try self.current_mut();
+        if (b.readonly) return error.ReadOnlyBuffer;
+        var out: [max_text]u8 = undefined;
+        var o_len: usize = 0;
+        const src = b.text_slice();
+        var pos: usize = 0;
+        var trimmed: u32 = 0;
+        while (pos < src.len) {
+            var end = pos;
+            while (end < src.len and src[end] != '\n') : (end += 1) {}
+            var trim_end = end;
+            while (trim_end > pos and
+                (src[trim_end - 1] == ' ' or src[trim_end - 1] == '\t'))
+            {
+                trim_end -= 1;
+                trimmed += 1;
+            }
+            const seg = src[pos..trim_end];
+            if (o_len + seg.len + 1 > max_text) return error.TextTooLong;
+            @memcpy(out[o_len .. o_len + seg.len], seg);
+            o_len += seg.len;
+            out[o_len] = '\n';
+            o_len += 1;
+            pos = if (end < src.len) end + 1 else end;
+        }
+        if (o_len != b.text_len or
+            !std.mem.eql(u8, out[0..o_len], b.text_slice()))
+        {
+            @memcpy(b.text[0..o_len], out[0..o_len]);
+            b.text_len = o_len;
+            b.dirty = true;
+        }
+        self.fmts += 1;
+        self.fold("fmt", b.name_slice(), trimmed);
+        return trimmed;
+    }
+
+    fn grep_all(self: *Router, needle: []const u8) ConError!u32 {
+        if (needle.len == 0) return error.EmptyNeedle;
+        var hits: u32 = 0;
+        var i: usize = 0;
+        while (i < max_bufs) : (i += 1) {
+            if (!self.bufs[i].active) continue;
+            const txt = self.bufs[i].text_slice();
+            var pos: usize = 0;
+            while (pos + needle.len <= txt.len) {
+                if (std.mem.eql(u8, txt[pos .. pos + needle.len], needle)) {
+                    hits += 1;
+                    pos += needle.len;
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+        self.grep_hits += hits;
+        self.fold("grep", needle, hits);
+        return hits;
+    }
+
+    fn set_opt(
+        self: *Router,
+        key: []const u8,
+        val_s: []const u8,
+    ) ConError!void {
+        const val = std.fmt.parseInt(u32, val_s, 10) catch
+            return error.BadOptionValue;
+        if (std.mem.eql(u8, key, "tabstop")) {
+            if (val < 1 or val > 16) return error.BadOptionValue;
+            self.tabstop = val;
+            self.fold("set_tabstop", val_s, val);
+            return;
+        }
+        if (std.mem.eql(u8, key, "wrap_cols")) {
+            if (val < 40 or val > 120) return error.BadOptionValue;
+            self.wrap_cols = val;
+            self.fold("set_wrap_cols", val_s, val);
+            return;
+        }
+        if (std.mem.eql(u8, key, "readonly")) {
+            if (val > 1) return error.BadOptionValue;
+            const b = try self.current_mut();
+            b.readonly = (val == 1);
+            self.fold("set_readonly", b.name_slice(), val);
+            return;
+        }
+        return error.UnknownOption;
+    }
+
+    fn exec(self: *Router, line: []const u8) ConError!u32 {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != ':') return error.BadCommand;
+        var it = std.mem.tokenizeScalar(u8, trimmed[1..], ' ');
+        const cmd = it.next() orelse return error.BadCommand;
+        const a1 = it.next();
+        const a2 = it.next();
+
+        if (std.mem.eql(u8, cmd, "e") or std.mem.eql(u8, cmd, "edit")) {
+            const p = a1 orelse return error.EmptyPath;
+            _ = try self.open_buf(p);
+            self.commands += 1;
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd, "b") or std.mem.eql(u8, cmd, "buffer")) {
+            const p = a1 orelse return error.EmptyPath;
+            const idx = self.find_by_name(p) orelse return error.UnknownBuffer;
+            self.active_idx = idx;
+            self.fold("b", p, @intCast(idx));
+            self.commands += 1;
+            return @intCast(idx);
+        }
+        if (std.mem.eql(u8, cmd, "bn") or std.mem.eql(u8, cmd, "buffer-next")) {
+            const idx = try self.step_buf(true);
+            self.commands += 1;
+            return @intCast(idx);
+        }
+        if (std.mem.eql(u8, cmd, "bp") or
+            std.mem.eql(u8, cmd, "buffer-previous"))
+        {
+            const idx = try self.step_buf(false);
+            self.commands += 1;
+            return @intCast(idx);
+        }
+        if (std.mem.eql(u8, cmd, "bd") or
+            std.mem.eql(u8, cmd, "delete-buffer"))
+        {
+            try self.delete_active(false);
+            self.commands += 1;
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd, "bd!")) {
+            try self.delete_active(true);
+            self.commands += 1;
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd, "w") or std.mem.eql(u8, cmd, "write")) {
+            try self.write_active();
+            self.commands += 1;
+            return self.writes;
+        }
+        if (std.mem.eql(u8, cmd, "q") or std.mem.eql(u8, cmd, "quit")) {
+            if (self.any_dirty()) return error.UnsavedBuffers;
+            self.closed_clean = true;
+            self.fold("q", "clean", self.open_count);
+            self.commands += 1;
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd, "q!") or std.mem.eql(u8, cmd, "quit!")) {
+            self.closed_clean = true;
+            self.fold("q!", "force", self.open_count);
+            self.commands += 1;
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd, "wq")) {
+            try self.write_active();
+            if (self.any_dirty()) return error.UnsavedBuffers;
+            self.closed_clean = true;
+            self.fold("wq", "clean", self.open_count);
+            self.commands += 1;
+            return self.writes;
+        }
+        if (std.mem.eql(u8, cmd, "fmt")) {
+            const n = try self.format_active();
+            self.commands += 1;
+            return n;
+        }
+        if (std.mem.eql(u8, cmd, "grep")) {
+            const needle = a1 orelse return error.EmptyNeedle;
+            const hits = try self.grep_all(needle);
+            self.commands += 1;
+            return hits;
+        }
+        if (std.mem.eql(u8, cmd, "set")) {
+            const k = a1 orelse return error.UnknownOption;
+            const v = a2 orelse return error.BadOptionValue;
+            try self.set_opt(k, v);
+            self.commands += 1;
+            return 0;
+        }
+        return error.UnknownCommand;
+    }
+};
+
+fn demo_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-vantage-conifer-command-router-v1-seed");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ConError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) ConError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg.ptr + off, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        off += rc;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) ConError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) ConError!void {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var tmp_b: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(tmp_b[0..255], "{s}.tmp", .{path}) catch
+        return error.IoFailed;
+    tmp_b[tmp_s.len] = 0;
+    const tmp_z: [*:0]const u8 = tmp_b[0..tmp_s.len :0].ptr;
+    var dst_b: [256]u8 = undefined;
+    const dst_s = std.fmt.bufPrint(dst_b[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    dst_b[dst_s.len] = 0;
+    const dst_z: [*:0]const u8 = dst_b[0..dst_s.len :0].ptr;
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    };
+    const rc = linux.open(tmp_z, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    const rrc = linux.rename(tmp_z, dst_z);
+    if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bounded(path: []const u8, buf: []u8) ConError![]const u8 {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var pb: [256]u8 = undefined;
+    const ps = std.fmt.bufPrint(pb[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    pb[ps.len] = 0;
+    const pz: [*:0]const u8 = pb[0..ps.len :0].ptr;
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        off += rrc;
+    }
+    return buf[0..off];
+}
+
+const DemoSummary = struct {
+    open_bufs: u32,
+    commands: u32,
+    writes: u32,
+    fmts: u32,
+    grep_hits: u32,
+    tabstop: u32,
+    wrap_cols: u32,
+    chain: [32]u8,
+};
+
+fn run_demo_scenario() ConError!DemoSummary {
+    var r = Router{};
+
+    _ = try r.exec(":e main.rye");
+    const m_txt = "fn main() void {  \n  grain(); \n}";
+    try (try r.current_mut()).set_text(m_txt, true);
+    _ = try r.exec(":e tally.rye");
+    try (try r.current_mut()).set_text("const grain_slab = 64;\n", true);
+    _ = try r.exec(":e caravan.rye");
+    try (try r.current_mut()).set_text("fn grain_pipe() void {}\n", true);
+    _ = try r.exec(":e scratch.md");
+    try (try r.current_mut()).set_text("draft grain notes   \n", true);
+
+    _ = try r.exec(":set tabstop 2");
+    _ = try r.exec(":set wrap_cols 80");
+    _ = try r.exec(":b main.rye");
+    _ = try r.exec(":fmt");
+    _ = try r.exec(":w");
+
+    _ = try r.exec(":bn");
+    _ = try r.exec(":w");
+    _ = try r.exec(":bn");
+    _ = try r.exec(":w");
+
+    const hits = try r.exec(":grep grain");
+    if (hits != 4) return error.TamperedReceipt;
+
+    _ = try r.exec(":b scratch.md");
+    _ = try r.exec(":bd!");
+
+    _ = try r.exec(":bp");
+    _ = try r.exec(":wq");
+    if (!r.closed_clean) return error.UnsavedBuffers;
+
+    return DemoSummary{
+        .open_bufs = r.open_count,
+        .commands = r.commands,
+        .writes = r.writes,
+        .fmts = r.fmts,
+        .grep_hits = r.grep_hits,
+        .tabstop = r.tabstop,
+        .wrap_cols = r.wrap_cols,
+        .chain = r.chain,
+    };
+}
+
+fn format_body(s: DemoSummary, out: []u8) ConError![]const u8 {
+    var hex: [64]u8 = undefined;
+    _ = hex_encode(&s.chain, &hex);
+    return std.fmt.bufPrint(
+        out,
+        "format conifer-command-router-v1\n" ++
+            "stamp 20261214.011726\n" ++
+            "session {d} {d} {d} {d} {d}\n" ++
+            "options {d} {d}\n" ++
+            "chain {s}\n",
+        .{
+            s.open_bufs, s.commands, s.writes, s.fmts,
+            s.grep_hits, s.tabstop,  s.wrap_cols, hex[0..64],
+        },
+    ) catch return error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: DemoSummary) ConError!void {
+    var body_buf: [512]u8 = undefined;
+    const body = try format_body(s, &body_buf);
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    const sig_b = sig.toBytes();
+    const pk_b = kp.public_key.toBytes();
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    _ = hex_encode(&pk_b, &pk_hex);
+    _ = hex_encode(&sig_b, &sig_hex);
+
+    var full: [1024]u8 = undefined;
+    const txt = std.fmt.bufPrint(
+        &full,
+        "{s}pubkey {s}\nsig {s}\n",
+        .{ body, pk_hex[0..64], sig_hex[0..128] },
+    ) catch return error.IoFailed;
+    try write_file_atomic(path, txt);
+}
+
+fn verify_receipt(path: []const u8) ConError!DemoSummary {
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try read_file_bounded(path, &raw_buf);
+
+    const pk_tag = "pubkey ";
+    const sig_tag = "sig ";
+    const pk_pos = std.mem.indexOf(u8, raw, pk_tag) orelse
+        return error.TamperedReceipt;
+    const body = raw[0..pk_pos];
+    const tail = raw[pk_pos..];
+
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = it.next() orelse return error.TamperedReceipt;
+    const sig_line = it.next() orelse return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, pk_line, pk_tag)) return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, sig_line, sig_tag)) {
+        return error.TamperedReceipt;
+    }
+
+    const exp = try run_demo_scenario();
+    var exp_buf: [512]u8 = undefined;
+    const exp_body = try format_body(exp, &exp_buf);
+    if (!std.mem.eql(u8, body, exp_body)) return error.TamperedReceipt;
+
+    var pk_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+    try hex_decode(pk_line[pk_tag.len..], &pk_b);
+    try hex_decode(sig_line[sig_tag.len..], &sig_b);
+
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_b, &kp.public_key.toBytes())) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(pk_b) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return exp;
+}
+
+fn run_selftest() ConError!void {
+    var refused: u32 = 0;
+    var r = Router{};
+
+    // 1. BadCommand (missing :)
+    if (r.exec("w")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.BadCommand) refused += 1 else return e;
+    }
+    // 2. UnknownCommand
+    if (r.exec(":bogus")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.UnknownCommand) refused += 1 else return e;
+    }
+    // 3. EmptyPath
+    if (r.exec(":e")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.EmptyPath) refused += 1 else return e;
+    }
+    // 4. UnknownBuffer
+    if (r.exec(":b ghost.rye")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.UnknownBuffer) refused += 1 else return e;
+    }
+
+    // Open 16 buffers and prove 17th refuses BufferTableFull
+    var i: usize = 0;
+    while (i < max_bufs) : (i += 1) {
+        var cmd_b: [32]u8 = undefined;
+        const cs = std.fmt.bufPrint(&cmd_b, ":e b{d}.rye", .{i}) catch
+            return error.IoFailed;
+        _ = try r.exec(cs);
+    }
+    // 5. BufferTableFull
+    if (r.exec(":e extra.rye")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.BufferTableFull) refused += 1 else return e;
+    }
+
+    // Dirty active buffer -> :q refuses UnsavedBuffers
+    try (try r.current_mut()).set_text("unsaved line  \n", true);
+    // 6. UnsavedBuffers
+    if (r.exec(":q")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.UnsavedBuffers) refused += 1 else return e;
+    }
+
+    // Readonly guard -> :w refuses ReadOnlyBuffer
+    _ = try r.exec(":set readonly 1");
+    // 7. ReadOnlyBuffer
+    if (r.exec(":w")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.ReadOnlyBuffer) refused += 1 else return e;
+    }
+    _ = try r.exec(":set readonly 0");
+
+    // 8. EmptyNeedle
+    if (r.exec(":grep")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.EmptyNeedle) refused += 1 else return e;
+    }
+    // 9. UnknownOption
+    if (r.exec(":set foo 1")) |_| return error.TamperedReceipt else |e| {
+        if (e == error.UnknownOption) refused += 1 else return e;
+    }
+    // 10. BadOptionValue
+    if (r.exec(":set wrap_cols 999")) |_| {
+        return error.TamperedReceipt;
+    } else |e| {
+        if (e == error.BadOptionValue) refused += 1 else return e;
+    }
+
+    // Force quit clears cleanly
+    _ = try r.exec(":q!");
+    if (!r.closed_clean or refused != 10) return error.TamperedReceipt;
+
+    var out: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "CCR_SELFTEST_OK bufs={d} refusals={d}\n",
+        .{ max_bufs, refused },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn print_err(e: ConError) u8 {
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "CCR_REFUSED {s}\n", .{@errorName(e)})
+        catch "CCR_REFUSED Unknown\n";
+    write_stderr(s);
+    return 1;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return print_err(error.BadArgs);
+
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return print_err(error.BadArgs);
+        run_selftest() catch |e| return print_err(e);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = run_demo_scenario() catch |e| return print_err(e);
+        write_receipt(path, s) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "CCR_OK open={d} cmds={d} writes={d} fmts={d} grep={d}\n",
+            .{ s.open_bufs, s.commands, s.writes, s.fmts, s.grep_hits },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = verify_receipt(path) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "CCR_VERIFY_OK open={d} cmds={d} writes={d} grep={d} ed25519=1\n",
+            .{ s.open_bufs, s.commands, s.writes, s.grep_hits },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    return print_err(error.BadArgs);
+}

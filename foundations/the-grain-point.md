@@ -1,0 +1,1 @@
+../gratitude/grain-lineage/the-grain-point.md

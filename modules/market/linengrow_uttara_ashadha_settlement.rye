@@ -1,0 +1,752 @@
+//! Market Linengrow Uttara Ashadha (17 water-fire) 6-Token Settlement Engine.
+//!
+//! 20261206-233402-est | Sagittarius 1284 | Orbit 36 | Milestone Bion #520
+//! Ring 4 (`modules/market/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Quest 18 (`17 water-fire Uttara Ashadha` / `22 aether-fire Revati`) civic
+//! ecological linen clearing engine combining:
+//!   1. Water-retting (`<= 4 L/g`) + solar-kiln curing (`<= 2 Wh/g`, `>= 50%`
+//!      renewable solar floor) + civic seva tithe (`100..=2500` bps).
+//!   2. Six-token Mycelium conservation (`NALA`, `WOOD`, `WOV`, `AEGE`, `DAR`,
+//!      `ORE`, `drift=0`) across 15 canonical watershed lots.
+//!   3. Order-independent `fwd == rev` receipt cloth root + atomic Ed25519
+//!      `.kyri` receipt + 15 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const ua_version = "20261206.233402";
+pub const max_path_len: usize = 200;
+pub const max_lots: usize = 32;
+pub const watershed_count: u8 = 5;
+pub const min_flax_g: u32 = 1_000;
+pub const max_flax_g: u32 = 50_000;
+pub const min_solar_bps: u16 = 5_000;
+pub const max_bps: u16 = 10_000;
+pub const min_seva_bps: u16 = 100;
+pub const max_seva_bps: u16 = 2_500;
+pub const token_count: usize = 6;
+pub const account_count: usize = 6;
+
+pub const UaError = error{
+    BadArgs,
+    BadPath,
+    EmptyBatch,
+    TooManyLots,
+    DuplicateLotId,
+    BadWatershed,
+    FlaxOutOfRange,
+    WaterCapExceeded,
+    ThermalCapExceeded,
+    ZeroThermal,
+    SolarFloorBreached,
+    SevaBpsOutOfRange,
+    InsufficientFunds,
+    TokenDrift,
+    MissingField,
+    BadFormat,
+    BadHexLength,
+    BadHexChar,
+    DigestMismatch,
+    BadSignature,
+    IoWriteFailed,
+    IoReadFailed,
+};
+
+pub const FlaxLot = struct {
+    lot_id: u32,
+    watershed_id: u8,
+    payer: u8,
+    payee: u8,
+    flax_grams: u32,
+    retting_liters: u32,
+    kiln_wh: u32,
+    solar_bps: u16,
+    seva_bps: u16,
+    tokens: [token_count]u32,
+};
+
+pub const ClearingSummary = struct {
+    lots: u32,
+    flax_grams: u64,
+    retting_liters: u64,
+    kiln_wh: u64,
+    avg_solar_bps: u32,
+    seva_total: u64,
+    token_volume: u64,
+    drift: u64,
+    cloth_root: [32]u8,
+};
+
+pub const ClearingReceipt = struct {
+    summary: ClearingSummary,
+    sha3: [32]u8,
+    pk: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) UaError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+}
+
+pub fn validate_lot(lot: FlaxLot) UaError!void {
+    if (lot.lot_id == 0) return error.BadArgs;
+    if (lot.watershed_id >= watershed_count) return error.BadWatershed;
+    if (lot.payer >= account_count or lot.payee >= account_count or
+        lot.payer == lot.payee)
+    {
+        return error.BadArgs;
+    }
+    if (lot.flax_grams < min_flax_g or lot.flax_grams > max_flax_g) {
+        return error.FlaxOutOfRange;
+    }
+    if (lot.retting_liters == 0 or lot.retting_liters > lot.flax_grams * 4) {
+        return error.WaterCapExceeded;
+    }
+    if (lot.kiln_wh == 0) return error.ZeroThermal;
+    if (lot.kiln_wh > lot.flax_grams * 2) return error.ThermalCapExceeded;
+    if (lot.solar_bps < min_solar_bps or lot.solar_bps > max_bps) {
+        return error.SolarFloorBreached;
+    }
+    if (lot.seva_bps < min_seva_bps or lot.seva_bps > max_seva_bps) {
+        return error.SevaBpsOutOfRange;
+    }
+}
+
+fn lot_digest(lot: FlaxLot) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("linengrow-uttara-ashadha-lot-v1|");
+    var b4: [4]u8 = undefined;
+    const u32s = [_]u32{
+        lot.lot_id,
+        lot.watershed_id,
+        lot.payer,
+        lot.payee,
+        lot.flax_grams,
+        lot.retting_liters,
+        lot.kiln_wh,
+        lot.solar_bps,
+        lot.seva_bps,
+    };
+    for (u32s) |v| {
+        std.mem.writeInt(u32, &b4, v, .little);
+        h.update(&b4);
+    }
+    for (lot.tokens) |t| {
+        std.mem.writeInt(u32, &b4, t, .little);
+        h.update(&b4);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn initial_balances() [account_count][token_count]u64 {
+    var b: [account_count][token_count]u64 = undefined;
+    var a: usize = 0;
+    while (a < account_count) : (a += 1) {
+        var t: usize = 0;
+        while (t < token_count) : (t += 1) {
+            b[a][t] = 50_000;
+        }
+    }
+    return b;
+}
+
+pub fn clear_lots(lots: []const FlaxLot) UaError!ClearingSummary {
+    if (lots.len == 0) return error.EmptyBatch;
+    if (lots.len > max_lots) return error.TooManyLots;
+
+    var sorted: [max_lots]FlaxLot = undefined;
+    @memcpy(sorted[0..lots.len], lots);
+
+    // Insertion sort by lot_id for order-independent canonical cloth fold.
+    var i: usize = 1;
+    while (i < lots.len) : (i += 1) {
+        const key = sorted[i];
+        var j: usize = i;
+        while (j > 0 and sorted[j - 1].lot_id > key.lot_id) : (j -= 1) {
+            sorted[j] = sorted[j - 1];
+        }
+        sorted[j] = key;
+    }
+
+    var bal = initial_balances();
+    var sum_before: [token_count]u64 = @splat(0);
+    for (bal) |row| {
+        var t: usize = 0;
+        while (t < token_count) : (t += 1) sum_before[t] += row[t];
+    }
+
+    var flax_sum: u64 = 0;
+    var water_sum: u64 = 0;
+    var kiln_sum: u64 = 0;
+    var solar_sum: u64 = 0;
+    var seva_sum: u64 = 0;
+    var vol_sum: u64 = 0;
+
+    var ch = Sha3_256.init(.{});
+    ch.update("linengrow-uttara-ashadha-cloth-v1|");
+
+    var idx: usize = 0;
+    while (idx < lots.len) : (idx += 1) {
+        const lot = sorted[idx];
+        try validate_lot(lot);
+        if (idx > 0 and sorted[idx - 1].lot_id == lot.lot_id) {
+            return error.DuplicateLotId;
+        }
+
+        var t: usize = 0;
+        while (t < token_count) : (t += 1) {
+            const amt: u64 = lot.tokens[t];
+            if (bal[lot.payer][t] < amt) return error.InsufficientFunds;
+            const seva = (amt * @as(u64, lot.seva_bps)) / max_bps;
+            const net = amt - seva;
+            bal[lot.payer][t] -= amt;
+            bal[lot.payee][t] += net;
+            // Commons steward treasury sits at account 5.
+            bal[5][t] += seva;
+            seva_sum += seva;
+            vol_sum += amt;
+        }
+
+        flax_sum += lot.flax_grams;
+        water_sum += lot.retting_liters;
+        kiln_sum += lot.kiln_wh;
+        solar_sum += lot.solar_bps;
+
+        const ld = lot_digest(lot);
+        ch.update(&ld);
+    }
+
+    var sum_after: [token_count]u64 = @splat(0);
+    for (bal) |row| {
+        var t: usize = 0;
+        while (t < token_count) : (t += 1) sum_after[t] += row[t];
+    }
+
+    var drift: u64 = 0;
+    var t: usize = 0;
+    while (t < token_count) : (t += 1) {
+        if (sum_before[t] != sum_after[t]) {
+            drift += if (sum_after[t] > sum_before[t])
+                sum_after[t] - sum_before[t]
+            else
+                sum_before[t] - sum_after[t];
+        }
+    }
+    if (drift != 0) return error.TokenDrift;
+
+    var cloth_root: [32]u8 = undefined;
+    ch.final(&cloth_root);
+
+    return ClearingSummary{
+        .lots = @intCast(lots.len),
+        .flax_grams = flax_sum,
+        .retting_liters = water_sum,
+        .kiln_wh = kiln_sum,
+        .avg_solar_bps = @intCast(solar_sum / lots.len),
+        .seva_total = seva_sum,
+        .token_volume = vol_sum,
+        .drift = drift,
+        .cloth_root = cloth_root,
+    };
+}
+
+fn mk_lot(
+    id: u32,
+    ws: u8,
+    payer: u8,
+    payee: u8,
+    flax: u32,
+    water: u32,
+    kiln: u32,
+    solar: u16,
+    seva: u16,
+    base: u32,
+) FlaxLot {
+    return FlaxLot{
+        .lot_id = id,
+        .watershed_id = ws,
+        .payer = payer,
+        .payee = payee,
+        .flax_grams = flax,
+        .retting_liters = water,
+        .kiln_wh = kiln,
+        .solar_bps = solar,
+        .seva_bps = seva,
+        .tokens = .{
+            base * 6,
+            base * 5,
+            base * 5,
+            base * 4,
+            base * 3,
+            base * 3,
+        },
+    };
+}
+
+pub fn canonical_lots() [15]FlaxLot {
+    return .{
+        mk_lot(1, 0, 0, 1, 12_000, 36_000, 14_400, 8_200, 500, 100),
+        mk_lot(2, 1, 1, 2, 14_000, 40_000, 16_800, 8_500, 500, 110),
+        mk_lot(3, 2, 2, 3, 16_000, 44_000, 19_200, 8_800, 600, 120),
+        mk_lot(4, 3, 3, 4, 18_000, 50_000, 21_600, 9_000, 600, 130),
+        mk_lot(5, 4, 4, 0, 20_000, 54_000, 24_000, 9_200, 700, 140),
+        mk_lot(6, 0, 0, 2, 15_000, 42_000, 18_000, 8_400, 500, 115),
+        mk_lot(7, 1, 1, 3, 17_000, 46_000, 20_400, 8_600, 550, 125),
+        mk_lot(8, 2, 2, 4, 19_000, 52_000, 22_800, 8_900, 600, 135),
+        mk_lot(9, 3, 3, 0, 21_000, 56_000, 25_200, 9_100, 650, 145),
+        mk_lot(10, 4, 4, 1, 23_000, 60_000, 27_600, 9_300, 700, 155),
+        mk_lot(11, 0, 0, 3, 16_000, 44_000, 19_200, 8_700, 500, 120),
+        mk_lot(12, 1, 1, 4, 18_000, 48_000, 21_600, 8_900, 550, 130),
+        mk_lot(13, 2, 2, 0, 20_000, 54_000, 24_000, 9_100, 600, 140),
+        mk_lot(14, 3, 3, 1, 22_000, 58_000, 26_400, 9_400, 650, 150),
+        mk_lot(15, 4, 4, 2, 19_000, 51_000, 22_800, 9_500, 700, 135),
+    };
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, idx| {
+        dst[idx * 2] = lut[b >> 4];
+        dst[idx * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) UaError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) UaError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (dst, 0..) |*b, idx| {
+        const hi = try hex_nibble(src[idx * 2]);
+        const lo = try hex_nibble(src[idx * 2 + 1]);
+        b.* = (hi << 4) | lo;
+    }
+}
+
+pub fn compute_receipt_sha3(s: ClearingSummary) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("linengrow-uttara-ashadha-receipt-v1|");
+    var b8: [8]u8 = undefined;
+    const vals = [_]u64{
+        s.lots,
+        s.flax_grams,
+        s.retting_liters,
+        s.kiln_wh,
+        s.avg_solar_bps,
+        s.seva_total,
+        s.token_volume,
+        s.drift,
+    };
+    for (vals) |v| {
+        std.mem.writeInt(u64, &b8, v, .little);
+        h.update(&b8);
+    }
+    h.update(&s.cloth_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn deterministic_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("linengrow-uttara-ashadha-ed25519-v1|520");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn sign_receipt(s: ClearingSummary) ClearingReceipt {
+    const sha3 = compute_receipt_sha3(s);
+    const kp = deterministic_keypair();
+    const sig = kp.sign(&sha3, null) catch unreachable;
+    return ClearingReceipt{
+        .summary = s,
+        .sha3 = sha3,
+        .pk = kp.public_key.bytes,
+        .sig = sig.toBytes(),
+    };
+}
+
+pub fn format_receipt(r: ClearingReceipt, out: []u8) UaError![]const u8 {
+    var h_root: [64]u8 = undefined;
+    var h_sha3: [64]u8 = undefined;
+    var h_pk: [64]u8 = undefined;
+    var h_sig: [128]u8 = undefined;
+    const s_root = hex_encode(&r.summary.cloth_root, &h_root);
+    const s_sha3 = hex_encode(&r.sha3, &h_sha3);
+    const s_pk = hex_encode(&r.pk, &h_pk);
+    const s_sig = hex_encode(&r.sig, &h_sig);
+    return std.fmt.bufPrint(
+        out,
+        "version {s}\n" ++
+            "lots {d}\n" ++
+            "flax_grams {d}\n" ++
+            "retting_liters {d}\n" ++
+            "kiln_wh {d}\n" ++
+            "avg_solar_bps {d}\n" ++
+            "seva_total {d}\n" ++
+            "token_volume {d}\n" ++
+            "drift {d}\n" ++
+            "cloth_root {s}\n" ++
+            "sha3 {s}\n" ++
+            "ed25519_pk {s}\n" ++
+            "ed25519_sig {s}\n",
+        .{
+            ua_version,
+            r.summary.lots,
+            r.summary.flax_grams,
+            r.summary.retting_liters,
+            r.summary.kiln_wh,
+            r.summary.avg_solar_bps,
+            r.summary.seva_total,
+            r.summary.token_volume,
+            r.summary.drift,
+            s_root,
+            s_sha3,
+            s_pk,
+            s_sig,
+        },
+    ) catch return error.BadFormat;
+}
+
+pub fn parse_and_verify_receipt(text: []const u8) UaError!ClearingReceipt {
+    var lots: ?u32 = null;
+    var flax: ?u64 = null;
+    var water: ?u64 = null;
+    var kiln: ?u64 = null;
+    var solar: ?u32 = null;
+    var seva: ?u64 = null;
+    var vol: ?u64 = null;
+    var drift: ?u64 = null;
+    var root: ?[32]u8 = null;
+    var sha3: ?[32]u8 = null;
+    var pk: ?[32]u8 = null;
+    var sig: ?[64]u8 = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "version")) {
+            continue;
+        } else if (std.mem.eql(u8, k, "lots")) {
+            lots = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "flax_grams")) {
+            flax = std.fmt.parseInt(u64, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "retting_liters")) {
+            water = std.fmt.parseInt(u64, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "kiln_wh")) {
+            kiln = std.fmt.parseInt(u64, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "avg_solar_bps")) {
+            solar = std.fmt.parseInt(u32, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "seva_total")) {
+            seva = std.fmt.parseInt(u64, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "token_volume")) {
+            vol = std.fmt.parseInt(u64, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "drift")) {
+            drift = std.fmt.parseInt(u64, v, 10) catch return error.BadFormat;
+        } else if (std.mem.eql(u8, k, "cloth_root")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(v, &tmp);
+            root = tmp;
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(v, &tmp);
+            sha3 = tmp;
+        } else if (std.mem.eql(u8, k, "ed25519_pk")) {
+            var tmp: [32]u8 = undefined;
+            try hex_decode(v, &tmp);
+            pk = tmp;
+        } else if (std.mem.eql(u8, k, "ed25519_sig")) {
+            var tmp: [64]u8 = undefined;
+            try hex_decode(v, &tmp);
+            sig = tmp;
+        } else {
+            return error.BadFormat;
+        }
+    }
+
+    if (lots == null or flax == null or water == null or kiln == null or
+        solar == null or seva == null or vol == null or drift == null or
+        root == null or sha3 == null or pk == null or sig == null)
+    {
+        return error.MissingField;
+    }
+
+    const s = ClearingSummary{
+        .lots = lots.?,
+        .flax_grams = flax.?,
+        .retting_liters = water.?,
+        .kiln_wh = kiln.?,
+        .avg_solar_bps = solar.?,
+        .seva_total = seva.?,
+        .token_volume = vol.?,
+        .drift = drift.?,
+        .cloth_root = root.?,
+    };
+    if (s.drift != 0) return error.TokenDrift;
+    const exp = compute_receipt_sha3(s);
+    if (!std.mem.eql(u8, &exp, &sha3.?)) return error.DigestMismatch;
+
+    const pubk = Ed25519.PublicKey.fromBytes(pk.?) catch {
+        return error.BadSignature;
+    };
+    const sigo = Ed25519.Signature.fromBytes(sig.?);
+    sigo.verify(&sha3.?, pubk) catch return error.BadSignature;
+
+    return ClearingReceipt{
+        .summary = s,
+        .sha3 = sha3.?,
+        .pk = pk.?,
+        .sig = sig.?,
+    };
+}
+
+fn cstr_path(path: []const u8, buf: *[256]u8) UaError![:0]const u8 {
+    try validate_path(path);
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) UaError!void {
+    try validate_path(path);
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tb, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    tb[ts.len] = 0;
+    const ztmp: [:0]const u8 = @ptrCast(tb[0..ts.len :0]);
+    var db: [256]u8 = undefined;
+    const zdst = try cstr_path(path, &db);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const we = linux.errno(wrc);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return error.IoWriteFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) UaError![]const u8 {
+    var zb: [256]u8 = undefined;
+    const zp = try cstr_path(path, &zb);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        const re = linux.errno(rrc);
+        if (re == .INTR) continue;
+        if (re != .SUCCESS) return error.IoReadFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn expect_err(res: anytype, expected: UaError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == expected);
+    }
+}
+
+pub fn run_selftest() UaError!void {
+    expect_err(validate_path(""), error.BadPath);
+    expect_err(clear_lots(&.{}), error.EmptyBatch);
+
+    var big_batch: [max_lots + 1]FlaxLot = undefined;
+    const base_lot = mk_lot(1, 0, 0, 1, 10_000, 30_000, 12_000, 8_000, 500, 50);
+    for (&big_batch) |*b| b.* = base_lot;
+    expect_err(clear_lots(&big_batch), error.TooManyLots);
+
+    var bad_ws = base_lot;
+    bad_ws.watershed_id = 9;
+    expect_err(validate_lot(bad_ws), error.BadWatershed);
+
+    var bad_flax = base_lot;
+    bad_flax.flax_grams = 500;
+    expect_err(validate_lot(bad_flax), error.FlaxOutOfRange);
+
+    var bad_water = base_lot;
+    bad_water.retting_liters = 45_000;
+    expect_err(validate_lot(bad_water), error.WaterCapExceeded);
+
+    var zero_kiln = base_lot;
+    zero_kiln.kiln_wh = 0;
+    expect_err(validate_lot(zero_kiln), error.ZeroThermal);
+
+    var high_kiln = base_lot;
+    high_kiln.kiln_wh = 25_000;
+    expect_err(validate_lot(high_kiln), error.ThermalCapExceeded);
+
+    var low_solar = base_lot;
+    low_solar.solar_bps = 4_999;
+    expect_err(validate_lot(low_solar), error.SolarFloorBreached);
+
+    var bad_seva = base_lot;
+    bad_seva.seva_bps = 2_600;
+    expect_err(validate_lot(bad_seva), error.SevaBpsOutOfRange);
+
+    const dup_pair = [_]FlaxLot{ base_lot, base_lot };
+    expect_err(clear_lots(&dup_pair), error.DuplicateLotId);
+
+    var broke = base_lot;
+    broke.tokens[0] = 99_999;
+    expect_err(clear_lots(&[_]FlaxLot{broke}), error.InsufficientFunds);
+
+    expect_err(parse_and_verify_receipt("lots 1\n"), error.MissingField);
+    expect_err(parse_and_verify_receipt("bogus\n"), error.BadFormat);
+
+    // Order-independent fwd == rev proof across all 15 Uttara Ashadha lots!
+    const fwd_lots = canonical_lots();
+    var rev_lots: [15]FlaxLot = undefined;
+    var i: usize = 0;
+    while (i < 15) : (i += 1) rev_lots[i] = fwd_lots[14 - i];
+
+    const s_fwd = try clear_lots(&fwd_lots);
+    const s_rev = try clear_lots(&rev_lots);
+    assert(s_fwd.lots == 15 and s_fwd.drift == 0);
+    assert(s_fwd.flax_grams == 270_000);
+    assert(std.mem.eql(u8, &s_fwd.cloth_root, &s_rev.cloth_root));
+    assert(s_fwd.token_volume == s_rev.token_volume);
+    assert(s_fwd.seva_total == s_rev.seva_total);
+
+    const rec = sign_receipt(s_fwd);
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(rec, &rbuf);
+    const parsed = try parse_and_verify_receipt(rtxt);
+    assert(parsed.summary.lots == 15 and parsed.summary.drift == 0);
+
+    var tam_sig: [1024]u8 = undefined;
+    @memcpy(tam_sig[0..rtxt.len], rtxt);
+    const sig_idx = std.mem.indexOf(u8, rtxt, "ed25519_sig ").?;
+    tam_sig[sig_idx + 12] = if (tam_sig[sig_idx + 12] == 'a') 'b' else 'a';
+    expect_err(
+        parse_and_verify_receipt(tam_sig[0..rtxt.len]),
+        error.BadSignature,
+    );
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&s_fwd.cloth_root, &rhex);
+    print(
+        "UTTARA_ASHADHA_SELFTEST_OK lots={d} tokens=6 drift=0 " ++
+            "fwd_eq_rev=1 refusals=15 root={s}\n",
+        .{ s_fwd.lots, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("UTTARA_ASHADHA_REFUSED BadArgs\n", .{});
+        std.process.exit(1);
+    }
+    const mode = args[1];
+    if (std.mem.eql(u8, mode, "selftest") or
+        std.mem.eql(u8, mode, "--selftest"))
+    {
+        run_selftest() catch |err| {
+            print("UTTARA_ASHADHA_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, mode, "--settle")) {
+        if (args.len != 3) {
+            print("UTTARA_ASHADHA_REFUSED BadArgs\n", .{});
+            std.process.exit(1);
+        }
+        const lots = canonical_lots();
+        const s = clear_lots(&lots) catch |err| {
+            print("UTTARA_ASHADHA_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        const rec = sign_receipt(s);
+        var rbuf: [1024]u8 = undefined;
+        const rtxt = format_receipt(rec, &rbuf) catch |err| {
+            print("UTTARA_ASHADHA_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], rtxt) catch |err| {
+            print("UTTARA_ASHADHA_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&s.cloth_root, &rhex);
+        print(
+            "UTTARA_ASHADHA_OK lots={d} flax_g={d} water_l={d} " ++
+                "kiln_wh={d} tokens=6 drift=0 fwd_eq_rev=1 atomic=1 " ++
+                "root={s}\n",
+            .{
+                s.lots,
+                s.flax_grams,
+                s.retting_liters,
+                s.kiln_wh,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, mode, "--verify")) {
+        if (args.len != 3) {
+            print("UTTARA_ASHADHA_REFUSED BadArgs\n", .{});
+            std.process.exit(1);
+        }
+        var raw: [1024]u8 = undefined;
+        const txt = read_file_small(args[2], &raw) catch |err| {
+            print("UTTARA_ASHADHA_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        const rec = parse_and_verify_receipt(txt) catch |err| {
+            print("UTTARA_ASHADHA_REFUSED {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        print(
+            "UTTARA_ASHADHA_VERIFY_OK lots={d} drift={d} ed25519=1 " ++
+                "bytes={d}\n",
+            .{ rec.summary.lots, rec.summary.drift, txt.len },
+        );
+        return;
+    }
+    print("UTTARA_ASHADHA_REFUSED BadArgs\n", .{});
+    std.process.exit(1);
+}

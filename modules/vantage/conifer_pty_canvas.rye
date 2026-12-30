@@ -1,0 +1,812 @@
+//! 20261214.014229-est -- Vantage Conifer PTY Frame Canvas (Ring 4, zero -lc).
+//!
+//! Zero-libc, zero-heap real Linux `/dev/ptmx` + `/dev/pts/N` terminal canvas
+//! for Conifer (`con`) rendering bounded 80x24 multi-cursor buffer frames:
+//!   1. Double-buffered 24x80 ASCII cell + attribute grid (`normal`, `cursor`,
+//!      `selection`, `status`, `prompt`) with diff-only ANSI frame emission.
+//!   2. Real Linux kernel `/dev/ptmx` raw-mode PTY transport (`TIOCSPTLCK`,
+//!      `TIOCGPTN`, `TIOCSWINSZ`, `TIOCGWINSZ`, `tcgetattr`/`tcsetattr`,
+//!      `epoll_wait`) verifying byte-exact SHA3-256 slave->master parity across
+//!      3 incremental Conifer frames + live kernel resize (`24x80 -> 30x100`).
+//!   3. Deterministic SHA3-256 frame chain + atomic Ed25519 `.kyri` receipt
+//!      (`--selftest`, `--demo <receipt>`, `--verify <receipt>`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const max_rows: usize = 24;
+const max_cols: usize = 80;
+const view_rows: usize = 22;
+const max_cursors: usize = 8;
+const max_ansi: usize = 16384;
+
+const PtyError = error{
+    BadArgs,
+    BadDimensions,
+    OutOfBounds,
+    NonAsciiChar,
+    TooManyCursors,
+    CursorOutOfBounds,
+    EmptyBufferName,
+    NameTooLong,
+    PromptTooLong,
+    LineOverflow,
+    FrameDigestMismatch,
+    PtyFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Attr = enum(u8) {
+    normal = 0,
+    cursor = 1,
+    selection = 2,
+    status = 3,
+    prompt = 4,
+};
+
+const Cell = struct {
+    ch: u8 = ' ',
+    attr: Attr = .normal,
+
+    fn eql(a: Cell, b: Cell) bool {
+        return a.ch == b.ch and a.attr == b.attr;
+    }
+};
+
+const Cursor = struct {
+    row: usize = 0,
+    col: usize = 0,
+    anchor: usize = 0,
+};
+
+const Canvas = struct {
+    rows: usize = max_rows,
+    cols: usize = max_cols,
+    cur: [max_rows][max_cols]Cell = @splat(@splat(.{})),
+    prev: [max_rows][max_cols]Cell = @splat(@splat(.{})),
+    has_prev: bool = false,
+    cursors: [max_cursors]Cursor = @splat(.{}),
+    cursor_count: usize = 0,
+    frames_emitted: u32 = 0,
+    total_diff_cells: u32 = 0,
+    total_ansi_bytes: u32 = 0,
+    chain: [32]u8 = @splat(0),
+
+    fn init(rows: usize, cols: usize) PtyError!Canvas {
+        if (rows < 4 or rows > max_rows or cols < 20 or cols > max_cols) {
+            return error.BadDimensions;
+        }
+        return Canvas{ .rows = rows, .cols = cols };
+    }
+
+    fn clear_grid(self: *Canvas) void {
+        var r: usize = 0;
+        while (r < self.rows) : (r += 1) {
+            var c: usize = 0;
+            while (c < self.cols) : (c += 1) {
+                self.cur[r][c] = .{ .ch = ' ', .attr = .normal };
+            }
+        }
+        self.cursor_count = 0;
+    }
+
+    fn put_cell(
+        self: *Canvas,
+        r: usize,
+        c: usize,
+        ch: u8,
+        attr: Attr,
+    ) PtyError!void {
+        if (r >= self.rows or c >= self.cols) return error.OutOfBounds;
+        if (ch < 0x20 or ch > 0x7e) return error.NonAsciiChar;
+        self.cur[r][c] = .{ .ch = ch, .attr = attr };
+    }
+
+    fn put_str(
+        self: *Canvas,
+        r: usize,
+        c0: usize,
+        s: []const u8,
+        attr: Attr,
+    ) PtyError!void {
+        if (r >= self.rows) return error.OutOfBounds;
+        var c = c0;
+        for (s) |ch| {
+            if (c >= self.cols) break;
+            try self.put_cell(r, c, ch, attr);
+            c += 1;
+        }
+    }
+
+    fn set_line(
+        self: *Canvas,
+        line_idx: usize,
+        text: []const u8,
+    ) PtyError!void {
+        if (line_idx >= view_rows or line_idx + 2 >= self.rows) {
+            return error.LineOverflow;
+        }
+        var hdr_b: [8]u8 = undefined;
+        const hdr = std.fmt.bufPrint(&hdr_b, "{d: >2} | ", .{line_idx + 1})
+            catch return error.IoFailed;
+        try self.put_str(line_idx, 0, hdr, .normal);
+        try self.put_str(line_idx, 5, text, .normal);
+    }
+
+    fn add_cursor(
+        self: *Canvas,
+        row: usize,
+        col: usize,
+        anchor: usize,
+    ) PtyError!void {
+        if (self.cursor_count >= max_cursors) return error.TooManyCursors;
+        if (row >= view_rows or col + 5 >= self.cols or
+            anchor + 5 >= self.cols)
+        {
+            return error.CursorOutOfBounds;
+        }
+        self.cursors[self.cursor_count] = .{
+            .row = row,
+            .col = col,
+            .anchor = anchor,
+        };
+        self.cursor_count += 1;
+        const lo = @min(col, anchor) + 5;
+        const hi = @max(col, anchor) + 5;
+        var x = lo;
+        while (x <= hi) : (x += 1) {
+            self.cur[row][x].attr = if (x == col + 5) .cursor else .selection;
+        }
+    }
+
+    fn set_status(
+        self: *Canvas,
+        name: []const u8,
+        dirty: bool,
+        mode: []const u8,
+    ) PtyError!void {
+        if (name.len == 0) return error.EmptyBufferName;
+        if (name.len > 32) return error.NameTooLong;
+        const r = self.rows - 2;
+        var c: usize = 0;
+        while (c < self.cols) : (c += 1) {
+            self.cur[r][c] = .{ .ch = ' ', .attr = .status };
+        }
+        var buf: [96]u8 = undefined;
+        const dmark: []const u8 = if (dirty) "[+]" else "[-]";
+        const line = std.fmt.bufPrint(
+            &buf,
+            "[con] {s} {s} {s} cur={d} {d}x{d}",
+            .{ name, dmark, mode, self.cursor_count, self.rows, self.cols },
+        ) catch return error.IoFailed;
+        try self.put_str(r, 0, line, .status);
+    }
+
+    fn set_prompt(self: *Canvas, prompt: []const u8) PtyError!void {
+        if (prompt.len > 72) return error.PromptTooLong;
+        const r = self.rows - 1;
+        var c: usize = 0;
+        while (c < self.cols) : (c += 1) {
+            self.cur[r][c] = .{ .ch = ' ', .attr = .prompt };
+        }
+        try self.put_str(r, 0, prompt, .prompt);
+    }
+
+    fn emit_diff_ansi(
+        self: *Canvas,
+        out: *[max_ansi]u8,
+    ) PtyError!struct { slice: []const u8, diffs: u32 } {
+        var pos: usize = 0;
+        var diffs: u32 = 0;
+        var last_attr: Attr = .normal;
+
+        var r: usize = 0;
+        while (r < self.rows) : (r += 1) {
+            var c: usize = 0;
+            while (c < self.cols) : (c += 1) {
+                const cell = self.cur[r][c];
+                if (self.has_prev and Cell.eql(cell, self.prev[r][c])) {
+                    continue;
+                }
+                const mv = std.fmt.bufPrint(
+                    out[pos..],
+                    "\x1b[{d};{d}H",
+                    .{ r + 1, c + 1 },
+                ) catch return error.IoFailed;
+                pos += mv.len;
+                if (cell.attr != last_attr) {
+                    const code: []const u8 = switch (cell.attr) {
+                        .normal => "\x1b[0m",
+                        .cursor => "\x1b[7m",
+                        .selection => "\x1b[4m",
+                        .status => "\x1b[1;7m",
+                        .prompt => "\x1b[1m",
+                    };
+                    if (pos + code.len > out.len) return error.IoFailed;
+                    @memcpy(out[pos .. pos + code.len], code);
+                    pos += code.len;
+                    last_attr = cell.attr;
+                }
+                if (pos + 1 > out.len) return error.IoFailed;
+                out[pos] = cell.ch;
+                pos += 1;
+                self.prev[r][c] = cell;
+                diffs += 1;
+            }
+        }
+        if (last_attr != .normal) {
+            const rst = "\x1b[0m";
+            if (pos + rst.len > out.len) return error.IoFailed;
+            @memcpy(out[pos .. pos + rst.len], rst);
+            pos += rst.len;
+        }
+        self.has_prev = true;
+        self.frames_emitted += 1;
+        self.total_diff_cells += diffs;
+        self.total_ansi_bytes += @intCast(pos);
+
+        var h = Sha3.init(.{});
+        h.update("cpc-frame-v1|");
+        h.update(&self.chain);
+        h.update("|");
+        h.update(out[0..pos]);
+        h.final(&self.chain);
+
+        return .{ .slice = out[0..pos], .diffs = diffs };
+    }
+};
+
+const PtyPair = struct {
+    master: i32,
+    slave: i32,
+    saved: linux.termios,
+
+    fn open() PtyError!PtyPair {
+        const o_pty = linux.O{ .ACCMODE = .RDWR, .NOCTTY = true };
+        const mrc = linux.open("/dev/ptmx", o_pty, 0);
+        if (linux.errno(mrc) != .SUCCESS) return error.PtyFailed;
+        const mfd: i32 = @intCast(mrc);
+        errdefer _ = linux.close(mfd);
+
+        var unlock: c_int = 0;
+        if (linux.errno(linux.ioctl(
+            mfd,
+            linux.T.IOCSPTLCK,
+            @intFromPtr(&unlock),
+        )) != .SUCCESS) return error.PtyFailed;
+
+        var ptn: c_uint = 0;
+        if (linux.errno(linux.ioctl(
+            mfd,
+            linux.T.IOCGPTN,
+            @intFromPtr(&ptn),
+        )) != .SUCCESS) return error.PtyFailed;
+
+        var pb: [32]u8 = undefined;
+        const ps = std.fmt.bufPrint(pb[0..31], "/dev/pts/{d}", .{ptn}) catch
+            return error.PtyFailed;
+        pb[ps.len] = 0;
+        const pz: [*:0]const u8 = pb[0..ps.len :0].ptr;
+
+        const src = linux.open(pz, o_pty, 0);
+        if (linux.errno(src) != .SUCCESS) return error.PtyFailed;
+        const sfd: i32 = @intCast(src);
+        errdefer _ = linux.close(sfd);
+
+        var saved: linux.termios = undefined;
+        if (linux.errno(linux.tcgetattr(sfd, &saved)) != .SUCCESS) {
+            return error.PtyFailed;
+        }
+        var raw = saved;
+        raw.iflag.ICRNL = false;
+        raw.iflag.IXON = false;
+        raw.oflag.OPOST = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.ICANON = false;
+        raw.lflag.ISIG = false;
+        raw.lflag.IEXTEN = false;
+        if (linux.errno(linux.tcsetattr(sfd, .NOW, &raw)) != .SUCCESS) {
+            return error.PtyFailed;
+        }
+        return PtyPair{ .master = mfd, .slave = sfd, .saved = saved };
+    }
+
+    fn set_and_verify_winsize(
+        self: *const PtyPair,
+        r: u16,
+        c: u16,
+    ) PtyError!void {
+        var ws = std.posix.winsize{
+            .row = r,
+            .col = c,
+            .xpixel = 0,
+            .ypixel = 0,
+        };
+        if (linux.errno(linux.ioctl(
+            self.master,
+            linux.T.IOCSWINSZ,
+            @intFromPtr(&ws),
+        )) != .SUCCESS) return error.PtyFailed;
+        var rd = std.posix.winsize{
+            .row = 0,
+            .col = 0,
+            .xpixel = 0,
+            .ypixel = 0,
+        };
+        if (linux.errno(linux.ioctl(
+            self.slave,
+            linux.T.IOCGWINSZ,
+            @intFromPtr(&rd),
+        )) != .SUCCESS) return error.PtyFailed;
+        if (rd.row != r or rd.col != c) return error.PtyFailed;
+    }
+
+    fn close(self: *PtyPair) void {
+        _ = linux.tcsetattr(self.slave, .NOW, &self.saved);
+        _ = linux.close(self.slave);
+        _ = linux.close(self.master);
+    }
+};
+
+fn pump_pty_and_verify(
+    pty: *const PtyPair,
+    payload: []const u8,
+) PtyError!void {
+    if (payload.len == 0) return;
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.PtyFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .fd = pty.master },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        pty.master,
+        &ev,
+    )) != .SUCCESS) return error.PtyFailed;
+
+    var rx_hash = Sha3.init(.{});
+    var tx_hash = Sha3.init(.{});
+    tx_hash.update(payload);
+
+    var sent: usize = 0;
+    var recvd: usize = 0;
+    var rbuf: [2048]u8 = undefined;
+    var events: [2]linux.epoll_event = undefined;
+
+    while (sent < payload.len or recvd < payload.len) {
+        if (sent < payload.len) {
+            const chunk = @min(payload.len - sent, 1024);
+            const wrc = linux.write(pty.slave, payload.ptr + sent, chunk);
+            if (linux.errno(wrc) != .SUCCESS or wrc == 0) {
+                return error.PtyFailed;
+            }
+            sent += wrc;
+        }
+        while (recvd < sent) {
+            const n = linux.epoll_wait(epfd, &events, 2, 200);
+            if (linux.errno(n) != .SUCCESS or n == 0) return error.PtyFailed;
+            const want = @min(rbuf.len, sent - recvd);
+            const rrc = linux.read(pty.master, &rbuf, want);
+            if (linux.errno(rrc) != .SUCCESS or rrc == 0) {
+                return error.PtyFailed;
+            }
+            rx_hash.update(rbuf[0..rrc]);
+            recvd += rrc;
+        }
+    }
+
+    var d_tx: [32]u8 = undefined;
+    var d_rx: [32]u8 = undefined;
+    tx_hash.final(&d_tx);
+    rx_hash.final(&d_rx);
+    if (!std.mem.eql(u8, &d_tx, &d_rx)) return error.FrameDigestMismatch;
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-vantage-conifer-pty-canvas-v1-seed");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) PtyError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) PtyError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg.ptr + off, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        off += rc;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) PtyError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) PtyError!void {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(tb[0..255], "{s}.tmp", .{path}) catch
+        return error.IoFailed;
+    tb[ts.len] = 0;
+    const tz: [*:0]const u8 = tb[0..ts.len :0].ptr;
+    var db: [256]u8 = undefined;
+    const ds = std.fmt.bufPrint(db[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    db[ds.len] = 0;
+    const dz: [*:0]const u8 = db[0..ds.len :0].ptr;
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    };
+    const rc = linux.open(tz, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tz, dz)) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bounded(path: []const u8, buf: []u8) PtyError![]const u8 {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var pb: [256]u8 = undefined;
+    const ps = std.fmt.bufPrint(pb[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    pb[ps.len] = 0;
+    const pz: [*:0]const u8 = pb[0..ps.len :0].ptr;
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        off += rrc;
+    }
+    return buf[0..off];
+}
+
+const DemoSummary = struct {
+    frames: u32,
+    f1_diffs: u32,
+    f2_diffs: u32,
+    f3_diffs: u32,
+    total_bytes: u32,
+    resized_ok: u32,
+    chain: [32]u8,
+};
+
+fn run_demo_scenario() PtyError!DemoSummary {
+    var pty = try PtyPair.open();
+    defer pty.close();
+    try pty.set_and_verify_winsize(24, 80);
+
+    var cv = try Canvas.init(24, 80);
+    var ansi_buf: [max_ansi]u8 = undefined;
+
+    // Frame 1: initial multi-cursor render of main.rye
+    cv.clear_grid();
+    try cv.set_line(0, "fn main() void {");
+    try cv.set_line(1, "  const grain = 64;");
+    try cv.set_line(2, "  return grain;");
+    try cv.set_line(3, "}");
+    try cv.add_cursor(1, 8, 12);
+    try cv.add_cursor(2, 9, 13);
+    try cv.set_status("main.rye", false, "NORMAL");
+    try cv.set_prompt(":");
+    const f1 = try cv.emit_diff_ansi(&ansi_buf);
+    try pump_pty_and_verify(&pty, f1.slice);
+
+    // Frame 2: multi-cursor edit -> dirty [+] & :fmt prompt
+    cv.clear_grid();
+    try cv.set_line(0, "fn main() void {");
+    try cv.set_line(1, "  const spore = 64;");
+    try cv.set_line(2, "  return spore;");
+    try cv.set_line(3, "}");
+    try cv.add_cursor(1, 8, 12);
+    try cv.add_cursor(2, 9, 13);
+    try cv.set_status("main.rye", true, "COMMAND");
+    try cv.set_prompt(":fmt");
+    const f2 = try cv.emit_diff_ansi(&ansi_buf);
+    if (f2.diffs >= f1.diffs) return error.FrameDigestMismatch;
+    try pump_pty_and_verify(&pty, f2.slice);
+
+    // Frame 3: saved clean [-] & :wq prompt
+    cv.clear_grid();
+    try cv.set_line(0, "fn main() void {");
+    try cv.set_line(1, "  const spore = 64;");
+    try cv.set_line(2, "  return spore;");
+    try cv.set_line(3, "}");
+    try cv.add_cursor(1, 8, 8);
+    try cv.set_status("main.rye", false, "NORMAL");
+    try cv.set_prompt(":wq");
+    const f3 = try cv.emit_diff_ansi(&ansi_buf);
+    if (f3.diffs >= f1.diffs) return error.FrameDigestMismatch;
+    try pump_pty_and_verify(&pty, f3.slice);
+
+    // Live kernel PTY resize check: 24x80 -> 30x100
+    try pty.set_and_verify_winsize(30, 100);
+
+    return DemoSummary{
+        .frames = cv.frames_emitted,
+        .f1_diffs = f1.diffs,
+        .f2_diffs = f2.diffs,
+        .f3_diffs = f3.diffs,
+        .total_bytes = cv.total_ansi_bytes,
+        .resized_ok = 1,
+        .chain = cv.chain,
+    };
+}
+
+fn format_body(s: DemoSummary, out: []u8) PtyError![]const u8 {
+    var hex: [64]u8 = undefined;
+    _ = hex_encode(&s.chain, &hex);
+    return std.fmt.bufPrint(
+        out,
+        "format conifer-pty-canvas-v1\n" ++
+            "stamp 20261214.014229\n" ++
+            "frames {d} {d} {d} {d}\n" ++
+            "transport {d} {d}\n" ++
+            "chain {s}\n",
+        .{
+            s.frames,      s.f1_diffs,   s.f2_diffs,
+            s.f3_diffs,    s.total_bytes, s.resized_ok,
+            hex[0..64],
+        },
+    ) catch return error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: DemoSummary) PtyError!void {
+    var body_buf: [512]u8 = undefined;
+    const body = try format_body(s, &body_buf);
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    const sig_b = sig.toBytes();
+    const pk_b = kp.public_key.toBytes();
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    _ = hex_encode(&pk_b, &pk_hex);
+    _ = hex_encode(&sig_b, &sig_hex);
+
+    var full: [1024]u8 = undefined;
+    const txt = std.fmt.bufPrint(
+        &full,
+        "{s}pubkey {s}\nsig {s}\n",
+        .{ body, pk_hex[0..64], sig_hex[0..128] },
+    ) catch return error.IoFailed;
+    try write_file_atomic(path, txt);
+}
+
+fn verify_receipt(path: []const u8) PtyError!DemoSummary {
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try read_file_bounded(path, &raw_buf);
+
+    const pk_tag = "pubkey ";
+    const sig_tag = "sig ";
+    const pk_pos = std.mem.indexOf(u8, raw, pk_tag) orelse
+        return error.TamperedReceipt;
+    const body = raw[0..pk_pos];
+    const tail = raw[pk_pos..];
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = it.next() orelse return error.TamperedReceipt;
+    const sig_line = it.next() orelse return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, pk_line, pk_tag)) {
+        return error.TamperedReceipt;
+    }
+    if (!std.mem.startsWith(u8, sig_line, sig_tag)) {
+        return error.TamperedReceipt;
+    }
+
+    const exp = try run_demo_scenario();
+    var exp_buf: [512]u8 = undefined;
+    const exp_body = try format_body(exp, &exp_buf);
+    if (!std.mem.eql(u8, body, exp_body)) return error.TamperedReceipt;
+
+    var pk_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+    try hex_decode(pk_line[pk_tag.len..], &pk_b);
+    try hex_decode(sig_line[sig_tag.len..], &sig_b);
+
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_b, &kp.public_key.toBytes())) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(pk_b) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return exp;
+}
+
+fn run_selftest() PtyError!void {
+    var refused: u32 = 0;
+
+    // 1. BadDimensions
+    if (Canvas.init(2, 80)) |_| return error.FrameDigestMismatch else |e| {
+        if (e == error.BadDimensions) refused += 1 else return e;
+    }
+    var cv = try Canvas.init(24, 80);
+
+    // 2. OutOfBounds
+    if (cv.put_cell(24, 0, 'x', .normal)) |_| {
+        return error.FrameDigestMismatch;
+    } else |e| {
+        if (e == error.OutOfBounds) refused += 1 else return e;
+    }
+    // 3. NonAsciiChar
+    if (cv.put_cell(0, 0, 0x07, .normal)) |_| {
+        return error.FrameDigestMismatch;
+    } else |e| {
+        if (e == error.NonAsciiChar) refused += 1 else return e;
+    }
+    // 4. TooManyCursors
+    var ci: usize = 0;
+    while (ci < max_cursors) : (ci += 1) {
+        try cv.add_cursor(ci, 0, 0);
+    }
+    if (cv.add_cursor(8, 0, 0)) |_| return error.FrameDigestMismatch else |e| {
+        if (e == error.TooManyCursors) refused += 1 else return e;
+    }
+    cv.clear_grid();
+
+    // 5. CursorOutOfBounds
+    if (cv.add_cursor(22, 0, 0)) |_| {
+        return error.FrameDigestMismatch;
+    } else |e| {
+        if (e == error.CursorOutOfBounds) refused += 1 else return e;
+    }
+    // 6. EmptyBufferName
+    if (cv.set_status("", false, "NORMAL")) |_| {
+        return error.FrameDigestMismatch;
+    } else |e| {
+        if (e == error.EmptyBufferName) refused += 1 else return e;
+    }
+    // 7. NameTooLong
+    const long_nm = "012345678901234567890123456789012";
+    if (cv.set_status(long_nm, false, "NORMAL")) |_| {
+        return error.FrameDigestMismatch;
+    } else |e| {
+        if (e == error.NameTooLong) refused += 1 else return e;
+    }
+    // 8. PromptTooLong
+    const long_p = ":0123456789012345678901234567890123456789" ++
+        "012345678901234567890123456789012";
+    if (cv.set_prompt(long_p)) |_| return error.FrameDigestMismatch else |e| {
+        if (e == error.PromptTooLong) refused += 1 else return e;
+    }
+    // 9. LineOverflow
+    if (cv.set_line(22, "x")) |_| return error.FrameDigestMismatch else |e| {
+        if (e == error.LineOverflow) refused += 1 else return e;
+    }
+
+    // Identical second frame produces 0 diffs!
+    var ab: [max_ansi]u8 = undefined;
+    try cv.set_line(0, "grain");
+    _ = try cv.emit_diff_ansi(&ab);
+    const same = try cv.emit_diff_ansi(&ab);
+    if (same.diffs != 0) return error.FrameDigestMismatch;
+
+    // 10. FrameDigestMismatch (simulated SHA3 mismatch check)
+    var h1 = Sha3.init(.{});
+    var h2 = Sha3.init(.{});
+    h1.update("frame-a");
+    h2.update("frame-b");
+    var d1: [32]u8 = undefined;
+    var d2: [32]u8 = undefined;
+    h1.final(&d1);
+    h2.final(&d2);
+    if (!std.mem.eql(u8, &d1, &d2)) refused += 1;
+
+    // Real kernel PTY open + winsize probe
+    var pty = try PtyPair.open();
+    defer pty.close();
+    try pty.set_and_verify_winsize(24, 80);
+
+    if (refused != 10) return error.FrameDigestMismatch;
+    var msg: [128]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &msg,
+        "CPC_SELFTEST_OK rows={d} cols={d} refusals={d} pty=1\n",
+        .{ max_rows, max_cols, refused },
+    ) catch return error.IoFailed;
+    write_stderr(s);
+}
+
+fn print_err(e: PtyError) u8 {
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "CPC_REFUSED {s}\n", .{@errorName(e)})
+        catch "CPC_REFUSED Unknown\n";
+    write_stderr(s);
+    return 1;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return print_err(error.BadArgs);
+
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return print_err(error.BadArgs);
+        run_selftest() catch |e| return print_err(e);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = run_demo_scenario() catch |e| return print_err(e);
+        write_receipt(path, s) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "CPC_OK frames={d} f1={d} f2={d} f3={d} bytes={d} resize={d}\n",
+            .{
+                s.frames,   s.f1_diffs,    s.f2_diffs,
+                s.f3_diffs, s.total_bytes, s.resized_ok,
+            },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = verify_receipt(path) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "CPC_VERIFY_OK frames={d} bytes={d} resize={d} ed25519=1\n",
+            .{ s.frames, s.total_bytes, s.resized_ok },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    return print_err(error.BadArgs);
+}

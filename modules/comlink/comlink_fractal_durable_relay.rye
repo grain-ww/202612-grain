@@ -1,0 +1,566 @@
+//! Comlink Multi-Process Crash-Safe Fractal VN-Mode WAL Relay Engine.
+//!
+//! 20261206-172900-est | Scorpio 1208 | Bion #482
+//! Ring 2 -> Ring 0 (`modules/comlink/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Spawns real OS child worker processes (`std.process.spawn`) sharing a
+//! durable Ring-0 `RamFractalGarden` + `VnFractalVault` WAL image on disk:
+//!   - Worker 0: ingests 32 Comlink 48-byte packets -> promotes to VN-WAL
+//!   - Worker 1: cold-loads WAL -> appends 32 packets (64 total) -> persists
+//!   - Worker 2: cold-loads -> appends 16 (80) -> simulates power-cut torn
+//!     tail (17 junk bytes) and crashes with exit code 42!
+//!   - Worker 3: detects torn tail (`TornFrame` in strict mode), recovers
+//!     calmly, compacts WAL via `promote_to_vn()`, appends final 32 (112),
+//!     and writes clean dual-SB WAL!
+//!   - Supervisor: cold-loads in strict mode, tests single-SB fault recovery,
+//!     and proves bit-exact SHA3-256 parity against a single-process oracle!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const relay_version = "20261206.172900";
+pub const pkt_magic = "CLFR";
+pub const disk_magic = "CLFW0001";
+pub const pkt_bytes: usize = 48; // exact Ring-0 Tier-0 cell payload!
+pub const key_prefix: u64 = 0x434C_4652_0000_0000; // "CLFR" << 32
+pub const max_packets: usize = 512;
+pub const max_disk_bytes: usize = 8 + 2 * @sizeOf(wal.Superblock) +
+    4 + wal.wal_buf_bytes;
+const nl: u8 = 0x0a;
+
+pub const RelayError = error{
+    BadPacketLen,
+    BadPacketMagic,
+    BadPacketTag,
+    BadDiskImage,
+    MissingSequence,
+    InvalidCount,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const ComlinkPacket = struct {
+    seq: u32,
+    batch_id: u16,
+    src_peer: u16,
+    dst_peer: u16,
+    amount: u64,
+    digest16: [16]u8,
+};
+
+fn pkt_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("comlink-fractal-pkt-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_packet(seq: u32, batch_id: u16) ComlinkPacket {
+    const src_p: u16 = @intCast((seq * 17 + 3) % 375);
+    const dst_p: u16 = @intCast((seq * 29 + 11) % 375);
+    const amt: u64 = 100 + @as(u64, seq) * 7 + @as(u64, batch_id) * 13;
+    var h = Sha3_256.init(.{});
+    h.update("cl-body|");
+    var sb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sb, seq, .little);
+    h.update(&sb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var d16: [16]u8 = undefined;
+    @memcpy(&d16, dig[0..16]);
+    return .{
+        .seq = seq,
+        .batch_id = batch_id,
+        .src_peer = src_p,
+        .dst_peer = dst_p,
+        .amount = amt,
+        .digest16 = d16,
+    };
+}
+
+/// Pack one ComlinkPacket into an exact 48-byte Ring-0 cache-line payload.
+pub fn encode_packet(p: ComlinkPacket, out: *[pkt_bytes]u8) void {
+    @memcpy(out[0..4], pkt_magic);
+    std.mem.writeInt(u32, out[4..8], p.seq, .little);
+    std.mem.writeInt(u16, out[8..10], p.batch_id, .little);
+    std.mem.writeInt(u16, out[10..12], p.src_peer, .little);
+    std.mem.writeInt(u16, out[12..14], p.dst_peer, .little);
+    std.mem.writeInt(u16, out[14..16], 0, .little);
+    std.mem.writeInt(u64, out[16..24], p.amount, .little);
+    @memcpy(out[24..40], &p.digest16);
+    std.mem.writeInt(u32, out[40..44], 0x3750_0482, .little);
+    const tag = pkt_tag(out[0..44]);
+    std.mem.writeInt(u32, out[44..48], tag, .little);
+}
+
+pub fn decode_packet(raw: []const u8) RelayError!ComlinkPacket {
+    if (raw.len != pkt_bytes) return error.BadPacketLen;
+    if (!std.mem.eql(u8, raw[0..4], pkt_magic)) return error.BadPacketMagic;
+    const got_tag = std.mem.readInt(u32, raw[44..48], .little);
+    if (got_tag != pkt_tag(raw[0..44])) return error.BadPacketTag;
+    var d16: [16]u8 = undefined;
+    @memcpy(&d16, raw[24..40]);
+    return .{
+        .seq = std.mem.readInt(u32, raw[4..8], .little),
+        .batch_id = std.mem.readInt(u16, raw[8..10], .little),
+        .src_peer = std.mem.readInt(u16, raw[10..12], .little),
+        .dst_peer = std.mem.readInt(u16, raw[12..14], .little),
+        .amount = std.mem.readInt(u64, raw[16..24], .little),
+        .digest16 = d16,
+    };
+}
+
+pub fn save_wal_disk(
+    io: std.Io,
+    path: []const u8,
+    vault: *const wal.VnFractalVault,
+    torn_junk: usize,
+    garden: std.mem.Allocator,
+) !usize {
+    return vault.save_disk_atomic(
+        io,
+        path,
+        disk_magic[0..8],
+        torn_junk,
+        garden,
+    );
+}
+
+pub fn load_wal_disk(
+    io: std.Io,
+    path: []const u8,
+    wal_mem: []u8,
+    vault: *wal.VnFractalVault,
+    store: *ram.RamFractalGarden,
+    garden: std.mem.Allocator,
+) !void {
+    _ = try vault.load_disk_verified(
+        io,
+        path,
+        disk_magic[0..8],
+        wal_mem,
+        store,
+        garden,
+    );
+}
+
+const LedgerSummary = struct {
+    count: u32,
+    total_amount: u64,
+    sha3: [32]u8,
+};
+
+/// Scan every live cell in a recovered `RamFractalGarden`, verify exact
+/// contiguous packet sequence `0..want_n-1`, and compute canonical SHA3-256!
+fn verify_garden_ledger(
+    store: *const ram.RamFractalGarden,
+    want_n: u32,
+) !LedgerSummary {
+    assert(want_n <= max_packets);
+    var seen: [max_packets]bool = undefined;
+    var pkts: [max_packets]ComlinkPacket = undefined;
+    @memset(&seen, false);
+    var found: u32 = 0;
+
+    var gp: usize = 0;
+    while (gp < ram.total_pages) : (gp += 1) {
+        const occ = store.page_occ[gp];
+        if (occ == 0) continue;
+        var bit: u6 = 0;
+        while (true) {
+            if ((occ & (@as(u64, 1) << bit)) != 0) {
+                const slot: u16 = @intCast(gp * 64 + @as(usize, bit));
+                const base = @as(usize, slot) * ram.cell_bytes;
+                const k = std.mem.readInt(
+                    u64,
+                    store.backing[base..][0..8],
+                    .little,
+                );
+                if ((k & 0xFFFF_FFFF_0000_0000) == key_prefix) {
+                    const h: ram.FractalHandle = .{
+                        .slot = slot,
+                        .gen = store.gens[slot],
+                    };
+                    const view = try store.read_view(h);
+                    const pkt = try decode_packet(view);
+                    if (pkt.seq >= want_n or seen[pkt.seq]) {
+                        return error.MissingSequence;
+                    }
+                    seen[pkt.seq] = true;
+                    pkts[pkt.seq] = pkt;
+                    found += 1;
+                }
+            }
+            if (bit == 63) break;
+            bit += 1;
+        }
+    }
+    if (found != want_n) return error.MissingSequence;
+
+    var sha = Sha3_256.init(.{});
+    var sum: u64 = 0;
+    var raw: [pkt_bytes]u8 = undefined;
+    var i: u32 = 0;
+    while (i < want_n) : (i += 1) {
+        if (!seen[i]) return error.MissingSequence;
+        sum += pkts[i].amount;
+        encode_packet(pkts[i], &raw);
+        sha.update(&raw);
+    }
+    var dig: [32]u8 = undefined;
+    sha.final(&dig);
+    return .{ .count = found, .total_amount = sum, .sha3 = dig };
+}
+
+const BatchSpec = struct {
+    start: u32,
+    count: u32,
+    bid: u16,
+};
+
+fn oracle_summary(batches: []const BatchSpec) LedgerSummary {
+    var sha = Sha3_256.init(.{});
+    var sum: u64 = 0;
+    var total: u32 = 0;
+    var raw: [pkt_bytes]u8 = undefined;
+    for (batches) |b| {
+        var i: u32 = 0;
+        while (i < b.count) : (i += 1) {
+            const p = make_packet(b.start + i, b.bid);
+            sum += p.amount;
+            encode_packet(p, &raw);
+            sha.update(&raw);
+            total += 1;
+        }
+    }
+    var dig: [32]u8 = undefined;
+    sha.final(&dig);
+    return .{ .count = total, .total_amount = sum, .sha3 = dig };
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn run_worker(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    batch_id: u16,
+    start_seq: u32,
+    count: u32,
+    mode: []const u8,
+) !u8 {
+    if (count == 0 or start_seq + count > max_packets) {
+        return error.InvalidCount;
+    }
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+
+    const is_fresh = std.mem.eql(u8, mode, "fresh");
+    const is_crash = std.mem.eql(u8, mode, "crash");
+    const is_recover = std.mem.eql(u8, mode, "recover");
+
+    if (!is_fresh) {
+        const old_wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+        const old_vault = try garden.create(wal.VnFractalVault);
+        try load_wal_disk(io, path, old_wmem, old_vault, store, garden);
+        _ = try old_vault.active_superblock();
+        if (is_recover) {
+            // Prove strict replay explicitly refuses the crashed torn tail!
+            const sraw = try garden.alloc(u8, ram.garden_bytes);
+            const sstore = try garden.create(ram.RamFractalGarden);
+            try sstore.init(sraw);
+            if (old_vault.recover_into(sstore, true)) |_| {
+                return error.ParityMismatch;
+            } else |err| {
+                assert(err == error.TornFrame);
+            }
+            _ = try old_vault.recover_into(store, false);
+        } else {
+            _ = try old_vault.recover_into(store, true);
+        }
+    }
+
+    // Compact live garden + append new batch into fresh VN-Mode WAL!
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wmem, .ram_only);
+    var pbuf: [pkt_bytes]u8 = undefined;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const seq = start_seq + i;
+        const p = make_packet(seq, batch_id);
+        encode_packet(p, &pbuf);
+        _ = try vault.put(key_prefix | @as(u64, seq), &pbuf);
+    }
+    _ = try vault.promote_to_vn();
+    _ = try vault.checkpoint();
+
+    const torn_junk: usize = if (is_crash) 17 else 0;
+    _ = try save_wal_disk(io, path, vault, torn_junk, garden);
+    if (is_crash) return 42;
+    return 0;
+}
+
+fn spawn_worker(
+    io: std.Io,
+    self_exe: []const u8,
+    path: []const u8,
+    bid: []const u8,
+    start_s: []const u8,
+    cnt_s: []const u8,
+    mode: []const u8,
+    want_code: u8,
+) !void {
+    const argv = [_][]const u8{
+        self_exe,
+        "--worker",
+        path,
+        bid,
+        start_s,
+        cnt_s,
+        mode,
+    };
+    var child = try std.process.spawn(io, .{ .argv = &argv });
+    const term = try child.wait(io);
+    const code: u8 = switch (term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (code != want_code) return error.ChildFailed;
+}
+
+fn run_multiprocess_bench(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !LedgerSummary {
+    // 4 real OS child worker processes (including PID 3 simulated crash 42!):
+    try spawn_worker(io, self_exe, wal_path, "0", "0", "32", "fresh", 0);
+    try spawn_worker(io, self_exe, wal_path, "1", "32", "32", "append", 0);
+    try spawn_worker(io, self_exe, wal_path, "2", "64", "16", "crash", 42);
+    try spawn_worker(io, self_exe, wal_path, "3", "80", "32", "recover", 0);
+
+    // Cold strict verification in supervisor + single-SB fault survival!
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    try load_wal_disk(io, wal_path, wmem, vault, store, garden);
+
+    // Single-SB corruption survival: corrupt SB[0], recover via SB[1]!
+    const sb0 = vault.sb[0];
+    vault.sb[0].magic = 0xDEAD_BEEF;
+    const good_sb = try vault.active_superblock();
+    assert(good_sb.seq == 1);
+    vault.sb[0] = sb0;
+
+    _ = try vault.recover_into(store, true);
+    const got = try verify_garden_ledger(store, 112);
+
+    const plan = [_]BatchSpec{
+        .{ .start = 0, .count = 32, .bid = 0 },
+        .{ .start = 32, .count = 32, .bid = 1 },
+        .{ .start = 64, .count = 16, .bid = 2 },
+        .{ .start = 80, .count = 32, .bid = 3 },
+    };
+    const want = oracle_summary(&plan);
+    if (got.count != want.count or got.total_amount != want.total_amount or
+        !std.mem.eql(u8, &got.sha3, &want.sha3))
+    {
+        return error.ParityMismatch;
+    }
+    return got;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    self_exe: []const u8,
+) !u8 {
+    const path = "tools/.build/comlink_relay_selftest.wal";
+    const got = try run_multiprocess_bench(garden, io, self_exe, path);
+
+    // 7 additional named refusals (8 total with Worker 3's TornFrame check!):
+    // R2: BadPacketLen
+    var pbuf: [pkt_bytes]u8 = undefined;
+    encode_packet(make_packet(0, 0), &pbuf);
+    if (decode_packet(pbuf[0..12])) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadPacketLen);
+    }
+    // R3: BadPacketTag
+    pbuf[20] ^= 0x01;
+    if (decode_packet(&pbuf)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadPacketTag);
+    }
+    // R4: BadPacketMagic
+    pbuf[0] = 'X';
+    if (decode_packet(&pbuf)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadPacketMagic);
+    }
+    // R5: MissingSequence on empty garden
+    const eraw = try garden.alloc(u8, ram.garden_bytes);
+    const estore = try garden.create(ram.RamFractalGarden);
+    try estore.init(eraw);
+    if (verify_garden_ledger(estore, 4)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.MissingSequence);
+    }
+    // R6: Dual-SB corruption -> SuperblockCorrupt
+    const ewmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const evault = try garden.create(wal.VnFractalVault);
+    try load_wal_disk(io, path, ewmem, evault, estore, garden);
+    evault.sb[0].magic = 0xBAD0;
+    evault.sb[1].magic = 0xBAD1;
+    if (evault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.SuperblockCorrupt);
+    }
+    // R7: BadDiskImage
+    const bad_p = "tools/.build/comlink_relay_bad.wal";
+    {
+        const cwd = std.Io.Dir.cwd();
+        const bf = try cwd.createFile(io, bad_p, .{ .truncate = true });
+        defer bf.close(io);
+        try bf.writeStreamingAll(io, "BAD_MAGIC_HEADER_PADDING_0000");
+    }
+    if (load_wal_disk(io, bad_p, ewmem, evault, estore, garden)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadDiskImage);
+    }
+    // R8: InvalidCount
+    if (run_worker(garden, io, path, 0, 0, 0, "fresh")) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.InvalidCount);
+    }
+
+    var hhex: [64]u8 = undefined;
+    const shas = hex_digest(got.sha3, &hhex);
+    print(
+        "COMLINK_RELAY_OK procs=4 crash=1 pkts={d} sum={d} refusals=8 " ++
+            "sha3={s}{c}",
+        .{ got.count, got.total_amount, shas[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden, io, args[0]);
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--bench")) {
+        const got = run_multiprocess_bench(
+            garden,
+            io,
+            args[0],
+            args[2],
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const shas = hex_digest(got.sha3, &hhex);
+        print(
+            "COMLINK_BENCH procs=4 pkts={d} sum={d} sha3={s}{c}",
+            .{ got.count, got.total_amount, shas, nl },
+        );
+        return 0;
+    }
+
+    if (args.len == 7 and std.mem.eql(u8, args[1], "--worker")) {
+        const bid = std.fmt.parseInt(u16, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const st_seq = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const cnt = std.fmt.parseInt(u32, args[5], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        return run_worker(
+            garden,
+            io,
+            args[2],
+            bid,
+            st_seq,
+            cnt,
+            args[6],
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--verify")) {
+        const want_n = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const raw = try garden.alloc(u8, ram.garden_bytes);
+        const store = try garden.create(ram.RamFractalGarden);
+        try store.init(raw);
+        const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+        const vault = try garden.create(wal.VnFractalVault);
+        load_wal_disk(io, args[2], wmem, vault, store, garden) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        _ = vault.active_superblock() catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        _ = vault.recover_into(store, true) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        const got = verify_garden_ledger(store, want_n) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const shas = hex_digest(got.sha3, &hhex);
+        print(
+            "COMLINK_VERIFY pkts={d} sum={d} sha3={s}{c}",
+            .{ got.count, got.total_amount, shas, nl },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

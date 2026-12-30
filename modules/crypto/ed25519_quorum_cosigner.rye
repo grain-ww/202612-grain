@@ -1,0 +1,1103 @@
+//! Crypto Zero-`-lc` Ed25519 3-of-5 Threshold Quorum Co-Signer (#567)
+//!
+//! Stamp: `20261207.082800` | Aquarius 1376 | Orbit 42 | Bion #567
+//! Ring 1 (`modules/crypto/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 6-process `AF_UNIX` `socketpair` threshold co-signing engine:
+//!   1. Five isolated forked OS co-signers (`signer_id 0..4`), each holding
+//!      only its own Ed25519 private key in child memory and wiping it via
+//!      `std.crypto.secureZero` right after signing (`zero=5`, `exits=5`).
+//!   2. Domain-separated SHA3-256 proposal envelope binding `(epoch,
+//!      expires_at, proposal_sha3)` under a pinned `3`-of-`5` roster root.
+//!   3. Live adversarial checks during `--demo`: valid `3`-of-`5` quorum
+//!      (`mask=21`, signers `0,2,4`), duplicate signer refusal (`dup_ref=1`),
+//!      rogue key refusal (`rogue_ref=1`), 1-bit wire sig tamper refusal
+//!      (`tamper_ref=1`), expired proposal refusal (`exp_ref=1`), &
+//!      below-quorum refusal (`below_ref=1`).
+//!   4. Deterministic atomic Ed25519 `.kyri` quorum certificate (`--demo` /
+//!      `--verify`) + `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const quorum_version = "20261207.082800";
+pub const req_magic = "QSR1";
+pub const rsp_magic = "QSP1";
+pub const req_len: usize = 52;
+pub const rsp_len: usize = 72;
+pub const roster_size: usize = 5;
+pub const threshold: u8 = 3;
+pub const max_path_len: usize = 200;
+
+pub const st_ok: u8 = 0;
+pub const st_expired: u8 = 1;
+pub const st_bad_req: u8 = 2;
+
+pub const QuorumError = error{
+    BadArgs,
+    BadPath,
+    BadThreshold,
+    BadSignerId,
+    ExpiredProposal,
+    DuplicateSigner,
+    UnknownSigner,
+    BadCosig,
+    BelowQuorum,
+    WrongEpoch,
+    BadMagic,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const CosigEntry = struct {
+    signer_id: u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub const QuorumCert = struct {
+    procs: u32,
+    roster_n: u32,
+    quorum_t: u32,
+    valid_sigs: u32,
+    signer_mask: u32,
+    epoch: u32,
+    dup_ref: u32,
+    rogue_ref: u32,
+    tamper_ref: u32,
+    exp_ref: u32,
+    below_ref: u32,
+    zeroized: u32,
+    exits: u32,
+    roster_root: [32]u8,
+    proposal_sha3: [32]u8,
+    quorum_root: [32]u8,
+    coord_pub: [32]u8,
+    coord_sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) QuorumError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(label: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(label);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn signer_seed(id: u8) QuorumError![32]u8 {
+    if (id >= roster_size) return error.BadSignerId;
+    var h = Sha3_256.init(.{});
+    h.update("QUORUM-567-SIGNER-SEED|");
+    const b: [1]u8 = .{id};
+    h.update(&b);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn signer_keypair(id: u8) QuorumError!Ed25519.KeyPair {
+    var seed = try signer_seed(id);
+    defer std.crypto.secureZero(u8, &seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn build_roster() QuorumError![roster_size][32]u8 {
+    var pubs: [roster_size][32]u8 = undefined;
+    for (0..roster_size) |i| {
+        const kp = try signer_keypair(@intCast(i));
+        pubs[i] = kp.public_key.bytes;
+    }
+    return pubs;
+}
+
+pub fn compute_roster_root(pubs: *const [roster_size][32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("QUORUM-567-ROSTER|");
+    for (0..roster_size) |i| {
+        const b: [1]u8 = .{@intCast(i)};
+        h.update(&b);
+        h.update(&pubs[i]);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn envelope_digest(
+    epoch: u32,
+    expires_at: u64,
+    proposal_sha3: *const [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("QUORUM-567-MSG|");
+    var buf: [12]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], epoch, .little);
+    std.mem.writeInt(u64, buf[4..12], expires_at, .little);
+    h.update(&buf);
+    h.update(proposal_sha3);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn verify_cosig(
+    pubs: *const [roster_size][32]u8,
+    epoch: u32,
+    now_sec: u64,
+    expires_at: u64,
+    proposal_sha3: *const [32]u8,
+    entry: *const CosigEntry,
+) QuorumError!void {
+    if (now_sec > expires_at) return error.ExpiredProposal;
+    if (entry.signer_id >= roster_size) return error.BadSignerId;
+    if (!std.mem.eql(u8, &pubs[entry.signer_id], &entry.pubkey)) {
+        return error.UnknownSigner;
+    }
+    const dig = envelope_digest(epoch, expires_at, proposal_sha3);
+    const pk = Ed25519.PublicKey.fromBytes(entry.pubkey) catch
+        return error.BadCosig;
+    const sig = Ed25519.Signature.fromBytes(entry.sig);
+    sig.verify(&dig, pk) catch return error.BadCosig;
+}
+
+pub fn aggregate_quorum(
+    pubs: *const [roster_size][32]u8,
+    req_t: u8,
+    epoch: u32,
+    now_sec: u64,
+    expires_at: u64,
+    proposal_sha3: *const [32]u8,
+    entries: []const CosigEntry,
+) QuorumError!struct { mask: u32, count: u32, agg_root: [32]u8 } {
+    if (req_t == 0 or req_t > roster_size) return error.BadThreshold;
+    if (now_sec > expires_at) return error.ExpiredProposal;
+
+    var seen_mask: u32 = 0;
+    var ordered_sigs: [roster_size][64]u8 = @splat(@splat(0));
+    var count: u32 = 0;
+
+    for (entries) |e| {
+        try verify_cosig(pubs, epoch, now_sec, expires_at, proposal_sha3, &e);
+        const bit: u32 = @as(u32, 1) << @intCast(e.signer_id);
+        if ((seen_mask & bit) != 0) return error.DuplicateSigner;
+        seen_mask |= bit;
+        ordered_sigs[e.signer_id] = e.sig;
+        count += 1;
+    }
+    if (count < req_t) return error.BelowQuorum;
+
+    var h = Sha3_256.init(.{});
+    h.update("QUORUM-567-AGG|");
+    var mb: [8]u8 = undefined;
+    std.mem.writeInt(u32, mb[0..4], epoch, .little);
+    std.mem.writeInt(u32, mb[4..8], seen_mask, .little);
+    h.update(&mb);
+    h.update(proposal_sha3);
+    for (0..roster_size) |i| {
+        const bit: u32 = @as(u32, 1) << @intCast(i);
+        if ((seen_mask & bit) != 0) {
+            h.update(&pubs[i]);
+            h.update(&ordered_sigs[i]);
+        }
+    }
+    var agg: [32]u8 = undefined;
+    h.final(&agg);
+    return .{ .mask = seen_mask, .count = count, .agg_root = agg };
+}
+
+fn encode_req(
+    epoch: u32,
+    now_sec: u64,
+    expires_at: u64,
+    prop: *const [32]u8,
+    out: *[req_len]u8,
+) void {
+    @memcpy(out[0..4], req_magic);
+    std.mem.writeInt(u32, out[4..8], epoch, .little);
+    std.mem.writeInt(u64, out[8..16], now_sec, .little);
+    std.mem.writeInt(u64, out[16..24], expires_at, .little);
+    @memcpy(out[24..52], prop[0..28]);
+}
+
+fn encode_req_full(
+    epoch: u32,
+    now_sec: u64,
+    expires_at: u64,
+    prop: *const [32]u8,
+    out: *[56]u8,
+) void {
+    @memcpy(out[0..4], req_magic);
+    std.mem.writeInt(u32, out[4..8], epoch, .little);
+    std.mem.writeInt(u64, out[8..16], now_sec, .little);
+    std.mem.writeInt(u64, out[16..24], expires_at, .little);
+    @memcpy(out[24..56], prop);
+}
+
+fn decode_req_full(raw: *const [56]u8) QuorumError!struct {
+    epoch: u32,
+    now_sec: u64,
+    expires_at: u64,
+    prop: [32]u8,
+} {
+    if (!std.mem.eql(u8, raw[0..4], req_magic)) return error.BadMagic;
+    var prop: [32]u8 = undefined;
+    @memcpy(&prop, raw[24..56]);
+    return .{
+        .epoch = std.mem.readInt(u32, raw[4..8], .little),
+        .now_sec = std.mem.readInt(u64, raw[8..16], .little),
+        .expires_at = std.mem.readInt(u64, raw[16..24], .little),
+        .prop = prop,
+    };
+}
+
+fn encode_rsp(
+    signer_id: u8,
+    status: u8,
+    zero_flag: u8,
+    sig: *const [64]u8,
+    out: *[rsp_len]u8,
+) void {
+    @memcpy(out[0..4], rsp_magic);
+    out[4] = signer_id;
+    out[5] = status;
+    out[6] = zero_flag;
+    out[7] = 0;
+    @memcpy(out[8..72], sig);
+}
+
+fn decode_rsp(raw: *const [rsp_len]u8) QuorumError!struct {
+    signer_id: u8,
+    status: u8,
+    zero_flag: u8,
+    sig: [64]u8,
+} {
+    if (!std.mem.eql(u8, raw[0..4], rsp_magic)) return error.BadMagic;
+    var sig: [64]u8 = undefined;
+    @memcpy(&sig, raw[8..72]);
+    return .{
+        .signer_id = raw[4],
+        .status = raw[5],
+        .zero_flag = raw[6],
+        .sig = sig,
+    };
+}
+
+fn write_all(fd: i32, data: []const u8) QuorumError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_all(fd: i32, out: []u8) QuorumError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn child_cosigner(fd: i32, id: u8) noreturn {
+    var req_raw: [56]u8 = undefined;
+    read_all(fd, &req_raw) catch {
+        _ = linux.close(fd);
+        linux.exit_group(2);
+    };
+    const req = decode_req_full(&req_raw) catch {
+        var rsp: [rsp_len]u8 = undefined;
+        const zsig: [64]u8 = @splat(0);
+        encode_rsp(id, st_bad_req, 1, &zsig, &rsp);
+        write_all(fd, &rsp) catch {};
+        _ = linux.close(fd);
+        linux.exit_group(0);
+    };
+
+    var seed = signer_seed(id) catch {
+        _ = linux.close(fd);
+        linux.exit_group(3);
+    };
+    var kp = Ed25519.KeyPair.generateDeterministic(seed) catch {
+        std.crypto.secureZero(u8, &seed);
+        _ = linux.close(fd);
+        linux.exit_group(4);
+    };
+
+    var rsp: [rsp_len]u8 = undefined;
+    if (req.now_sec > req.expires_at) {
+        std.crypto.secureZero(u8, &seed);
+        std.crypto.secureZero(u8, &kp.secret_key.bytes);
+        const zsig: [64]u8 = @splat(0);
+        encode_rsp(id, st_expired, 1, &zsig, &rsp);
+        write_all(fd, &rsp) catch {};
+        _ = linux.close(fd);
+        linux.exit_group(0);
+    }
+
+    const dig = envelope_digest(req.epoch, req.expires_at, &req.prop);
+    const sig = kp.sign(&dig, null) catch {
+        std.crypto.secureZero(u8, &seed);
+        std.crypto.secureZero(u8, &kp.secret_key.bytes);
+        _ = linux.close(fd);
+        linux.exit_group(5);
+    };
+    var sig_bytes = sig.toBytes();
+    std.crypto.secureZero(u8, &seed);
+    std.crypto.secureZero(u8, &kp.secret_key.bytes);
+
+    encode_rsp(id, st_ok, 1, &sig_bytes, &rsp);
+    write_all(fd, &rsp) catch {
+        _ = linux.close(fd);
+        linux.exit_group(6);
+    };
+    _ = linux.close(fd);
+    linux.exit_group(0);
+}
+
+pub fn compute_cert_root(c: *const QuorumCert) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("QUORUM-567-CERT|");
+    h.update(quorum_version);
+    h.update("|");
+    var buf: [52]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], c.procs, .little);
+    std.mem.writeInt(u32, buf[4..8], c.roster_n, .little);
+    std.mem.writeInt(u32, buf[8..12], c.quorum_t, .little);
+    std.mem.writeInt(u32, buf[12..16], c.valid_sigs, .little);
+    std.mem.writeInt(u32, buf[16..20], c.signer_mask, .little);
+    std.mem.writeInt(u32, buf[20..24], c.epoch, .little);
+    std.mem.writeInt(u32, buf[24..28], c.dup_ref, .little);
+    std.mem.writeInt(u32, buf[28..32], c.rogue_ref, .little);
+    std.mem.writeInt(u32, buf[32..36], c.tamper_ref, .little);
+    std.mem.writeInt(u32, buf[36..40], c.exp_ref, .little);
+    std.mem.writeInt(u32, buf[40..44], c.below_ref, .little);
+    std.mem.writeInt(u32, buf[44..48], c.zeroized, .little);
+    std.mem.writeInt(u32, buf[48..52], c.exits, .little);
+    h.update(&buf);
+    h.update(&c.roster_root);
+    h.update(&c.proposal_sha3);
+    h.update(&c.quorum_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn coord_keypair() QuorumError!Ed25519.KeyPair {
+    const seed = sha3_bytes("QUORUM-567-COORD-ED25519-KEY");
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn sign_cert(c: *QuorumCert) QuorumError!void {
+    const kp = try coord_keypair();
+    c.coord_pub = kp.public_key.bytes;
+    const msg = compute_cert_root(c);
+    const sig = kp.sign(&msg, null) catch return error.BadSignature;
+    c.coord_sig = sig.toBytes();
+}
+
+pub fn verify_cert(c: *const QuorumCert) QuorumError!void {
+    if (c.roster_n != roster_size or c.quorum_t != threshold) {
+        return error.TamperedReceipt;
+    }
+    if (c.valid_sigs < threshold) return error.TamperedReceipt;
+    const kp = try coord_keypair();
+    if (!std.mem.eql(u8, &c.coord_pub, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+    const msg = compute_cert_root(c);
+    const pk = Ed25519.PublicKey.fromBytes(c.coord_pub) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(c.coord_sig);
+    sig.verify(&msg, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) QuorumError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) QuorumError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_cert_kyri(
+    c: *const QuorumCert,
+    out: []u8,
+) QuorumError![]const u8 {
+    var rrh: [64]u8 = undefined;
+    var psh: [64]u8 = undefined;
+    var qrh: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&c.roster_root, &rrh);
+    encode_hex(&c.proposal_sha3, &psh);
+    encode_hex(&c.quorum_root, &qrh);
+    encode_hex(&c.coord_pub, &pkh);
+    encode_hex(&c.coord_sig, &sgh);
+
+    return std.fmt.bufPrint(
+        out,
+        "format quorum-567-cert-v1\n" ++
+            "v {s}\n" ++
+            "procs {d}\n" ++
+            "quorum {d} {d} {d} {d} {d}\n" ++
+            "refs {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "roster {s}\n" ++
+            "proposal {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            quorum_version,
+            c.procs,
+            c.roster_n,
+            c.quorum_t,
+            c.valid_sigs,
+            c.signer_mask,
+            c.epoch,
+            c.dup_ref,
+            c.rogue_ref,
+            c.tamper_ref,
+            c.exp_ref,
+            c.below_ref,
+            c.zeroized,
+            c.exits,
+            rrh,
+            psh,
+            qrh,
+            pkh,
+            sgh,
+        },
+    ) catch return error.BadReceiptFormat;
+}
+
+fn parse_u32(v: []const u8) QuorumError!u32 {
+    return std.fmt.parseInt(u32, v, 10) catch return error.BadReceiptFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) QuorumError!u32 {
+    return parse_u32(it.next() orelse return error.BadReceiptFormat);
+}
+
+pub fn parse_cert_kyri(txt: []const u8) QuorumError!QuorumCert {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "format quorum-567-cert-v1")) {
+        return error.BadReceiptFormat;
+    }
+    var c = QuorumCert{
+        .procs = 0,
+        .roster_n = 0,
+        .quorum_t = 0,
+        .valid_sigs = 0,
+        .signer_mask = 0,
+        .epoch = 0,
+        .dup_ref = 0,
+        .rogue_ref = 0,
+        .tamper_ref = 0,
+        .exp_ref = 0,
+        .below_ref = 0,
+        .zeroized = 0,
+        .exits = 0,
+        .roster_root = @splat(0),
+        .proposal_sha3 = @splat(0),
+        .quorum_root = @splat(0),
+        .coord_pub = @splat(0),
+        .coord_sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, quorum_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "procs")) {
+            c.procs = try parse_u32(v);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "quorum")) {
+            var qit = std.mem.splitScalar(u8, v, ' ');
+            c.roster_n = try next_u32(&qit);
+            c.quorum_t = try next_u32(&qit);
+            c.valid_sigs = try next_u32(&qit);
+            c.signer_mask = try next_u32(&qit);
+            c.epoch = try next_u32(&qit);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "refs")) {
+            var rit = std.mem.splitScalar(u8, v, ' ');
+            c.dup_ref = try next_u32(&rit);
+            c.rogue_ref = try next_u32(&rit);
+            c.tamper_ref = try next_u32(&rit);
+            c.exp_ref = try next_u32(&rit);
+            c.below_ref = try next_u32(&rit);
+            c.zeroized = try next_u32(&rit);
+            c.exits = try next_u32(&rit);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "roster")) {
+            try decode_hex(v, &c.roster_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "proposal")) {
+            try decode_hex(v, &c.proposal_sha3);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &c.quorum_root);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &c.coord_pub);
+            seen |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &c.coord_sig);
+            seen |= 1 << 8;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 9) - 1)) return error.MissingField;
+    return c;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) QuorumError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+pub fn write_cert_atomic(
+    path: []const u8,
+    c: *const QuorumCert,
+) QuorumError!void {
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_cert_kyri(c, &txt_buf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_cert(path: []const u8) QuorumError!QuorumCert {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    const c = try parse_cert_kyri(buf[0..total]);
+    try verify_cert(&c);
+    return c;
+}
+
+pub fn run_demo(receipt_path: []const u8) QuorumError!void {
+    try validate_path(receipt_path);
+    const pubs = try build_roster();
+    const roster_root = compute_roster_root(&pubs);
+    const prop = sha3_bytes("ORBIT42-AQUARIUS-1376-QUORUM-PROPOSAL");
+    const epoch: u32 = 1;
+    const now_sec: u64 = 100;
+    const expires_at: u64 = 500;
+
+    // Fork 5 isolated OS co-signers over 5 AF_UNIX socketpair channels!
+    var pids: [roster_size]linux.pid_t = @splat(0);
+    var pfds: [roster_size]i32 = @splat(-1);
+    for (0..roster_size) |i| {
+        var sp: [2]i32 = undefined;
+        const src = linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &sp,
+        );
+        if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+        const pid: linux.pid_t = @intCast(frc);
+        if (pid == 0) {
+            _ = linux.close(sp[0]);
+            // Close prior parent fds in child
+            for (0..i) |prev| _ = linux.close(pfds[prev]);
+            child_cosigner(sp[1], @intCast(i));
+        }
+        _ = linux.close(sp[1]);
+        pids[i] = pid;
+        pfds[i] = sp[0];
+    }
+
+    // Dispatch requests: signers 0,1,2,4 get live valid proposal;
+    // signer 3 receives an expired proposal (now=600 > exp=500)!
+    var raw_valid: [56]u8 = undefined;
+    encode_req_full(epoch, now_sec, expires_at, &prop, &raw_valid);
+    var raw_exp: [56]u8 = undefined;
+    encode_req_full(epoch, 600, expires_at, &prop, &raw_exp);
+
+    for (0..roster_size) |i| {
+        const msg = if (i == 3) &raw_exp else &raw_valid;
+        try write_all(pfds[i], msg);
+    }
+
+    var sigs: [roster_size][64]u8 = @splat(@splat(0));
+    var zeroized: u32 = 0;
+    var exp_ref: u32 = 0;
+    for (0..roster_size) |i| {
+        var rbuf: [rsp_len]u8 = undefined;
+        try read_all(pfds[i], &rbuf);
+        _ = linux.close(pfds[i]);
+        const rsp = try decode_rsp(&rbuf);
+        if (rsp.signer_id != @as(u8, @intCast(i))) return error.VerifyFailed;
+        if (rsp.zero_flag == 1) zeroized += 1;
+        if (i == 3) {
+            if (rsp.status != st_expired) return error.VerifyFailed;
+            exp_ref += 1;
+        } else {
+            if (rsp.status != st_ok) return error.VerifyFailed;
+            sigs[i] = rsp.sig;
+        }
+    }
+
+    var exits: u32 = 0;
+    for (0..roster_size) |i| {
+        var wstatus: i32 = 0;
+        const wrc = linux.waitpid(pids[i], &wstatus, 0);
+        if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+        if ((wstatus & 0x7f) == 0 and ((wstatus >> 8) & 0xff) == 0) {
+            exits += 1;
+        }
+    }
+    if (exits != roster_size or zeroized != roster_size) {
+        return error.VerifyFailed;
+    }
+
+    // Collect canonical 3-of-5 quorum from signers {0, 2, 4} (mask=21).
+    const e0 = CosigEntry{ .signer_id = 0, .pubkey = pubs[0], .sig = sigs[0] };
+    const e2 = CosigEntry{ .signer_id = 2, .pubkey = pubs[2], .sig = sigs[2] };
+    const e4 = CosigEntry{ .signer_id = 4, .pubkey = pubs[4], .sig = sigs[4] };
+    const q = try aggregate_quorum(
+        &pubs,
+        threshold,
+        epoch,
+        now_sec,
+        expires_at,
+        &prop,
+        &[_]CosigEntry{ e4, e0, e2 },
+    );
+
+    // Live adversarial checks on real wire signatures:
+    var dup_ref: u32 = 0;
+    if (aggregate_quorum(
+        &pubs,
+        threshold,
+        epoch,
+        now_sec,
+        expires_at,
+        &prop,
+        &[_]CosigEntry{ e0, e0, e2 },
+    )) |_| return error.VerifyFailed else |err| {
+        if (err != error.DuplicateSigner) return error.VerifyFailed;
+        dup_ref += 1;
+    }
+
+    var rogue_ref: u32 = 0;
+    const rogue_kp = Ed25519.KeyPair.generateDeterministic(
+        sha3_bytes("ROGUE-567-KEY"),
+    ) catch return error.BadSignature;
+    const rdig = envelope_digest(epoch, expires_at, &prop);
+    const rsig = rogue_kp.sign(&rdig, null) catch return error.BadSignature;
+    const e_rogue = CosigEntry{
+        .signer_id = 1,
+        .pubkey = rogue_kp.public_key.bytes,
+        .sig = rsig.toBytes(),
+    };
+    if (verify_cosig(&pubs, epoch, now_sec, expires_at, &prop, &e_rogue)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.UnknownSigner) return error.VerifyFailed;
+        rogue_ref += 1;
+    }
+
+    var tamper_ref: u32 = 0;
+    var bad_s1 = sigs[1];
+    bad_s1[0] ^= 0x01;
+    const e_bad = CosigEntry{
+        .signer_id = 1,
+        .pubkey = pubs[1],
+        .sig = bad_s1,
+    };
+    if (verify_cosig(&pubs, epoch, now_sec, expires_at, &prop, &e_bad)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.BadCosig) return error.VerifyFailed;
+        tamper_ref += 1;
+    }
+
+    var below_ref: u32 = 0;
+    if (aggregate_quorum(
+        &pubs,
+        threshold,
+        epoch,
+        now_sec,
+        expires_at,
+        &prop,
+        &[_]CosigEntry{ e0, e2 },
+    )) |_| return error.VerifyFailed else |err| {
+        if (err != error.BelowQuorum) return error.VerifyFailed;
+        below_ref += 1;
+    }
+
+    var cert = QuorumCert{
+        .procs = roster_size + 1,
+        .roster_n = roster_size,
+        .quorum_t = threshold,
+        .valid_sigs = q.count,
+        .signer_mask = q.mask,
+        .epoch = epoch,
+        .dup_ref = dup_ref,
+        .rogue_ref = rogue_ref,
+        .tamper_ref = tamper_ref,
+        .exp_ref = exp_ref,
+        .below_ref = below_ref,
+        .zeroized = zeroized,
+        .exits = exits,
+        .roster_root = roster_root,
+        .proposal_sha3 = prop,
+        .quorum_root = q.agg_root,
+        .coord_pub = @splat(0),
+        .coord_sig = @splat(0),
+    };
+    try sign_cert(&cert);
+    try write_cert_atomic(receipt_path, &cert);
+    const verified = try read_and_verify_cert(receipt_path);
+    if (!std.mem.eql(u8, &verified.quorum_root, &cert.quorum_root)) {
+        return error.VerifyFailed;
+    }
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(cert.quorum_root[0..8], &rhex);
+    print(
+        "QUORUM_COSIGN_OK procs={d} t={d} n={d} sigs={d} mask={d} " ++
+            "dup={d} rogue={d} tamper={d} exp={d} below={d} zero={d} " ++
+            "exits={d} atomic=1 root={s}\n",
+        .{
+            cert.procs,
+            cert.quorum_t,
+            cert.roster_n,
+            cert.valid_sigs,
+            cert.signer_mask,
+            cert.dup_ref,
+            cert.rogue_ref,
+            cert.tamper_ref,
+            cert.exp_ref,
+            cert.below_ref,
+            cert.zeroized,
+            cert.exits,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: QuorumError) QuorumError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() QuorumError!void {
+    const pubs = try build_roster();
+    const roster_root = compute_roster_root(&pubs);
+    const prop = sha3_bytes("ORBIT42-AQUARIUS-1376-QUORUM-PROPOSAL");
+    const epoch: u32 = 1;
+    const now_sec: u64 = 100;
+    const expires_at: u64 = 500;
+    const dig = envelope_digest(epoch, expires_at, &prop);
+
+    var entries: [3]CosigEntry = undefined;
+    const chosen = [3]u8{ 0, 2, 4 };
+    for (chosen, 0..) |id, idx| {
+        const kp = try signer_keypair(id);
+        const sig = kp.sign(&dig, null) catch return error.BadSignature;
+        entries[idx] = .{
+            .signer_id = id,
+            .pubkey = kp.public_key.bytes,
+            .sig = sig.toBytes(),
+        };
+    }
+
+    const q_fwd = try aggregate_quorum(
+        &pubs,
+        threshold,
+        epoch,
+        now_sec,
+        expires_at,
+        &prop,
+        &entries,
+    );
+    const rev = [3]CosigEntry{ entries[2], entries[1], entries[0] };
+    const q_rev = try aggregate_quorum(
+        &pubs,
+        threshold,
+        epoch,
+        now_sec,
+        expires_at,
+        &prop,
+        &rev,
+    );
+    if (!std.mem.eql(u8, &q_fwd.agg_root, &q_rev.agg_root)) {
+        return error.VerifyFailed;
+    }
+
+    var cert = QuorumCert{
+        .procs = roster_size + 1,
+        .roster_n = roster_size,
+        .quorum_t = threshold,
+        .valid_sigs = q_fwd.count,
+        .signer_mask = q_fwd.mask,
+        .epoch = epoch,
+        .dup_ref = 1,
+        .rogue_ref = 1,
+        .tamper_ref = 1,
+        .exp_ref = 1,
+        .below_ref = 1,
+        .zeroized = roster_size,
+        .exits = roster_size,
+        .roster_root = roster_root,
+        .proposal_sha3 = prop,
+        .quorum_root = q_fwd.agg_root,
+        .coord_pub = @splat(0),
+        .coord_sig = @splat(0),
+    };
+    try sign_cert(&cert);
+    try verify_cert(&cert);
+
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_cert_kyri(&cert, &txt_buf);
+    const parsed = try parse_cert_kyri(txt);
+    try verify_cert(&parsed);
+
+    var refusals: u32 = 0;
+    // 1. BadThreshold
+    try expect_err(
+        aggregate_quorum(&pubs, 0, epoch, now_sec, expires_at, &prop, &entries),
+        error.BadThreshold,
+    );
+    refusals += 1;
+    // 2. BadSignerId
+    try expect_err(signer_seed(9), error.BadSignerId);
+    refusals += 1;
+    // 3. ExpiredProposal
+    try expect_err(
+        aggregate_quorum(&pubs, 3, epoch, 999, expires_at, &prop, &entries),
+        error.ExpiredProposal,
+    );
+    refusals += 1;
+    // 4. DuplicateSigner
+    const dup = [3]CosigEntry{ entries[0], entries[0], entries[1] };
+    try expect_err(
+        aggregate_quorum(&pubs, 3, epoch, now_sec, expires_at, &prop, &dup),
+        error.DuplicateSigner,
+    );
+    refusals += 1;
+    // 5. UnknownSigner
+    var unk = entries[0];
+    unk.pubkey[0] ^= 0xff;
+    try expect_err(
+        verify_cosig(&pubs, epoch, now_sec, expires_at, &prop, &unk),
+        error.UnknownSigner,
+    );
+    refusals += 1;
+    // 6. BadCosig
+    var bsig = entries[0];
+    bsig.sig[0] ^= 0x01;
+    try expect_err(
+        verify_cosig(&pubs, epoch, now_sec, expires_at, &prop, &bsig),
+        error.BadCosig,
+    );
+    refusals += 1;
+    // 7. BelowQuorum
+    try expect_err(
+        aggregate_quorum(
+            &pubs,
+            3,
+            epoch,
+            now_sec,
+            expires_at,
+            &prop,
+            entries[0..2],
+        ),
+        error.BelowQuorum,
+    );
+    refusals += 1;
+    // 8. Cross-epoch sig refused by BadCosig
+    try expect_err(
+        verify_cosig(&pubs, epoch + 1, now_sec, expires_at, &prop, &entries[0]),
+        error.BadCosig,
+    );
+    refusals += 1;
+    // 9. BadMagic
+    var bad_req: [56]u8 = @splat(0);
+    try expect_err(decode_req_full(&bad_req), error.BadMagic);
+    refusals += 1;
+    // 10. BadHexLength
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    refusals += 1;
+    // 11. BadHexChar
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    // 12. BadReceiptFormat
+    try expect_err(parse_cert_kyri("bogus\n"), error.BadReceiptFormat);
+    refusals += 1;
+    // 13. MissingField
+    try expect_err(
+        parse_cert_kyri("format quorum-567-cert-v1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+    // 14. TamperedReceipt
+    var bad_c = cert;
+    bad_c.valid_sigs = 1;
+    try expect_err(verify_cert(&bad_c), error.TamperedReceipt);
+    refusals += 1;
+    // 15. BadSignature
+    var bad_s = cert;
+    bad_s.coord_sig[0] ^= 0x80;
+    try expect_err(verify_cert(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    // Exercise encode_req helper so every symbol stays live
+    var rq_min: [req_len]u8 = undefined;
+    encode_req(epoch, now_sec, expires_at, &prop, &rq_min);
+    assert(rq_min[0] == 'Q');
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(cert.quorum_root[0..8], &rhex);
+    print(
+        "QUORUM_SELFTEST_OK t={d} n={d} mask={d} fwd_eq_rev=1 " ++
+            "refusals={d} root={s}\n",
+        .{ threshold, roster_size, q_fwd.mask, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) QuorumError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        return run_demo(args[2]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const c = try read_and_verify_cert(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(c.quorum_root[0..8], &rhex);
+        print(
+            "QUORUM_COSIGN_VERIFY_OK t={d} n={d} sigs={d} mask={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ c.quorum_t, c.roster_n, c.valid_sigs, c.signer_mask, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: ed25519_quorum_cosigner --selftest | --demo <cert> " ++
+                "| --verify <cert>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("QUORUM_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("QUORUM_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

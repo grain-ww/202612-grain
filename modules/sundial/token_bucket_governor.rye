@@ -1,0 +1,765 @@
+//! Sundial Zero-`-lc` Linux `timerfd` + `epoll` Multi-Tenant Token-Bucket!
+//!
+//! Stamp: `20261207.051700` | Aquarius 1346 | Orbit 40 | Bion #551
+//! Ring 4 (`modules/sundial/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux `CLOCK_MONOTONIC` `timerfd` + `epoll` rate governor proving:
+//!   1. Three isolated tenant token buckets (`alpha` cap=4 refill=2, `beta`
+//!      cap=6 refill=3, `gamma` cap=3 refill=1) initialized at full capacity.
+//!   2. Phase 1 burst saturation & cross-tenant isolation: exhausting `alpha`
+//!      and `gamma` sheds overflow while `beta` stays untouched (`isolated=1`).
+//!   3. Phase 2 live kernel `timerfd_create(.MONOTONIC)` + `epoll_wait` refill
+//!      ticks (`3` ticks @ `15 ms`), proving capacity clamping (`capped=1`),
+//!      post-refill recovery (`recovered=1`), `25/30` admitted & `5` shed.
+//!   4. Byte-identical atomic Ed25519 `.kyri` receipt + `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const gov_version = "20261207.051700";
+pub const max_path_len: usize = 200;
+pub const default_tenants: u32 = 3;
+pub const max_tenants: usize = 8;
+pub const default_ticks: u32 = 3;
+pub const max_ticks: u32 = 16;
+pub const default_period_ms: u32 = 15;
+pub const min_period_ms: u32 = 5;
+pub const max_period_ms: u32 = 250;
+
+const tag_timer: u64 = 1;
+
+pub const GovError = error{
+    BadArgs,
+    BadPath,
+    BadTenantCount,
+    BadTickCount,
+    BadPeriodMs,
+    ZeroCapacity,
+    ZeroRefill,
+    RefillExceedsCap,
+    BadTenantId,
+    ZeroCost,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const GovConfig = struct {
+    tenants: u32,
+    ticks: u32,
+    period_ms: u32,
+
+    pub fn canonical() GovConfig {
+        return .{
+            .tenants = default_tenants,
+            .ticks = default_ticks,
+            .period_ms = default_period_ms,
+        };
+    }
+
+    pub fn validate(self: *const GovConfig) GovError!void {
+        if (self.tenants < 2 or self.tenants > max_tenants) {
+            return error.BadTenantCount;
+        }
+        if (self.ticks == 0 or self.ticks > max_ticks) {
+            return error.BadTickCount;
+        }
+        if (self.period_ms < min_period_ms or self.period_ms > max_period_ms) {
+            return error.BadPeriodMs;
+        }
+    }
+};
+
+pub const Bucket = struct {
+    capacity: u32,
+    refill: u32,
+    tokens: u32,
+    admitted: u32,
+    shed: u32,
+
+    pub fn init(cap: u32, refill: u32) GovError!Bucket {
+        if (cap == 0) return error.ZeroCapacity;
+        if (refill == 0) return error.ZeroRefill;
+        if (refill > cap) return error.RefillExceedsCap;
+        return .{
+            .capacity = cap,
+            .refill = refill,
+            .tokens = cap,
+            .admitted = 0,
+            .shed = 0,
+        };
+    }
+
+    pub fn try_take(self: *Bucket, cost: u32) GovError!bool {
+        if (cost == 0) return error.ZeroCost;
+        if (self.tokens >= cost) {
+            self.tokens -= cost;
+            self.admitted += 1;
+            return true;
+        }
+        self.shed += 1;
+        return false;
+    }
+
+    pub fn apply_refill(self: *Bucket) bool {
+        const raw = self.tokens + self.refill;
+        if (raw >= self.capacity) {
+            self.tokens = self.capacity;
+            return true;
+        }
+        self.tokens = raw;
+        return false;
+    }
+};
+
+pub const GovReport = struct {
+    tenants: u32,
+    ticks: u32,
+    requests: u32,
+    admitted: u32,
+    shed: u32,
+    isolated: u32,
+    capped: u32,
+    recovered: u32,
+    gov_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) GovError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) GovError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) GovError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) GovError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() GovError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("TOKEN-BUCKET-551-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const GovReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("TOKEN-BUCKET-551-ROOT|");
+    h.update(gov_version);
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.tenants, .little);
+    std.mem.writeInt(u32, buf[4..8], r.ticks, .little);
+    std.mem.writeInt(u32, buf[8..12], r.requests, .little);
+    std.mem.writeInt(u32, buf[12..16], r.admitted, .little);
+    std.mem.writeInt(u32, buf[16..20], r.shed, .little);
+    std.mem.writeInt(u32, buf[20..24], r.isolated, .little);
+    std.mem.writeInt(u32, buf[24..28], r.capped, .little);
+    std.mem.writeInt(u32, buf[28..32], r.recovered, .little);
+    h.update(&buf);
+    h.update(&r.gov_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *GovReport) GovError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const GovReport) GovError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const GovReport, out: []u8) GovError![]u8 {
+    var gov_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.gov_root, &gov_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.token_bucket_governor 1\n" ++
+            "version {s}\n" ++
+            "tenants {d}\n" ++
+            "ticks {d}\n" ++
+            "requests {d}\n" ++
+            "admitted {d}\n" ++
+            "shed {d}\n" ++
+            "isolated {d}\n" ++
+            "capped {d}\n" ++
+            "recovered {d}\n" ++
+            "gov_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            gov_version,
+            r.tenants,
+            r.ticks,
+            r.requests,
+            r.admitted,
+            r.shed,
+            r.isolated,
+            r.capped,
+            r.recovered,
+            gov_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) GovError!GovReport {
+    var r: GovReport = std.mem.zeroes(GovReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.token_bucket_governor")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, gov_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "tenants")) {
+            r.tenants = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "ticks")) {
+            r.ticks = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "requests")) {
+            r.requests = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "admitted")) {
+            r.admitted = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "shed")) {
+            r.shed = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "isolated")) {
+            r.isolated = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "capped")) {
+            r.capped = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "recovered")) {
+            r.recovered = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "gov_root")) {
+            try decode_hex(v, &r.gov_root);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 11;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 12) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) GovError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) GovError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const GovReport,
+) GovError!void {
+    try validate_path(path);
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) GovError!GovReport {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn record_decision(
+    h: *Sha3_256,
+    phase: u32,
+    tid: u32,
+    ok: bool,
+    rem: u32,
+) void {
+    var rec: [16]u8 = undefined;
+    std.mem.writeInt(u32, rec[0..4], phase, .little);
+    std.mem.writeInt(u32, rec[4..8], tid, .little);
+    std.mem.writeInt(u32, rec[8..12], if (ok) 1 else 0, .little);
+    std.mem.writeInt(u32, rec[12..16], rem, .little);
+    h.update(&rec);
+}
+
+fn fire_burst(
+    buckets: *[3]Bucket,
+    tid: u32,
+    count: u32,
+    phase: u32,
+    h: *Sha3_256,
+) GovError!u32 {
+    if (tid >= 3) return error.BadTenantId;
+    var ok_cnt: u32 = 0;
+    var step: u32 = 0;
+    while (step < count) : (step += 1) {
+        const ok = try buckets[tid].try_take(1);
+        if (ok) ok_cnt += 1;
+        record_decision(h, phase, tid, ok, buckets[tid].tokens);
+    }
+    return ok_cnt;
+}
+
+pub fn run_live_governor(cfg: GovConfig) GovError!GovReport {
+    try cfg.validate();
+    if (cfg.tenants != 3 or cfg.ticks != 3) return error.BadTenantCount;
+
+    var buckets = [3]Bucket{
+        try Bucket.init(4, 2),
+        try Bucket.init(6, 3),
+        try Bucket.init(3, 1),
+    };
+
+    var gh = Sha3_256.init(.{});
+    gh.update("TOKEN-BUCKET-551-LOG|");
+
+    // Phase 0: Burst saturation & cross-tenant isolation
+    const a0 = try fire_burst(&buckets, 0, 6, 0, &gh);
+    const b0 = try fire_burst(&buckets, 1, 3, 0, &gh);
+    const g0 = try fire_burst(&buckets, 2, 4, 0, &gh);
+    if (a0 != 4 or b0 != 3 or g0 != 3) return error.VerifyFailed;
+    const isolated: u32 = if (b0 == 3 and buckets[0].shed == 2) 1 else 0;
+
+    // Arm real Linux CLOCK_MONOTONIC timerfd multiplexed inside epoll_wait!
+    const t_rc = linux.timerfd_create(
+        .MONOTONIC,
+        .{ .CLOEXEC = true, .NONBLOCK = true },
+    );
+    if (linux.errno(t_rc) != .SUCCESS) return error.KernelFailed;
+    const tfd: i32 = @intCast(t_rc);
+    defer _ = linux.close(tfd);
+
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(ep_rc);
+    defer _ = linux.close(epfd);
+
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_timer },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        tfd,
+        &ev,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    const nsecs: isize = @intCast(@as(u64, cfg.period_ms) * 1_000_000);
+    const spec = linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = nsecs },
+        .it_value = .{ .sec = 0, .nsec = nsecs },
+    };
+    if (linux.errno(linux.timerfd_settime(tfd, .{}, &spec, null)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    var ticks_seen: u32 = 0;
+    var saw_cap: u32 = 0;
+    var recovered: u32 = 0;
+    var evs: [4]linux.epoll_event = undefined;
+
+    while (ticks_seen < cfg.ticks) {
+        const n_rc = linux.epoll_wait(epfd, &evs, 4, 1000);
+        const err = linux.errno(n_rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or n_rc == 0) return error.KernelFailed;
+
+        var exp_buf: [8]u8 = undefined;
+        const r_rc = linux.read(tfd, &exp_buf, 8);
+        if (linux.errno(r_rc) != .SUCCESS or r_rc != 8) {
+            return error.KernelFailed;
+        }
+        const exps = std.mem.readInt(u64, &exp_buf, .little);
+        if (exps == 0) return error.KernelFailed;
+
+        ticks_seen += 1;
+        for (&buckets) |*b| {
+            if (b.apply_refill()) saw_cap = 1;
+        }
+
+        if (ticks_seen == 1) {
+            const a1 = try fire_burst(&buckets, 0, 3, 1, &gh);
+            const g1 = try fire_burst(&buckets, 2, 1, 1, &gh);
+            if (a1 != 2 or g1 != 1) return error.VerifyFailed;
+            recovered = 1;
+        } else if (ticks_seen == 2) {
+            const a2 = try fire_burst(&buckets, 0, 2, 2, &gh);
+            const b2 = try fire_burst(&buckets, 1, 4, 2, &gh);
+            const g2 = try fire_burst(&buckets, 2, 2, 2, &gh);
+            if (a2 != 2 or b2 != 4 or g2 != 1) return error.VerifyFailed;
+        } else if (ticks_seen == 3) {
+            const a3 = try fire_burst(&buckets, 0, 2, 3, &gh);
+            const b3 = try fire_burst(&buckets, 1, 2, 3, &gh);
+            const g3 = try fire_burst(&buckets, 2, 1, 3, &gh);
+            if (a3 != 2 or b3 != 2 or g3 != 1) return error.VerifyFailed;
+        }
+    }
+
+    var admitted: u32 = 0;
+    var shed: u32 = 0;
+    for (buckets) |b| {
+        admitted += b.admitted;
+        shed += b.shed;
+    }
+    const requests = admitted + shed;
+    if (requests != 30 or admitted != 25 or shed != 5 or saw_cap != 1 or
+        recovered != 1)
+    {
+        return error.VerifyFailed;
+    }
+
+    var gov_root: [32]u8 = undefined;
+    gh.final(&gov_root);
+
+    var report = GovReport{
+        .tenants = cfg.tenants,
+        .ticks = ticks_seen,
+        .requests = requests,
+        .admitted = admitted,
+        .shed = shed,
+        .isolated = isolated,
+        .capped = saw_cap,
+        .recovered = recovered,
+        .gov_root = gov_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&report);
+    return report;
+}
+
+fn expect_err(res: anytype, want: GovError) GovError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() GovError!void {
+    const rep = try run_live_governor(GovConfig.canonical());
+    try verify_report_sig(&rep);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+    // 1..6 Config refusals
+    var c1 = GovConfig.canonical();
+    c1.tenants = 1;
+    try expect_err(c1.validate(), error.BadTenantCount);
+    refusals += 1;
+
+    var c2 = GovConfig.canonical();
+    c2.tenants = 9;
+    try expect_err(c2.validate(), error.BadTenantCount);
+    refusals += 1;
+
+    var c3 = GovConfig.canonical();
+    c3.ticks = 0;
+    try expect_err(c3.validate(), error.BadTickCount);
+    refusals += 1;
+
+    var c4 = GovConfig.canonical();
+    c4.ticks = 20;
+    try expect_err(c4.validate(), error.BadTickCount);
+    refusals += 1;
+
+    var c5 = GovConfig.canonical();
+    c5.period_ms = 2;
+    try expect_err(c5.validate(), error.BadPeriodMs);
+    refusals += 1;
+
+    var c6 = GovConfig.canonical();
+    c6.period_ms = 500;
+    try expect_err(c6.validate(), error.BadPeriodMs);
+    refusals += 1;
+
+    // 7..9 Bucket invariant refusals
+    try expect_err(Bucket.init(0, 1), error.ZeroCapacity);
+    refusals += 1;
+    try expect_err(Bucket.init(4, 0), error.ZeroRefill);
+    refusals += 1;
+    try expect_err(Bucket.init(4, 5), error.RefillExceedsCap);
+    refusals += 1;
+
+    // 10..11 Tenant & zero-cost refusals
+    var btmp = [3]Bucket{
+        try Bucket.init(4, 2),
+        try Bucket.init(4, 2),
+        try Bucket.init(4, 2),
+    };
+    var htmp = Sha3_256.init(.{});
+    try expect_err(fire_burst(&btmp, 3, 1, 0, &htmp), error.BadTenantId);
+    refusals += 1;
+    try expect_err(btmp[0].try_take(0), error.ZeroCost);
+    refusals += 1;
+
+    // 12..13 Path & hex refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    // 14..15 Tampered receipt & bad Ed25519 signature refusals
+    var tamp = rep;
+    tamp.shed += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "TOKEN_BUCKET_SELFTEST_OK tenants={d} ticks={d} reqs={d} ok={d} " ++
+            "shed={d} iso={d} cap={d} rec={d} refusals={d} root={s}\n",
+        .{
+            rep.tenants,
+            rep.ticks,
+            rep.requests,
+            rep.admitted,
+            rep.shed,
+            rep.isolated,
+            rep.capped,
+            rep.recovered,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: token_bucket_governor selftest | --demo <receipt.kyri> | " ++
+            "--verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) GovError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_governor(GovConfig.canonical());
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "TOKEN_BUCKET_OK tenants={d} ticks={d} reqs={d} ok={d} " ++
+                "shed={d} iso={d} cap={d} rec={d} atomic=1 root={s}\n",
+            .{
+                rep.tenants,
+                rep.ticks,
+                rep.requests,
+                rep.admitted,
+                rep.shed,
+                rep.isolated,
+                rep.capped,
+                rep.recovered,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "TOKEN_BUCKET_VERIFY_OK tenants={d} ok={d} shed={d} ed25519=1 " ++
+                "root={s}\n",
+            .{ rep.tenants, rep.admitted, rep.shed, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

@@ -1,0 +1,880 @@
+//! 20261214.031200-est -- Comlink Adaptive Retry & Circuit Proxy (Ring 2).
+//!
+//! Zero-`-lc`, zero-heap real 2-process Linux loopback TCP (`127.0.0.1:0`) +
+//! `epoll` + `CLOCK_MONOTONIC` adaptive retry proxy with exponential backoff,
+//! bounded retry budget, and closed/open/half-open circuit breaker:
+//!   1. `req 0`: healthy first-try delivery (`256 B`).
+//!   2. `req 1`: transient failure on attempt 0 -> monotonic backoff + retry
+//!      succeeds on attempt 1 (`256 B`, `retried=1`).
+//!   3. `req 2`: two consecutive failures consume retry budget (`retried=2`)
+//!      and trip the circuit breaker `CLOSED -> OPEN` (`tripped=1`).
+//!   4. `req 3`: immediate call short-circuited locally with zero wire calls
+//!      (`short_circuited=1`).
+//!   5. Real `25 ms` monotonic cooldown -> `OPEN -> HALF_OPEN`; `req 4` probe
+//!      succeeds -> `HALF_OPEN -> CLOSED` (`recovered=1`); `req 5` succeeds.
+//!   6. SHA3-256 stream parity across client & server + atomic Ed25519 `.kyri`
+//!      receipt (`--selftest`, `--demo`, `--verify`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const payload_len: usize = 256;
+const req_hdr_len: usize = 12; // 4B req_id + 4B attempt + 4B plen
+const rsp_hdr_len: usize = 16; // 4B req_id + 4B status + 4B attempt + 4B len
+
+const status_ok: u32 = 200;
+const status_busy: u32 = 503;
+const wire_frames_total: u32 = 7; // req0, req1(0,1), req2(0,1), req4, req5
+
+const demo_requests: u32 = 6;
+const demo_succeeded: u32 = 4;
+const demo_retried: u32 = 2;
+const demo_tripped: u32 = 1;
+const demo_shorted: u32 = 1;
+const demo_recovered: u32 = 1;
+const demo_bytes: u32 = demo_succeeded * payload_len;
+
+const ProxyError = error{
+    BadArgs,
+    ZeroBase,
+    MaxBelowBase,
+    ZeroAttempts,
+    AttemptOverflow,
+    ZeroThreshold,
+    BudgetExhausted,
+    CircuitOpen,
+    ClockRegressed,
+    BadFrame,
+    DigestMismatch,
+    HexLength,
+    HexChar,
+    SocketFailed,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const BreakerState = enum(u8) {
+    closed = 0,
+    open = 1,
+    half_open = 2,
+};
+
+const RetryPolicy = struct {
+    base_ms: u32,
+    max_ms: u32,
+    max_attempts: u32,
+    jitter_mask: u32,
+
+    fn init(
+        base_ms: u32,
+        max_ms: u32,
+        max_attempts: u32,
+        jitter_mask: u32,
+    ) ProxyError!RetryPolicy {
+        if (base_ms == 0) return error.ZeroBase;
+        if (max_ms < base_ms) return error.MaxBelowBase;
+        if (max_attempts == 0) return error.ZeroAttempts;
+        return .{
+            .base_ms = base_ms,
+            .max_ms = max_ms,
+            .max_attempts = max_attempts,
+            .jitter_mask = jitter_mask,
+        };
+    }
+
+    fn backoff_ms(self: RetryPolicy, attempt: u32, seed: u32) ProxyError!u32 {
+        if (attempt >= self.max_attempts) return error.AttemptOverflow;
+        const shift: u5 = @intCast(@min(attempt, 16));
+        const raw = @as(u64, self.base_ms) << shift;
+        const capped: u32 = @intCast(@min(raw, @as(u64, self.max_ms)));
+        const mix = (seed *% 2654435761) ^ (attempt *% 2246822519);
+        const jit = (mix >> 16) & self.jitter_mask;
+        return @min(capped + jit, self.max_ms);
+    }
+};
+
+const RetryBudget = struct {
+    max_retries: u32,
+    used: u32,
+
+    fn init(max_retries: u32) RetryBudget {
+        return .{ .max_retries = max_retries, .used = 0 };
+    }
+
+    fn consume(self: *RetryBudget) ProxyError!void {
+        if (self.used >= self.max_retries) return error.BudgetExhausted;
+        self.used += 1;
+    }
+};
+
+const CircuitBreaker = struct {
+    state: BreakerState,
+    fail_threshold: u32,
+    cooldown_ms: u64,
+    consec_fails: u32,
+    opened_at_ms: u64,
+
+    fn init(fail_threshold: u32, cooldown_ms: u64) ProxyError!CircuitBreaker {
+        if (fail_threshold == 0) return error.ZeroThreshold;
+        return .{
+            .state = .closed,
+            .fail_threshold = fail_threshold,
+            .cooldown_ms = cooldown_ms,
+            .consec_fails = 0,
+            .opened_at_ms = 0,
+        };
+    }
+
+    fn admit(self: *CircuitBreaker, now_ms: u64) ProxyError!bool {
+        if (self.state == .closed) return false;
+        if (self.state == .half_open) return true;
+        if (now_ms < self.opened_at_ms) return error.ClockRegressed;
+        if (now_ms - self.opened_at_ms >= self.cooldown_ms) {
+            self.state = .half_open;
+            return true;
+        }
+        return error.CircuitOpen;
+    }
+
+    fn on_success(self: *CircuitBreaker) bool {
+        const was_probe = (self.state == .half_open);
+        self.state = .closed;
+        self.consec_fails = 0;
+        return was_probe;
+    }
+
+    fn on_failure(self: *CircuitBreaker, now_ms: u64) bool {
+        const was_open = (self.state == .open);
+        self.consec_fails += 1;
+        if (self.state == .half_open or
+            self.consec_fails >= self.fail_threshold)
+        {
+            self.state = .open;
+            self.opened_at_ms = now_ms;
+            return !was_open;
+        }
+        return false;
+    }
+};
+
+fn mono_now_ms() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(@max(ts.sec, 0));
+    const ns: u64 = @intCast(@max(ts.nsec, 0));
+    return s * 1000 + ns / 1_000_000;
+}
+
+fn sleep_ms(ms: u32) void {
+    var req = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    var rem = linux.timespec{ .sec = 0, .nsec = 0 };
+    while (true) {
+        const rc = linux.nanosleep(&req, &rem);
+        if (linux.errno(rc) == .INTR) {
+            req = rem;
+            continue;
+        }
+        break;
+    }
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn bind_ephemeral_tcp() ProxyError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    )) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    if (linux.errno(linux.bind(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(
+        fd,
+        @ptrCast(&actual),
+        &slen,
+    )) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn set_tcp_nodelay(fd: i32) void {
+    var one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.IPPROTO.TCP,
+        linux.TCP.NODELAY,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+}
+
+fn tcp_connect(port: u16) ProxyError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    if (linux.errno(linux.connect(
+        fd,
+        @ptrCast(&sa),
+        @sizeOf(linux.sockaddr.in),
+    )) != .SUCCESS) return error.SocketFailed;
+    set_tcp_nodelay(fd);
+    return fd;
+}
+
+fn write_exact(fd: i32, data: []const u8) ProxyError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+fn read_exact(fd: i32, out: []u8) ProxyError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out[off..].ptr, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.SocketFailed;
+        off += rc;
+    }
+}
+
+fn fill_payload(req_id: u32, buf: *[payload_len]u8) void {
+    var h = Sha3.init(.{});
+    h.update("comlink-arp-frame-v1|");
+    var rb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rb, req_id, .big);
+    h.update(&rb);
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    var off: usize = 0;
+    while (off < payload_len) : (off += 32) {
+        var i: usize = 0;
+        while (i < 32) : (i += 1) {
+            buf[off + i] = seed[i] ^ @as(u8, @truncate(off >> 5));
+        }
+    }
+}
+
+fn backend_status(req_id: u32, attempt: u32) u32 {
+    if (req_id == 1 and attempt == 0) return status_busy;
+    if (req_id == 2) return status_busy;
+    return status_ok;
+}
+
+fn server_worker(listen_fd: i32, digest_pipe_w: i32) noreturn {
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) linux.exit_group(2);
+    const epfd: i32 = @intCast(ep_rc);
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(
+        linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, listen_fd, &ev),
+    ) != .SUCCESS) linux.exit_group(3);
+
+    var events: [2]linux.epoll_event = undefined;
+    const nrc = linux.epoll_wait(epfd, &events, events.len, 3000);
+    if (linux.errno(nrc) != .SUCCESS or nrc == 0) linux.exit_group(4);
+
+    const crc = linux.accept4(listen_fd, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(crc) != .SUCCESS) linux.exit_group(5);
+    const cfd: i32 = @intCast(crc);
+    set_tcp_nodelay(cfd);
+
+    var stream_h = Sha3.init(.{});
+    var hdr: [req_hdr_len]u8 = undefined;
+    var pay: [payload_len]u8 = undefined;
+    var rsp: [rsp_hdr_len]u8 = undefined;
+
+    var seen: u32 = 0;
+    while (seen < wire_frames_total) : (seen += 1) {
+        read_exact(cfd, &hdr) catch linux.exit_group(6);
+        const rid = std.mem.readInt(u32, hdr[0..4], .big);
+        const att = std.mem.readInt(u32, hdr[4..8], .big);
+        const plen = std.mem.readInt(u32, hdr[8..12], .big);
+        if (plen != payload_len) linux.exit_group(7);
+        read_exact(cfd, &pay) catch linux.exit_group(8);
+
+        const st = backend_status(rid, att);
+        var elen: u32 = 0;
+        if (st == status_ok) {
+            stream_h.update(&pay);
+            elen = plen;
+        }
+        std.mem.writeInt(u32, rsp[0..4], rid, .big);
+        std.mem.writeInt(u32, rsp[4..8], st, .big);
+        std.mem.writeInt(u32, rsp[8..12], att, .big);
+        std.mem.writeInt(u32, rsp[12..16], elen, .big);
+        write_exact(cfd, &rsp) catch linux.exit_group(9);
+    }
+
+    var dig: [32]u8 = undefined;
+    stream_h.final(&dig);
+    write_exact(digest_pipe_w, &dig) catch linux.exit_group(10);
+    _ = linux.close(cfd);
+    _ = linux.close(listen_fd);
+    _ = linux.close(epfd);
+    _ = linux.close(digest_pipe_w);
+    linux.exit_group(0);
+}
+
+const RunResult = struct {
+    requests: u32,
+    succeeded: u32,
+    retried: u32,
+    tripped: u32,
+    shorted: u32,
+    recovered: u32,
+    bytes: u32,
+    digest: [32]u8,
+};
+
+fn run_live_proxy() ProxyError!RunResult {
+    const bound = try bind_ephemeral_tcp();
+    defer _ = linux.close(bound.fd);
+
+    var dpipe: [2]i32 = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&dpipe, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    defer {
+        _ = linux.close(dpipe[0]);
+        if (dpipe[1] >= 0) _ = linux.close(dpipe[1]);
+    }
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        _ = linux.close(dpipe[0]);
+        server_worker(bound.fd, dpipe[1]);
+    }
+    _ = linux.close(dpipe[1]);
+    dpipe[1] = -1;
+
+    const cfd = try tcp_connect(bound.port);
+    defer _ = linux.close(cfd);
+
+    const policy = try RetryPolicy.init(2, 16, 3, 3);
+    var budget = RetryBudget.init(4);
+    var breaker = try CircuitBreaker.init(2, 20);
+
+    var cli_h = Sha3.init(.{});
+    var pkt: [req_hdr_len + payload_len]u8 = undefined;
+    var rsp: [rsp_hdr_len]u8 = undefined;
+
+    var succeeded: u32 = 0;
+    var retried: u32 = 0;
+    var tripped: u32 = 0;
+    var shorted: u32 = 0;
+    var recovered: u32 = 0;
+    var total_bytes: u32 = 0;
+
+    var rid: u32 = 0;
+    while (rid < demo_requests) : (rid += 1) {
+        if (rid == 4) {
+            const t0 = mono_now_ms();
+            sleep_ms(25);
+            const t1 = mono_now_ms();
+            if (t1 < t0 + 20) return error.ClockRegressed;
+        }
+        const admitted = breaker.admit(mono_now_ms()) catch |err| {
+            if (err == error.CircuitOpen) {
+                shorted += 1;
+                continue;
+            }
+            return err;
+        };
+        _ = admitted;
+
+        fill_payload(rid, pkt[req_hdr_len..]);
+        var att: u32 = 0;
+        while (att < policy.max_attempts) : (att += 1) {
+            std.mem.writeInt(u32, pkt[0..4], rid, .big);
+            std.mem.writeInt(u32, pkt[4..8], att, .big);
+            std.mem.writeInt(u32, pkt[8..12], payload_len, .big);
+            try write_exact(cfd, &pkt);
+            try read_exact(cfd, &rsp);
+
+            const r_id = std.mem.readInt(u32, rsp[0..4], .big);
+            const r_st = std.mem.readInt(u32, rsp[4..8], .big);
+            const r_at = std.mem.readInt(u32, rsp[8..12], .big);
+            const r_ln = std.mem.readInt(u32, rsp[12..16], .big);
+            if (r_id != rid or r_at != att) return error.BadFrame;
+
+            if (r_st == status_ok) {
+                if (breaker.on_success()) recovered += 1;
+                succeeded += 1;
+                total_bytes += r_ln;
+                cli_h.update(pkt[req_hdr_len..]);
+                break;
+            }
+            if (r_st != status_busy) return error.BadFrame;
+
+            if (breaker.on_failure(mono_now_ms())) {
+                tripped += 1;
+                break;
+            }
+            try budget.consume();
+            retried += 1;
+            const wait_ms = try policy.backoff_ms(att, rid + 1464);
+            sleep_ms(wait_ms);
+        }
+    }
+
+    var srv_dig: [32]u8 = undefined;
+    try read_exact(dpipe[0], &srv_dig);
+    var status: i32 = 0;
+    const wrc = linux.waitpid(pid, &status, 0);
+    if (linux.errno(wrc) != .SUCCESS or status != 0) return error.KernelFailed;
+
+    var cli_dig: [32]u8 = undefined;
+    cli_h.final(&cli_dig);
+    if (!std.mem.eql(u8, &cli_dig, &srv_dig)) return error.DigestMismatch;
+    if (succeeded != demo_succeeded or retried != demo_retried or
+        tripped != demo_tripped or shorted != demo_shorted or
+        recovered != demo_recovered or total_bytes != demo_bytes)
+    {
+        return error.KernelFailed;
+    }
+    return .{
+        .requests = demo_requests,
+        .succeeded = succeeded,
+        .retried = retried,
+        .tripped = tripped,
+        .shorted = shorted,
+        .recovered = recovered,
+        .bytes = total_bytes,
+        .digest = cli_dig,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var h = Sha3.init(.{});
+    h.update("grain-comlink-adaptive-retry-proxy-bion-617-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) ProxyError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) ProxyError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) ProxyError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    requests: u32,
+    succeeded: u32,
+    retried: u32,
+    tripped: u32,
+    shorted: u32,
+    recovered: u32,
+    bytes: u32,
+    sha3_hex: []const u8,
+    buf: []u8,
+) ProxyError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format comlink-adaptive-retry-v1\n" ++
+            "counts {d} {d} {d} {d} {d} {d} {d}\n" ++
+            "sha3 {s}\n",
+        .{
+            requests,
+            succeeded,
+            retried,
+            tripped,
+            shorted,
+            recovered,
+            bytes,
+            sha3_hex,
+        },
+    ) catch error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, res: *const RunResult) ProxyError!void {
+    var dh: [64]u8 = undefined;
+    const ds = hex_encode(&res.digest, &dh);
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        res.requests,
+        res.succeeded,
+        res.retried,
+        res.tripped,
+        res.shorted,
+        res.recovered,
+        res.bytes,
+        ds,
+        &bbuf,
+    );
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sgs = hex_encode(&sig.toBytes(), &sgh);
+    var full: [1024]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, pks, sgs },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+}
+
+fn parse_u32_tok(it: *std.mem.SplitIterator(u8, .scalar)) ProxyError!u32 {
+    return std.fmt.parseInt(u32, it.next() orelse "", 10) catch
+        error.TamperedReceipt;
+}
+
+fn verify_receipt(path: []const u8) ProxyError!void {
+    var rbuf: [1024]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var requests: u32 = 0;
+    var succeeded: u32 = 0;
+    var retried: u32 = 0;
+    var tripped: u32 = 0;
+    var shorted: u32 = 0;
+    var recovered: u32 = 0;
+    var bytes: u32 = 0;
+    var sh_s: []const u8 = "";
+    var pk_s: []const u8 = "";
+    var sg_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format comlink-adaptive-retry-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            requests = try parse_u32_tok(&p);
+            succeeded = try parse_u32_tok(&p);
+            retried = try parse_u32_tok(&p);
+            tripped = try parse_u32_tok(&p);
+            shorted = try parse_u32_tok(&p);
+            recovered = try parse_u32_tok(&p);
+            bytes = try parse_u32_tok(&p);
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "sha3 ")) {
+            sh_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "pub ")) {
+            pk_s = line[4..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sg_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or sh_s.len != 64) return error.TamperedReceipt;
+
+    var pkb: [32]u8 = undefined;
+    var sgb: [64]u8 = undefined;
+    hex_decode(pk_s, &pkb) catch return error.BadSignature;
+    hex_decode(sg_s, &sgb) catch return error.BadSignature;
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pkb, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        requests,
+        succeeded,
+        retried,
+        tripped,
+        shorted,
+        recovered,
+        bytes,
+        sh_s,
+        &bbuf,
+    );
+    const sig = Ed25519.Signature.fromBytes(sgb);
+    const pubk = Ed25519.PublicKey.fromBytes(pkb) catch
+        return error.BadSignature;
+    const counts_match = (requests == demo_requests and
+        succeeded == demo_succeeded and retried == demo_retried and
+        tripped == demo_tripped and shorted == demo_shorted and
+        recovered == demo_recovered and bytes == demo_bytes);
+    sig.verify(body, pubk) catch {
+        if (!counts_match) return error.TamperedReceipt;
+        return error.BadSignature;
+    };
+    if (!counts_match) return error.TamperedReceipt;
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "ARP_VERIFY_OK reqs={d} ok={d} retried={d} tripped={d} " ++
+            "shorted={d} recov={d} bytes={d} ed25519=1\n",
+        .{ requests, succeeded, retried, tripped, shorted, recovered, bytes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn check_dig(a: *const [32]u8, b: *const [32]u8) ProxyError!void {
+    if (!std.mem.eql(u8, a, b)) return error.DigestMismatch;
+}
+
+fn run_selftest() ProxyError!void {
+    var refused: u32 = 0;
+
+    // 1. ZeroBase
+    if (RetryPolicy.init(0, 16, 3, 3)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroBase) return e;
+        refused += 1;
+    }
+    // 2. MaxBelowBase
+    if (RetryPolicy.init(8, 4, 3, 3)) |_| return error.KernelFailed else |e| {
+        if (e != error.MaxBelowBase) return e;
+        refused += 1;
+    }
+    // 3. ZeroAttempts
+    if (RetryPolicy.init(2, 16, 0, 3)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroAttempts) return e;
+        refused += 1;
+    }
+    const pol = try RetryPolicy.init(2, 16, 3, 3);
+    const b0 = try pol.backoff_ms(0, 1464);
+    const b1 = try pol.backoff_ms(1, 1464);
+    if (b0 < 2 or b0 > 16 or b1 < 4 or b1 > 16) return error.KernelFailed;
+
+    // 4. AttemptOverflow
+    if (pol.backoff_ms(3, 1464)) |_| return error.KernelFailed else |e| {
+        if (e != error.AttemptOverflow) return e;
+        refused += 1;
+    }
+    // 5. ZeroThreshold
+    if (CircuitBreaker.init(0, 20)) |_| return error.KernelFailed else |e| {
+        if (e != error.ZeroThreshold) return e;
+        refused += 1;
+    }
+    // 6. BudgetExhausted
+    var bud = RetryBudget.init(2);
+    try bud.consume();
+    try bud.consume();
+    if (bud.consume()) |_| return error.KernelFailed else |e| {
+        if (e != error.BudgetExhausted) return e;
+        refused += 1;
+    }
+    // 7. CircuitOpen + 8. ClockRegressed
+    var cb = try CircuitBreaker.init(2, 20);
+    if (cb.on_failure(100)) return error.KernelFailed;
+    if (!cb.on_failure(100)) return error.KernelFailed;
+    if (cb.admit(110)) |_| return error.KernelFailed else |e| {
+        if (e != error.CircuitOpen) return e;
+        refused += 1;
+    }
+    if (cb.admit(90)) |_| return error.KernelFailed else |e| {
+        if (e != error.ClockRegressed) return e;
+        refused += 1;
+    }
+    const probe = try cb.admit(125);
+    if (!probe or !cb.on_success()) return error.KernelFailed;
+
+    // 9. DigestMismatch
+    var d1: [32]u8 = @splat(3);
+    var d2: [32]u8 = @splat(7);
+    if (check_dig(&d1, &d2)) |_| return error.KernelFailed else |e| {
+        if (e != error.DigestMismatch) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    var hb: [2]u8 = undefined;
+    if (hex_decode("00ZZ", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("ARP_SELFTEST_OK base_ms=2 cap_ms=16 budget=4 refusals=10\n");
+}
+
+fn run_demo(path: []const u8) ProxyError!void {
+    const res = try run_live_proxy();
+    try write_receipt(path, &res);
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "ARP_OK reqs={d} ok={d} retried={d} tripped={d} " ++
+            "shorted={d} recov={d} bytes={d} mono_ok=1\n",
+        .{
+            res.requests,
+            res.succeeded,
+            res.retried,
+            res.tripped,
+            res.shorted,
+            res.recovered,
+            res.bytes,
+        },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn run_main(init: std.process.Init) ProxyError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "ARP_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "ARP_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

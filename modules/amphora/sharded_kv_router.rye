@@ -1,0 +1,1203 @@
+//! Amphora Zero-`-lc` Consistent-Hash 3-Shard Loopback TCP KV Router!
+//!
+//! Stamp: `20261207.042000` | Gemini 1338 | Orbit 40 | Bion #547
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 3-shard Linux loopback TCP KV cluster with live `SIGKILL` failover:
+//!   1. Builds a deterministic SHA3-256 virtual-node consistent-hash ring
+//!      (`3` shards x `16` vnodes = `48` ring slots) assigning distinct
+//!      `(primary, replica)` shard pairs to `24` canonical keys.
+//!   2. Forks `3` real OS shard processes listening on ephemeral loopback TCP
+//!      ports with `epoll`, replicating all `24` PUT writes to primary &
+//!      replica with SHA3-256 write acknowledgments and `24/24` healthy reads.
+//!   3. Sends real `SIGKILL` to `shard 0` (`WIFSIGNALED` reaped, `ECONNREFUSED`
+//!      dead probe), then proves `24/24` degraded reads succeed via automatic
+//!      replica fallback (`drops=0`), byte-identical atomic Ed25519 receipt,
+//!      and `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const router_version = "20261207.042000";
+pub const max_path_len: usize = 200;
+pub const default_shards: u32 = 3;
+pub const max_shards: usize = 6;
+pub const default_vnodes: u32 = 16;
+pub const max_vnodes: usize = 32;
+pub const default_keys: u32 = 24;
+pub const max_keys: usize = 48;
+pub const max_ring_slots: usize = max_shards * max_vnodes;
+pub const max_shard_entries: usize = 64;
+
+const tag_listen: u64 = 1;
+const tag_stop: u64 = 2;
+
+const op_put: u8 = 1;
+const op_get: u8 = 2;
+
+pub const RouterError = error{
+    BadArgs,
+    BadPath,
+    BadShardCount,
+    BadKeyCount,
+    BadVnodeCount,
+    RouteCollision,
+    SpreadFailed,
+    BadReply,
+    AckMismatch,
+    ValueMismatch,
+    FailoverFailed,
+    DeadProbeFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    SocketFailed,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const RouterConfig = struct {
+    shards: u32,
+    vnodes: u32,
+    keys: u32,
+
+    pub fn canonical() RouterConfig {
+        return .{
+            .shards = default_shards,
+            .vnodes = default_vnodes,
+            .keys = default_keys,
+        };
+    }
+
+    pub fn validate(self: *const RouterConfig) RouterError!void {
+        if (self.shards < 3 or self.shards > max_shards) {
+            return error.BadShardCount;
+        }
+        if (self.vnodes == 0 or self.vnodes > max_vnodes) {
+            return error.BadVnodeCount;
+        }
+        if (self.keys < 6 or self.keys > max_keys) {
+            return error.BadKeyCount;
+        }
+    }
+};
+
+pub const RingSlot = struct {
+    token: u64,
+    shard: u32,
+};
+
+pub const RoutePair = struct {
+    primary: u32,
+    replica: u32,
+};
+
+pub const HashRing = struct {
+    shards: u32,
+    vnodes: u32,
+    count: usize,
+    slots: [max_ring_slots]RingSlot,
+
+    pub fn init(shards: u32, vnodes: u32) RouterError!HashRing {
+        if (shards < 2 or shards > max_shards) return error.RouteCollision;
+        if (vnodes == 0 or vnodes > max_vnodes) return error.BadVnodeCount;
+        var ring = HashRing{
+            .shards = shards,
+            .vnodes = vnodes,
+            .count = 0,
+            .slots = undefined,
+        };
+        var sid: u32 = 0;
+        while (sid < shards) : (sid += 1) {
+            var vn: u32 = 0;
+            while (vn < vnodes) : (vn += 1) {
+                ring.slots[ring.count] = .{
+                    .token = vnode_token(sid, vn),
+                    .shard = sid,
+                };
+                ring.count += 1;
+            }
+        }
+        // Insertion sort by ascending (token, shard)
+        var idx: usize = 1;
+        while (idx < ring.count) : (idx += 1) {
+            const cur = ring.slots[idx];
+            var pos: usize = idx;
+            while (pos > 0) {
+                const prev = ring.slots[pos - 1];
+                const after = (prev.token > cur.token) or
+                    (prev.token == cur.token and prev.shard > cur.shard);
+                if (!after) break;
+                ring.slots[pos] = prev;
+                pos -= 1;
+            }
+            ring.slots[pos] = cur;
+        }
+        return ring;
+    }
+
+    pub fn route(self: *const HashRing, key: []const u8) RouterError!RoutePair {
+        if (self.count == 0 or self.shards < 2) return error.RouteCollision;
+        const kt = key_token(key);
+        var start: usize = 0;
+        var found = false;
+        for (0..self.count) |pos| {
+            if (self.slots[pos].token >= kt) {
+                start = pos;
+                found = true;
+                break;
+            }
+        }
+        if (!found) start = 0;
+        const prim = self.slots[start].shard;
+        var step: usize = 1;
+        while (step < self.count) : (step += 1) {
+            const cand = self.slots[(start + step) % self.count].shard;
+            if (cand != prim) {
+                return .{ .primary = prim, .replica = cand };
+            }
+        }
+        return error.RouteCollision;
+    }
+};
+
+pub const RouterReport = struct {
+    shards: u32,
+    vnodes: u32,
+    keys: u32,
+    replicated: u32,
+    healthy_reads: u32,
+    failover_reads: u32,
+    fallback_hits: u32,
+    killed_sig: u32,
+    dead_refused: u32,
+    clean_exits: u32,
+    spread_ok: u32,
+    kv_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) RouterError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn vnode_token(shard: u32, vn: u32) u64 {
+    var h = Sha3_256.init(.{});
+    h.update("SHARDKV-547-VN|");
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], shard, .little);
+    std.mem.writeInt(u32, buf[4..8], vn, .little);
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.mem.readInt(u64, out[0..8], .big);
+}
+
+fn key_token(key: []const u8) u64 {
+    var h = Sha3_256.init(.{});
+    h.update("SHARDKV-547-KEY|");
+    h.update(key);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.mem.readInt(u64, out[0..8], .big);
+}
+
+pub fn put_ack_digest(
+    shard: u32,
+    key: []const u8,
+    val: []const u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("SHARDKV-547-ACK|");
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, shard, .little);
+    h.update(&b4);
+    h.update("|");
+    h.update(key);
+    h.update("|");
+    h.update(val);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) RouterError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) RouterError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) RouterError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() RouterError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("SHARDKV-547-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const RouterReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("SHARDKV-547-ROOT|");
+    h.update(router_version);
+    var buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.shards, .little);
+    std.mem.writeInt(u32, buf[4..8], r.vnodes, .little);
+    std.mem.writeInt(u32, buf[8..12], r.keys, .little);
+    std.mem.writeInt(u32, buf[12..16], r.replicated, .little);
+    std.mem.writeInt(u32, buf[16..20], r.healthy_reads, .little);
+    std.mem.writeInt(u32, buf[20..24], r.failover_reads, .little);
+    std.mem.writeInt(u32, buf[24..28], r.fallback_hits, .little);
+    std.mem.writeInt(u32, buf[28..32], r.killed_sig, .little);
+    std.mem.writeInt(u32, buf[32..36], r.dead_refused, .little);
+    std.mem.writeInt(u32, buf[36..40], r.clean_exits, .little);
+    std.mem.writeInt(u32, buf[40..44], r.spread_ok, .little);
+    h.update(&buf);
+    h.update(&r.kv_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *RouterReport) RouterError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const RouterReport) RouterError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const RouterReport, out: []u8) RouterError![]u8 {
+    var kv_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.kv_root, &kv_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.sharded_kv_router 1\n" ++
+            "version {s}\n" ++
+            "shards {d}\n" ++
+            "vnodes {d}\n" ++
+            "keys {d}\n" ++
+            "replicated {d}\n" ++
+            "healthy_reads {d}\n" ++
+            "failover_reads {d}\n" ++
+            "fallback_hits {d}\n" ++
+            "killed_sig {d}\n" ++
+            "dead_refused {d}\n" ++
+            "clean_exits {d}\n" ++
+            "spread_ok {d}\n" ++
+            "kv_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            router_version,
+            r.shards,
+            r.vnodes,
+            r.keys,
+            r.replicated,
+            r.healthy_reads,
+            r.failover_reads,
+            r.fallback_hits,
+            r.killed_sig,
+            r.dead_refused,
+            r.clean_exits,
+            r.spread_ok,
+            kv_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) RouterError!RouterReport {
+    var r: RouterReport = std.mem.zeroes(RouterReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.sharded_kv_router")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, router_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "shards")) {
+            r.shards = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "vnodes")) {
+            r.vnodes = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "keys")) {
+            r.keys = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "replicated")) {
+            r.replicated = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "healthy_reads")) {
+            r.healthy_reads = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "failover_reads")) {
+            r.failover_reads = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "fallback_hits")) {
+            r.fallback_hits = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "killed_sig")) {
+            r.killed_sig = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "dead_refused")) {
+            r.dead_refused = try parse_u32(v);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "clean_exits")) {
+            r.clean_exits = try parse_u32(v);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "spread_ok")) {
+            r.spread_ok = try parse_u32(v);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "kv_root")) {
+            try decode_hex(v, &r.kv_root);
+            seen_fields |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 12;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 13;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 14;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 15) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) RouterError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) RouterError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_exact_fd(fd: i32, out: []u8) RouterError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const RouterReport,
+) RouterError!void {
+    try validate_path(path);
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_slice = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_slice, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) RouterError!RouterReport {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+const BoundSock = struct {
+    fd: i32,
+    port: u16,
+};
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn bind_ephemeral_tcp() RouterError!BoundSock {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    var one: i32 = 1;
+    const so_ra = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one),
+        @sizeOf(i32),
+    );
+    if (linux.errno(so_ra) != .SUCCESS) return error.SocketFailed;
+
+    const sa = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+
+    var actual: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &slen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{
+        .fd = fd,
+        .port = std.mem.bigToNative(u16, actual.port),
+    };
+}
+
+const KvEntry = struct {
+    used: bool,
+    klen: u8,
+    vlen: u8,
+    key: [32]u8,
+    val: [64]u8,
+};
+
+fn table_put(
+    tab: *[max_shard_entries]KvEntry,
+    key: []const u8,
+    val: []const u8,
+) bool {
+    if (key.len == 0 or key.len > 32 or val.len > 64) return false;
+    for (tab) |*e| {
+        if (e.used and e.klen == key.len and
+            std.mem.eql(u8, e.key[0..e.klen], key))
+        {
+            e.vlen = @intCast(val.len);
+            @memcpy(e.val[0..val.len], val);
+            return true;
+        }
+    }
+    for (tab) |*e| {
+        if (!e.used) {
+            e.used = true;
+            e.klen = @intCast(key.len);
+            e.vlen = @intCast(val.len);
+            @memcpy(e.key[0..key.len], key);
+            @memcpy(e.val[0..val.len], val);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn table_get(
+    tab: *const [max_shard_entries]KvEntry,
+    key: []const u8,
+) ?[]const u8 {
+    for (tab) |*e| {
+        if (e.used and e.klen == key.len and
+            std.mem.eql(u8, e.key[0..e.klen], key))
+        {
+            return e.val[0..e.vlen];
+        }
+    }
+    return null;
+}
+
+fn handle_client_conn(
+    cfd: i32,
+    shard_id: u32,
+    tab: *[max_shard_entries]KvEntry,
+) void {
+    defer _ = linux.close(cfd);
+    var hdr: [5]u8 = undefined;
+    read_exact_fd(cfd, &hdr) catch return;
+    if (hdr[0] != 'S' or hdr[1] != 'K') return;
+    const op = hdr[2];
+    const klen: usize = hdr[3];
+    const vlen: usize = hdr[4];
+    if (klen == 0 or klen > 32 or vlen > 64) return;
+
+    var kbuf: [32]u8 = undefined;
+    read_exact_fd(cfd, kbuf[0..klen]) catch return;
+
+    if (op == op_put) {
+        var vbuf: [64]u8 = undefined;
+        read_exact_fd(cfd, vbuf[0..vlen]) catch return;
+        if (!table_put(tab, kbuf[0..klen], vbuf[0..vlen])) return;
+        const ack = put_ack_digest(shard_id, kbuf[0..klen], vbuf[0..vlen]);
+        var rep: [36]u8 = undefined;
+        rep[0] = 'O';
+        rep[1] = 'K';
+        rep[2] = 0;
+        rep[3] = @intCast(vlen);
+        @memcpy(rep[4..36], &ack);
+        write_all_fd(cfd, &rep) catch return;
+    } else if (op == op_get) {
+        if (table_get(tab, kbuf[0..klen])) |val| {
+            var rep: [68]u8 = undefined;
+            rep[0] = 'O';
+            rep[1] = 'K';
+            rep[2] = 1;
+            rep[3] = @intCast(val.len);
+            @memcpy(rep[4 .. 4 + val.len], val);
+            write_all_fd(cfd, rep[0 .. 4 + val.len]) catch return;
+        } else {
+            const miss = [4]u8{ 'M', 'S', 0, 0 };
+            write_all_fd(cfd, &miss) catch return;
+        }
+    }
+}
+
+fn shard_worker_main(shard_id: u32, ready_wr: i32, stop_rd: i32) noreturn {
+    const bs = bind_ephemeral_tcp() catch linux.exit_group(11);
+    const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(ep_rc) != .SUCCESS) linux.exit_group(12);
+    const epfd: i32 = @intCast(ep_rc);
+
+    var ev_l = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = tag_listen },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        bs.fd,
+        &ev_l,
+    )) != .SUCCESS) linux.exit_group(13);
+
+    var ev_s = linux.epoll_event{
+        .events = linux.EPOLL.IN | linux.EPOLL.HUP,
+        .data = .{ .u64 = tag_stop },
+    };
+    if (linux.errno(linux.epoll_ctl(
+        epfd,
+        linux.EPOLL.CTL_ADD,
+        stop_rd,
+        &ev_s,
+    )) != .SUCCESS) linux.exit_group(14);
+
+    // Send 2-byte big-endian port to parent barrier
+    var pbytes: [2]u8 = undefined;
+    std.mem.writeInt(u16, &pbytes, bs.port, .big);
+    write_all_fd(ready_wr, &pbytes) catch linux.exit_group(15);
+    _ = linux.close(ready_wr);
+
+    var tab: [max_shard_entries]KvEntry = std.mem.zeroes(
+        [max_shard_entries]KvEntry,
+    );
+    var evs: [8]linux.epoll_event = undefined;
+    var running = true;
+    while (running) {
+        const n_rc = linux.epoll_wait(epfd, &evs, 8, 2000);
+        const err = linux.errno(n_rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) break;
+        const n: usize = @intCast(n_rc);
+        for (evs[0..n]) |ev| {
+            if (ev.data.u64 == tag_stop) {
+                running = false;
+                break;
+            }
+            if (ev.data.u64 == tag_listen) {
+                const c_rc = linux.accept4(
+                    bs.fd,
+                    null,
+                    null,
+                    linux.SOCK.CLOEXEC,
+                );
+                if (linux.errno(c_rc) == .SUCCESS) {
+                    handle_client_conn(@intCast(c_rc), shard_id, &tab);
+                }
+            }
+        }
+    }
+    _ = linux.close(stop_rd);
+    _ = linux.close(epfd);
+    _ = linux.close(bs.fd);
+    linux.exit_group(0);
+}
+
+fn tcp_connect(port: u16) RouterError!i32 {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    const c_rc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(c_rc) != .SUCCESS) return error.SocketFailed;
+    return fd;
+}
+
+fn probe_port_refused(port: u16) bool {
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_rc = linux.socket(linux.AF.INET, stype, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return false;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    const sa = loopback_addr(port);
+    const c_rc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    return linux.errno(c_rc) == .CONNREFUSED;
+}
+
+fn client_put(
+    port: u16,
+    shard_id: u32,
+    key: []const u8,
+    val: []const u8,
+) RouterError!void {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+
+    var frame: [101]u8 = undefined;
+    frame[0] = 'S';
+    frame[1] = 'K';
+    frame[2] = op_put;
+    frame[3] = @intCast(key.len);
+    frame[4] = @intCast(val.len);
+    @memcpy(frame[5 .. 5 + key.len], key);
+    @memcpy(frame[5 + key.len .. 5 + key.len + val.len], val);
+    try write_all_fd(fd, frame[0 .. 5 + key.len + val.len]);
+
+    var rep: [36]u8 = undefined;
+    try read_exact_fd(fd, &rep);
+    if (rep[0] != 'O' or rep[1] != 'K' or rep[3] != val.len) {
+        return error.BadReply;
+    }
+    const want = put_ack_digest(shard_id, key, val);
+    if (!std.mem.eql(u8, rep[4..36], &want)) return error.AckMismatch;
+}
+
+fn client_get(port: u16, key: []const u8, out: *[64]u8) RouterError!usize {
+    const fd = try tcp_connect(port);
+    defer _ = linux.close(fd);
+
+    var frame: [37]u8 = undefined;
+    frame[0] = 'S';
+    frame[1] = 'K';
+    frame[2] = op_get;
+    frame[3] = @intCast(key.len);
+    frame[4] = 0;
+    @memcpy(frame[5 .. 5 + key.len], key);
+    try write_all_fd(fd, frame[0 .. 5 + key.len]);
+
+    var hdr: [4]u8 = undefined;
+    try read_exact_fd(fd, &hdr);
+    if (hdr[0] != 'O' or hdr[1] != 'K' or hdr[2] != 1) return error.BadReply;
+    const vlen: usize = hdr[3];
+    if (vlen > 64) return error.BadReply;
+    try read_exact_fd(fd, out[0..vlen]);
+    return vlen;
+}
+
+pub fn run_live_router(cfg: RouterConfig) RouterError!RouterReport {
+    try cfg.validate();
+    const ring = try HashRing.init(cfg.shards, cfg.vnodes);
+
+    var stop_pipe: [2]i32 = .{ -1, -1 };
+    const p_cl = linux.O{ .CLOEXEC = true };
+    if (linux.errno(linux.pipe2(&stop_pipe, p_cl)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    var stop_wr_open = true;
+    defer {
+        if (stop_wr_open) _ = linux.close(stop_pipe[1]);
+        _ = linux.close(stop_pipe[0]);
+    }
+
+    var pids: [max_shards]linux.pid_t = @splat(0);
+    var ports: [max_shards]u16 = @splat(0);
+    var alive: [max_shards]bool = @splat(false);
+
+    for (0..cfg.shards) |sid| {
+        var rpipe: [2]i32 = .{ -1, -1 };
+        if (linux.errno(linux.pipe2(&rpipe, p_cl)) != .SUCCESS) {
+            return error.KernelFailed;
+        }
+        const frc = linux.fork();
+        if (linux.errno(frc) != .SUCCESS) {
+            _ = linux.close(rpipe[0]);
+            _ = linux.close(rpipe[1]);
+            return error.KernelFailed;
+        }
+        if (frc == 0) {
+            _ = linux.close(rpipe[0]);
+            _ = linux.close(stop_pipe[1]);
+            shard_worker_main(@intCast(sid), rpipe[1], stop_pipe[0]);
+        }
+        _ = linux.close(rpipe[1]);
+        pids[sid] = @intCast(frc);
+        alive[sid] = true;
+        var pbytes: [2]u8 = undefined;
+        read_exact_fd(rpipe[0], &pbytes) catch {
+            _ = linux.close(rpipe[0]);
+            return error.KernelFailed;
+        };
+        _ = linux.close(rpipe[0]);
+        ports[sid] = std.mem.readInt(u16, &pbytes, .big);
+    }
+
+    var kv_h = Sha3_256.init(.{});
+    kv_h.update("SHARDKV-547-KVROOT|");
+    var pcounts: [max_shards]u32 = @splat(0);
+    var replicated: u32 = 0;
+
+    // Phase A: Replicated PUT writes to primary & replica across all 24 keys!
+    for (0..cfg.keys) |kidx| {
+        var kbuf: [24]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&kbuf, "grain.kv.{d:0>2}", .{kidx}) catch {
+            return error.IoFailed;
+        };
+        const val = std.fmt.bufPrint(
+            &vbuf,
+            "amphora-val-547-{d:0>2}",
+            .{kidx},
+        ) catch return error.IoFailed;
+
+        const rp = try ring.route(key);
+        assert(rp.primary != rp.replica);
+        try client_put(ports[rp.primary], rp.primary, key, val);
+        try client_put(ports[rp.replica], rp.replica, key, val);
+        pcounts[rp.primary] += 1;
+        replicated += 1;
+
+        var meta: [8]u8 = undefined;
+        std.mem.writeInt(u32, meta[0..4], rp.primary, .little);
+        std.mem.writeInt(u32, meta[4..8], rp.replica, .little);
+        kv_h.update(key);
+        kv_h.update("=");
+        kv_h.update(val);
+        kv_h.update(&meta);
+    }
+
+    var distinct_prim: u32 = 0;
+    for (0..cfg.shards) |sid| {
+        if (pcounts[sid] > 0) distinct_prim += 1;
+    }
+    if (distinct_prim < cfg.shards) return error.SpreadFailed;
+
+    // Phase B: Healthy primary GET reads across all 24 keys!
+    var healthy_reads: u32 = 0;
+    for (0..cfg.keys) |kidx| {
+        var kbuf: [24]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&kbuf, "grain.kv.{d:0>2}", .{kidx}) catch {
+            return error.IoFailed;
+        };
+        const want = std.fmt.bufPrint(
+            &vbuf,
+            "amphora-val-547-{d:0>2}",
+            .{kidx},
+        ) catch return error.IoFailed;
+        const rp = try ring.route(key);
+        var got: [64]u8 = undefined;
+        const glen = try client_get(ports[rp.primary], key, &got);
+        if (!std.mem.eql(u8, got[0..glen], want)) return error.ValueMismatch;
+        healthy_reads += 1;
+    }
+
+    // Phase C: Real SIGKILL of shard 0 + reap + ECONNREFUSED dead probe!
+    if (linux.errno(linux.kill(pids[0], linux.SIG.KILL)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    var kstatus: i32 = 0;
+    const w0 = linux.waitpid(pids[0], &kstatus, 0);
+    if (linux.errno(w0) != .SUCCESS) return error.KernelFailed;
+    alive[0] = false;
+    const sig_num: u32 = @as(u32, @bitCast(kstatus)) & 0x7f;
+    if (sig_num != @intFromEnum(linux.SIG.KILL)) return error.FailoverFailed;
+    if (!probe_port_refused(ports[0])) return error.DeadProbeFailed;
+
+    // Phase D: Degraded GET reads across all 24 keys with automatic fallback!
+    var failover_reads: u32 = 0;
+    var fallback_hits: u32 = 0;
+    for (0..cfg.keys) |kidx| {
+        var kbuf: [24]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&kbuf, "grain.kv.{d:0>2}", .{kidx}) catch {
+            return error.IoFailed;
+        };
+        const want = std.fmt.bufPrint(
+            &vbuf,
+            "amphora-val-547-{d:0>2}",
+            .{kidx},
+        ) catch return error.IoFailed;
+        const rp = try ring.route(key);
+        var got: [64]u8 = undefined;
+        const glen = client_get(ports[rp.primary], key, &got) catch blk: {
+            fallback_hits += 1;
+            break :blk try client_get(ports[rp.replica], key, &got);
+        };
+        if (!std.mem.eql(u8, got[0..glen], want)) return error.ValueMismatch;
+        failover_reads += 1;
+    }
+    if (fallback_hits != pcounts[0] or fallback_hits == 0) {
+        return error.FailoverFailed;
+    }
+
+    // Phase E: Clean EPOLLHUP shutdown of surviving shards 1..N-1!
+    _ = linux.close(stop_pipe[1]);
+    stop_wr_open = false;
+    var clean_exits: u32 = 0;
+    for (1..cfg.shards) |sid| {
+        var ws: i32 = 0;
+        const wrc = linux.waitpid(pids[sid], &ws, 0);
+        const wu: u32 = @bitCast(ws);
+        if (linux.errno(wrc) == .SUCCESS and (wu & 0x7f) == 0 and
+            ((wu >> 8) & 0xff) == 0)
+        {
+            clean_exits += 1;
+        }
+    }
+    if (clean_exits != cfg.shards - 1) return error.KernelFailed;
+
+    var kv_root: [32]u8 = undefined;
+    kv_h.final(&kv_root);
+
+    var report = RouterReport{
+        .shards = cfg.shards,
+        .vnodes = cfg.vnodes,
+        .keys = cfg.keys,
+        .replicated = replicated,
+        .healthy_reads = healthy_reads,
+        .failover_reads = failover_reads,
+        .fallback_hits = fallback_hits,
+        .killed_sig = 1,
+        .dead_refused = 1,
+        .clean_exits = clean_exits,
+        .spread_ok = 1,
+        .kv_root = kv_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&report);
+    return report;
+}
+
+fn expect_err(res: anytype, want: RouterError) RouterError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() RouterError!void {
+    const rep = try run_live_router(RouterConfig.canonical());
+    try verify_report_sig(&rep);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+    // 1..6 Config validation refusals
+    var c1 = RouterConfig.canonical();
+    c1.shards = 2;
+    try expect_err(c1.validate(), error.BadShardCount);
+    refusals += 1;
+
+    var c2 = RouterConfig.canonical();
+    c2.shards = 7;
+    try expect_err(c2.validate(), error.BadShardCount);
+    refusals += 1;
+
+    var c3 = RouterConfig.canonical();
+    c3.keys = 5;
+    try expect_err(c3.validate(), error.BadKeyCount);
+    refusals += 1;
+
+    var c4 = RouterConfig.canonical();
+    c4.keys = 99;
+    try expect_err(c4.validate(), error.BadKeyCount);
+    refusals += 1;
+
+    var c5 = RouterConfig.canonical();
+    c5.vnodes = 0;
+    try expect_err(c5.validate(), error.BadVnodeCount);
+    refusals += 1;
+
+    var c6 = RouterConfig.canonical();
+    c6.vnodes = 33;
+    try expect_err(c6.validate(), error.BadVnodeCount);
+    refusals += 1;
+
+    // 7..8 Path refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(validate_path("/tmp/bad\npath"), error.BadPath);
+    refusals += 1;
+
+    // 9..10 Hex decoder refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+
+    // 11..12 Receipt format & missing field refusals
+    try expect_err(parse_receipt("bad.header 1\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt("grain.sharded_kv_router 1\nversion 20261207.042000\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    // 13 Tampered receipt body refusal
+    var tamp = rep;
+    tamp.fallback_hits += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    // 14 Bad Ed25519 signature refusal
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    // 15 Single-shard consistent-hash route collision refusal
+    try expect_err(HashRing.init(1, 8), error.RouteCollision);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "SHARD_KV_SELFTEST_OK shards={d} keys={d} repl={d} " ++
+            "ok_rd={d} fo_rd={d} fb={d} kill={d} dead={d} exits={d} " ++
+            "refusals={d} root={s}\n",
+        .{
+            rep.shards,
+            rep.keys,
+            rep.replicated,
+            rep.healthy_reads,
+            rep.failover_reads,
+            rep.fallback_hits,
+            rep.killed_sig,
+            rep.dead_refused,
+            rep.clean_exits,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: sharded_kv_router selftest | --demo <receipt.kyri> | " ++
+            "--verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) RouterError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_router(RouterConfig.canonical());
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "SHARD_KV_OK shards={d} keys={d} repl={d} ok_rd={d} " ++
+                "fo_rd={d} fb={d} kill={d} dead={d} exits={d} atomic=1 " ++
+                "root={s}\n",
+            .{
+                rep.shards,
+                rep.keys,
+                rep.replicated,
+                rep.healthy_reads,
+                rep.failover_reads,
+                rep.fallback_hits,
+                rep.killed_sig,
+                rep.dead_refused,
+                rep.clean_exits,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "SHARD_KV_VERIFY_OK shards={d} keys={d} fo_rd={d} fb={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rep.shards,
+                rep.keys,
+                rep.failover_reads,
+                rep.fallback_hits,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

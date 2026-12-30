@@ -1,0 +1,671 @@
+//! modules/resonance/soundnotice/soundnotice_375_soak.rye -- 8-Core 375-Peer
+//! Resonance Soundnotice Hardware Consent & `secureZero` PCM Ring Soak.
+//!
+//! Stamp: `20261206.023800`
+//! Ring 4 (`modules/resonance/soundnotice`) reaching downward to Ring 0
+//! (`tally_region.rye -> ../../tally/region.rye`, zero climbs). Packs `15`
+//! Studios x `25` Civic Voice Rooms (`375` rooms total) inside a `131,072 B`
+//! Ring-0 Tally `Region` across `8` Oregon OS threads, enforcing all three
+//! hardware consent gates (mic VDD shutter, bystander lamp, two-party consent)
+//! ahead of bounded `64`-sample `i16` PCM capture and immediate
+//! `std.crypto.secureZero` full PCM wipe verified `0x00`, `fwd == rev` folds,
+//! `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts, and
+//! `8 + 3` named refusals (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const version = "20261206.023800";
+const nl: u8 = 10;
+
+pub const num_studios: usize = 15;
+pub const rooms_per_studio: usize = 25;
+pub const total_rooms: usize = num_studios * rooms_per_studio; // 375
+pub const pcm_cap: usize = 64;
+pub const chunk_len: usize = 32;
+pub const pcm_ring_bytes: u64 = pcm_cap * @sizeOf(i16); // 128 B
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const SoundnoticeSoakError = error{
+    HardwareShutterOpen,
+    BystanderBeaconOff,
+    TwoPartyConsentMissing,
+    EmptyChunk,
+    ChunkTooLarge,
+    ResidueInRam,
+    AccountingDrift,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const CaptureGate = struct {
+    hw_mic_vdd_closed: bool,
+    bystander_lamp_lit: bool,
+    two_party_acknowledged: bool,
+};
+
+pub const SoundRoom = struct {
+    pcm: [pcm_cap]i16,
+    samples_captured: u64,
+    bytes_wiped: u64,
+    sessions: u32,
+    captured: u32,
+    refused: u32,
+    write_pos: u16,
+    studio: u16,
+    room_id: u16,
+    pad: u16,
+};
+
+pub const StudioBook = struct {
+    studio: u16,
+    sessions_total: u32,
+    captured_total: u32,
+    refused_total: u32,
+    samples_total: u64,
+    bytes_wiped_total: u64,
+    frame_fold: [32]u8,
+    studio_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) SoundnoticeSoakError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].s_start != next or lanes[i].s_end <= lanes[i].s_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].s_end;
+    }
+    if (next != num_studios) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+fn soundnotice_keypair() Ed25519.KeyPair {
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-resonance-375-soundnotice-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn verify_pcm_zero(pcm: []const i16) SoundnoticeSoakError!void {
+    for (pcm) |s| {
+        if (s != 0) return error.ResidueInRam;
+    }
+}
+
+pub fn capture_and_digest(
+    room: *SoundRoom,
+    gate: CaptureGate,
+    samples: []const i16,
+) SoundnoticeSoakError![32]u8 {
+    if (!gate.hw_mic_vdd_closed) return error.HardwareShutterOpen;
+    if (!gate.bystander_lamp_lit) return error.BystanderBeaconOff;
+    if (!gate.two_party_acknowledged) return error.TwoPartyConsentMissing;
+    if (samples.len == 0) return error.EmptyChunk;
+    if (samples.len > pcm_cap) return error.ChunkTooLarge;
+
+    var h = Sha3_256.init(.{});
+    h.update("grain-soundnotice-pcm-frame-v1");
+    mix_u64_le(&h, room.studio);
+    mix_u64_le(&h, room.room_id);
+    for (samples) |s| {
+        room.pcm[room.write_pos] = s;
+        room.write_pos = @intCast((@as(usize, room.write_pos) + 1) % pcm_cap);
+        room.samples_captured += 1;
+        var sb: [2]u8 = undefined;
+        std.mem.writeInt(i16, &sb, s, .little);
+        h.update(&sb);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn release_and_forget(room: *SoundRoom) SoundnoticeSoakError!void {
+    std.crypto.secureZero(i16, &room.pcm);
+    room.write_pos = 0;
+    try verify_pcm_zero(&room.pcm);
+    room.bytes_wiped += pcm_ring_bytes;
+}
+
+fn fill_wave(
+    studio_idx: usize,
+    room_idx: usize,
+    round: u32,
+    out: *[chunk_len]i16,
+) void {
+    var i: usize = 0;
+    while (i < chunk_len) : (i += 1) {
+        const phase: i32 = @intCast(
+            ((studio_idx * 17 + room_idx * 11 + round * 7 + i * 3) % 64),
+        );
+        out[i] = @intCast((phase - 32) * 160);
+    }
+}
+
+fn init_studio(
+    studio_idx: usize,
+    rooms: []SoundRoom,
+    book: *StudioBook,
+) void {
+    assert(rooms.len == rooms_per_studio);
+    var p: usize = 0;
+    while (p < rooms_per_studio) : (p += 1) {
+        rooms[p] = .{
+            .pcm = @splat(0),
+            .samples_captured = 0,
+            .bytes_wiped = 0,
+            .sessions = 0,
+            .captured = 0,
+            .refused = 0,
+            .write_pos = 0,
+            .studio = @intCast(studio_idx),
+            .room_id = @intCast(studio_idx * rooms_per_studio + p),
+            .pad = 0,
+        };
+    }
+    book.* = .{
+        .studio = @intCast(studio_idx),
+        .sessions_total = 0,
+        .captured_total = 0,
+        .refused_total = 0,
+        .samples_total = 0,
+        .bytes_wiped_total = 0,
+        .frame_fold = @splat(0),
+        .studio_root = @splat(0),
+    };
+}
+
+fn closed_gate(round: u32) CaptureGate {
+    return switch (round % 3) {
+        0 => .{
+            .hw_mic_vdd_closed = false,
+            .bystander_lamp_lit = true,
+            .two_party_acknowledged = true,
+        },
+        1 => .{
+            .hw_mic_vdd_closed = true,
+            .bystander_lamp_lit = false,
+            .two_party_acknowledged = true,
+        },
+        else => .{
+            .hw_mic_vdd_closed = true,
+            .bystander_lamp_lit = true,
+            .two_party_acknowledged = false,
+        },
+    };
+}
+
+fn expected_gate_err(round: u32) SoundnoticeSoakError {
+    return switch (round % 3) {
+        0 => error.HardwareShutterOpen,
+        1 => error.BystanderBeaconOff,
+        else => error.TwoPartyConsentMissing,
+    };
+}
+
+fn run_studio(
+    studio_idx: usize,
+    rooms: []SoundRoom,
+    book: *StudioBook,
+    rounds: u32,
+) SoundnoticeSoakError!void {
+    assert(rooms.len == rooms_per_studio);
+    var wave: [chunk_len]i16 = undefined;
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+    const full_gate = CaptureGate{
+        .hw_mic_vdd_closed = true,
+        .bystander_lamp_lit = true,
+        .two_party_acknowledged = true,
+    };
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var p: usize = 0;
+        while (p < rooms_per_studio) : (p += 1) {
+            fill_wave(studio_idx, p, r, &wave);
+            rooms[p].sessions += 1;
+            if (((r + @as(u32, @intCast(p))) % 5) == 0) {
+                const res = capture_and_digest(
+                    &rooms[p],
+                    closed_gate(r),
+                    &wave,
+                );
+                if (res) |_| {
+                    return error.AccountingDrift;
+                } else |err| {
+                    if (err != expected_gate_err(r)) return err;
+                    try verify_pcm_zero(&rooms[p].pcm);
+                    rooms[p].refused += 1;
+                }
+            } else {
+                const dig = try capture_and_digest(
+                    &rooms[p],
+                    full_gate,
+                    &wave,
+                );
+                try release_and_forget(&rooms[p]);
+                rooms[p].captured += 1;
+                xor_fold(&fwd_fold, dig);
+            }
+        }
+    }
+
+    // Independent reverse-order verification proving fwd == rev.
+    var rev_room = SoundRoom{
+        .pcm = @splat(0),
+        .samples_captured = 0,
+        .bytes_wiped = 0,
+        .sessions = 0,
+        .captured = 0,
+        .refused = 0,
+        .write_pos = 0,
+        .studio = @intCast(studio_idx),
+        .room_id = 0,
+        .pad = 0,
+    };
+    r = rounds;
+    while (r > 0) {
+        r -= 1;
+        var p: usize = rooms_per_studio;
+        while (p > 0) {
+            p -= 1;
+            if (((r + @as(u32, @intCast(p))) % 5) != 0) {
+                fill_wave(studio_idx, p, r, &wave);
+                rev_room.room_id = @intCast(studio_idx * rooms_per_studio + p);
+                const dig = try capture_and_digest(
+                    &rev_room,
+                    full_gate,
+                    &wave,
+                );
+                try release_and_forget(&rev_room);
+                xor_fold(&rev_fold, dig);
+            }
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+
+    var sess_sum: u32 = 0;
+    var cap_sum: u32 = 0;
+    var ref_sum: u32 = 0;
+    var samp_sum: u64 = 0;
+    var wipe_sum: u64 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-soundnotice-studio-root-v1");
+    mix_u64_le(&h, studio_idx);
+    h.update(&fwd_fold);
+
+    var p: usize = 0;
+    while (p < rooms_per_studio) : (p += 1) {
+        try verify_pcm_zero(&rooms[p].pcm);
+        if (rooms[p].captured + rooms[p].refused != rooms[p].sessions) {
+            return error.AccountingDrift;
+        }
+        sess_sum += rooms[p].sessions;
+        cap_sum += rooms[p].captured;
+        ref_sum += rooms[p].refused;
+        samp_sum += rooms[p].samples_captured;
+        wipe_sum += rooms[p].bytes_wiped;
+        mix_u64_le(&h, rooms[p].room_id);
+        mix_u64_le(&h, rooms[p].samples_captured);
+        mix_u64_le(&h, rooms[p].bytes_wiped);
+    }
+
+    book.sessions_total = sess_sum;
+    book.captured_total = cap_sum;
+    book.refused_total = ref_sum;
+    book.samples_total = samp_sum;
+    book.bytes_wiped_total = wipe_sum;
+    book.frame_fold = fwd_fold;
+    h.final(&book.studio_root);
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    rooms: []SoundRoom,
+    books: []StudioBook,
+    rounds: u32,
+    err: ?SoundnoticeSoakError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var s: usize = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * rooms_per_studio;
+        run_studio(
+            s,
+            ctx.rooms[base .. base + rooms_per_studio],
+            &ctx.books[s],
+            ctx.rounds,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakSummary = struct {
+    sessions_total: u64,
+    captured_total: u64,
+    refused_total: u64,
+    samples_total: u64,
+    bytes_wiped_total: u64,
+    quorum_rooms: u32,
+    region_used: usize,
+    summary_root: [32]u8,
+};
+
+pub fn run_soak(rounds: u32, parallel: bool) SoundnoticeSoakError!SoakSummary {
+    try validate_lanes(&canonical_lanes);
+    const kp = soundnotice_keypair();
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    const book_bytes = reg.alloc(num_studios * @sizeOf(StudioBook)) catch
+        return error.AccountingDrift;
+    const room_bytes = reg.alloc(total_rooms * @sizeOf(SoundRoom)) catch
+        return error.AccountingDrift;
+    const books: []StudioBook = @alignCast(
+        std.mem.bytesAsSlice(StudioBook, book_bytes),
+    );
+    const rooms: []SoundRoom = @alignCast(
+        std.mem.bytesAsSlice(SoundRoom, room_bytes),
+    );
+    const region_used = reg.used();
+
+    var s: usize = 0;
+    while (s < num_studios) : (s += 1) {
+        const base = s * rooms_per_studio;
+        init_studio(s, rooms[base .. base + rooms_per_studio], &books[s]);
+    }
+
+    var ctxs: [num_lanes]WorkerCtx = undefined;
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        ctxs[i] = .{
+            .slice = canonical_lanes[i],
+            .rooms = rooms,
+            .books = books,
+            .rounds = rounds,
+            .err = null,
+        };
+    }
+
+    if (parallel) {
+        var threads: [num_lanes]std.Thread = undefined;
+        var sp: usize = 0;
+        while (sp < num_lanes) : (sp += 1) {
+            threads[sp] = std.Thread.spawn(
+                .{},
+                worker_main,
+                .{&ctxs[sp]},
+            ) catch return error.InvalidLanePartition;
+        }
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            threads[j].join();
+        }
+    } else {
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            worker_main(&ctxs[j]);
+        }
+    }
+
+    var k: usize = 0;
+    while (k < num_lanes) : (k += 1) {
+        if (ctxs[k].err) |e| return e;
+    }
+
+    var sess_total: u64 = 0;
+    var cap_total: u64 = 0;
+    var ref_total: u64 = 0;
+    var samp_total: u64 = 0;
+    var wipe_total: u64 = 0;
+    var quorum_rooms: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-resonance-375-soundnotice-summary-v1");
+    mix_u64_le(&h, rounds);
+
+    s = 0;
+    while (s < num_studios) : (s += 1) {
+        sess_total += books[s].sessions_total;
+        cap_total += books[s].captured_total;
+        ref_total += books[s].refused_total;
+        samp_total += books[s].samples_total;
+        wipe_total += books[s].bytes_wiped_total;
+        h.update(&books[s].studio_root);
+        var p: usize = 0;
+        while (p < rooms_per_studio) : (p += 1) {
+            if (rooms[s * rooms_per_studio + p].sessions == rounds) {
+                quorum_rooms += 1;
+            }
+        }
+    }
+    if (quorum_rooms != total_rooms) return error.QuorumShortfall;
+    if (cap_total + ref_total != sess_total) return error.AccountingDrift;
+
+    var summary_root: [32]u8 = undefined;
+    h.final(&summary_root);
+
+    const sig = kp.sign(&summary_root, null) catch
+        return error.InvalidReceiptSig;
+    sig.verify(&summary_root, kp.public_key) catch
+        return error.InvalidReceiptSig;
+
+    return .{
+        .sessions_total = sess_total,
+        .captured_total = cap_total,
+        .refused_total = ref_total,
+        .samples_total = samp_total,
+        .bytes_wiped_total = wipe_total,
+        .quorum_rooms = quorum_rooms,
+        .region_used = region_used,
+        .summary_root = summary_root,
+    };
+}
+
+fn expect_err(res: anytype, want: SoundnoticeSoakError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |got| {
+        if (got != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    var room = SoundRoom{
+        .pcm = @splat(0),
+        .samples_captured = 0,
+        .bytes_wiped = 0,
+        .sessions = 0,
+        .captured = 0,
+        .refused = 0,
+        .write_pos = 0,
+        .studio = 0,
+        .room_id = 0,
+        .pad = 0,
+    };
+    const wave = [_]i16{ 320, -320, 640, -640 };
+
+    // 1. Hardware mic VDD shutter open refused.
+    try expect_err(
+        capture_and_digest(&room, closed_gate(0), &wave),
+        error.HardwareShutterOpen,
+    );
+    refusals += 1;
+
+    // 2. Bystander beacon off refused.
+    try expect_err(
+        capture_and_digest(&room, closed_gate(1), &wave),
+        error.BystanderBeaconOff,
+    );
+    refusals += 1;
+
+    // 3. Two-party consent missing refused.
+    try expect_err(
+        capture_and_digest(&room, closed_gate(2), &wave),
+        error.TwoPartyConsentMissing,
+    );
+    refusals += 1;
+
+    // 4. Empty PCM chunk refused.
+    const ok_g = CaptureGate{
+        .hw_mic_vdd_closed = true,
+        .bystander_lamp_lit = true,
+        .two_party_acknowledged = true,
+    };
+    try expect_err(
+        capture_and_digest(&room, ok_g, &[_]i16{}),
+        error.EmptyChunk,
+    );
+    refusals += 1;
+
+    // 5. Oversized PCM chunk (65 > 64) refused.
+    const big: [pcm_cap + 1]i16 = @splat(100);
+    try expect_err(
+        capture_and_digest(&room, ok_g, &big),
+        error.ChunkTooLarge,
+    );
+    refusals += 1;
+
+    // 6. Residual non-zero PCM sample detected as ResidueInRam.
+    room.pcm[7] = 1;
+    try expect_err(verify_pcm_zero(&room.pcm), error.ResidueInRam);
+    refusals += 1;
+
+    // 7. Broken 8-lane studio partition refused as InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].s_end = 1;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. 1-bit tamper on Ed25519 receipt sig refused as InvalidReceiptSig.
+    const kp = soundnotice_keypair();
+    var msg: [32]u8 = @splat(0x4b);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: SoundnoticeSoakError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch
+            break :blk error.InvalidReceiptSig;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidReceiptSig);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.captured_total != par.captured_total or
+        ser.refused_total != par.refused_total or
+        ser.bytes_wiped_total != par.bytes_wiped_total)
+    {
+        print("REFUSED AccountingDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: soundnotice_375_soak -- 375 rooms (15x25), {d} lanes, " ++
+            "{d} rounds, {d} sess ({d} cap/{d} gate-ref, {d} pcm, " ++
+            "{d} B wiped), region={d}/{d} B, fwd==rev, quorum={d}/375, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.sessions_total,
+            par.captured_total,
+            par.refused_total,
+            par.samples_total,
+            par.bytes_wiped_total,
+            par.region_used,
+            region_cap,
+            par.quorum_rooms,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

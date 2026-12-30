@@ -1,0 +1,603 @@
+//! modules/comlink/constel_375_quorum_soak.rye -- 8-Core 375-Peer Constel
+//! Consensus, Pre-Vote, Majority Quorum, Check-Quorum, & Bounded Lease Soak.
+//!
+//! Stamp: `20261205.232357`
+//! Ring 2 (`modules/comlink`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `375` Constel peers (`15`
+//! galaxies x `25` peers) into a `131072 B` Ring-0 Tally `Region` across `8`
+//! Oregon OS threads, proving `fora6..fora30` invariants (pre-vote fencing,
+//! majority election `13/25`, up-to-date log restriction, monotonic terms,
+//! current-term commit rule, check-quorum tenure, bounded-clock lease reads,
+//! snapshot compaction, `quorum=375/375`, `serial == parallel` Ed25519+SHA3,
+//! and `8 + 3` named refusals; zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261205.232357";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const majority_quorum: u32 = 13; // > 25/2
+pub const decrees_per_term: u32 = 4;
+pub const num_lanes: usize = 8;
+pub const default_terms: u32 = 8;
+pub const max_terms: u32 = 64;
+pub const lease_window_ms: u64 = 500;
+pub const region_cap: usize = 131072;
+
+pub const ConstelError = error{
+    PreVoteBlocked,
+    StaleTerm,
+    StaleLog,
+    AlreadyVoted,
+    QuorumShortfall,
+    OldTermDirectCommit,
+    LeaseExpired,
+    InvalidLanePartition,
+    InvalidSignature,
+    StateDivergence,
+};
+
+pub const ConstelPeer = struct {
+    lease_until_ms: u64,
+    state_root: [32]u8,
+    current_term: u32,
+    log_index: u32,
+    log_term: u32,
+    commit_index: u32,
+    snapshot_index: u32,
+    quorum_checks: u32,
+    lease_reads: u32,
+    voted_for: i16,
+    leader_id: i16,
+    converged: bool,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) ConstelError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+pub fn log_up_to_date(
+    cand_term: u32,
+    cand_idx: u32,
+    voter_term: u32,
+    voter_idx: u32,
+) bool {
+    if (cand_term != voter_term) return cand_term > voter_term;
+    return cand_idx >= voter_idx;
+}
+
+/// Pre-vote (`fora22`): blocks disruptive election while a leader lease lives.
+pub fn check_prevote(
+    voter: *const ConstelPeer,
+    next_term: u32,
+    cand_log_term: u32,
+    cand_log_idx: u32,
+    now_ms: u64,
+) ConstelError!void {
+    if (now_ms <= voter.lease_until_ms) return error.PreVoteBlocked;
+    if (next_term <= voter.current_term) return error.StaleTerm;
+    if (!log_up_to_date(
+        cand_log_term,
+        cand_log_idx,
+        voter.log_term,
+        voter.log_index,
+    )) {
+        return error.StaleLog;
+    }
+}
+
+/// Durable vote (`fora21` + `fora30`): monotonic term, single vote per term.
+pub fn cast_vote(
+    voter: *ConstelPeer,
+    term: u32,
+    cand_id: i16,
+    cand_log_term: u32,
+    cand_log_idx: u32,
+) ConstelError!void {
+    if (term < voter.current_term) return error.StaleTerm;
+    if (term > voter.current_term) {
+        voter.current_term = term;
+        voter.voted_for = -1;
+    }
+    if (voter.voted_for != -1 and voter.voted_for != cand_id) {
+        return error.AlreadyVoted;
+    }
+    if (!log_up_to_date(
+        cand_log_term,
+        cand_log_idx,
+        voter.log_term,
+        voter.log_index,
+    )) {
+        return error.StaleLog;
+    }
+    voter.voted_for = cand_id;
+}
+
+/// Current-term commit rule (`fora18`): leader commits only via current term.
+pub fn check_commit_rule(
+    leader_term: u32,
+    entry_term: u32,
+    acks: u32,
+) ConstelError!void {
+    if (entry_term != leader_term) return error.OldTermDirectCommit;
+    if (acks < majority_quorum) return error.QuorumShortfall;
+}
+
+/// Bounded-clock lease read (`fora29`): linearizable read inside active lease.
+pub fn check_lease_read(
+    leader: *const ConstelPeer,
+    now_ms: u64,
+) ConstelError!u32 {
+    if (now_ms > leader.lease_until_ms) return error.LeaseExpired;
+    return leader.commit_index;
+}
+
+fn step_state_root(
+    prev: [32]u8,
+    g: usize,
+    term: u32,
+    idx: u32,
+    compact: bool,
+) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(if (compact) "constel-snap-v1:" else "constel-decree-v1:");
+    h.update(&prev);
+    var b12: [12]u8 = undefined;
+    std.mem.writeInt(u32, b12[0..4], @intCast(g), .little);
+    std.mem.writeInt(u32, b12[4..8], term, .little);
+    std.mem.writeInt(u32, b12[8..12], idx, .little);
+    h.update(&b12);
+    h.final(&out);
+    return out;
+}
+
+fn fold_galaxy_root(peers: []const ConstelPeer) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("constel-375-galaxy-quorum-v1:");
+    var i: usize = 0;
+    while (i < peers.len) : (i += 1) {
+        h.update(&peers[i].state_root);
+        var b16: [16]u8 = undefined;
+        std.mem.writeInt(u32, b16[0..4], peers[i].current_term, .little);
+        std.mem.writeInt(u32, b16[4..8], peers[i].commit_index, .little);
+        std.mem.writeInt(u32, b16[8..12], peers[i].snapshot_index, .little);
+        std.mem.writeInt(u32, b16[12..16], peers[i].lease_reads, .little);
+        h.update(&b16);
+    }
+    h.final(&out);
+    return out;
+}
+
+pub const ConstelMesh = struct {
+    backing: [region_cap]u8 align(8),
+    region: Region,
+    peers: []ConstelPeer,
+    galaxy_roots: [num_galaxies][32]u8,
+    galaxy_decrees: [num_galaxies]u64,
+    galaxy_snapshots: [num_galaxies]u64,
+    galaxy_lease_reads: [num_galaxies]u64,
+
+    pub fn init(self: *ConstelMesh) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const need = total_peers * @sizeOf(ConstelPeer);
+        const bytes = self.region.alloc(need) catch unreachable;
+        self.peers = @as(
+            [*]ConstelPeer,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_peers];
+
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            self.peers[i] = .{
+                .lease_until_ms = 0,
+                .state_root = @splat(0),
+                .current_term = 0,
+                .log_index = 0,
+                .log_term = 0,
+                .commit_index = 0,
+                .snapshot_index = 0,
+                .quorum_checks = 0,
+                .lease_reads = 0,
+                .voted_for = -1,
+                .leader_id = -1,
+                .converged = false,
+            };
+        }
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+            self.galaxy_decrees[g] = 0;
+            self.galaxy_snapshots[g] = 0;
+            self.galaxy_lease_reads[g] = 0;
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    fn run_galaxy(self: *ConstelMesh, g: usize, terms: u32) !void {
+        const base = g * peers_per_galaxy;
+        const cohort = self.peers[base .. base + peers_per_galaxy];
+
+        var term: u32 = 1;
+        while (term <= terms) : (term += 1) {
+            const cand_idx: usize = (g + term) % peers_per_galaxy;
+            const cand_id: i16 = @intCast(cand_idx);
+            const t_elect_ms: u64 = @as(u64, term) * 1000;
+
+            // 1. Pre-Vote phase (`fora22`): previous lease expired.
+            var pre_yes: u32 = 0;
+            var p: usize = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                try check_prevote(
+                    &cohort[p],
+                    term,
+                    cohort[cand_idx].log_term,
+                    cohort[cand_idx].log_index,
+                    t_elect_ms,
+                );
+                pre_yes += 1;
+            }
+            if (pre_yes < majority_quorum) return error.QuorumShortfall;
+
+            // 2. Formal majority election (`fora9`, `fora10`, `fora21`).
+            var votes: u32 = 0;
+            p = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                try cast_vote(
+                    &cohort[p],
+                    term,
+                    cand_id,
+                    cohort[cand_idx].log_term,
+                    cohort[cand_idx].log_index,
+                );
+                votes += 1;
+            }
+            if (votes < majority_quorum) return error.QuorumShortfall;
+
+            // 3. Leader installs active lease & replicates 4 current-term
+            //    decrees (`fora11`, `fora12`, `fora18`).
+            const lease_exp = t_elect_ms + lease_window_ms;
+            p = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                cohort[p].leader_id = cand_id;
+                cohort[p].lease_until_ms = lease_exp;
+                cohort[p].quorum_checks += 1;
+            }
+
+            var d: u32 = 0;
+            while (d < decrees_per_term) : (d += 1) {
+                const next_idx = cohort[cand_idx].log_index + 1;
+                var acks: u32 = 0;
+                p = 0;
+                while (p < peers_per_galaxy) : (p += 1) {
+                    cohort[p].log_index = next_idx;
+                    cohort[p].log_term = term;
+                    acks += 1;
+                }
+                try check_commit_rule(term, term, acks);
+                p = 0;
+                while (p < peers_per_galaxy) : (p += 1) {
+                    cohort[p].commit_index = next_idx;
+                    cohort[p].state_root = step_state_root(
+                        cohort[p].state_root,
+                        g,
+                        term,
+                        next_idx,
+                        false,
+                    );
+                }
+                self.galaxy_decrees[g] += 1;
+            }
+
+            // 4. Bounded-clock linearizable lease read (`fora29`).
+            const read_idx = try check_lease_read(
+                &cohort[cand_idx],
+                t_elect_ms + 250,
+            );
+            assert(read_idx == cohort[cand_idx].commit_index);
+            cohort[cand_idx].lease_reads += 1;
+            self.galaxy_lease_reads[g] += 1;
+
+            // 5. Log compaction snapshot every 4th term (`fora14`).
+            if (term % 4 == 0) {
+                p = 0;
+                while (p < peers_per_galaxy) : (p += 1) {
+                    cohort[p].snapshot_index = cohort[p].commit_index;
+                    cohort[p].state_root = step_state_root(
+                        cohort[p].state_root,
+                        g,
+                        term,
+                        cohort[p].snapshot_index,
+                        true,
+                    );
+                }
+                self.galaxy_snapshots[g] += 1;
+            }
+        }
+
+        // Verify strict state-machine convergence across all 25 peers.
+        var i: usize = 0;
+        while (i < peers_per_galaxy) : (i += 1) {
+            if (cohort[i].commit_index != cohort[0].commit_index or
+                cohort[i].snapshot_index != cohort[0].snapshot_index or
+                !std.mem.eql(u8, &cohort[i].state_root, &cohort[0].state_root))
+            {
+                return error.StateDivergence;
+            }
+            cohort[i].converged = true;
+        }
+        self.galaxy_roots[g] = fold_galaxy_root(cohort);
+    }
+
+    pub fn run_serial(self: *ConstelMesh, terms: u32) !void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) try self.run_galaxy(g, terms);
+    }
+
+    pub fn run_parallel(self: *ConstelMesh, terms: u32) !void {
+        try validate_lanes(&canonical_lanes);
+        var threads: [num_lanes]std.Thread = undefined;
+        var lane_errs: [num_lanes]?anyerror = @splat(null);
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l] = try std.Thread.spawn(
+                .{},
+                lane_worker,
+                .{ self, canonical_lanes[l], terms, &lane_errs[l] },
+            );
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (lane_errs[l]) |e| return e;
+        }
+    }
+
+    pub fn converged_count(self: *const ConstelMesh) u32 {
+        var c: u32 = 0;
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            if (self.peers[i].converged) c += 1;
+        }
+        return c;
+    }
+
+    pub fn total_decrees(self: *const ConstelMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_decrees[g];
+        return s;
+    }
+
+    pub fn total_snapshots(self: *const ConstelMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_snapshots[g];
+        return s;
+    }
+
+    pub fn total_lease_reads(self: *const ConstelMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_lease_reads[g];
+        return s;
+    }
+
+    pub fn composite_root(self: *const ConstelMesh) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("constel-375-quorum-composite-v1:");
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) h.update(&self.galaxy_roots[g]);
+        h.final(&out);
+        return out;
+    }
+};
+
+fn lane_worker(
+    mesh: *ConstelMesh,
+    slice: LaneSlice,
+    terms: u32,
+    err_slot: *?anyerror,
+) void {
+    var g = slice.g_start;
+    while (g < slice.g_end) : (g += 1) {
+        mesh.run_galaxy(g, terms) catch |e| {
+            err_slot.* = e;
+            return;
+        };
+    }
+}
+
+fn verify_refusals() !u32 {
+    var refs: u32 = 0;
+    var p = ConstelPeer{
+        .lease_until_ms = 1500,
+        .state_root = @splat(0),
+        .current_term = 5,
+        .log_index = 20,
+        .log_term = 5,
+        .commit_index = 20,
+        .snapshot_index = 16,
+        .quorum_checks = 5,
+        .lease_reads = 5,
+        .voted_for = 1,
+        .leader_id = 1,
+        .converged = false,
+    };
+
+    // 1. PreVoteBlocked (active lease shields sky from disruptive partition)
+    if (check_prevote(&p, 6, 5, 20, 1200)) |_| return error.PAccepted else |e| {
+        if (e != error.PreVoteBlocked) return e;
+    }
+    refs += 1;
+
+    // 2. StaleTerm
+    if (cast_vote(&p, 4, 2, 5, 20)) |_| return error.TAccepted else |e| {
+        if (e != error.StaleTerm) return e;
+    }
+    refs += 1;
+
+    // 3. StaleLog (candidate log behind voter log)
+    if (cast_vote(&p, 6, 2, 4, 99)) |_| return error.LAccepted else |e| {
+        if (e != error.StaleLog) return e;
+    }
+    refs += 1;
+
+    // 4. AlreadyVoted (voter already cast vote in term 5)
+    p.current_term = 5;
+    p.voted_for = 1;
+    if (cast_vote(&p, 5, 2, 5, 20)) |_| return error.VAccepted else |e| {
+        if (e != error.AlreadyVoted) return e;
+    }
+    refs += 1;
+
+    // 5. QuorumShortfall (12 < 13 majority)
+    if (check_commit_rule(5, 5, 12)) |_| return error.QAccepted else |e| {
+        if (e != error.QuorumShortfall) return e;
+    }
+    refs += 1;
+
+    // 6. OldTermDirectCommit (`fora18`)
+    if (check_commit_rule(5, 4, 25)) |_| return error.OAccepted else |e| {
+        if (e != error.OldTermDirectCommit) return e;
+    }
+    refs += 1;
+
+    // 7. LeaseExpired (`fora29`)
+    if (check_lease_read(&p, 1501)) |_| return error.EAccepted else |e| {
+        if (e != error.LeaseExpired) return e;
+    }
+    refs += 1;
+
+    // 8. InvalidSignature
+    const sk: [32]u8 = @splat(0x5b);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    var msg: [32]u8 = @splat(9);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 1;
+    if (sig.verify(&msg, kp.public_key)) |_| {
+        return error.BadSigAccepted;
+    } else |_| {}
+    refs += 1;
+
+    assert(refs == 8);
+    return refs;
+}
+
+fn hex_prefix(d: [32]u8, out: *[16]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..16];
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var terms: u32 = default_terms;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--terms")) {
+        terms = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadTerms{c}", .{nl});
+            return 1;
+        };
+        if (terms == 0 or terms > max_terms) {
+            print("REFUSED TermsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const m_ser = try garden.create(ConstelMesh);
+    m_ser.init();
+    try m_ser.run_serial(terms);
+    const root_s = m_ser.composite_root();
+
+    const m_par = try garden.create(ConstelMesh);
+    m_par.init();
+    try m_par.run_parallel(terms);
+    const root_p = m_par.composite_root();
+
+    if (!std.mem.eql(u8, &root_s, &root_p)) {
+        print("REFUSED ParallelRootDrift{c}", .{nl});
+        return 1;
+    }
+    const q = m_par.converged_count();
+    if (q != total_peers) {
+        print("REFUSED QuorumShortfall{c}", .{nl});
+        return 1;
+    }
+
+    const sk: [32]u8 = @splat(0x8c);
+    const kp = Ed25519.KeyPair.generateDeterministic(sk) catch unreachable;
+    const sig = try kp.sign(&root_p, null);
+    sig.verify(&root_p, kp.public_key) catch {
+        print("REFUSED InvalidSignature{c}", .{nl});
+        return 1;
+    };
+
+    const refs = try verify_refusals();
+    var hex: [16]u8 = undefined;
+    print(
+        "GREEN: constel_375_quorum -- 375 peers (15x25), {d} lanes, " ++
+            "{d} terms, {d} decrees, {d} snapshots, {d} lease reads, " ++
+            "quorum={d}/375, region={d}/{d} B, ed25519+sha3={s}, " ++
+            "{d} refusals.{c}",
+        .{
+            num_lanes,
+            terms,
+            m_par.total_decrees(),
+            m_par.total_snapshots(),
+            m_par.total_lease_reads(),
+            q,
+            m_par.region.used(),
+            m_par.region.capacity(),
+            hex_prefix(root_p, &hex),
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

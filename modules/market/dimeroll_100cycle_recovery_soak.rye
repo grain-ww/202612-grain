@@ -1,0 +1,570 @@
+//! modules/market/dimeroll_100cycle_recovery_soak.rye -- 8-Core 375-Peer
+//! Dimeroll 100-Cycle Crash-Recovery & SHA3-Chained WAL Replay Soak.
+//!
+//! Stamp: `20261205.221123`
+//! Packs `375` Dimeroll peers (`15` galaxies x `25` peers) and bounded WAL
+//! frames into a Ring-0 Tally `Region` (`131072 B`), drives `50` and `100`
+//! deterministic commit -> torn-write crash -> cold WAL replay cycles across
+//! `8` native Oregon OS threads (`std.Thread.spawn`, zero `-lc`, `<= 80` cols,
+//! pure 7-bit ASCII), proves `drift == 0` across all `6` Mycelium tokens
+//! (`225,000,000` units), `recovered == live` byte-for-byte on every cycle,
+//! `serial == parallel` Ed25519 + SHA3-256 seals, and `8 + 3` named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261205.221123";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_tokens: usize = 6; // NALA, WOOD, WOV, AEGE, DAR, ORE
+pub const num_lanes: usize = 8;
+pub const init_balance: u64 = 100_000;
+pub const expected_per_tok: u64 = init_balance * total_peers; // 37.5M
+pub const expected_total: u64 = expected_per_tok * num_tokens; // 225.0M
+pub const entries_per_cycle: usize = 12; // 180 committed/cycle -> 18k/100 cyc
+pub const default_cycles: u32 = 50;
+pub const max_cycles: u32 = 200;
+pub const region_cap: usize = 131072;
+
+pub const RecoveryError = error{
+    ZeroAmount,
+    SelfTransfer,
+    InvalidToken,
+    InsufficientFunds,
+    CorruptWalChain,
+    TornEntryNotSealed,
+    InvalidLanePartition,
+    InvalidSignature,
+    RecoveryMismatch,
+    ConservationDrift,
+};
+
+pub const PeerVault = struct {
+    bal: [num_tokens]u64,
+    tx_count: u32,
+    recoveries: u32,
+};
+
+pub const WalEntry = struct {
+    seq: u32,
+    from: u16,
+    to: u16,
+    tok: u8,
+    sealed: bool,
+    amount: u64,
+    prev_hash: [32]u8,
+    entry_hash: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) RecoveryError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+fn entry_digest(e: *const WalEntry) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("dimeroll-wal-v1:");
+    h.update(&e.prev_hash);
+    var hdr: [17]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], e.seq, .little);
+    std.mem.writeInt(u16, hdr[4..6], e.from, .little);
+    std.mem.writeInt(u16, hdr[6..8], e.to, .little);
+    hdr[8] = e.tok;
+    std.mem.writeInt(u64, hdr[9..17], e.amount, .little);
+    h.update(&hdr);
+    h.final(&out);
+    return out;
+}
+
+pub fn validate_entry(
+    e: *const WalEntry,
+    expected_prev: *const [32]u8,
+) RecoveryError!void {
+    if (!e.sealed) return error.TornEntryNotSealed;
+    if (e.amount == 0) return error.ZeroAmount;
+    if (e.from == e.to) return error.SelfTransfer;
+    if (e.tok >= num_tokens) return error.InvalidToken;
+    if (!std.mem.eql(u8, &e.prev_hash, expected_prev)) {
+        return error.CorruptWalChain;
+    }
+    const want = entry_digest(e);
+    if (!std.mem.eql(u8, &e.entry_hash, &want)) {
+        return error.CorruptWalChain;
+    }
+}
+
+fn apply_transfer(
+    vaults: []PeerVault,
+    from_local: usize,
+    to_local: usize,
+    tok: usize,
+    amount: u64,
+) RecoveryError!void {
+    if (amount == 0) return error.ZeroAmount;
+    if (from_local == to_local) return error.SelfTransfer;
+    if (tok >= num_tokens) return error.InvalidToken;
+    if (vaults[from_local].bal[tok] < amount) return error.InsufficientFunds;
+    vaults[from_local].bal[tok] -= amount;
+    vaults[to_local].bal[tok] += amount;
+    vaults[from_local].tx_count += 1;
+    vaults[to_local].tx_count += 1;
+}
+
+pub const RecoveryWorld = struct {
+    backing: [region_cap]u8,
+    region: Region,
+    peers: []PeerVault,
+    galaxy_roots: [num_galaxies][32]u8,
+    galaxy_committed: [num_galaxies]u32,
+    galaxy_torn_discarded: [num_galaxies]u32,
+
+    pub fn init(self: *RecoveryWorld) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const bytes = self.region.alloc(total_peers * @sizeOf(PeerVault))
+            catch unreachable;
+        self.peers = @as(
+            [*]PeerVault,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_peers];
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                self.peers[i].bal[t] = init_balance;
+            }
+            self.peers[i].tx_count = 0;
+            self.peers[i].recoveries = 0;
+        }
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+            self.galaxy_committed[g] = 0;
+            self.galaxy_torn_discarded[g] = 0;
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    fn run_galaxy(self: *RecoveryWorld, g: usize, cycles: u32) !void {
+        const base = g * peers_per_galaxy;
+        const live = self.peers[base .. base + peers_per_galaxy];
+
+        // Durable checkpoint snapshot + cold recovery mirror on stack.
+        var ckpt: [peers_per_galaxy]PeerVault = undefined;
+        var replay: [peers_per_galaxy]PeerVault = undefined;
+        var wal: [entries_per_cycle + 1]WalEntry = undefined;
+
+        var chain: [32]u8 = @splat(0);
+        var gh = Sha3_256.init(.{});
+        gh.update("dimeroll-genesis-v1:");
+        var gb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &gb, @intCast(g), .little);
+        gh.update(&gb);
+        gh.final(&chain);
+
+        var seq: u32 = 1;
+        var cyc: u32 = 0;
+        while (cyc < cycles) : (cyc += 1) {
+            // 1. Capture pre-cycle durable checkpoint + chain head.
+            @memcpy(&ckpt, live);
+            const ckpt_chain = chain;
+
+            // 2. Commit `entries_per_cycle` SHA3-chained WAL entries.
+            var k: usize = 0;
+            while (k < entries_per_cycle) : (k += 1) {
+                const seed = (@as(u64, g) * 2654435761) ^
+                    (@as(u64, cyc) * 40503) ^ (@as(u64, k) * 97);
+                const from_l: usize = @intCast(seed % peers_per_galaxy);
+                const step: usize = @intCast(
+                    1 + ((seed >> 5) % (peers_per_galaxy - 1)),
+                );
+                const to_l: usize = (from_l + step) % peers_per_galaxy;
+                const tok: usize = @intCast((seed >> 11) % num_tokens);
+                const amt: u64 = 10 + ((seed >> 15) % 90);
+
+                var ent = WalEntry{
+                    .seq = seq,
+                    .from = @intCast(from_l),
+                    .to = @intCast(to_l),
+                    .tok = @intCast(tok),
+                    .sealed = true,
+                    .amount = amt,
+                    .prev_hash = chain,
+                    .entry_hash = @splat(0),
+                };
+                ent.entry_hash = entry_digest(&ent);
+                try validate_entry(&ent, &chain);
+                try apply_transfer(live, from_l, to_l, tok, amt);
+                wal[k] = ent;
+                chain = ent.entry_hash;
+                seq += 1;
+                self.galaxy_committed[g] += 1;
+            }
+
+            // 3. Inject deterministic torn/unsealed crash tail frame!
+            wal[entries_per_cycle] = .{
+                .seq = seq,
+                .from = 0,
+                .to = 1,
+                .tok = 0,
+                .sealed = false,
+                .amount = 777,
+                .prev_hash = chain,
+                .entry_hash = @splat(0xde),
+            };
+
+            // 4. Simulated crash: wipe replay mirror to checkpoint & replay!
+            @memcpy(&replay, &ckpt);
+            var r_chain = ckpt_chain;
+            var j: usize = 0;
+            while (j < entries_per_cycle + 1) : (j += 1) {
+                if (validate_entry(&wal[j], &r_chain)) |_| {
+                    try apply_transfer(
+                        &replay,
+                        wal[j].from,
+                        wal[j].to,
+                        wal[j].tok,
+                        wal[j].amount,
+                    );
+                    r_chain = wal[j].entry_hash;
+                } else |err| {
+                    if (err == error.TornEntryNotSealed and
+                        j == entries_per_cycle)
+                    {
+                        self.galaxy_torn_discarded[g] += 1;
+                        break;
+                    }
+                    return err;
+                }
+            }
+
+            // 5. Verify byte-for-byte recovery equality with live state!
+            if (!std.mem.eql(u8, &r_chain, &chain)) {
+                return error.RecoveryMismatch;
+            }
+            var p: usize = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                if (!std.mem.eql(u64, &replay[p].bal, &live[p].bal) or
+                    replay[p].tx_count != live[p].tx_count)
+                {
+                    return error.RecoveryMismatch;
+                }
+                live[p].recoveries += 1;
+            }
+        }
+
+        // Seal final deterministic per-galaxy SHA3-256 root.
+        var rh = Sha3_256.init(.{});
+        rh.update("dimeroll-recovery-galaxy-v1:");
+        rh.update(&chain);
+        var p: usize = 0;
+        while (p < peers_per_galaxy) : (p += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                var b8: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b8, live[p].bal[t], .little);
+                rh.update(&b8);
+            }
+            var b4: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b4, live[p].recoveries, .little);
+            rh.update(&b4);
+        }
+        rh.final(&self.galaxy_roots[g]);
+    }
+
+    pub fn run_serial(self: *RecoveryWorld, cycles: u32) !void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            try self.run_galaxy(g, cycles);
+        }
+    }
+
+    pub fn run_parallel(self: *RecoveryWorld, cycles: u32) !void {
+        try validate_lanes(&canonical_lanes);
+        var threads: [num_lanes]std.Thread = undefined;
+        var lane_errs: [num_lanes]?anyerror = @splat(null);
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l] = try std.Thread.spawn(
+                .{},
+                lane_worker,
+                .{ self, canonical_lanes[l], cycles, &lane_errs[l] },
+            );
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l].join();
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (lane_errs[l]) |e| return e;
+        }
+    }
+
+    pub fn verify_conservation(self: *const RecoveryWorld) RecoveryError!u64 {
+        var totals: [num_tokens]u64 = @splat(0);
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                totals[t] += self.peers[i].bal[t];
+            }
+        }
+        var grand: u64 = 0;
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            if (totals[t] != expected_per_tok) return error.ConservationDrift;
+            grand += totals[t];
+        }
+        if (grand != expected_total) return error.ConservationDrift;
+        return grand;
+    }
+
+    pub fn composite_root(self: *const RecoveryWorld) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("dimeroll-100cycle-recovery-v1:");
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            h.update(&self.galaxy_roots[g]);
+        }
+        h.final(&out);
+        return out;
+    }
+
+    pub fn total_committed(self: *const RecoveryWorld) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_committed[g];
+        return s;
+    }
+
+    pub fn total_torn_discarded(self: *const RecoveryWorld) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_torn_discarded[g];
+        return s;
+    }
+};
+
+fn lane_worker(
+    world: *RecoveryWorld,
+    slice: LaneSlice,
+    cycles: u32,
+    err_slot: *?anyerror,
+) void {
+    var g = slice.g_start;
+    while (g < slice.g_end) : (g += 1) {
+        world.run_galaxy(g, cycles) catch |e| {
+            err_slot.* = e;
+            return;
+        };
+    }
+}
+
+fn verify_refusals() !u32 {
+    var refs: u32 = 0;
+    const prev: [32]u8 = @splat(7);
+    var v: [2]PeerVault = undefined;
+    for (&v) |*pv| {
+        pv.bal = @splat(100);
+        pv.tx_count = 0;
+        pv.recoveries = 0;
+    }
+
+    // 1. ZeroAmount
+    var e1 = WalEntry{
+        .seq = 1,
+        .from = 0,
+        .to = 1,
+        .tok = 0,
+        .sealed = true,
+        .amount = 0,
+        .prev_hash = prev,
+        .entry_hash = @splat(0),
+    };
+    e1.entry_hash = entry_digest(&e1);
+    if (validate_entry(&e1, &prev)) |_| return error.ZeroAccepted else |err| {
+        if (err != error.ZeroAmount) return err;
+    }
+    refs += 1;
+
+    // 2. SelfTransfer
+    var e2 = e1;
+    e2.amount = 10;
+    e2.to = 0;
+    e2.entry_hash = entry_digest(&e2);
+    if (validate_entry(&e2, &prev)) |_| return error.SelfAccepted else |err| {
+        if (err != error.SelfTransfer) return err;
+    }
+    refs += 1;
+
+    // 3. InvalidToken
+    var e3 = e1;
+    e3.amount = 10;
+    e3.tok = 9;
+    e3.entry_hash = entry_digest(&e3);
+    if (validate_entry(&e3, &prev)) |_| return error.TokAccepted else |err| {
+        if (err != error.InvalidToken) return err;
+    }
+    refs += 1;
+
+    // 4. InsufficientFunds
+    if (apply_transfer(&v, 0, 1, 0, 500)) |_| {
+        return error.OverdraftAccepted;
+    } else |err| {
+        if (err != error.InsufficientFunds) return err;
+    }
+    refs += 1;
+
+    // 5. CorruptWalChain
+    var e5 = e1;
+    e5.amount = 10;
+    e5.entry_hash = entry_digest(&e5);
+    e5.entry_hash[0] ^= 0xff;
+    if (validate_entry(&e5, &prev)) |_| return error.ChainAccepted else |err| {
+        if (err != error.CorruptWalChain) return err;
+    }
+    refs += 1;
+
+    // 6. TornEntryNotSealed
+    var e6 = e1;
+    e6.amount = 10;
+    e6.sealed = false;
+    e6.entry_hash = entry_digest(&e6);
+    if (validate_entry(&e6, &prev)) |_| return error.TornAccepted else |err| {
+        if (err != error.TornEntryNotSealed) return err;
+    }
+    refs += 1;
+
+    // 7. InvalidLanePartition
+    var bad_lanes = canonical_lanes;
+    bad_lanes[7].g_end = 14;
+    if (validate_lanes(&bad_lanes)) |_| return error.LaneAccepted else |err| {
+        if (err != error.InvalidLanePartition) return err;
+    }
+    refs += 1;
+
+    // 8. InvalidSignature
+    const seed: [32]u8 = @splat(0x42);
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+    var msg: [32]u8 = @splat(1);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 1;
+    if (sig.verify(&msg, kp.public_key)) |_| {
+        return error.BadSigAccepted;
+    } else |_| {}
+    refs += 1;
+
+    assert(refs == 8);
+    return refs;
+}
+
+fn hex_prefix(d: [32]u8, out: *[16]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..16];
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var cycles: u32 = default_cycles;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--cycles")) {
+        cycles = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadCycles{c}", .{nl});
+            return 1;
+        };
+        if (cycles == 0 or cycles > max_cycles) {
+            print("REFUSED CyclesOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const w_ser = try garden.create(RecoveryWorld);
+    w_ser.init();
+    try w_ser.run_serial(cycles);
+    const grand_s = try w_ser.verify_conservation();
+    const root_s = w_ser.composite_root();
+
+    const w_par = try garden.create(RecoveryWorld);
+    w_par.init();
+    try w_par.run_parallel(cycles);
+    const grand_p = try w_par.verify_conservation();
+    const root_p = w_par.composite_root();
+
+    if (!std.mem.eql(u8, &root_s, &root_p) or grand_s != grand_p) {
+        print("REFUSED ParallelRootDrift{c}", .{nl});
+        return 1;
+    }
+
+    const seed: [32]u8 = @splat(0x37);
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+    const sig = try kp.sign(&root_p, null);
+    sig.verify(&root_p, kp.public_key) catch {
+        print("REFUSED InvalidSignature{c}", .{nl});
+        return 1;
+    };
+
+    const refs = try verify_refusals();
+    var hex: [16]u8 = undefined;
+    print(
+        "GREEN: dimeroll_100cycle_recovery -- 375 peers (15x25), {d} lanes, " ++
+            "{d} cycles, {d} WAL committed, {d} torn discarded, " ++
+            "drift=0 ({d}), region={d}/{d} B, ed25519+sha3={s}, " ++
+            "{d} refusals.{c}",
+        .{
+            num_lanes,
+            cycles,
+            w_par.total_committed(),
+            w_par.total_torn_discarded(),
+            grand_p,
+            w_par.region.used(),
+            w_par.region.capacity(),
+            hex_prefix(root_p, &hex),
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

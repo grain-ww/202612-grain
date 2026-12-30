@@ -1,0 +1,770 @@
+//! 20261214.060200-est -- Crypto Post-Algebraic WOTS+ Merkle Signer (Ring 1).
+//!
+//! Pure hash-based Winternitz WOTS+ (`w=16`, `67` SHA3-256 chains = `64`
+//! message nibbles + `3` checksum nibbles) inside an `8`-leaf binary SHA3-256
+//! Merkle one-time signature tree (zero `-lc`, zero heap, zero curves):
+//!   1. Derives `8` independent one-time WOTS+ keypairs from a master seed via
+//!      domain-separated SHA3-256 and builds a 3-level Merkle root (`h=3`).
+//!   2. Enforces strict single-use leaf custody (`used_mask`, refusing reuse or
+//!      exhaustion) and wipes every secret chain element with `secureZero`.
+//!   3. Signs and verifies `7` distinct payloads with leaves `0..6`, then signs
+//!      the atomic `.kyri` receipt itself with leaf `7` (pure hash-based WOTS+
+//!      + 3-node Merkle auth path, verified via `--verify` with zero curves).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+
+const tree_height: usize = 3;
+const leaf_count: usize = 1 << tree_height; // 8 leaves
+const msg_chains: usize = 64; // 32 bytes * 2 nibbles
+const csum_chains: usize = 3; // max checksum 64*15 = 960 < 4096 = 16^3
+const total_chains: usize = msg_chains + csum_chains; // 67 chains
+const wots_steps: u8 = 15; // w - 1 where w = 16
+const sig_bytes: usize = total_chains * 32; // 2144 bytes
+const auth_bytes: usize = tree_height * 32; // 96 bytes
+const demo_tree_id: u32 = 626;
+
+const OtsError = error{
+    BadArgs,
+    LeafOutOfRange,
+    LeafAlreadyUsed,
+    TreeExhausted,
+    WrongMessage,
+    TamperedSigChain,
+    TamperedAuthPath,
+    WrongLeafIndex,
+    WrongRoot,
+    HexLength,
+    HexChar,
+    KernelFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const WotsSig = struct {
+    leaf: u8,
+    elems: [total_chains][32]u8,
+    auth: [tree_height][32]u8,
+};
+
+fn chain_step(
+    tree_id: u32,
+    leaf: u8,
+    chain_idx: u8,
+    step: u8,
+    val: *[32]u8,
+) void {
+    var h = Sha3.init(.{});
+    h.update("wots-step-v1|");
+    var hdr: [7]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], tree_id, .big);
+    hdr[4] = leaf;
+    hdr[5] = chain_idx;
+    hdr[6] = step;
+    h.update(&hdr);
+    h.update(val);
+    h.final(val);
+}
+
+fn chain_walk(
+    tree_id: u32,
+    leaf: u8,
+    chain_idx: u8,
+    start_step: u8,
+    steps: u8,
+    val: *[32]u8,
+) void {
+    var i: u8 = 0;
+    while (i < steps) : (i += 1) {
+        chain_step(tree_id, leaf, chain_idx, start_step + i, val);
+    }
+}
+
+fn derive_leaf_seed(
+    master: *const [32]u8,
+    tree_id: u32,
+    leaf: u8,
+    out: *[32]u8,
+) void {
+    var h = Sha3.init(.{});
+    h.update("wots-leaf-seed-v1|");
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], tree_id, .big);
+    hdr[4] = leaf;
+    h.update(&hdr);
+    h.update(master);
+    h.final(out);
+}
+
+fn derive_chain_sk(
+    leaf_seed: *const [32]u8,
+    chain_idx: u8,
+    out: *[32]u8,
+) void {
+    var h = Sha3.init(.{});
+    h.update("wots-chain-sk-v1|");
+    const cb = [1]u8{chain_idx};
+    h.update(&cb);
+    h.update(leaf_seed);
+    h.final(out);
+}
+
+fn msg_to_digits(msg: []const u8, digits: *[total_chains]u8) void {
+    var mh = Sha3.init(.{});
+    mh.update("wots-msg-digest-v1|");
+    mh.update(msg);
+    var dig: [32]u8 = undefined;
+    mh.final(&dig);
+
+    var csum: u32 = 0;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const hi: u8 = dig[i] >> 4;
+        const lo: u8 = dig[i] & 0x0f;
+        digits[i * 2] = hi;
+        digits[i * 2 + 1] = lo;
+        csum += (wots_steps - hi) + (wots_steps - lo);
+    }
+    digits[64] = @intCast((csum >> 8) & 0x0f);
+    digits[65] = @intCast((csum >> 4) & 0x0f);
+    digits[66] = @intCast(csum & 0x0f);
+}
+
+fn hash_leaf_pks(
+    tree_id: u32,
+    leaf: u8,
+    pks: *const [total_chains][32]u8,
+    out: *[32]u8,
+) void {
+    var h = Sha3.init(.{});
+    h.update("wots-merkle-leaf-v1|");
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], tree_id, .big);
+    hdr[4] = leaf;
+    h.update(&hdr);
+    var i: usize = 0;
+    while (i < total_chains) : (i += 1) {
+        h.update(&pks[i]);
+    }
+    h.final(out);
+}
+
+fn hash_parent(
+    tree_id: u32,
+    level: u8,
+    left: *const [32]u8,
+    right: *const [32]u8,
+    out: *[32]u8,
+) void {
+    var h = Sha3.init(.{});
+    h.update("wots-merkle-node-v1|");
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], tree_id, .big);
+    hdr[4] = level;
+    h.update(&hdr);
+    h.update(left);
+    h.update(right);
+    h.final(out);
+}
+
+fn ct_eql32(a: *const [32]u8, b: *const [32]u8) bool {
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+const MerkleTree = struct {
+    tree_id: u32,
+    master: [32]u8,
+    nodes: [2 * leaf_count][32]u8 = undefined, // 1-indexed heap: [1]=root
+    used_mask: u8 = 0,
+    wipes: u32 = 0,
+
+    fn init(tree_id: u32, seed: *const [32]u8) MerkleTree {
+        var self = MerkleTree{ .tree_id = tree_id, .master = seed.* };
+        var leaf: usize = 0;
+        while (leaf < leaf_count) : (leaf += 1) {
+            var lseed: [32]u8 = undefined;
+            derive_leaf_seed(&self.master, tree_id, @intCast(leaf), &lseed);
+            var pks: [total_chains][32]u8 = undefined;
+            var ci: usize = 0;
+            while (ci < total_chains) : (ci += 1) {
+                var sk: [32]u8 = undefined;
+                derive_chain_sk(&lseed, @intCast(ci), &sk);
+                pks[ci] = sk;
+                chain_walk(
+                    tree_id,
+                    @intCast(leaf),
+                    @intCast(ci),
+                    0,
+                    wots_steps,
+                    &pks[ci],
+                );
+                std.crypto.secureZero(u8, &sk);
+                self.wipes += 1;
+            }
+            hash_leaf_pks(
+                tree_id,
+                @intCast(leaf),
+                &pks,
+                &self.nodes[leaf_count + leaf],
+            );
+            std.crypto.secureZero(u8, &lseed);
+            self.wipes += 1;
+        }
+        var idx: usize = leaf_count - 1;
+        while (idx >= 1) : (idx -= 1) {
+            const lvl: u8 = if (idx >= 4) 1 else if (idx >= 2) 2 else 3;
+            hash_parent(
+                tree_id,
+                lvl,
+                &self.nodes[idx * 2],
+                &self.nodes[idx * 2 + 1],
+                &self.nodes[idx],
+            );
+        }
+        return self;
+    }
+
+    fn root(self: *const MerkleTree) [32]u8 {
+        return self.nodes[1];
+    }
+
+    fn sign_leaf(
+        self: *MerkleTree,
+        leaf: u8,
+        msg: []const u8,
+        out_sig: *WotsSig,
+    ) OtsError!void {
+        if (self.used_mask == 0xff) return error.TreeExhausted;
+        if (leaf >= leaf_count) return error.LeafOutOfRange;
+        const bit: u8 = @as(u8, 1) << @intCast(leaf);
+        if ((self.used_mask & bit) != 0) return error.LeafAlreadyUsed;
+
+        var digits: [total_chains]u8 = undefined;
+        msg_to_digits(msg, &digits);
+
+        var lseed: [32]u8 = undefined;
+        derive_leaf_seed(&self.master, self.tree_id, leaf, &lseed);
+        out_sig.leaf = leaf;
+        var ci: usize = 0;
+        while (ci < total_chains) : (ci += 1) {
+            var sk: [32]u8 = undefined;
+            derive_chain_sk(&lseed, @intCast(ci), &sk);
+            out_sig.elems[ci] = sk;
+            chain_walk(
+                self.tree_id,
+                leaf,
+                @intCast(ci),
+                0,
+                digits[ci],
+                &out_sig.elems[ci],
+            );
+            std.crypto.secureZero(u8, &sk);
+            self.wipes += 1;
+        }
+        std.crypto.secureZero(u8, &lseed);
+        self.wipes += 1;
+
+        var pos: usize = leaf_count + @as(usize, leaf);
+        var lvl: usize = 0;
+        while (lvl < tree_height) : (lvl += 1) {
+            out_sig.auth[lvl] = self.nodes[pos ^ 1];
+            pos >>= 1;
+        }
+        self.used_mask |= bit;
+    }
+
+    fn wipe_master(self: *MerkleTree) void {
+        std.crypto.secureZero(u8, &self.master);
+        self.wipes += 1;
+    }
+};
+
+fn verify_sig(
+    tree_id: u32,
+    expected_root: *const [32]u8,
+    msg: []const u8,
+    sig: *const WotsSig,
+) bool {
+    if (sig.leaf >= leaf_count) return false;
+    var digits: [total_chains]u8 = undefined;
+    msg_to_digits(msg, &digits);
+
+    var pks: [total_chains][32]u8 = undefined;
+    var ci: usize = 0;
+    while (ci < total_chains) : (ci += 1) {
+        pks[ci] = sig.elems[ci];
+        const rem: u8 = wots_steps - digits[ci];
+        chain_walk(tree_id, sig.leaf, @intCast(ci), digits[ci], rem, &pks[ci]);
+    }
+
+    var cur: [32]u8 = undefined;
+    hash_leaf_pks(tree_id, sig.leaf, &pks, &cur);
+
+    var idx: usize = sig.leaf;
+    var lvl: usize = 0;
+    while (lvl < tree_height) : (lvl += 1) {
+        var next: [32]u8 = undefined;
+        const plvl: u8 = @intCast(lvl + 1);
+        if ((idx & 1) == 0) {
+            hash_parent(tree_id, plvl, &cur, &sig.auth[lvl], &next);
+        } else {
+            hash_parent(tree_id, plvl, &sig.auth[lvl], &cur, &next);
+        }
+        cur = next;
+        idx >>= 1;
+    }
+    return ct_eql32(&cur, expected_root);
+}
+
+fn demo_master_seed() [32]u8 {
+    var h = Sha3.init(.{});
+    h.update("grain-crypto-wots-merkle-ots-bion-626-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return seed;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const digits = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < src.len) : (idx += 1) {
+        dst[idx * 2] = digits[src[idx] >> 4];
+        dst[idx * 2 + 1] = digits[src[idx] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) OtsError!void {
+    if (src.len != dst.len * 2) return error.HexLength;
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const hi = hex_nibble(src[idx * 2]) orelse return error.HexChar;
+        const lo = hex_nibble(src[idx * 2 + 1]) orelse return error.HexChar;
+        dst[idx] = (hi << 4) | lo;
+    }
+}
+
+fn write_atomic(path: []const u8, data: []const u8) OtsError!void {
+    if (path.len + 5 >= 256) return error.IoFailed;
+    var tmp_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len .. path.len + 4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const ztmp: [*:0]const u8 = @ptrCast(&tmp_buf);
+    const zdst: [*:0]const u8 = @ptrCast(&dst_buf);
+
+    const orc = linux.open(
+        ztmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(wrc) != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(ztmp, zdst)) != .SUCCESS) {
+        _ = linux.unlink(ztmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_all(path: []const u8, out: []u8) OtsError![]const u8 {
+    if (path.len >= 255) return error.IoFailed;
+    var pbuf: [256]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const zp: [*:0]const u8 = @ptrCast(&pbuf);
+    const orc = linux.open(zp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rrc = linux.read(fd, out[total..].ptr, out.len - total);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return out[0..total];
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg[off..].ptr, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS) break;
+        off += rc;
+    }
+}
+
+fn receipt_body(
+    leaves: u32,
+    signed: u32,
+    chains: u32,
+    wipes: u32,
+    root_hex: []const u8,
+    ledger_hex: []const u8,
+    buf: []u8,
+) OtsError![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "format crypto-wots-merkle-ots-v1\n" ++
+            "counts {d} {d} {d} {d}\n" ++
+            "root {s}\n" ++
+            "ledger {s}\n",
+        .{ leaves, signed, chains, wipes, root_hex, ledger_hex },
+    ) catch error.IoFailed;
+}
+
+fn run_demo(path: []const u8) OtsError!void {
+    const seed = demo_master_seed();
+    var tree = MerkleTree.init(demo_tree_id, &seed);
+    const root_val = tree.root();
+
+    var lh = Sha3.init(.{});
+    lh.update("wots-demo-ledger-v1|");
+    lh.update(&root_val);
+
+    var leaf: u8 = 0;
+    while (leaf < 7) : (leaf += 1) {
+        var mbuf: [64]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &mbuf,
+            "grain-post-algebraic-civic-message-{d}",
+            .{leaf},
+        ) catch return error.IoFailed;
+        var sig: WotsSig = undefined;
+        try tree.sign_leaf(leaf, msg, &sig);
+        if (!verify_sig(demo_tree_id, &root_val, msg, &sig)) {
+            return error.KernelFailed;
+        }
+        lh.update(&sig.elems[0]);
+        lh.update(&sig.elems[total_chains - 1]);
+    }
+    var ledger: [32]u8 = undefined;
+    lh.final(&ledger);
+
+    // Leaf 7 signs the receipt itself; total wipes = 544 + 544 + 1 = 1089
+    const expected_wipes: u32 = tree.wipes + @as(u32, total_chains) + 2;
+    var rh: [64]u8 = undefined;
+    var lgh: [64]u8 = undefined;
+    const rs = hex_encode(&root_val, &rh);
+    const lgs = hex_encode(&ledger, &lgh);
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        leaf_count,
+        8,
+        total_chains,
+        expected_wipes,
+        rs,
+        lgs,
+        &bbuf,
+    );
+
+    var rsig: WotsSig = undefined;
+    try tree.sign_leaf(7, body, &rsig);
+    tree.wipe_master();
+    if (tree.wipes != expected_wipes or tree.used_mask != 0xff) {
+        return error.KernelFailed;
+    }
+    if (!verify_sig(demo_tree_id, &root_val, body, &rsig)) {
+        return error.BadSignature;
+    }
+
+    var auth_hex: [auth_bytes * 2]u8 = undefined;
+    const auth_flat: *const [auth_bytes]u8 = @ptrCast(&rsig.auth);
+    const as = hex_encode(auth_flat, &auth_hex);
+
+    var sig_hex: [sig_bytes * 2]u8 = undefined;
+    const sig_flat: *const [sig_bytes]u8 = @ptrCast(&rsig.elems);
+    const ss = hex_encode(sig_flat, &sig_hex);
+
+    var full: [6144]u8 = undefined;
+    const out = std.fmt.bufPrint(
+        &full,
+        "{s}leaf 7\nauth {s}\nsig {s}\n",
+        .{ body, as, ss },
+    ) catch return error.IoFailed;
+    try write_atomic(path, out);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "WOTS_OK leaves={d} signed=8 chains={d} wipes={d} curves=0\n",
+        .{ leaf_count, total_chains, tree.wipes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn verify_receipt(path: []const u8) OtsError!void {
+    var rbuf: [6144]u8 = undefined;
+    const raw = try read_all(path, &rbuf);
+
+    var fmt_ok = false;
+    var cnt_ok = false;
+    var leaves: u32 = 0;
+    var signed: u32 = 0;
+    var chains: u32 = 0;
+    var wipes: u32 = 0;
+    var leaf_id: u8 = 255;
+    var root_s: []const u8 = "";
+    var ledger_s: []const u8 = "";
+    var auth_s: []const u8 = "";
+    var sig_s: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "format crypto-wots-merkle-ots-v1")) {
+            fmt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "counts ")) {
+            var p = std.mem.splitScalar(u8, line[7..], ' ');
+            leaves = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            signed = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            chains = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            wipes = std.fmt.parseInt(u32, p.next() orelse "", 10) catch
+                return error.TamperedReceipt;
+            if (p.next() != null) return error.TamperedReceipt;
+            cnt_ok = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            root_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "ledger ")) {
+            ledger_s = line[7..];
+        } else if (std.mem.startsWith(u8, line, "leaf ")) {
+            leaf_id = std.fmt.parseInt(u8, line[5..], 10) catch
+                return error.TamperedReceipt;
+        } else if (std.mem.startsWith(u8, line, "auth ")) {
+            auth_s = line[5..];
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            sig_s = line[4..];
+        } else {
+            return error.TamperedReceipt;
+        }
+    }
+    if (!fmt_ok or !cnt_ok or root_s.len != 64 or ledger_s.len != 64) {
+        return error.TamperedReceipt;
+    }
+
+    var root_b: [32]u8 = undefined;
+    hex_decode(root_s, &root_b) catch return error.TamperedReceipt;
+    var rsig = WotsSig{
+        .leaf = leaf_id,
+        .elems = undefined,
+        .auth = undefined,
+    };
+    const auth_flat: *[auth_bytes]u8 = @ptrCast(&rsig.auth);
+    const sig_flat: *[sig_bytes]u8 = @ptrCast(&rsig.elems);
+    hex_decode(auth_s, auth_flat) catch return error.BadSignature;
+    hex_decode(sig_s, sig_flat) catch return error.BadSignature;
+
+    var bbuf: [512]u8 = undefined;
+    const body = try receipt_body(
+        leaves,
+        signed,
+        chains,
+        wipes,
+        root_s,
+        ledger_s,
+        &bbuf,
+    );
+    const expected_ok = (leaves == 8 and signed == 8 and chains == 67 and
+        wipes == 1089 and leaf_id == 7);
+    if (!verify_sig(demo_tree_id, &root_b, body, &rsig)) {
+        if (!expected_ok) return error.TamperedReceipt;
+        return error.BadSignature;
+    }
+    if (!expected_ok) return error.TamperedReceipt;
+
+    // Cross-check against pinned deterministic tree root
+    const seed = demo_master_seed();
+    var ref_tree = MerkleTree.init(demo_tree_id, &seed);
+    const exp_root = ref_tree.root();
+    ref_tree.wipe_master();
+    if (!ct_eql32(&root_b, &exp_root)) return error.BadSignature;
+
+    var out: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out,
+        "WOTS_VERIFY_OK leaves={d} signed={d} chains={d} wipes={d} " ++
+            "sha3_ots=1 curves=0\n",
+        .{ leaves, signed, chains, wipes },
+    ) catch return error.IoFailed;
+    write_stderr(msg);
+}
+
+fn check_verify(
+    tree_id: u32,
+    root_val: *const [32]u8,
+    msg: []const u8,
+    sig: *const WotsSig,
+    fail_err: OtsError,
+) OtsError!void {
+    if (!verify_sig(tree_id, root_val, msg, sig)) return fail_err;
+}
+
+fn run_selftest() OtsError!void {
+    var refused: u32 = 0;
+    const seed = demo_master_seed();
+    var tree = MerkleTree.init(demo_tree_id, &seed);
+    const r = tree.root();
+    var s0: WotsSig = undefined;
+
+    // 1. LeafOutOfRange
+    if (tree.sign_leaf(8, "x", &s0)) |_| return error.KernelFailed else |e| {
+        if (e != error.LeafOutOfRange) return e;
+        refused += 1;
+    }
+    try tree.sign_leaf(0, "alpha", &s0);
+    // 2. LeafAlreadyUsed
+    var s_dup: WotsSig = undefined;
+    if (tree.sign_leaf(0, "beta", &s_dup)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.LeafAlreadyUsed) return e;
+        refused += 1;
+    }
+    // Spend remaining leaves 1..7 to prove TreeExhausted
+    var li: u8 = 1;
+    while (li < leaf_count) : (li += 1) {
+        var st: WotsSig = undefined;
+        try tree.sign_leaf(li, "fill", &st);
+    }
+    // 3. TreeExhausted
+    if (tree.sign_leaf(0, "extra", &s_dup)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.TreeExhausted) return e;
+        refused += 1;
+    }
+    tree.wipe_master();
+
+    // 4. WrongMessage
+    if (check_verify(demo_tree_id, &r, "alphb", &s0, error.WrongMessage)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.WrongMessage) return e;
+        refused += 1;
+    }
+    // 5. TamperedSigChain
+    var s_bad = s0;
+    s_bad.elems[12][0] ^= 0x01;
+    if (check_verify(
+        demo_tree_id,
+        &r,
+        "alpha",
+        &s_bad,
+        error.TamperedSigChain,
+    )) |_| return error.KernelFailed else |e| {
+        if (e != error.TamperedSigChain) return e;
+        refused += 1;
+    }
+    // 6. TamperedAuthPath
+    var s_auth = s0;
+    s_auth.auth[1][5] ^= 0x80;
+    if (check_verify(
+        demo_tree_id,
+        &r,
+        "alpha",
+        &s_auth,
+        error.TamperedAuthPath,
+    )) |_| return error.KernelFailed else |e| {
+        if (e != error.TamperedAuthPath) return e;
+        refused += 1;
+    }
+    // 7. WrongLeafIndex
+    var s_idx = s0;
+    s_idx.leaf = 1;
+    if (check_verify(
+        demo_tree_id,
+        &r,
+        "alpha",
+        &s_idx,
+        error.WrongLeafIndex,
+    )) |_| return error.KernelFailed else |e| {
+        if (e != error.WrongLeafIndex) return e;
+        refused += 1;
+    }
+    // 8. WrongRoot
+    var r_bad = r;
+    r_bad[0] ^= 0xff;
+    if (check_verify(demo_tree_id, &r_bad, "alpha", &s0, error.WrongRoot)) |_| {
+        return error.KernelFailed;
+    } else |e| {
+        if (e != error.WrongRoot) return e;
+        refused += 1;
+    }
+    // 9. HexLength
+    var hb: [2]u8 = undefined;
+    if (hex_decode("aa", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexLength) return e;
+        refused += 1;
+    }
+    // 10. HexChar
+    if (hex_decode("00GG", &hb)) |_| return error.KernelFailed else |e| {
+        if (e != error.HexChar) return e;
+        refused += 1;
+    }
+
+    if (refused != 10) return error.KernelFailed;
+    write_stderr("WOTS_SELFTEST_OK leaves=8 chains=67 curves=0 refusals=10\n");
+}
+
+fn run_main(init: std.process.Init) OtsError!void {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return error.BadArgs;
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return run_demo(path);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return error.BadArgs;
+        if (iter.next() != null) return error.BadArgs;
+        return verify_receipt(path);
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    run_main(init) catch |err| {
+        var buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "WOTS_REFUSED {s}\n",
+            .{@errorName(err)},
+        ) catch "WOTS_REFUSED Unknown\n";
+        write_stderr(msg);
+        return 1;
+    };
+    return 0;
+}

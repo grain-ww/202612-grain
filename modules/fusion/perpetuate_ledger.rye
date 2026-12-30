@@ -1,0 +1,712 @@
+//! modules/fusion/perpetuate_ledger.rye -- the perpetuate ledger of the design
+//! twin, read row by row against the elder room, the twin pages, and the seed
+//! manifest.
+//!
+//! Stamp: `20261201.030620` -- the ledger of the twin holds one row per file
+//! of the elder room (`active-designing/`), in the file
+//! `active-designing-2/perpetuate-ledger.kyri`:
+//!
+//!   perpetuate KEY ID FATE SHELF PAGE
+//!
+//! This program holds the ledger to its promises:
+//!   1. the header names the format `perpetuate-ledger-v1`, and every line
+//!   stays
+//!      within 80 columns of plain ASCII,
+//!   2. each row has six fields, a plain key, a 12-hex id, a known fate, and a
+//!      shelf and a page that are a dash or a plain name,
+//!   3. no (key, id) pair repeats,
+//!   4. each row resolves to exactly one elder file whose git blob id starts
+//!      with the row's id, so a changed byte in the elder reads red,
+//!   5. every elder file has a row, 6. a `perpetuated` or `superseded` row
+//!   names a twin page that exists, and an
+//!      `open` or `private` row names no page,
+//!   7. the `private` rows are exactly the pages that the seed manifest
+//!      withholds (`sub_exclude` rows),
+//!   8. the header lists the shelves (`shelf CODE name words`), every row
+//!      outside `private` names one of them in its shelf field, and a
+//!      `private` row names none.
+//! `perpetuate_ledger selftest` proves the verifier on embedded text, welcome
+//! and refusal together. `perpetuate_ledger [ELDER LEDGER TWIN MANIFEST]` reads
+//! any four paths, which the Rishi witness uses to plant violations in a pen.
+//!
+//! TAME bounds: at most 512 rows, 512 elder files, 128 twin pages, 64
+//! private paths, and 16 shelves, all static, with at most 1 MiB read per
+//! elder file.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha1 = std.crypto.hash.Sha1;
+
+pub const version = "20261201.030620";
+const nl: u8 = 10;
+const ws = [_]u8{ 32, 9, 13 };
+
+const max_rows: u32 = 512;
+const max_files: u32 = 512;
+const max_pages: u32 = 128;
+const max_private: u32 = 64;
+const max_shelves: usize = 16;
+const max_line: usize = 80;
+const id_len: usize = 12;
+const format_name = "perpetuate-ledger-v1";
+const elder_name = "active-designing";
+const default_ledger = "active-designing-2/perpetuate-ledger.kyri";
+const default_twin = "active-designing-2";
+
+pub const LedgerError = error{
+    MissingFormat,
+    BadFormat,
+    BadHeader,
+    LineTooLong,
+    NonAscii,
+    BadRow,
+    BadKey,
+    BadId,
+    BadFate,
+    BadShelf,
+    BadPage,
+    TooManyRows,
+    TooManyFiles,
+    TooManyPages,
+    TooManyPrivate,
+    DuplicateRow,
+    MissingElderFile,
+    IdMismatch,
+    UncoveredElderFile,
+    MissingTwinPage,
+    PageOnUndecidedRow,
+    PrivateMismatch,
+    NoRows,
+    BadBlobHeader,
+    ShelfMissing,
+    UnknownShelf,
+    ShelfOnPrivate,
+    DuplicateShelf,
+    TooManyShelves,
+};
+
+const Fate = enum { open, perpetuated, kept, superseded, retired, private };
+const fate_names = [_][]const u8{
+    "open", "perpetuated", "kept", "superseded", "retired", "private",
+};
+
+const Row = struct {
+    key: []const u8,
+    id: []const u8,
+    fate: Fate,
+    shelf: []const u8,
+    page: []const u8,
+};
+
+const ElderFile = struct {
+    path: []const u8,
+    key: []const u8,
+    id: [id_len]u8,
+};
+
+pub const Tally = struct {
+    rows: u32,
+    counts: [fate_names.len]u32,
+    shelves: u32,
+};
+
+/// The shelves of the header: a short code that rows hold, and the name that
+/// a page writes in its Shelf field.
+const Vocab = struct {
+    codes: [max_shelves][]const u8,
+    names: [max_shelves][]const u8,
+    n: usize,
+};
+
+fn shelf_known(v: *const Vocab, code: []const u8) bool {
+    var i: usize = 0;
+    // invariant: the vocabulary never outgrows its static table.
+    assert(v.n <= max_shelves);
+    while (i < v.n) : (i += 1) {
+        if (std.mem.eql(u8, v.codes[i], code)) return true;
+    }
+    return false;
+}
+
+fn name_ok(s: []const u8) bool {
+    if (s.len == 0 or s.len > 40) return false;
+    if (!std.ascii.isLower(s[0])) return false;
+    for (s) |c| {
+        const ok = std.ascii.isLower(c) or std.ascii.isDigit(c) or c == ' ';
+        if (!ok) return false;
+    }
+    return s[s.len - 1] != ' ';
+}
+
+/// A header line `shelf CODE name words` joins the vocabulary.
+fn parse_shelf(val: []const u8, v: *Vocab) LedgerError!void {
+    const sp = std.mem.indexOfScalar(u8, val, ' ') orelse {
+        return error.BadHeader;
+    };
+    const code = val[0..sp];
+    const name = std.mem.trim(u8, val[sp + 1 ..], &ws);
+    // invariant: a code is a plain name that is not the dash, and a name is
+    // plain lowercase words.
+    assert(sp >= 1);
+    if (!plain_name(code) or std.mem.eql(u8, code, "-")) return error.BadHeader;
+    if (!name_ok(name)) return error.BadHeader;
+    if (shelf_known(v, code)) return error.DuplicateShelf;
+    var i: usize = 0;
+    while (i < v.n) : (i += 1) {
+        if (std.mem.eql(u8, v.names[i], name)) return error.DuplicateShelf;
+    }
+    if (v.n >= max_shelves) return error.TooManyShelves;
+    v.codes[v.n] = code;
+    v.names[v.n] = name;
+    v.n += 1;
+}
+
+fn row_shelf_rule(r: Row, v: *const Vocab) LedgerError!void {
+    // invariant: a parsed row holds a plain shelf field, a dash or a code.
+    assert(r.shelf.len > 0);
+    assert(v.n <= max_shelves);
+    const dash = std.mem.eql(u8, r.shelf, "-");
+    if (r.fate == .private) {
+        if (!dash) return error.ShelfOnPrivate;
+        return;
+    }
+    if (dash) return error.ShelfMissing;
+    if (!shelf_known(v, r.shelf)) return error.UnknownShelf;
+}
+
+// The row number of the last refusal, so a reader can find the line at once.
+var bad_line: u32 = 0;
+
+fn is_digits(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return s.len > 0;
+}
+
+fn stamp_shape(s: []const u8) bool {
+    if (s.len != 15 or s[8] != '-') return false;
+    return is_digits(s[0..8]) and is_digits(s[9..15]);
+}
+
+/// The key of an elder file: its stamp for a dated page in `date/YYYYMM/`,
+/// and its path under the room for every other file.
+pub fn key_of(path: []const u8) []const u8 {
+    assert(path.len > 0);
+    if (!std.mem.startsWith(u8, path, "date/")) return path;
+    const rest = path[5..];
+    if (rest.len < 8 or rest[6] != '/' or !is_digits(rest[0..6])) return path;
+    const name = rest[7..];
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return path;
+    if (name.len < 17 or !stamp_shape(name[0..15])) return path;
+    var i: usize = 15;
+    if (name[i] == '-') {
+        i += 1;
+        while (i < name.len and std.ascii.isLower(name[i])) i += 1;
+    }
+    if (i >= name.len or name[i] != '_') return path;
+    assert(i >= 15);
+    return name[0..15];
+}
+
+fn hex_digit(n: u8) u8 {
+    assert(n < 16);
+    return "0123456789abcdef"[n];
+}
+
+/// The first 12 hex of the git blob id of `content`.
+pub fn blob_id(content: []const u8) LedgerError![id_len]u8 {
+    var head_buf: [32]u8 = undefined;
+    const head = std.fmt.bufPrint(&head_buf, "blob {d}", .{content.len}) catch {
+        return error.BadBlobHeader;
+    };
+    // invariant: the header always names a size, so it holds at least 6 bytes.
+    assert(head.len >= 6 and head.len < head_buf.len);
+    var h = Sha1.init(.{});
+    h.update(head);
+    h.update(&[_]u8{0});
+    h.update(content);
+    var sum: [Sha1.digest_length]u8 = undefined;
+    h.final(&sum);
+    var id: [id_len]u8 = undefined;
+    var i: usize = 0;
+    while (i < id_len / 2) : (i += 1) {
+        id[2 * i] = hex_digit(sum[i] >> 4);
+        id[2 * i + 1] = hex_digit(sum[i] & 15);
+    }
+    assert(id.len == id_len);
+    return id;
+}
+
+fn plain_name(s: []const u8) bool {
+    if (s.len == 0 or s.len > 48) return false;
+    if (s.len == 1 and s[0] == '-') return true;
+    if (!(std.ascii.isLower(s[0]) or std.ascii.isDigit(s[0]))) return false;
+    for (s) |c| {
+        const ok = std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn key_ok(k: []const u8) bool {
+    if (k.len == 0 or k.len > 64) return false;
+    if (stamp_shape(k)) return true;
+    for (k) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '/' or c == '.' or
+            c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn id_ok(s: []const u8) bool {
+    if (s.len != id_len) return false;
+    for (s) |c| {
+        if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn fate_named(s: []const u8) ?Fate {
+    var i: usize = 0;
+    while (i < fate_names.len) : (i += 1) {
+        if (std.mem.eql(u8, s, fate_names[i])) return @enumFromInt(i);
+    }
+    return null;
+}
+
+fn has_page(pages: []const []const u8, name: []const u8) bool {
+    for (pages) |p| if (std.mem.eql(u8, p, name)) return true;
+    return false;
+}
+
+fn line_shape(line: []const u8) LedgerError!void {
+    // invariant: the width bound is the tree's 80 columns of plain ASCII.
+    assert(max_line == 80);
+    if (line.len > max_line) return error.LineTooLong;
+    for (line) |c| if (c > 126 or (c < 32 and c != 9)) return error.NonAscii;
+    assert(line.len <= max_line);
+}
+
+fn parse_row(line: []const u8) LedgerError!Row {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    var f: [6][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |t| {
+        if (n >= f.len) return error.BadRow;
+        f[n] = t;
+        n += 1;
+    }
+    // invariant: a row holds exactly the word perpetuate and five fields.
+    if (n != f.len or !std.mem.eql(u8, f[0], "perpetuate")) return error.BadRow;
+    assert(n == 6);
+    if (!key_ok(f[1])) return error.BadKey;
+    if (!id_ok(f[2])) return error.BadId;
+    const fate = fate_named(f[3]) orelse return error.BadFate;
+    if (!plain_name(f[4])) return error.BadShelf;
+    if (!plain_name(f[5])) return error.BadPage;
+    return .{
+        .key = f[1],
+        .id = f[2],
+        .fate = fate,
+        .shelf = f[4],
+        .page = f[5],
+    };
+}
+
+fn row_page_rule(r: Row, pages: []const []const u8) LedgerError!void {
+    // invariant: a parsed row holds a plain page field, a dash or a name.
+    assert(r.page.len > 0 and pages.len <= max_pages);
+    const dash = std.mem.eql(u8, r.page, "-");
+    switch (r.fate) {
+        .open, .private => if (!dash) return error.PageOnUndecidedRow,
+        .perpetuated, .superseded => {
+            if (dash or !has_page(pages, r.page)) return error.MissingTwinPage;
+        },
+        .kept, .retired => {
+            const named = !dash and !has_page(pages, r.page);
+            if (named) return error.MissingTwinPage;
+        },
+    }
+}
+
+fn is_private(files_path: []const u8, private_rel: []const []const u8) bool {
+    for (private_rel) |p| if (std.mem.eql(u8, p, files_path)) return true;
+    return false;
+}
+
+fn match_row(
+    r: Row,
+    files: []const ElderFile,
+    covered: []bool,
+    private_rel: []const []const u8,
+) LedgerError!void {
+    // invariant: one coverage flag per file, and a parsed row has a key.
+    assert(files.len == covered.len);
+    assert(r.key.len > 0 and r.id.len == id_len);
+    var key_seen = false;
+    var j: usize = 0;
+    while (j < files.len) : (j += 1) {
+        if (!std.mem.eql(u8, files[j].key, r.key)) continue;
+        key_seen = true;
+        if (!std.mem.startsWith(u8, &files[j].id, r.id)) continue;
+        if (covered[j]) continue;
+        covered[j] = true;
+        const withheld = is_private(files[j].path, private_rel);
+        if (withheld != (r.fate == .private)) return error.PrivateMismatch;
+        return;
+    }
+    return if (key_seen) error.IdMismatch else error.MissingElderFile;
+}
+
+fn parse_header(
+    line: []const u8,
+    have_format: *bool,
+    vocab: *Vocab,
+) LedgerError!void {
+    // invariant: a header line holds text and never starts a row.
+    assert(line.len > 0);
+    assert(!std.mem.startsWith(u8, line, "perpetuate "));
+    const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+        return error.BadHeader;
+    };
+    const key = line[0..sp];
+    const val = std.mem.trim(u8, line[sp + 1 ..], &ws);
+    if (std.mem.eql(u8, key, "format")) {
+        if (!std.mem.eql(u8, val, format_name)) return error.BadFormat;
+        have_format.* = true;
+    } else if (std.mem.eql(u8, key, "shelf")) {
+        try parse_shelf(val, vocab);
+    } else if (!(std.mem.eql(u8, key, "stamp") or
+        std.mem.eql(u8, key, "voice") or std.mem.eql(u8, key, "elder")))
+    {
+        return error.BadHeader;
+    }
+}
+
+/// Reads every row of `ledger` against the three witnesses of the elder room:
+/// its files, the twin's pages, and the manifest's private paths.
+pub fn verify(
+    ledger: []const u8,
+    files: []const ElderFile,
+    pages: []const []const u8,
+    private_rel: []const []const u8,
+) LedgerError!Tally {
+    var covered: [max_files]bool = @splat(false);
+    var rows: [max_rows]Row = undefined;
+    var tally = Tally{ .rows = 0, .counts = @splat(0), .shelves = 0 };
+    var vocab = Vocab{ .codes = undefined, .names = undefined, .n = 0 };
+    var have_format = false;
+    var line_no: u32 = 0;
+    bad_line = 0;
+    assert(files.len <= max_files);
+    var it = std.mem.splitScalar(u8, ledger, nl);
+    while (it.next()) |raw| {
+        line_no += 1;
+        bad_line = line_no;
+        const line = std.mem.trimEnd(u8, raw, &ws);
+        try line_shape(line);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, "perpetuate ")) {
+            if (tally.rows != 0) return error.BadRow;
+            try parse_header(line, &have_format, &vocab);
+            continue;
+        }
+        if (!have_format) return error.MissingFormat;
+        if (tally.rows >= max_rows) return error.TooManyRows;
+        const r = try parse_row(line);
+        var k: u32 = 0;
+        while (k < tally.rows) : (k += 1) {
+            const dup = std.mem.eql(u8, rows[k].key, r.key) and
+                std.mem.eql(u8, rows[k].id, r.id);
+            if (dup) return error.DuplicateRow;
+        }
+        try row_page_rule(r, pages);
+        try match_row(r, files, covered[0..files.len], private_rel);
+        try row_shelf_rule(r, &vocab);
+        rows[tally.rows] = r;
+        tally.rows += 1;
+        tally.counts[@intFromEnum(r.fate)] += 1;
+    }
+    bad_line = 0;
+    if (!have_format) return error.MissingFormat;
+    if (tally.rows == 0) return error.NoRows;
+    for (covered[0..files.len]) |c| if (!c) return error.UncoveredElderFile;
+    // invariant: the fates add up to the rows, and the rows cover every file.
+    var sum: u32 = 0;
+    for (tally.counts) |c| sum += c;
+    assert(sum == tally.rows and tally.rows == files.len);
+    tally.shelves = @intCast(vocab.n);
+    return tally;
+}
+
+fn dupe_slice(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    return try a.dupe(u8, s);
+}
+
+fn scan_elder(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    out: []ElderFile,
+) !u32 {
+    // invariant: the output table is the static file table.
+    assert(out.len <= max_files);
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    var n: u32 = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (n >= out.len) return error.TooManyFiles;
+        const body = try entry.dir.readFileAlloc(
+            io,
+            entry.basename,
+            a,
+            .limited(1048576),
+        );
+        const path = try dupe_slice(a, entry.path);
+        out[n] = .{
+            .path = path,
+            .key = key_of(path),
+            .id = try blob_id(body),
+        };
+        n += 1;
+    }
+    return n;
+}
+
+fn scan_pages(
+    io: std.Io,
+    a: std.mem.Allocator,
+    twin: []const u8,
+    out: [][]const u8,
+) !u32 {
+    // invariant: the output table is the static page table.
+    assert(out.len <= max_pages);
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, twin, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: u32 = 0;
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.name, ".md")) continue;
+        if (std.mem.eql(u8, e.name, "README.md")) continue;
+        if (std.mem.eql(u8, e.name, "index.md")) continue;
+        if (n >= out.len) return error.TooManyPages;
+        out[n] = try dupe_slice(a, e.name[0 .. e.name.len - 3]);
+        n += 1;
+    }
+    return n;
+}
+
+fn scan_private(manifest: []const u8, out: [][]const u8) LedgerError!u32 {
+    // invariant: the output table is the static private table.
+    assert(out.len <= max_private);
+    const prefix = "sub_exclude " ++ elder_name ++ "/";
+    var n: u32 = 0;
+    var it = std.mem.splitScalar(u8, manifest, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        if (n >= out.len) return error.TooManyPrivate;
+        out[n] = line[prefix.len..];
+        n += 1;
+    }
+    assert(n <= out.len);
+    return n;
+}
+
+fn print_green(t: Tally) void {
+    print(
+        "GREEN: perpetuate_ledger -- {d} rows pin the elder ({d} private, " ++
+            "{d} open, {d} perpetuated, {d} kept, {d} superseded, " ++
+            "{d} retired), {d} shelves.{c}",
+        .{
+            t.rows,
+            t.counts[@intFromEnum(Fate.private)],
+            t.counts[@intFromEnum(Fate.open)],
+            t.counts[@intFromEnum(Fate.perpetuated)],
+            t.counts[@intFromEnum(Fate.kept)],
+            t.counts[@intFromEnum(Fate.superseded)],
+            t.counts[@intFromEnum(Fate.retired)],
+            t.shelves,
+            nl,
+        },
+    );
+}
+
+const doc_a = "date/202607/20260702-031312_modules-aspects.md";
+const doc_b = "date/202611/20261128-042454-est_pulp-board.md";
+const doc_c = "docs/glow/runes.md";
+
+const Fixture = struct {
+    files: [3]ElderFile,
+    pages: [1][]const u8,
+    private_rel: [1][]const u8,
+};
+
+fn mini_fixture() Fixture {
+    return .{
+        .files = .{
+            .{ .path = doc_a, .key = key_of(doc_a), .id = "aaaaaaaaaaaa".* },
+            .{ .path = doc_b, .key = key_of(doc_b), .id = "bbbbbbbbbbbb".* },
+            .{ .path = doc_c, .key = key_of(doc_c), .id = "cccccccccccc".* },
+        },
+        .pages = .{"open-image-module"},
+        .private_rel = .{doc_b},
+    };
+}
+
+fn run_ledger(fx: *const Fixture, ledger: []const u8) LedgerError!Tally {
+    return verify(ledger, &fx.files, &fx.pages, &fx.private_rel);
+}
+
+const mini_head =
+    \\format perpetuate-ledger-v1
+    \\stamp 20261201.000000
+    \\voice Kyri
+    \\elder active-designing
+    \\shelf surf surfaces and studio
+    \\shelf docs docs and rooms
+    \\
+;
+const row_a = "perpetuate 20260702-031312 aaaaaaaaaaaa perpetuated surf " ++
+    "open-image-module\n";
+const row_b = "perpetuate 20261128-042454 bbbbbbbbbbbb private - -\n";
+const row_c = "perpetuate docs/glow/runes.md cccccccccccc open docs -\n";
+
+fn expect_refusal(
+    which: LedgerError,
+    fx: *const Fixture,
+    ledger: []const u8,
+) LedgerError!void {
+    if (run_ledger(fx, ledger)) |_| {
+        print("RED: a planted violation was accepted ({s}){c}", .{
+            @errorName(which),
+            nl,
+        });
+        return error.PrivateMismatch;
+    } else |err| {
+        if (err != which) {
+            print("RED: wanted {s}, got {s}{c}", .{
+                @errorName(which),
+                @errorName(err),
+                nl,
+            });
+            return err;
+        }
+    }
+}
+
+fn run_selftest() LedgerError!u8 {
+    const fx = mini_fixture();
+    const all = mini_head ++ row_a ++ row_b ++ row_c;
+    // welcome: three rows pin three files, one perpetuated, one private, one
+    // open
+    const t = try run_ledger(&fx, all);
+    assert(t.rows == 3 and t.counts[@intFromEnum(Fate.perpetuated)] == 1);
+    assert(std.mem.eql(u8, key_of(doc_b), "20261128-042454"));
+    assert(std.mem.eql(u8, key_of(doc_c), "docs/glow/runes.md"));
+    // refusal: a repeated row
+    try expect_refusal(error.DuplicateRow, &fx, all ++ row_c);
+    // refusal: an id that no elder file holds
+    const wrong = mini_head ++
+        "perpetuate docs/glow/runes.md dddddddddddd open - -\n";
+    try expect_refusal(error.IdMismatch, &fx, wrong);
+    // refusal: a fate outside the vocabulary
+    const fate = mini_head ++
+        "perpetuate docs/glow/runes.md cccccccccccc maybe - -\n";
+    try expect_refusal(error.BadFate, &fx, fate);
+    // refusal: a row for a file that the elder lacks
+    const ghost =
+        all ++ "perpetuate docs/glow/ghost.md eeeeeeeeeeee open - -\n";
+    try expect_refusal(error.MissingElderFile, &fx, ghost);
+    // refusal: an elder file that has no row
+    try expect_refusal(error.UncoveredElderFile, &fx, mini_head ++ row_c);
+    // refusal: a perpetuated row that names a page the twin lacks
+    const nopage = mini_head ++
+        "perpetuate 20260702-031312 aaaaaaaaaaaa perpetuated surf " ++
+        "missing-page\n";
+    try expect_refusal(error.MissingTwinPage, &fx, nopage);
+    // refusal: a private row for a page that the manifest leaves public
+    const leak = mini_head ++
+        "perpetuate docs/glow/runes.md cccccccccccc private - -\n";
+    try expect_refusal(error.PrivateMismatch, &fx, leak);
+    // refusal: an open row that already names a page
+    const early = mini_head ++
+        "perpetuate docs/glow/runes.md cccccccccccc open docs x\n";
+    try expect_refusal(error.PageOnUndecidedRow, &fx, early);
+    // refusal: an open row with no shelf, an unknown shelf, a shelf on a
+    // private row, and a header with a repeated or malformed shelf
+    const bare = mini_head ++ row_a ++ row_b ++
+        "perpetuate docs/glow/runes.md cccccccccccc open - -\n";
+    try expect_refusal(error.ShelfMissing, &fx, bare);
+    const unknown = mini_head ++ row_a ++ row_b ++
+        "perpetuate docs/glow/runes.md cccccccccccc open nope -\n";
+    try expect_refusal(error.UnknownShelf, &fx, unknown);
+    const placed = mini_head ++ row_a ++
+        "perpetuate 20261128-042454 bbbbbbbbbbbb private surf -\n" ++ row_c;
+    try expect_refusal(error.ShelfOnPrivate, &fx, placed);
+    const twice = "format perpetuate-ledger-v1\n" ++
+        "shelf surf surfaces and studio\n" ++
+        "shelf surf surfaces and studio\n" ++ row_a;
+    try expect_refusal(error.DuplicateShelf, &fx, twice);
+    const nameless = "format perpetuate-ledger-v1\nshelf surf\n" ++ row_a;
+    try expect_refusal(error.BadHeader, &fx, nameless);
+    // refusal: a line over 80 columns
+    const pad: [80]u8 = @splat('x');
+    try expect_refusal(error.LineTooLong, &fx, all ++ "# " ++ pad ++ "\n");
+    // refusal: a non-ASCII byte
+    try expect_refusal(error.NonAscii, &fx, all ++ "# caf\xc3\xa9\n");
+    // refusal: a ledger with no format line
+    try expect_refusal(error.MissingFormat, &fx, "stamp 1\n");
+    print(
+        "GREEN: perpetuate_ledger -- verifier proven on embedded text.{c}",
+        .{nl},
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest();
+    }
+    const four = args.len >= 5;
+    const elder = if (four) args[1] else elder_name;
+    const ledger_path = if (four) args[2] else default_ledger;
+    const twin = if (four) args[3] else default_twin;
+    const manifest_path = if (four) args[4] else "template-manifest.kyri";
+    const cap: std.Io.Limit = .limited(1048576);
+
+    const ledger = try cwd.readFileAlloc(io, ledger_path, garden, cap);
+    const manifest = try cwd.readFileAlloc(io, manifest_path, garden, cap);
+    var files: [max_files]ElderFile = undefined;
+    var pages: [max_pages][]const u8 = undefined;
+    var private_rel: [max_private][]const u8 = undefined;
+    const nf = try scan_elder(io, garden, elder, &files);
+    const np = try scan_pages(io, garden, twin, &pages);
+    const nv = try scan_private(manifest, &private_rel);
+    const t = verify(
+        ledger,
+        files[0..nf],
+        pages[0..np],
+        private_rel[0..nv],
+    ) catch |err| {
+        print("RED: {s} at ledger line {d}{c}", .{
+            @errorName(err),
+            bad_line,
+            nl,
+        });
+        return err;
+    };
+    print_green(t);
+    return 0;
+}

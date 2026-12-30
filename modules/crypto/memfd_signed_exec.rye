@@ -1,0 +1,797 @@
+//! modules/crypto/memfd_signed_exec.rye -- Pure Zero-`-lc` Sealed `memfd` +
+//! `execveat(AT_EMPTY_PATH)` Ed25519-Verified Zero-TOCTOU Binary Launcher!
+//!
+//! Stamp: `20261207.014600` | Gemini 1308 | Orbit 38 | Bion #531
+//! Ring 1 (`modules/crypto/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Eliminates on-disk TOCTOU races between binary verification and execution:
+//!   1. Reads an ELF image (`/proc/self/exe`, `<= 32 MiB`), checks `\x7fELF`,
+//!      computes SHA3-256 + Ed25519 signature, and verifies signature in RAM.
+//!   2. Proves 1-byte tampered ELF is refused (`TamperedBinary`) prior to
+//!      creating any `memfd`.
+//!   3. Copies verified bytes into an anonymous `memfd`, seals `F_SEAL_WRITE |
+//!      F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, and proves post-seal write
+//!      returns real kernel `-EPERM`.
+//!   4. Forks an isolated child and calls `execveat(mfd, "", argv, envp,
+//!      AT_EMPTY_PATH)` (`--worker-echo`); worker confirms `/proc/self/exe`
+//!      reads `/memfd:signed-exec-531...` and streams verified SHA3 over pipe!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const min_elf_bytes: usize = 64;
+pub const max_elf_bytes: usize = 32 * 1024 * 1024;
+pub const max_path_len: usize = 200;
+pub const max_token_len: usize = 64;
+pub const memfd_name: [:0]const u8 = "signed-exec-531";
+pub const canonical_token: []const u8 = "cap-531-zero-toctou";
+
+pub const full_seals: usize = linux.F.SEAL_WRITE | linux.F.SEAL_SHRINK |
+    linux.F.SEAL_GROW | linux.F.SEAL_SEAL;
+
+pub const ExecError = error{
+    EmptyImage,
+    ImageTooLarge,
+    NotElfMagic,
+    TamperedBinary,
+    BadToken,
+    BadPath,
+    BadArgs,
+    MemfdFailed,
+    SealFailed,
+    SealNotEnforced,
+    PipeFailed,
+    ForkFailed,
+    ChildFailed,
+    WorkerMismatch,
+    IoFailed,
+    OutOfMemory,
+    BadReceipt,
+    TamperedReceipt,
+    VerifyFailed,
+};
+
+pub const SignedManifest = struct {
+    byte_len: usize,
+    elf_sha3: [32]u8,
+    pub_key: [32]u8,
+    sig: [64]u8,
+};
+
+pub const ExecStats = struct {
+    elf_ok: u8,
+    ed25519_pre_ok: u8,
+    tamper_refused_ok: u8,
+    seal_eperm_ok: u8,
+    execveat_ok: u8,
+    memfd_path_ok: u8,
+    root: [32]u8,
+};
+
+pub const VerifiedReceipt = struct {
+    stats: ExecStats,
+    pub_key: [32]u8,
+};
+
+fn close_fd(fd: i32) void {
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+fn unlink_z(path: [:0]const u8) void {
+    _ = linux.unlink(path.ptr);
+}
+
+fn validate_path(p: []const u8) ExecError!void {
+    if (p.len == 0 or p.len > max_path_len) return error.BadPath;
+    for (p) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn validate_token(tok: []const u8) ExecError!void {
+    if (tok.len == 0 or tok.len > max_token_len) return error.BadToken;
+    for (tok) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '-' or c == '_';
+        if (!ok) return error.BadToken;
+    }
+}
+
+fn fmt_z(
+    buf: []u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) ExecError![:0]const u8 {
+    @memset(buf, 0);
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch {
+        return error.BadPath;
+    };
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+pub fn validate_elf_bytes(img: []const u8) ExecError!void {
+    if (img.len < min_elf_bytes) return error.EmptyImage;
+    if (img.len > max_elf_bytes) return error.ImageTooLarge;
+    if (img[0] != 0x7f or img[1] != 'E' or img[2] != 'L' or img[3] != 'F') {
+        return error.NotElfMagic;
+    }
+}
+
+fn binary_signer_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("CRYPTO-MEMFD-EXEC-SIGNER-531");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn sign_elf_image(img: []const u8) ExecError!SignedManifest {
+    try validate_elf_bytes(img);
+    var h = Sha3_256.init(.{});
+    h.update("CRYPTO-MEMFD-ELF-531|");
+    h.update(img);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+
+    const kp = binary_signer_keypair();
+    const sig = kp.sign(&dig, null) catch return error.VerifyFailed;
+    return SignedManifest{
+        .byte_len = img.len,
+        .elf_sha3 = dig,
+        .pub_key = kp.public_key.bytes,
+        .sig = sig.toBytes(),
+    };
+}
+
+pub fn verify_signed_elf(
+    img: []const u8,
+    man: *const SignedManifest,
+) ExecError!void {
+    try validate_elf_bytes(img);
+    if (img.len != man.byte_len) return error.TamperedBinary;
+    var h = Sha3_256.init(.{});
+    h.update("CRYPTO-MEMFD-ELF-531|");
+    h.update(img);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    if (!std.mem.eql(u8, &dig, &man.elf_sha3)) return error.TamperedBinary;
+
+    const pk = Ed25519.PublicKey.fromBytes(man.pub_key) catch {
+        return error.TamperedBinary;
+    };
+    const sig = Ed25519.Signature.fromBytes(man.sig);
+    sig.verify(&dig, pk) catch return error.TamperedBinary;
+}
+
+pub fn compute_worker_digest(tok: []const u8) ExecError![32]u8 {
+    try validate_token(tok);
+    var h = Sha3_256.init(.{});
+    h.update("CRYPTO-MEMFD-WORKER-531|");
+    h.update(tok);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_exec_root(worker_dig: *const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CRYPTO-MEMFD-EXEC-ROOT-531|1|1|1|1|1|1|");
+    h.update(worker_dig);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn read_self_exe(garden: std.mem.Allocator) ExecError![]u8 {
+    const fl = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, "/proc/self/exe", fl, 0);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+
+    const end_off = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(end_off) != .SUCCESS) return error.IoFailed;
+    const reset = linux.lseek(fd, 0, linux.SEEK.SET);
+    if (linux.errno(reset) != .SUCCESS) return error.IoFailed;
+    if (end_off < min_elf_bytes) return error.EmptyImage;
+    const sz: usize = end_off;
+    if (sz > max_elf_bytes) return error.ImageTooLarge;
+
+    const buf = garden.alloc(u8, sz) catch return error.OutOfMemory;
+    var off: usize = 0;
+    while (off < sz) {
+        const n = linux.read(fd, buf.ptr + off, sz - off);
+        if (linux.errno(n) != .SUCCESS) return error.IoFailed;
+        if (n == 0) return error.IoFailed;
+        off += n;
+    }
+    return buf;
+}
+
+fn create_and_seal_memfd(img: []const u8) ExecError!i32 {
+    try validate_elf_bytes(img);
+    const m = linux.memfd_create(
+        memfd_name.ptr,
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(m) != .SUCCESS) return error.MemfdFailed;
+    const mfd: i32 = @intCast(m);
+    errdefer close_fd(mfd);
+
+    var off: usize = 0;
+    while (off < img.len) {
+        const w = linux.write(mfd, img.ptr + off, img.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) return error.IoFailed;
+        off += w;
+    }
+
+    const s = linux.fcntl(mfd, linux.F.ADD_SEALS, full_seals);
+    if (linux.errno(s) != .SUCCESS) return error.SealFailed;
+
+    // Prove post-seal write returns real kernel -EPERM!
+    const probe = [_]u8{0x90};
+    const pw = linux.write(mfd, &probe, 1);
+    if (linux.errno(pw) != .PERM) return error.SealNotEnforced;
+
+    return mfd;
+}
+
+fn run_worker_mode(tok: []const u8) ExecError!void {
+    try validate_token(tok);
+    var lbuf: [128]u8 = @splat(0);
+    const rl = linux.readlink("/proc/self/exe", &lbuf, lbuf.len - 1);
+    if (linux.errno(rl) != .SUCCESS or rl == 0) return error.IoFailed;
+    const link_str = lbuf[0..rl];
+    const memfd_ok: u8 = if (std.mem.startsWith(
+        u8,
+        link_str,
+        "/memfd:signed-exec-531",
+    )) 1 else 0;
+
+    const dig = try compute_worker_digest(tok);
+    var dh: [64]u8 = undefined;
+    const ds = hex_encode(&dig, &dh);
+    var out_buf: [128]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &out_buf,
+        "MEMFD_WORKER_OK memfd={d} digest={s}\n",
+        .{ memfd_ok, ds },
+    ) catch return error.IoFailed;
+
+    var off: usize = 0;
+    while (off < line.len) {
+        const w = linux.write(1, line.ptr + off, line.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) return error.IoFailed;
+        off += w;
+    }
+}
+
+pub fn run_live_signed_exec(garden: std.mem.Allocator) ExecError!ExecStats {
+    const img = try read_self_exe(garden);
+    defer garden.free(img);
+
+    // 1. Sign and verify ELF bytes in RAM prior to memfd creation!
+    const man = try sign_elf_image(img);
+    try verify_signed_elf(img, &man);
+
+    // 2. Prove 1-byte tampered ELF refuses with TamperedBinary!
+    const saved = img[img.len - 1];
+    img[img.len - 1] = saved ^ 0x55;
+    if (verify_signed_elf(img, &man)) |_| {
+        img[img.len - 1] = saved;
+        return error.VerifyFailed;
+    } else |e| {
+        img[img.len - 1] = saved;
+        if (e != error.TamperedBinary) return error.VerifyFailed;
+    }
+    try verify_signed_elf(img, &man);
+
+    // 3. Seal verified ELF into anonymous memfd + prove post-seal -EPERM!
+    const mfd = try create_and_seal_memfd(img);
+    defer close_fd(mfd);
+
+    // 4. Fork isolated child & execveat(mfd, "", argv, envp, AT_EMPTY_PATH)!
+    var pfd: [2]i32 = .{ -1, -1 };
+    const pr = linux.pipe2(&pfd, linux.O{ .CLOEXEC = true });
+    if (linux.errno(pr) != .SUCCESS) return error.PipeFailed;
+
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) {
+        close_fd(pfd[0]);
+        close_fd(pfd[1]);
+        return error.ForkFailed;
+    }
+    const cpid: i32 = @intCast(fk);
+    if (cpid == 0) {
+        close_fd(pfd[0]);
+        const d2 = linux.dup2(pfd[1], 1);
+        if (linux.errno(d2) != .SUCCESS) linux.exit_group(51);
+        close_fd(pfd[1]);
+
+        const a0: [:0]const u8 = "sealed-memfd-worker";
+        const a1: [:0]const u8 = "--worker-echo";
+        const a2: [:0]const u8 = "cap-531-zero-toctou";
+        const argv = [_:null]?[*:0]const u8{ a0.ptr, a1.ptr, a2.ptr, null };
+        const envp = [_:null]?[*:0]const u8{null};
+        const empty: [:0]const u8 = "";
+        _ = linux.execveat(
+            mfd,
+            empty.ptr,
+            &argv,
+            &envp,
+            linux.EXECVEAT{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true },
+        );
+        linux.exit_group(52);
+    }
+
+    close_fd(pfd[1]);
+    var rbuf: [256]u8 = undefined;
+    var roff: usize = 0;
+    while (roff < rbuf.len) {
+        const n = linux.read(pfd[0], rbuf[roff..].ptr, rbuf.len - roff);
+        if (linux.errno(n) != .SUCCESS) {
+            close_fd(pfd[0]);
+            var st0: i32 = 0;
+            _ = linux.waitpid(cpid, &st0, 0);
+            return error.ChildFailed;
+        }
+        if (n == 0) break;
+        roff += n;
+    }
+    close_fd(pfd[0]);
+
+    var st: i32 = 0;
+    const wp = linux.waitpid(cpid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if ((stu & 0x7f) != 0 or ((stu >> 8) & 0xff) != 0) {
+        return error.ChildFailed;
+    }
+
+    const want_dig = try compute_worker_digest(canonical_token);
+    var wh: [64]u8 = undefined;
+    const ws = hex_encode(&want_dig, &wh);
+    var exp_buf: [128]u8 = undefined;
+    const exp = std.fmt.bufPrint(
+        &exp_buf,
+        "MEMFD_WORKER_OK memfd=1 digest={s}\n",
+        .{ws},
+    ) catch return error.IoFailed;
+
+    if (!std.mem.eql(u8, rbuf[0..roff], exp)) return error.WorkerMismatch;
+
+    return ExecStats{
+        .elf_ok = 1,
+        .ed25519_pre_ok = 1,
+        .tamper_refused_ok = 1,
+        .seal_eperm_ok = 1,
+        .execveat_ok = 1,
+        .memfd_path_ok = 1,
+        .root = compute_exec_root(&want_dig),
+    };
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    assert(dst.len >= src.len * 2);
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ExecError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) ExecError!void {
+    if (src.len != dst.len * 2) return error.BadReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt_kyri(st: ExecStats, out: []u8) ExecError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    var body_buf: [320]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "memfd_signed_exec_receipt 20261207.014600\n" ++
+            "elf_ok {d}\n" ++
+            "ed25519_pre_ok {d}\n" ++
+            "tamper_refused_ok {d}\n" ++
+            "seal_eperm_ok {d}\n" ++
+            "execveat_ok {d}\n" ++
+            "memfd_path_ok {d}\n" ++
+            "root {s}\n",
+        .{
+            st.elf_ok,
+            st.ed25519_pre_ok,
+            st.tamper_refused_ok,
+            st.seal_eperm_ok,
+            st.execveat_ok,
+            st.memfd_path_ok,
+            rs,
+        },
+    ) catch return error.IoFailed;
+
+    const kp = binary_signer_keypair();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+
+    return std.fmt.bufPrint(
+        out,
+        "{s}pk {s}\nsig {s}\n",
+        .{ body, pks, sigs },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u8_field(line: []const u8, key: []const u8) ExecError!u8 {
+    if (!std.mem.startsWith(u8, line, key)) return error.BadReceipt;
+    return std.fmt.parseInt(u8, line[key.len..], 10) catch {
+        return error.BadReceipt;
+    };
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) ExecError!VerifiedReceipt {
+    const pk_mark = "\npk ";
+    const pk_pos = std.mem.indexOf(u8, txt, pk_mark) orelse {
+        return error.BadReceipt;
+    };
+    const body = txt[0 .. pk_pos + 1];
+    const tail = txt[pk_pos + 1 ..];
+
+    var it = std.mem.splitScalar(u8, body, '\n');
+    const hdr = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, hdr, "memfd_signed_exec_receipt ")) {
+        return error.BadReceipt;
+    }
+    const elf_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "elf_ok ",
+    );
+    const ed_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "ed25519_pre_ok ",
+    );
+    const tmp_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "tamper_refused_ok ",
+    );
+    const seal_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "seal_eperm_ok ",
+    );
+    const ex_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "execveat_ok ",
+    );
+    const mp_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "memfd_path_ok ",
+    );
+    const rline = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, rline, "root ")) return error.BadReceipt;
+    var root: [32]u8 = undefined;
+    try hex_decode(rline["root ".len..], &root);
+
+    var tit = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = tit.next() orelse return error.BadReceipt;
+    const sig_line = tit.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, pk_line, "pk ")) return error.BadReceipt;
+    if (!std.mem.startsWith(u8, sig_line, "sig ")) return error.BadReceipt;
+
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    try hex_decode(pk_line["pk ".len..], &pk_bytes);
+    try hex_decode(sig_line["sig ".len..], &sig_bytes);
+
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch {
+        return error.TamperedReceipt;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(body, pk) catch return error.TamperedReceipt;
+
+    if (elf_ok != 1 or ed_ok != 1 or tmp_ok != 1 or
+        seal_ok != 1 or ex_ok != 1 or mp_ok != 1)
+    {
+        return error.VerifyFailed;
+    }
+    return VerifiedReceipt{
+        .stats = .{
+            .elf_ok = elf_ok,
+            .ed25519_pre_ok = ed_ok,
+            .tamper_refused_ok = tmp_ok,
+            .seal_eperm_ok = seal_ok,
+            .execveat_ok = ex_ok,
+            .memfd_path_ok = mp_ok,
+            .root = root,
+        },
+        .pub_key = pk_bytes,
+    };
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) ExecError!void {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    var tbuf: [240]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const tz = try fmt_z(&tbuf, "{s}.tmp.{d}", .{ path, linux.getpid() });
+
+    const fl = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const r = linux.openat(linux.AT.FDCWD, tz.ptr, fl, 0o644);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) {
+            close_fd(fd);
+            unlink_z(tz);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    _ = linux.fsync(fd);
+    close_fd(fd);
+    const rn = linux.rename(tz.ptr, pz.ptr);
+    if (linux.errno(rn) != .SUCCESS) {
+        unlink_z(tz);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) ExecError![]const u8 {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const fl = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, pz.ptr, fl, 0);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = linux.read(fd, out.ptr + off, out.len - off);
+        if (linux.errno(n) != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        off += n;
+    }
+    return out[0..off];
+}
+
+fn expect_err(comptime T: type, res: ExecError!T, want: ExecError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest(garden: std.mem.Allocator) ExecError!void {
+    const st = try run_live_signed_exec(garden);
+    assert(st.elf_ok == 1 and st.ed25519_pre_ok == 1);
+    assert(st.tamper_refused_ok == 1 and st.seal_eperm_ok == 1);
+    assert(st.execveat_ok == 1 and st.memfd_path_ok == 1);
+
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(st, &kbuf);
+    const vr = try verify_receipt_kyri(ktxt);
+    assert(std.mem.eql(u8, &vr.stats.root, &st.root));
+
+    var refusals: u32 = 0;
+
+    // R1: Empty image
+    expect_err(void, validate_elf_bytes(""), error.EmptyImage);
+    refusals += 1;
+
+    // R2: Short image (< 64 B)
+    expect_err(void, validate_elf_bytes("\x7fELFshort"), error.EmptyImage);
+    refusals += 1;
+
+    // R3: Bad ELF magic
+    var non_elf: [64]u8 = @splat(0x20);
+    expect_err(void, validate_elf_bytes(&non_elf), error.NotElfMagic);
+    refusals += 1;
+
+    // R4: Sign bad magic refuses
+    expect_err(SignedManifest, sign_elf_image(&non_elf), error.NotElfMagic);
+    refusals += 1;
+
+    // Synthetic 64-byte valid-magic ELF for signature refusal tests
+    var syn: [64]u8 = @splat(0);
+    syn[0] = 0x7f;
+    syn[1] = 'E';
+    syn[2] = 'L';
+    syn[3] = 'F';
+    const sm = try sign_elf_image(&syn);
+
+    // R5: Tampered ELF payload byte
+    var syn_bad = syn;
+    syn_bad[63] ^= 1;
+    expect_err(void, verify_signed_elf(&syn_bad, &sm), error.TamperedBinary);
+    refusals += 1;
+
+    // R6: Tampered signature byte
+    var sm_bad = sm;
+    sm_bad.sig[0] ^= 0x80;
+    expect_err(void, verify_signed_elf(&syn, &sm_bad), error.TamperedBinary);
+    refusals += 1;
+
+    // R7: Length mismatch in manifest
+    var sm_len = sm;
+    sm_len.byte_len = 65;
+    expect_err(void, verify_signed_elf(&syn, &sm_len), error.TamperedBinary);
+    refusals += 1;
+
+    // R8: Empty token
+    expect_err(void, validate_token(""), error.BadToken);
+    refusals += 1;
+
+    // R9: Invalid char in token
+    expect_err(void, validate_token("bad token!"), error.BadToken);
+    refusals += 1;
+
+    // R10: Overlong token (> 64)
+    const long_tok: [65]u8 = @splat('a');
+    expect_err(void, validate_token(&long_tok), error.BadToken);
+    refusals += 1;
+
+    // R11: Empty path
+    expect_err(void, validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // R12: Path with newline
+    expect_err(void, validate_path("/tmp/m\nx"), error.BadPath);
+    refusals += 1;
+
+    // R13: Receipt missing pk marker
+    expect_err(VerifiedReceipt, verify_receipt_kyri("nope"), error.BadReceipt);
+    refusals += 1;
+
+    // R14: Receipt tampered header
+    var bad: [640]u8 = undefined;
+    @memcpy(bad[0..ktxt.len], ktxt);
+    bad[0] = 'Q';
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.BadReceipt,
+    );
+    refusals += 1;
+
+    // R15: Receipt tampered field -> Ed25519 TamperedReceipt
+    @memcpy(bad[0..ktxt.len], ktxt);
+    if (std.mem.indexOf(u8, bad[0..ktxt.len], "execveat_ok 1")) |pos| {
+        bad[pos + "execveat_ok ".len] = '0';
+    }
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.TamperedReceipt,
+    );
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    print(
+        "MEMFD_EXEC_SELFTEST_OK sealed=1 eperm=1 execveat=1 memfd=1 " ++
+            "refusals={d} root={s}\n",
+        .{ refusals, rs[0..16] },
+    );
+}
+
+fn print_refusal(e: ExecError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--worker-echo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        run_worker_mode(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest(garden) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const st = run_live_signed_exec(garden) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [640]u8 = undefined;
+        const ktxt = format_receipt_kyri(st, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&st.root, &rh);
+        print(
+            "MEMFD_EXEC_OK elf=1 ed25519=1 tamper_ref=1 eperm=1 execveat=1 " ++
+                "memfd=1 atomic=1 root={s}\n",
+            .{rs[0..16]},
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&rec.stats.root, &rh);
+        print(
+            "MEMFD_EXEC_VERIFY_OK sealed=1 execveat=1 memfd=1 ed25519=1 " ++
+                "root={s}\n",
+            .{rs[0..16]},
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

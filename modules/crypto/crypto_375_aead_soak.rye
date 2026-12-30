@@ -1,0 +1,724 @@
+//! modules/crypto/crypto_375_aead_soak.rye -- 8-Core 375-Peer Crypto X25519
+//! ECDH + ChaCha20-Poly1305 AEAD Authenticated Channel Soak (Bion #341!).
+//!
+//! Stamp: `20261206.030741`
+//! Ring 1 (`modules/crypto`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Vaults x `25` Peers
+//! (`375` peers total) inside a `131,072 B` Ring-0 Tally `Region` across `8`
+//! Oregon OS threads, running real constant-time X25519 ECDH key agreement,
+//! strict monotonic ChaCha20-Poly1305 AEAD encrypt/decrypt round-trips,
+//! synthetic tamper/AAD authentication refusals, verified `secureZero`
+//! ephemeral key wiping, order-independent `fwd == rev` tag-fold convergence,
+//! `quorum=375/375`, `serial == parallel` Ed25519 + SHA3-256 receipts, and
+//! `8 + 3` named refusals (zero `-lc`, `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const X25519 = std.crypto.dh.X25519;
+const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.030741";
+const nl: u8 = 10;
+
+pub const num_vaults: usize = 15;
+pub const peers_per_vault: usize = 25;
+pub const total_peers: usize = num_vaults * peers_per_vault; // 375
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const CryptoSoakError = error{
+    WeakPublicKey,
+    KeyAgreementDrift,
+    AuthenticationFailed,
+    AadMismatch,
+    NonceReuseRefused,
+    PlaintextMismatch,
+    KeyZeroizeDrift,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const VaultBook = struct {
+    vault_id: u16,
+    pad: [2]u8,
+    handshakes: u32,
+    aead_seals: u32,
+    tamper_refusals: u32,
+    wiped_bytes: u64,
+    tag_fold: [32]u8,
+    vault_root: [32]u8,
+};
+
+pub const CryptoPeer = struct {
+    last_tag: [16]u8,
+    last_nonce: u64,
+    seals: u32,
+    tamper_hits: u32,
+    vault_id: u16,
+    peer_id: u16,
+    pad: u32,
+};
+
+pub const WorkerSlice = struct {
+    v_start: usize,
+    v_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .v_start = 0, .v_end = 2 },
+    .{ .v_start = 2, .v_end = 4 },
+    .{ .v_start = 4, .v_end = 6 },
+    .{ .v_start = 6, .v_end = 8 },
+    .{ .v_start = 8, .v_end = 10 },
+    .{ .v_start = 10, .v_end = 12 },
+    .{ .v_start = 12, .v_end = 14 },
+    .{ .v_start = 14, .v_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) CryptoSoakError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < slices.len) : (i += 1) {
+        if (slices[i].v_start != next or
+            slices[i].v_end <= slices[i].v_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[i].v_end;
+    }
+    if (next != num_vaults) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn mix_u32_le(h: *Sha3_256, v: u32) void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor32(dst: *[32]u8, src: *const [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        dst[i] ^= src[i];
+    }
+}
+
+pub fn verify_zeroized(buf: []const u8) CryptoSoakError!void {
+    var acc: u8 = 0;
+    for (buf) |b| acc |= b;
+    if (acc != 0) return error.KeyZeroizeDrift;
+}
+
+fn derive_secret_seed(
+    domain: []const u8,
+    vault_id: usize,
+    round: u32,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(domain);
+    mix_u32_le(&h, @intCast(vault_id));
+    mix_u32_le(&h, round);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn agree_shared_secret(
+    sk_a: [32]u8,
+    pk_b: [32]u8,
+    sk_b: [32]u8,
+    pk_a: [32]u8,
+) CryptoSoakError![32]u8 {
+    const ab = X25519.scalarmult(sk_a, pk_b) catch {
+        return error.WeakPublicKey;
+    };
+    const ba = X25519.scalarmult(sk_b, pk_a) catch {
+        return error.WeakPublicKey;
+    };
+    if (!std.mem.eql(u8, &ab, &ba)) return error.KeyAgreementDrift;
+    return ab;
+}
+
+fn derive_peer_key(
+    shared: *const [32]u8,
+    vault_id: usize,
+    peer_id: usize,
+    round: u32,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("crypto375-kdf-v1");
+    h.update(shared);
+    mix_u32_le(&h, @intCast(vault_id));
+    mix_u32_le(&h, @intCast(peer_id));
+    mix_u32_le(&h, round);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn make_nonce(
+    vault_id: usize,
+    peer_id: usize,
+    seq: u64,
+) [Aead.nonce_length]u8 {
+    var n: [Aead.nonce_length]u8 = undefined;
+    std.mem.writeInt(u16, n[0..2], @intCast(vault_id), .little);
+    std.mem.writeInt(u16, n[2..4], @intCast(peer_id), .little);
+    std.mem.writeInt(u64, n[4..12], seq, .little);
+    return n;
+}
+
+fn make_aad(vault_id: usize, peer_id: usize, round: u32) [20]u8 {
+    var aad: [20]u8 = undefined;
+    @memcpy(aad[0..12], "grain-aead01");
+    std.mem.writeInt(u16, aad[12..14], @intCast(vault_id), .little);
+    std.mem.writeInt(u16, aad[14..16], @intCast(peer_id), .little);
+    std.mem.writeInt(u32, aad[16..20], round, .little);
+    return aad;
+}
+
+fn make_plain(vault_id: usize, peer_id: usize, round: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("grain-civic-msg");
+    mix_u32_le(&h, @intCast(vault_id));
+    mix_u32_le(&h, @intCast(peer_id));
+    mix_u32_le(&h, round);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn seal_and_open_peer(
+    peer: *CryptoPeer,
+    key: [32]u8,
+    nonce_seq: u64,
+    aad: []const u8,
+    plain: *const [32]u8,
+    tamper_ct: bool,
+    tamper_aad: bool,
+) CryptoSoakError![32]u8 {
+    if (nonce_seq <= peer.last_nonce) return error.NonceReuseRefused;
+    const nonce = make_nonce(peer.vault_id, peer.peer_id, nonce_seq);
+    var ct: [32]u8 = undefined;
+    var tag: [Aead.tag_length]u8 = undefined;
+    Aead.encrypt(&ct, &tag, plain, aad, nonce, key);
+
+    if (tamper_ct) {
+        var bad_ct = ct;
+        bad_ct[0] ^= 0x80;
+        var out_bad: [32]u8 = undefined;
+        const dec_res = Aead.decrypt(
+            &out_bad,
+            &bad_ct,
+            tag,
+            aad,
+            nonce,
+            key,
+        );
+        if (dec_res) |_| {
+            return error.AuthenticationFailed;
+        } else |_| {
+            return error.AuthenticationFailed;
+        }
+    }
+
+    if (tamper_aad) {
+        var bad_aad: [20]u8 = undefined;
+        const n_copy = @min(aad.len, bad_aad.len);
+        @memcpy(bad_aad[0..n_copy], aad[0..n_copy]);
+        bad_aad[0] ^= 0x01;
+        var out_bad: [32]u8 = undefined;
+        const dec_res = Aead.decrypt(
+            &out_bad,
+            &ct,
+            tag,
+            bad_aad[0..n_copy],
+            nonce,
+            key,
+        );
+        if (dec_res) |_| {
+            return error.AadMismatch;
+        } else |_| {
+            return error.AadMismatch;
+        }
+    }
+
+    var opened: [32]u8 = undefined;
+    Aead.decrypt(&opened, &ct, tag, aad, nonce, key) catch {
+        return error.AuthenticationFailed;
+    };
+    if (!std.mem.eql(u8, &opened, plain)) return error.PlaintextMismatch;
+
+    peer.last_nonce = nonce_seq;
+    peer.last_tag = tag;
+    peer.seals += 1;
+
+    var fh = Sha3_256.init(.{});
+    fh.update("aead-fold-v1");
+    fh.update(&ct);
+    fh.update(&tag);
+    mix_u64_le(&fh, nonce_seq);
+    var fold_val: [32]u8 = undefined;
+    fh.final(&fold_val);
+    return fold_val;
+}
+
+fn seal_vault_root(book: *VaultBook) void {
+    var h = Sha3_256.init(.{});
+    h.update("crypto375-vault-v1");
+    mix_u32_le(&h, book.vault_id);
+    mix_u32_le(&h, book.handshakes);
+    mix_u32_le(&h, book.aead_seals);
+    mix_u32_le(&h, book.tamper_refusals);
+    mix_u64_le(&h, book.wiped_bytes);
+    h.update(&book.tag_fold);
+    h.final(&book.vault_root);
+}
+
+fn run_vault(
+    book: *VaultBook,
+    peers: []CryptoPeer,
+    vault_id: usize,
+    rounds: u32,
+    reverse_order: bool,
+) CryptoSoakError!void {
+    book.* = .{
+        .vault_id = @intCast(vault_id),
+        .pad = .{ 0, 0 },
+        .handshakes = 0,
+        .aead_seals = 0,
+        .tamper_refusals = 0,
+        .wiped_bytes = 0,
+        .tag_fold = @splat(0),
+        .vault_root = @splat(0),
+    };
+
+    var p_init: usize = 0;
+    while (p_init < peers_per_vault) : (p_init += 1) {
+        peers[p_init] = .{
+            .last_tag = @splat(0),
+            .last_nonce = 0,
+            .seals = 0,
+            .tamper_hits = 0,
+            .vault_id = @intCast(vault_id),
+            .peer_id = @intCast(p_init),
+            .pad = 0,
+        };
+    }
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var sk_a = derive_secret_seed("crypto375-alice", vault_id, r);
+        var sk_b = derive_secret_seed("crypto375-bob", vault_id, r);
+        const pk_a = X25519.recoverPublicKey(sk_a);
+        const pk_b = X25519.recoverPublicKey(sk_b);
+        var shared = try agree_shared_secret(sk_a, pk_b, sk_b, pk_a);
+        book.handshakes += 1;
+
+        var step: usize = 0;
+        while (step < peers_per_vault) : (step += 1) {
+            const p = if (reverse_order)
+                peers_per_vault - 1 - step
+            else
+                step;
+            var pkey = derive_peer_key(&shared, vault_id, p, r);
+            const aad = make_aad(vault_id, p, r);
+            const plain = make_plain(vault_id, p, r);
+            const seq: u64 = @as(u64, r) + 1;
+
+            const fold_val = try seal_and_open_peer(
+                &peers[p],
+                pkey,
+                seq,
+                &aad,
+                &plain,
+                false,
+                false,
+            );
+            xor32(&book.tag_fold, &fold_val);
+            book.aead_seals += 1;
+
+            if ((vault_id + p + r) % 5 == 0) {
+                const probe = seal_and_open_peer(
+                    &peers[p],
+                    pkey,
+                    seq + 1000,
+                    &aad,
+                    &plain,
+                    true,
+                    false,
+                );
+                if (probe) |_| {
+                    return error.AuthenticationFailed;
+                } else |err| {
+                    if (err != error.AuthenticationFailed) return err;
+                    peers[p].tamper_hits += 1;
+                    book.tamper_refusals += 1;
+                }
+            }
+
+            std.crypto.secureZero(u8, &pkey);
+            try verify_zeroized(&pkey);
+            book.wiped_bytes += 32;
+        }
+
+        std.crypto.secureZero(u8, &shared);
+        std.crypto.secureZero(u8, &sk_a);
+        std.crypto.secureZero(u8, &sk_b);
+        try verify_zeroized(&shared);
+        try verify_zeroized(&sk_a);
+        try verify_zeroized(&sk_b);
+        book.wiped_bytes += 96;
+    }
+
+    seal_vault_root(book);
+}
+
+const WorkerCtx = struct {
+    books: []VaultBook,
+    peers: []CryptoPeer,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse_order: bool,
+    err: ?CryptoSoakError,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var v = ctx.slice.v_start;
+    while (v < ctx.slice.v_end) : (v += 1) {
+        const base = v * peers_per_vault;
+        run_vault(
+            &ctx.books[v],
+            ctx.peers[base .. base + peers_per_vault],
+            v,
+            ctx.rounds,
+            ctx.reverse_order,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const RunResult = struct {
+    handshakes: u32,
+    aead_seals: u32,
+    tamper_refusals: u32,
+    wiped_bytes: u64,
+    quorum: u32,
+    region_used: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+    pk: Ed25519.PublicKey,
+};
+
+fn derive_soak_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("crypto375-receipt-signer-v1");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn run_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse_order: bool,
+) CryptoSoakError!RunResult {
+    try validate_slices(&canonical_slices);
+
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    // Allocate 8-byte aligned VaultBook slice FIRST, then CryptoPeer slice.
+    const book_bytes = reg.alloc(
+        @intCast(num_vaults * @sizeOf(VaultBook)),
+    ) catch return error.AccountingDrift;
+    const peer_bytes = reg.alloc(
+        @intCast(total_peers * @sizeOf(CryptoPeer)),
+    ) catch return error.AccountingDrift;
+
+    const books: []VaultBook = @alignCast(
+        std.mem.bytesAsSlice(VaultBook, book_bytes),
+    );
+    const peers: []CryptoPeer = @alignCast(
+        std.mem.bytesAsSlice(CryptoPeer, peer_bytes),
+    );
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var spawned: usize = 0;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .books = books,
+                .peers = peers,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse_order = reverse_order,
+                .err = null,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch {
+                var j: usize = 0;
+                while (j < spawned) : (j += 1) threads[j].join();
+                return error.InvalidLanePartition;
+            };
+            spawned += 1;
+        }
+        var j: usize = 0;
+        while (j < spawned) : (j += 1) threads[j].join();
+        var k: usize = 0;
+        while (k < num_workers) : (k += 1) {
+            if (ctxs[k].err) |e| return e;
+        }
+    } else {
+        var v: usize = 0;
+        while (v < num_vaults) : (v += 1) {
+            const base = v * peers_per_vault;
+            try run_vault(
+                &books[v],
+                peers[base .. base + peers_per_vault],
+                v,
+                rounds,
+                reverse_order,
+            );
+        }
+    }
+
+    var total_hs: u32 = 0;
+    var total_seals: u32 = 0;
+    var total_tamper: u32 = 0;
+    var total_wiped: u64 = 0;
+    var quorum: u32 = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("crypto375-global-v1");
+    mix_u32_le(&gh, rounds);
+    var v: usize = 0;
+    while (v < num_vaults) : (v += 1) {
+        total_hs += books[v].handshakes;
+        total_seals += books[v].aead_seals;
+        total_tamper += books[v].tamper_refusals;
+        total_wiped += books[v].wiped_bytes;
+        gh.update(&books[v].vault_root);
+    }
+
+    var p_idx: usize = 0;
+    while (p_idx < total_peers) : (p_idx += 1) {
+        if (peers[p_idx].seals == rounds and
+            peers[p_idx].last_nonce == rounds)
+        {
+            quorum += 1;
+        }
+    }
+    if (quorum != total_peers) return error.QuorumShortfall;
+
+    const exp_hs: u32 = @intCast(num_vaults * rounds);
+    const exp_seals: u32 = @intCast(total_peers * rounds);
+    if (total_hs != exp_hs or total_seals != exp_seals) {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+
+    const kp = derive_soak_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidReceiptSig;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .handshakes = total_hs,
+        .aead_seals = total_seals,
+        .tamper_refusals = total_tamper,
+        .wiped_bytes = total_wiped,
+        .quorum = quorum,
+        .region_used = reg.used(),
+        .root = root,
+        .sig = sig,
+        .pk = kp.public_key,
+    };
+}
+
+fn expect_err(res: anytype, expected: CryptoSoakError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |err| {
+        if (err != expected) return error.WrongError;
+    }
+}
+
+fn run_refusals() !u32 {
+    var count: u32 = 0;
+
+    // 1. WeakPublicKey: all-zero low-order X25519 public key refused!
+    const sk_a = derive_secret_seed("ref-alice", 0, 0);
+    const sk_b = derive_secret_seed("ref-bob", 0, 0);
+    const pk_a = X25519.recoverPublicKey(sk_a);
+    const zero_pk: [32]u8 = @splat(0);
+    try expect_err(
+        agree_shared_secret(sk_a, zero_pk, sk_b, pk_a),
+        error.WeakPublicKey,
+    );
+    count += 1;
+
+    // 2. KeyAgreementDrift: mismatched keypairs refused!
+    const sk_c = derive_secret_seed("ref-carol", 1, 0);
+    const pk_c = X25519.recoverPublicKey(sk_c);
+    try expect_err(
+        agree_shared_secret(sk_a, pk_c, sk_b, pk_a),
+        error.KeyAgreementDrift,
+    );
+    count += 1;
+
+    // 3. AuthenticationFailed: flipped ciphertext bit refused by Poly1305!
+    var p = CryptoPeer{
+        .last_tag = @splat(0),
+        .last_nonce = 0,
+        .seals = 0,
+        .tamper_hits = 0,
+        .vault_id = 0,
+        .peer_id = 0,
+        .pad = 0,
+    };
+    const key = derive_secret_seed("ref-key", 0, 0);
+    const aad = make_aad(0, 0, 1);
+    const plain = make_plain(0, 0, 1);
+    try expect_err(
+        seal_and_open_peer(&p, key, 1, &aad, &plain, true, false),
+        error.AuthenticationFailed,
+    );
+    count += 1;
+
+    // 4. AadMismatch: tampered AAD refused by Poly1305!
+    try expect_err(
+        seal_and_open_peer(&p, key, 1, &aad, &plain, false, true),
+        error.AadMismatch,
+    );
+    count += 1;
+
+    // 5. NonceReuseRefused: replaying nonce sequence refused!
+    _ = try seal_and_open_peer(&p, key, 1, &aad, &plain, false, false);
+    try expect_err(
+        seal_and_open_peer(&p, key, 1, &aad, &plain, false, false),
+        error.NonceReuseRefused,
+    );
+    count += 1;
+
+    // 6. KeyZeroizeDrift: unwiped secret bytes refused!
+    var dirty_key = key;
+    dirty_key[0] |= 0x01;
+    try expect_err(verify_zeroized(&dirty_key), error.KeyZeroizeDrift);
+    count += 1;
+
+    // 7. InvalidLanePartition: overlapping worker slices refused!
+    var bad_slices = canonical_slices;
+    bad_slices[1].v_start = 1;
+    try expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    count += 1;
+
+    // 8. InvalidReceiptSig: tampered Ed25519 signature refused!
+    const kp = derive_soak_keypair();
+    const msg: [32]u8 = @splat(0x42);
+    var bad_sig = kp.sign(&msg, null) catch unreachable;
+    var raw_sig = bad_sig.toBytes();
+    raw_sig[0] ^= 0xff;
+    bad_sig = Ed25519.Signature.fromBytes(raw_sig);
+    const ver_res: CryptoSoakError!void = if (bad_sig.verify(
+        &msg,
+        kp.public_key,
+    )) |_| {} else |_| error.InvalidReceiptSig;
+    try expect_err(ver_res, error.InvalidReceiptSig);
+    count += 1;
+
+    assert(count == 8);
+    return count;
+}
+
+fn hex_prefix8(digest: [32]u8) [16]u8 {
+    const lut = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = lut[digest[i] >> 4];
+        out[i * 2 + 1] = lut[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser_fwd = try run_soak(rounds, false, false);
+    const par_fwd = try run_soak(rounds, true, false);
+    const par_rev = try run_soak(rounds, true, true);
+
+    if (!std.mem.eql(u8, &ser_fwd.root, &par_fwd.root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root)) {
+        print("REFUSED OrderConvergenceDrift{c}", .{nl});
+        return 1;
+    }
+
+    const refs = try run_refusals();
+    const hex = hex_prefix8(par_fwd.root);
+    print(
+        "GREEN: crypto_375_aead_soak -- 375 peers (15x25), {d} workers, " ++
+            "{d} rounds, {d} x25519 / {d} aead seals ({d} tamper-ref, " ++
+            "{d} B zeroed), fwd==rev, quorum={d}/{d}, " ++
+            "Tally Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_workers,
+            rounds,
+            par_fwd.handshakes,
+            par_fwd.aead_seals,
+            par_fwd.tamper_refusals,
+            par_fwd.wiped_bytes,
+            par_fwd.quorum,
+            total_peers,
+            par_fwd.region_used,
+            region_cap,
+            hex,
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

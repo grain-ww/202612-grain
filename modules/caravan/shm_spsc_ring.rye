@@ -1,0 +1,559 @@
+//! 20261214.030603-est -- Caravan Shared-Memory Lock-Free SPSC Ring (Ring 1).
+//!
+//! Zero-libc, zero-heap real Linux `memfd_create` + `ftruncate` +
+//! `mmap(MAP_SHARED)` + `fork` + `eventfd2` lock-free atomic SPSC channel:
+//!   1. Cache-line-separated `head` (producer) and `tail` (consumer) atomics
+//!      (`acquire`/`release`) over 16 bounded `256 B` slots (`4 KiB` payload).
+//!   2. Forked producer streams `64` deterministic frames (`16,384 B`, `4` full
+//!      ring wraps) with per-frame `seq`, `len`, and 64-bit SHA3 tag; parent
+//!      consumer verifies order, tag, and cumulative SHA3-256 stream digest.
+//!   3. Clean `waitpid`, `munmap`, and `close`; deterministic atomic Ed25519
+//!      `.kyri` receipt (`--selftest`, `--demo <rcpt>`, `--verify <rcpt>`).
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const ring_slots: usize = 16;
+const slot_data: usize = 256;
+const demo_frames: u32 = 64;
+const magic_v1: u64 = 0x43415241_53505343;
+
+const ShmError = error{
+    BadArgs,
+    BadMagic,
+    BadCapacity,
+    RingFull,
+    RingEmpty,
+    PayloadTooLarge,
+    ZeroPayload,
+    SequenceMismatch,
+    TagMismatch,
+    DigestMismatch,
+    KernelFailed,
+    ChildFailed,
+    IoFailed,
+    TamperedReceipt,
+    BadSignature,
+};
+
+const Slot = extern struct {
+    seq: u32 = 0,
+    len: u32 = 0,
+    tag: u64 = 0,
+    data: [slot_data]u8 = @splat(0),
+};
+
+const ShmRing = extern struct {
+    magic: u64 align(64) = magic_v1,
+    cap: u32 = ring_slots,
+    _pad0: u32 = 0,
+    head: u32 align(64) = 0,
+    tail: u32 align(64) = 0,
+    slots: [ring_slots]Slot align(64) = @splat(.{}),
+
+    fn init_in_place(self: *ShmRing) void {
+        self.magic = magic_v1;
+        self.cap = ring_slots;
+        self._pad0 = 0;
+        @atomicStore(u32, &self.head, 0, .release);
+        @atomicStore(u32, &self.tail, 0, .release);
+    }
+
+    fn validate_hdr(self: *const ShmRing) ShmError!void {
+        if (self.magic != magic_v1) return error.BadMagic;
+        if (self.cap != ring_slots) return error.BadCapacity;
+    }
+
+    fn try_push(self: *ShmRing, seq: u32, payload: []const u8) ShmError!void {
+        try self.validate_hdr();
+        if (payload.len == 0) return error.ZeroPayload;
+        if (payload.len > slot_data) return error.PayloadTooLarge;
+        const h = @atomicLoad(u32, &self.head, .monotonic);
+        const t = @atomicLoad(u32, &self.tail, .acquire);
+        if (h -% t >= ring_slots) return error.RingFull;
+
+        const idx: usize = @intCast(h % ring_slots);
+        self.slots[idx].seq = seq;
+        self.slots[idx].len = @intCast(payload.len);
+        self.slots[idx].tag = frame_tag(seq, payload);
+        @memcpy(self.slots[idx].data[0..payload.len], payload);
+        @atomicStore(u32, &self.head, h +% 1, .release);
+    }
+
+    fn try_pop(
+        self: *ShmRing,
+        expected_seq: u32,
+        out: *[slot_data]u8,
+    ) ShmError!usize {
+        try self.validate_hdr();
+        const t = @atomicLoad(u32, &self.tail, .monotonic);
+        const h = @atomicLoad(u32, &self.head, .acquire);
+        if (h == t) return error.RingEmpty;
+
+        const idx: usize = @intCast(t % ring_slots);
+        const seq = self.slots[idx].seq;
+        const len = self.slots[idx].len;
+        const tag = self.slots[idx].tag;
+        if (seq != expected_seq) return error.SequenceMismatch;
+        if (len == 0 or len > slot_data) return error.PayloadTooLarge;
+        @memcpy(out[0..len], self.slots[idx].data[0..len]);
+        if (tag != frame_tag(seq, out[0..len])) return error.TagMismatch;
+        @atomicStore(u32, &self.tail, t +% 1, .release);
+        return len;
+    }
+};
+
+fn frame_tag(seq: u32, payload: []const u8) u64 {
+    var h = Sha3.init(.{});
+    h.update("caravan-shm-spsc-v1|");
+    var sb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sb, seq, .big);
+    h.update(&sb);
+    h.update(payload);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return std.mem.readInt(u64, dig[0..8], .big);
+}
+
+fn fill_frame(seq: u32, out: *[slot_data]u8) void {
+    var i: usize = 0;
+    while (i < slot_data) : (i += 1) {
+        const v: u32 = (seq *% 37 +% @as(u32, @intCast(i)) *% 13 +% 7) & 0xff;
+        out[i] = @intCast(v);
+    }
+}
+
+fn wake_efd(fd: i32) void {
+    var one: u64 = 1;
+    _ = linux.write(fd, @ptrCast(&one), 8);
+}
+
+fn drain_efd(fd: i32) void {
+    var val: u64 = 0;
+    _ = linux.read(fd, @ptrCast(&val), 8);
+}
+
+const DemoSummary = struct {
+    slots: u32,
+    frames: u32,
+    bytes: u32,
+    wraps: u32,
+    stream_digest: [32]u8,
+};
+
+fn run_live_ipc() ShmError!DemoSummary {
+    const mrc = linux.memfd_create("caravan_spsc", linux.MFD.CLOEXEC);
+    if (linux.errno(mrc) != .SUCCESS) return error.KernelFailed;
+    const mfd: i32 = @intCast(mrc);
+    defer _ = linux.close(mfd);
+
+    const map_len: usize = @sizeOf(ShmRing);
+    if (linux.errno(linux.ftruncate(mfd, @intCast(map_len))) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    const addr_rc = linux.mmap(
+        null,
+        map_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        mfd,
+        0,
+    );
+    if (linux.errno(addr_rc) != .SUCCESS) return error.KernelFailed;
+    const raw_ptr: [*]align(4096) u8 = @ptrFromInt(addr_rc);
+    defer _ = linux.munmap(raw_ptr, map_len);
+    const ring: *ShmRing = @ptrCast(raw_ptr);
+    ring.init_in_place();
+
+    const e_p_rc = linux.eventfd(0, linux.EFD.CLOEXEC);
+    const e_c_rc = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.errno(e_p_rc) != .SUCCESS or linux.errno(e_c_rc) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    const efd_data: i32 = @intCast(e_p_rc);
+    const efd_space: i32 = @intCast(e_c_rc);
+    defer _ = linux.close(efd_data);
+    defer _ = linux.close(efd_space);
+
+    // Precompute expected stream digest
+    var exp_h = Sha3.init(.{});
+    exp_h.update("spsc-stream-v1|");
+    var tmp_f: [slot_data]u8 = undefined;
+    var si: u32 = 0;
+    while (si < demo_frames) : (si += 1) {
+        fill_frame(si, &tmp_f);
+        exp_h.update(&tmp_f);
+    }
+    var exp_dig: [32]u8 = undefined;
+    exp_h.final(&exp_dig);
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        var fbuf: [slot_data]u8 = undefined;
+        var seq: u32 = 0;
+        while (seq < demo_frames) : (seq += 1) {
+            fill_frame(seq, &fbuf);
+            while (true) {
+                ring.try_push(seq, &fbuf) catch |e| {
+                    if (e == error.RingFull) {
+                        drain_efd(efd_space);
+                        continue;
+                    }
+                    linux.exit_group(11);
+                };
+                wake_efd(efd_data);
+                break;
+            }
+        }
+        linux.exit_group(0);
+    }
+
+    var rx_h = Sha3.init(.{});
+    rx_h.update("spsc-stream-v1|");
+    var rx_buf: [slot_data]u8 = undefined;
+    var got: u32 = 0;
+    var tot_bytes: u32 = 0;
+    while (got < demo_frames) : (got += 1) {
+        while (true) {
+            const n = ring.try_pop(got, &rx_buf) catch |e| {
+                if (e == error.RingEmpty) {
+                    drain_efd(efd_data);
+                    continue;
+                }
+                return e;
+            };
+            wake_efd(efd_space);
+            rx_h.update(rx_buf[0..n]);
+            tot_bytes += @intCast(n);
+            break;
+        }
+    }
+
+    var st: i32 = 0;
+    const wrc = linux.waitpid(pid, &st, 0);
+    if (linux.errno(wrc) != .SUCCESS or st != 0) return error.ChildFailed;
+
+    var rx_dig: [32]u8 = undefined;
+    rx_h.final(&rx_dig);
+    if (!std.mem.eql(u8, &rx_dig, &exp_dig)) return error.DigestMismatch;
+
+    return DemoSummary{
+        .slots = ring_slots,
+        .frames = demo_frames,
+        .bytes = tot_bytes,
+        .wraps = demo_frames / ring_slots,
+        .stream_digest = rx_dig,
+    };
+}
+
+fn demo_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3.init(.{});
+    h.update("grain-caravan-shm-spsc-ring-v1-seed");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) ShmError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) ShmError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn write_stderr(msg: []const u8) void {
+    var off: usize = 0;
+    while (off < msg.len) {
+        const rc = linux.write(2, msg.ptr + off, msg.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        off += rc;
+    }
+}
+
+fn write_all_fd(fd: i32, data: []const u8) ShmError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) ShmError!void {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var tb: [256]u8 = undefined;
+    const ts = std.fmt.bufPrint(tb[0..255], "{s}.tmp", .{path}) catch
+        return error.IoFailed;
+    tb[ts.len] = 0;
+    const tz: [*:0]const u8 = tb[0..ts.len :0].ptr;
+    var db: [256]u8 = undefined;
+    const ds = std.fmt.bufPrint(db[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    db[ds.len] = 0;
+    const dz: [*:0]const u8 = db[0..ds.len :0].ptr;
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    };
+    const rc = linux.open(tz, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tz, dz)) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bounded(path: []const u8, buf: []u8) ShmError![]const u8 {
+    if (path.len == 0 or path.len > 240) return error.IoFailed;
+    var pb: [256]u8 = undefined;
+    const ps = std.fmt.bufPrint(pb[0..255], "{s}", .{path}) catch
+        return error.IoFailed;
+    pb[ps.len] = 0;
+    const pz: [*:0]const u8 = pb[0..ps.len :0].ptr;
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rrc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (linux.errno(rrc) != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        off += rrc;
+    }
+    return buf[0..off];
+}
+
+fn format_body(s: DemoSummary, out: []u8) ShmError![]const u8 {
+    var hex: [64]u8 = undefined;
+    _ = hex_encode(&s.stream_digest, &hex);
+    return std.fmt.bufPrint(
+        out,
+        "format caravan-shm-spsc-v1\n" ++
+            "stamp 20261214.030603\n" ++
+            "ring {d} {d} {d} {d}\n" ++
+            "digest {s}\n",
+        .{ s.slots, s.frames, s.bytes, s.wraps, hex[0..64] },
+    ) catch return error.IoFailed;
+}
+
+fn write_receipt(path: []const u8, s: DemoSummary) ShmError!void {
+    var body_buf: [512]u8 = undefined;
+    const body = try format_body(s, &body_buf);
+    const kp = demo_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    const sig_b = sig.toBytes();
+    const pk_b = kp.public_key.toBytes();
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    _ = hex_encode(&pk_b, &pk_hex);
+    _ = hex_encode(&sig_b, &sig_hex);
+
+    var full: [1024]u8 = undefined;
+    const txt = std.fmt.bufPrint(
+        &full,
+        "{s}pubkey {s}\nsig {s}\n",
+        .{ body, pk_hex[0..64], sig_hex[0..128] },
+    ) catch return error.IoFailed;
+    try write_file_atomic(path, txt);
+}
+
+fn verify_receipt(path: []const u8) ShmError!DemoSummary {
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try read_file_bounded(path, &raw_buf);
+
+    const pk_tag = "pubkey ";
+    const sig_tag = "sig ";
+    const pk_pos = std.mem.indexOf(u8, raw, pk_tag) orelse
+        return error.TamperedReceipt;
+    const body = raw[0..pk_pos];
+    const tail = raw[pk_pos..];
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = it.next() orelse return error.TamperedReceipt;
+    const sig_line = it.next() orelse return error.TamperedReceipt;
+    if (!std.mem.startsWith(u8, pk_line, pk_tag)) {
+        return error.TamperedReceipt;
+    }
+    if (!std.mem.startsWith(u8, sig_line, sig_tag)) {
+        return error.TamperedReceipt;
+    }
+
+    const exp = try run_live_ipc();
+    var exp_buf: [512]u8 = undefined;
+    const exp_body = try format_body(exp, &exp_buf);
+    if (!std.mem.eql(u8, body, exp_body)) return error.TamperedReceipt;
+
+    var pk_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+    try hex_decode(pk_line[pk_tag.len..], &pk_b);
+    try hex_decode(sig_line[sig_tag.len..], &sig_b);
+
+    const kp = demo_keypair();
+    if (!std.mem.eql(u8, &pk_b, &kp.public_key.toBytes())) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(pk_b) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return exp;
+}
+
+fn run_selftest() ShmError!void {
+    var refused: u32 = 0;
+    var r: ShmRing = .{};
+    r.init_in_place();
+    var out: [slot_data]u8 = undefined;
+
+    // 1. RingEmpty
+    if (r.try_pop(0, &out)) |_| return error.DigestMismatch else |e| {
+        if (e == error.RingEmpty) refused += 1 else return e;
+    }
+    // 2. ZeroPayload
+    if (r.try_push(0, "")) |_| return error.DigestMismatch else |e| {
+        if (e == error.ZeroPayload) refused += 1 else return e;
+    }
+    // 3. PayloadTooLarge
+    var big: [slot_data + 1]u8 = @splat('A');
+    if (r.try_push(0, &big)) |_| return error.DigestMismatch else |e| {
+        if (e == error.PayloadTooLarge) refused += 1 else return e;
+    }
+    // 4. BadMagic
+    r.magic = 0;
+    if (r.try_push(0, "hi")) |_| return error.DigestMismatch else |e| {
+        if (e == error.BadMagic) refused += 1 else return e;
+    }
+    r.magic = magic_v1;
+    // 5. BadCapacity
+    r.cap = 7;
+    if (r.try_push(0, "hi")) |_| return error.DigestMismatch else |e| {
+        if (e == error.BadCapacity) refused += 1 else return e;
+    }
+    r.cap = ring_slots;
+
+    // Fill all 16 slots -> 17th refuses RingFull
+    var i: u32 = 0;
+    while (i < ring_slots) : (i += 1) {
+        try r.try_push(i, "grain");
+    }
+    // 6. RingFull
+    if (r.try_push(16, "grain")) |_| return error.DigestMismatch else |e| {
+        if (e == error.RingFull) refused += 1 else return e;
+    }
+    // 7. SequenceMismatch
+    if (r.try_pop(99, &out)) |_| return error.DigestMismatch else |e| {
+        if (e == error.SequenceMismatch) refused += 1 else return e;
+    }
+    // 8. TagMismatch (flip bit in slot 0)
+    r.slots[0].data[0] ^= 0x01;
+    if (r.try_pop(0, &out)) |_| return error.DigestMismatch else |e| {
+        if (e == error.TagMismatch) refused += 1 else return e;
+    }
+    r.slots[0].data[0] ^= 0x01;
+    _ = try r.try_pop(0, &out);
+
+    // 9. TamperedReceipt hex
+    var tmp: [32]u8 = undefined;
+    if (hex_decode("zzzz", &tmp)) |_| return error.DigestMismatch else |e| {
+        if (e == error.TamperedReceipt) refused += 1 else return e;
+    }
+    // 10. BadSignature
+    const kp = demo_keypair();
+    var sig = kp.sign("shm-test", null) catch return error.BadSignature;
+    var sb = sig.toBytes();
+    sb[0] ^= 1;
+    sig = Ed25519.Signature.fromBytes(sb);
+    if (sig.verify("shm-test", kp.public_key)) |_| {
+        return error.DigestMismatch;
+    } else |_| {
+        refused += 1;
+    }
+
+    if (refused != 10) return error.DigestMismatch;
+    var msg: [128]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &msg,
+        "SHM_SPSC_SELFTEST_OK slots={d} slot_bytes={d} refusals={d}\n",
+        .{ ring_slots, slot_data, refused },
+    ) catch return error.IoFailed;
+    write_stderr(s);
+}
+
+fn print_err(e: ShmError) u8 {
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "SHM_SPSC_REFUSED {s}\n", .{
+        @errorName(e),
+    }) catch "SHM_SPSC_REFUSED Unknown\n";
+    write_stderr(s);
+    return 1;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    var iter = init.minimal.args.iterate();
+    _ = iter.next();
+    const cmd = iter.next() orelse return print_err(error.BadArgs);
+
+    if (std.mem.eql(u8, cmd, "--selftest")) {
+        if (iter.next() != null) return print_err(error.BadArgs);
+        run_selftest() catch |e| return print_err(e);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = run_live_ipc() catch |e| return print_err(e);
+        write_receipt(path, s) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "SHM_SPSC_OK slots={d} frames={d} bytes={d} wraps={d}\n",
+            .{ s.slots, s.frames, s.bytes, s.wraps },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        const path = iter.next() orelse return print_err(error.BadArgs);
+        if (iter.next() != null) return print_err(error.BadArgs);
+        const s = verify_receipt(path) catch |e| return print_err(e);
+        var buf: [160]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &buf,
+            "SHM_SPSC_VERIFY_OK frames={d} bytes={d} wraps={d} ed25519=1\n",
+            .{ s.frames, s.bytes, s.wraps },
+        ) catch return print_err(error.IoFailed);
+        write_stderr(out);
+        return 0;
+    }
+    return print_err(error.BadArgs);
+}

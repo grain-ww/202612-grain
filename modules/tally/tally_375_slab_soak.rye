@@ -1,0 +1,609 @@
+//! modules/tally/tally_375_slab_soak.rye -- MILESTONE BION #370!
+//! 8-Core 375-Slot Ring-0 Tally Slab-Allocator & Zero-Leak Conservation Soak!
+//!
+//! Stamp: `20261206.055145`
+//! Ring 0 (`modules/tally`) importing `region.rye` directly (zero symlinks,
+//! zero climbs). Packs `15` Slab Pools x `25` Slab Slots (`375` slots total)
+//! inside a `131,072 B` Ring-0 Tally `Region` across `8` Oregon OS threads,
+//! proving:
+//!   - Power-of-two alignment (`8..4096`), aligned block size (`8..8192 B`),
+//!     exact Ring-0 guard canary (`0x5A3C`), pool-boundary containment,
+//!     monotonic slab epoch, & SHA3-256 op seals,
+//!   - Exact per-pool byte conservation across free slab reserve (`52,500,000`)
+//!     + live reclaim ledger (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("region.rye").Region;
+
+pub const version = "20261206.055145";
+const nl: u8 = 10;
+
+pub const num_pools: usize = 15;
+pub const slots_per_pool: usize = 25;
+pub const total_slots: usize = num_pools * slots_per_pool; // 375
+pub const guard_word: u16 = 0x5A3C;
+pub const init_pool_free: u64 = 1_000_000;
+pub const init_pool_reclaim: u64 = 500_000;
+pub const init_slot_free: u64 = 100_000;
+pub const init_slot_live: u64 = 50_000;
+pub const expected_free: u64 = 52_500_000;
+pub const expected_live: u64 = 26_250_000;
+pub const total_supply: u64 = expected_free + expected_live; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const TallySlabError = error{
+    PoolBoundaryViolation,
+    AlignmentNotPow2,
+    CanaryCorrupted,
+    BlockSizeOutOfBounds,
+    SlabEpochRegression,
+    InsufficientPoolQuota,
+    SlabSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const SlabOp = struct {
+    pool_id: u16,
+    slot_id: u16,
+    align_pow2: u16,
+    guard_canary: u16,
+    slab_epoch: u32,
+    block_bytes: u32,
+    alloc_grant: u64,
+    reclaim_dues: u64,
+    op_seal: [32]u8,
+};
+
+pub const SlabPoolDesk = struct {
+    pool_id: u16,
+    pad: [2]u8,
+    ops_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_bytes: u64,
+    free_pool: u64,
+    reclaim_reserve: u64,
+    pool_fold: [32]u8,
+    pool_root: [32]u8,
+};
+
+pub const SlabSlotState = struct {
+    free_bal: u64,
+    live_bal: u64,
+    last_epoch: u32,
+    ops_ok: u32,
+    guard_hits: u32,
+    pool_id: u16,
+    slot_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    p_start: usize,
+    p_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .p_start = 0, .p_end = 2 },
+    .{ .p_start = 2, .p_end = 4 },
+    .{ .p_start = 4, .p_end = 6 },
+    .{ .p_start = 6, .p_end = 8 },
+    .{ .p_start = 8, .p_end = 10 },
+    .{ .p_start = 10, .p_end = 12 },
+    .{ .p_start = 12, .p_end = 14 },
+    .{ .p_start = 14, .p_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) TallySlabError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].p_start != next or
+            slices[idx].p_end <= slices[idx].p_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].p_end;
+    }
+    if (next != num_pools) return error.InvalidLanePartition;
+}
+
+fn compute_op_seal(op: *const SlabOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.pool_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.slot_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.align_pow2, .little);
+    std.mem.writeInt(u16, buf[6..8], op.guard_canary, .little);
+    std.mem.writeInt(u32, buf[8..12], op.slab_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.block_bytes, .little);
+    std.mem.writeInt(u64, buf[16..24], op.alloc_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.reclaim_dues, .little);
+    h.update("TALLY375.SLAB.OP.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_slab_op(
+    pool_idx: usize,
+    slot_idx: usize,
+    round: u32,
+) SlabOp {
+    const shift: u4 = @intCast(3 + ((pool_idx + slot_idx + round) % 5));
+    const align_p2: u16 = @as(u16, 1) << shift; // 8, 16, 32, 64, or 128
+    const mult: u32 = @intCast(1 + ((pool_idx * 7 + slot_idx * 5 + round) % 8));
+    const bytes: u32 = @as(u32, align_p2) * mult;
+    const grant: u64 = 160 +
+        ((pool_idx * 13 + slot_idx * 7 + round * 5) % 341);
+    const dues: u64 = 80 +
+        ((pool_idx * 7 + slot_idx * 5 + round * 3) % 171);
+    var op: SlabOp = .{
+        .pool_id = @intCast(pool_idx),
+        .slot_id = @intCast(slot_idx),
+        .align_pow2 = align_p2,
+        .guard_canary = guard_word,
+        .slab_epoch = round + 1,
+        .block_bytes = bytes,
+        .alloc_grant = grant,
+        .reclaim_dues = dues,
+        .op_seal = @splat(0),
+    };
+    op.op_seal = compute_op_seal(&op);
+    return op;
+}
+
+pub fn admit_slab_op(
+    desk: *SlabPoolDesk,
+    slot: *SlabSlotState,
+    op: *const SlabOp,
+) TallySlabError!void {
+    if (op.pool_id != desk.pool_id or op.pool_id != slot.pool_id) {
+        return error.PoolBoundaryViolation;
+    }
+    if (op.guard_canary != guard_word) {
+        return error.CanaryCorrupted;
+    }
+    if (op.align_pow2 < 8 or op.align_pow2 > 4096 or
+        (op.align_pow2 & (op.align_pow2 - 1)) != 0)
+    {
+        return error.AlignmentNotPow2;
+    }
+    if (op.block_bytes < 8 or op.block_bytes > 8192 or
+        (op.block_bytes % op.align_pow2) != 0)
+    {
+        return error.BlockSizeOutOfBounds;
+    }
+    if (op.slab_epoch <= slot.last_epoch) {
+        return error.SlabEpochRegression;
+    }
+    if (desk.free_pool < op.alloc_grant or slot.live_bal < op.reclaim_dues) {
+        return error.InsufficientPoolQuota;
+    }
+
+    const expected = compute_op_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.op_seal)) {
+        return error.SlabSealMismatch;
+    }
+
+    desk.free_pool -= op.alloc_grant;
+    slot.free_bal += op.alloc_grant;
+    slot.live_bal -= op.reclaim_dues;
+    desk.reclaim_reserve += op.reclaim_dues;
+
+    // Commutative XOR-of-SHA3-256 pool fold into SlabPoolDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.pool_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.slot_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.slab_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.block_bytes, .little);
+    h.update("TALLY375.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.pool_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    slot.last_epoch = op.slab_epoch;
+    slot.ops_ok += 1;
+    slot.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.ops_ok += 1;
+    desk.total_bytes += op.block_bytes;
+}
+
+pub fn run_pool(
+    desk: *SlabPoolDesk,
+    slots: []SlabSlotState,
+    pool_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < slots_per_pool) : (step += 1) {
+            const s = if (reverse) slots_per_pool - 1 - step else step;
+            const op = make_slab_op(pool_idx, s, r);
+            if ((s + r) % 5 == 0) {
+                var bad = op;
+                const mode = (pool_idx + s + r) % 4;
+                if (mode == 0) {
+                    bad.align_pow2 = 24;
+                } else if (mode == 1) {
+                    bad.guard_canary ^= 0x00ff;
+                } else if (mode == 2) {
+                    bad.block_bytes = 9999;
+                } else {
+                    bad.op_seal[0] ^= 0x3d;
+                }
+                const res = admit_slab_op(desk, &slots[s], &bad);
+                assert(res == error.AlignmentNotPow2 or
+                    res == error.CanaryCorrupted or
+                    res == error.BlockSizeOutOfBounds or
+                    res == error.SlabSealMismatch);
+                desk.guard_refusals += 1;
+                slots[s].guard_hits += 1;
+            }
+            admit_slab_op(desk, &slots[s], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.pool_id, .little);
+    std.mem.writeInt(u16, buf[2..4], 0, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.ops_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_bytes, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.free_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.reclaim_reserve, .little);
+    h.update("TALLY375.POOL.V1:");
+    h.update(&buf);
+    h.update(&desk.pool_fold);
+    h.final(&desk.pool_root);
+}
+
+const WorkerCtx = struct {
+    desks: []SlabPoolDesk,
+    slots: []SlabSlotState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var p = ctx.slice.p_start;
+    while (p < ctx.slice.p_end) : (p += 1) {
+        const base = p * slots_per_pool;
+        run_pool(
+            &ctx.desks[p],
+            ctx.slots[base .. base + slots_per_pool],
+            p,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    ops_ok: u64,
+    guard_refusals: u64,
+    total_bytes: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []SlabPoolDesk, slots: []SlabSlotState } {
+    const d_bytes = region.alloc(
+        @intCast(num_pools * @sizeOf(SlabPoolDesk)),
+    ) catch unreachable;
+    const s_bytes = region.alloc(
+        @intCast(total_slots * @sizeOf(SlabSlotState)),
+    ) catch unreachable;
+    const desks: []SlabPoolDesk = @alignCast(
+        std.mem.bytesAsSlice(SlabPoolDesk, d_bytes),
+    );
+    const slots: []SlabSlotState = @alignCast(
+        std.mem.bytesAsSlice(SlabSlotState, s_bytes),
+    );
+
+    var p: usize = 0;
+    while (p < num_pools) : (p += 1) {
+        desks[p] = .{
+            .pool_id = @intCast(p),
+            .pad = .{ 0, 0 },
+            .ops_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_bytes = 0,
+            .free_pool = init_pool_free,
+            .reclaim_reserve = init_pool_reclaim,
+            .pool_fold = @splat(0),
+            .pool_root = @splat(0),
+        };
+        var s: usize = 0;
+        while (s < slots_per_pool) : (s += 1) {
+            slots[p * slots_per_pool + s] = .{
+                .free_bal = init_slot_free,
+                .live_bal = init_slot_live,
+                .last_epoch = 0,
+                .ops_ok = 0,
+                .guard_hits = 0,
+                .pool_id = @intCast(p),
+                .slot_id = @intCast(s),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .slots = slots };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) TallySlabError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .slots = world.slots,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var p: usize = 0;
+        while (p < num_pools) : (p += 1) {
+            const base = p * slots_per_pool;
+            run_pool(
+                &world.desks[p],
+                world.slots[base .. base + slots_per_pool],
+                p,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var ops_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var bytes_sum: u64 = 0;
+    var free_sum: u64 = 0;
+    var live_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("TALLY375.ROOT.V1:");
+    for (world.desks) |d| {
+        ops_ok += d.ops_ok;
+        guard_ref += d.guard_refusals;
+        bytes_sum += d.total_bytes;
+        free_sum += d.free_pool;
+        live_sum += d.reclaim_reserve;
+        gh.update(&d.pool_root);
+    }
+    for (world.slots) |sl| {
+        if (sl.ops_ok == rounds) quorum += 1;
+        free_sum += sl.free_bal;
+        live_sum += sl.live_bal;
+    }
+
+    if (quorum != total_slots) return error.QuorumShortfall;
+    const supply_sum = free_sum + live_sum;
+    if (free_sum != expected_free or live_sum != expected_live or
+        supply_sum != total_supply or ops_ok != total_slots * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .ops_ok = ops_ok,
+        .guard_refusals = guard_ref,
+        .total_bytes = bytes_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: TallySlabError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. PoolBoundaryViolation
+    var op1 = make_slab_op(0, 0, 0);
+    op1.pool_id = 4;
+    expect_err(
+        admit_slab_op(&world.desks[0], &world.slots[0], &op1),
+        error.PoolBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. CanaryCorrupted
+    var op2 = make_slab_op(0, 0, 0);
+    op2.guard_canary = 0x1111;
+    expect_err(
+        admit_slab_op(&world.desks[0], &world.slots[0], &op2),
+        error.CanaryCorrupted,
+    );
+    ref += 1;
+
+    // 3. AlignmentNotPow2
+    var op3 = make_slab_op(0, 0, 0);
+    op3.align_pow2 = 48;
+    expect_err(
+        admit_slab_op(&world.desks[0], &world.slots[0], &op3),
+        error.AlignmentNotPow2,
+    );
+    ref += 1;
+
+    // 4. InsufficientPoolQuota
+    var op4 = make_slab_op(0, 0, 0);
+    op4.alloc_grant = init_pool_free + 1;
+    expect_err(
+        admit_slab_op(&world.desks[0], &world.slots[0], &op4),
+        error.InsufficientPoolQuota,
+    );
+    ref += 1;
+
+    // 5. SlabSealMismatch
+    var op5 = make_slab_op(0, 0, 0);
+    op5.op_seal[0] ^= 0xff;
+    expect_err(
+        admit_slab_op(&world.desks[0], &world.slots[0], &op5),
+        error.SlabSealMismatch,
+    );
+    ref += 1;
+
+    // 6. SlabEpochRegression
+    const op6 = make_slab_op(0, 0, 0);
+    admit_slab_op(&world.desks[0], &world.slots[0], &op6) catch unreachable;
+    expect_err(
+        admit_slab_op(&world.desks[0], &world.slots[0], &op6),
+        error.SlabEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].p_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "TALLY375.SLAB.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: TallySlabError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("TALLY375.SLAB.RING0.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: tally_375_slab_soak -- 375 slabs (15x25), 8 workers, " ++
+            "{d} rounds, {d} ops ({d} B, supply={d} drift=0, {d} " ++
+            "guard-ref), fwd==rev, quorum={d}/375, Tally Region {d}/{d} " ++
+            "B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.ops_ok,
+            par_fwd.total_bytes,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

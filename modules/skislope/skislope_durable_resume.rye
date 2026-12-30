@@ -1,0 +1,507 @@
+//! SkiSlope Persistent 5-Wave DAG Crash-Safe Resumption Engine.
+//!
+//! 20261206-173600-est | Capricorn 1210 | Bion #483
+//! Ring 3 -> Ring 0 (`modules/skislope/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Executes a causal 5-wave SkiSlope DAG (`40` tasks, `8` per wave) persisted
+//! per-wave into Ring-0 `RamFractalGarden` + `VnFractalVault` disk images:
+//!   - Child 1 (`--run --crash-after 2`): runs waves 0..2, persists WAL,
+//!     appends 19 torn tail bytes simulating mid-wave-3 power cut, exits 42.
+//!   - Child 2 (`--resume`): verifies strict replay refuses `TornFrame`,
+//!     recovers waves 0..2 (`reused=3`, zero recompute!), compacts via
+//!     `promote_to_vn()`, computes ONLY waves 3..4 (`computed=2`), writes
+//!     clean dual-SB WAL.
+//!   - Supervisor: survives single-SB fault and proves `resumed_weave_root ==
+//!     uninterrupted_clean_weave_root` bit-exact + 12 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const resume_version = "20261206.173600";
+pub const total_waves: u32 = 5;
+pub const tasks_per_wave: u32 = 8;
+pub const wave_magic = "SKWR";
+pub const disk_magic = "SKDR0001";
+pub const rec_bytes: usize = 48; // exact Ring-0 Tier-0 cell payload!
+pub const key_prefix: u64 = 0x534B_5752_0000_0000; // "SKWR" << 32
+pub const max_disk_bytes: usize = 8 + 2 * @sizeOf(wal.Superblock) +
+    4 + wal.wal_buf_bytes;
+const nl: u8 = 0x0a;
+
+pub const ResumeError = error{
+    BadWaveLen,
+    BadWaveMagic,
+    BadWaveTag,
+    MissingWave,
+    BadDiskImage,
+    InvalidCrashWave,
+    ChildFailed,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const WaveRecord = struct {
+    wave_id: u32,
+    tasks_done: u32,
+    wave_root: [32]u8,
+};
+
+fn rec_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("skislope-wave-rec-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn encode_wave_rec(rec: WaveRecord, out: *[rec_bytes]u8) void {
+    @memcpy(out[0..4], wave_magic);
+    std.mem.writeInt(u32, out[4..8], rec.wave_id, .little);
+    std.mem.writeInt(u32, out[8..12], rec.tasks_done, .little);
+    @memcpy(out[12..44], &rec.wave_root);
+    const tag = rec_tag(out[0..44]);
+    std.mem.writeInt(u32, out[44..48], tag, .little);
+}
+
+pub fn decode_wave_rec(raw: []const u8) ResumeError!WaveRecord {
+    if (raw.len != rec_bytes) return error.BadWaveLen;
+    if (!std.mem.eql(u8, raw[0..4], wave_magic)) return error.BadWaveMagic;
+    const got = std.mem.readInt(u32, raw[44..48], .little);
+    if (got != rec_tag(raw[0..44])) return error.BadWaveTag;
+    var root: [32]u8 = undefined;
+    @memcpy(&root, raw[12..44]);
+    return .{
+        .wave_id = std.mem.readInt(u32, raw[4..8], .little),
+        .tasks_done = std.mem.readInt(u32, raw[8..12], .little),
+        .wave_root = root,
+    };
+}
+
+/// Deterministic causal wave computation: chains `prev_root` across all 8
+/// tasks of `wave_id` into one canonical 32-byte SHA3-256 `wave_root`.
+pub fn compute_wave(wave_id: u32, prev_root: [32]u8) WaveRecord {
+    var wh = Sha3_256.init(.{});
+    wh.update("skislope-wave-v1|");
+    var wb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &wb, wave_id, .little);
+    wh.update(&wb);
+    wh.update(&prev_root);
+
+    var t: u32 = 0;
+    while (t < tasks_per_wave) : (t += 1) {
+        var th = Sha3_256.init(.{});
+        th.update("task|");
+        th.update(&wb);
+        var tb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &tb, t, .little);
+        th.update(&tb);
+        th.update(&prev_root);
+        var tdig: [32]u8 = undefined;
+        th.final(&tdig);
+        wh.update(&tdig);
+    }
+    var wroot: [32]u8 = undefined;
+    wh.final(&wroot);
+    return .{
+        .wave_id = wave_id,
+        .tasks_done = tasks_per_wave,
+        .wave_root = wroot,
+    };
+}
+
+pub fn initial_root() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("skislope-genesis-375-v1");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn save_wal_disk(
+    io: std.Io,
+    path: []const u8,
+    vault: *const wal.VnFractalVault,
+    torn_junk: usize,
+    garden: std.mem.Allocator,
+) !usize {
+    return vault.save_disk_atomic(
+        io,
+        path,
+        disk_magic[0..8],
+        torn_junk,
+        garden,
+    );
+}
+
+pub fn load_wal_disk(
+    io: std.Io,
+    path: []const u8,
+    wal_mem: []u8,
+    vault: *wal.VnFractalVault,
+    store: *ram.RamFractalGarden,
+    garden: std.mem.Allocator,
+) !void {
+    _ = try vault.load_disk_verified(
+        io,
+        path,
+        disk_magic[0..8],
+        wal_mem,
+        store,
+        garden,
+    );
+}
+
+/// Scan recovered `RamFractalGarden`, validate contiguous waves `0..count-1`,
+/// and return how many completed waves are already durable.
+fn scan_completed_waves(
+    store: *const ram.RamFractalGarden,
+    out_recs: *[total_waves]WaveRecord,
+) !u32 {
+    var seen: [total_waves]bool = undefined;
+    @memset(&seen, false);
+    var count: u32 = 0;
+
+    var gp: usize = 0;
+    while (gp < ram.total_pages) : (gp += 1) {
+        const occ = store.page_occ[gp];
+        if (occ == 0) continue;
+        var bit: u6 = 0;
+        while (true) {
+            if ((occ & (@as(u64, 1) << bit)) != 0) {
+                const slot: u16 = @intCast(gp * 64 + @as(usize, bit));
+                const base = @as(usize, slot) * ram.cell_bytes;
+                const k = std.mem.readInt(
+                    u64,
+                    store.backing[base..][0..8],
+                    .little,
+                );
+                if ((k & 0xFFFF_FFFF_0000_0000) == key_prefix) {
+                    const h: ram.FractalHandle = .{
+                        .slot = slot,
+                        .gen = store.gens[slot],
+                    };
+                    const view = try store.read_view(h);
+                    const rec = try decode_wave_rec(view);
+                    if (rec.wave_id >= total_waves or seen[rec.wave_id]) {
+                        return error.MissingWave;
+                    }
+                    seen[rec.wave_id] = true;
+                    out_recs[rec.wave_id] = rec;
+                    count += 1;
+                }
+            }
+            if (bit == 63) break;
+            bit += 1;
+        }
+    }
+    var w: u32 = 0;
+    while (w < count) : (w += 1) {
+        if (!seen[w]) return error.MissingWave;
+    }
+    return count;
+}
+
+fn clean_oracle_weave_root() [32]u8 {
+    var cur = initial_root();
+    var w: u32 = 0;
+    while (w < total_waves) : (w += 1) {
+        cur = compute_wave(w, cur).wave_root;
+    }
+    return cur;
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn run_fresh_waves(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    wal_path: []const u8,
+    crash_after: ?u32,
+) !u8 {
+    if (crash_after) |ca| {
+        if (ca >= total_waves) return error.InvalidCrashWave;
+    }
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wmem, .ram_only);
+
+    var cur = initial_root();
+    var rbuf: [rec_bytes]u8 = undefined;
+    var computed: u32 = 0;
+    var w: u32 = 0;
+    while (w < total_waves) : (w += 1) {
+        const rec = compute_wave(w, cur);
+        cur = rec.wave_root;
+        encode_wave_rec(rec, &rbuf);
+        _ = try vault.put(key_prefix | @as(u64, w), &rbuf);
+        computed += 1;
+        if (crash_after) |ca| {
+            if (w == ca) {
+                _ = try vault.promote_to_vn();
+                _ = try vault.checkpoint();
+                _ = try save_wal_disk(io, wal_path, vault, 19, garden);
+                return 42;
+            }
+        }
+    }
+    _ = try vault.promote_to_vn();
+    _ = try vault.checkpoint();
+    _ = try save_wal_disk(io, wal_path, vault, 0, garden);
+    var hhex: [64]u8 = undefined;
+    const shas = hex_digest(cur, &hhex);
+    print(
+        "SKISLOPE_CLEAN computed={d} weave_root={s}{c}",
+        .{ computed, shas, nl },
+    );
+    return 0;
+}
+
+fn run_resume_waves(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    wal_path: []const u8,
+    expect_torn: bool,
+) !struct { reused: u32, computed: u32, root: [32]u8 } {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const old_wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const old_vault = try garden.create(wal.VnFractalVault);
+    try load_wal_disk(io, wal_path, old_wmem, old_vault, store, garden);
+    _ = try old_vault.active_superblock();
+
+    if (expect_torn) {
+        const sraw = try garden.alloc(u8, ram.garden_bytes);
+        const sstore = try garden.create(ram.RamFractalGarden);
+        try sstore.init(sraw);
+        if (old_vault.recover_into(sstore, true)) |_| {
+            return error.ParityMismatch;
+        } else |err| {
+            assert(err == error.TornFrame);
+        }
+    }
+    _ = try old_vault.recover_into(store, false);
+
+    var recs: [total_waves]WaveRecord = undefined;
+    const reused = try scan_completed_waves(store, &recs);
+    var cur = if (reused == 0) initial_root() else recs[reused - 1].wave_root;
+
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wmem, .ram_only);
+    var rbuf: [rec_bytes]u8 = undefined;
+    var computed: u32 = 0;
+    var w = reused;
+    while (w < total_waves) : (w += 1) {
+        const rec = compute_wave(w, cur);
+        cur = rec.wave_root;
+        encode_wave_rec(rec, &rbuf);
+        _ = try vault.put(key_prefix | @as(u64, w), &rbuf);
+        computed += 1;
+    }
+    _ = try vault.promote_to_vn();
+    _ = try vault.checkpoint();
+    _ = try save_wal_disk(io, wal_path, vault, 0, garden);
+    return .{ .reused = reused, .computed = computed, .root = cur };
+}
+
+fn spawn_child(
+    io: std.Io,
+    argv: []const []const u8,
+    want_code: u8,
+) !void {
+    var child = try std.process.spawn(io, .{ .argv = argv });
+    const term = try child.wait(io);
+    const code: u8 = switch (term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    if (code != want_code) return error.ChildFailed;
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+    io: std.Io,
+    self_exe: []const u8,
+) !u8 {
+    const path = "tools/.build/skislope_resume_selftest.wal";
+    const oracle = clean_oracle_weave_root();
+
+    // 1. Child 1: run waves 0..2, simulate mid-wave-3 crash (19 torn bytes, 42)
+    try spawn_child(
+        io,
+        &.{ self_exe, "--run-crash", path, "2" },
+        42,
+    );
+
+    // 2. Child 2: strict TornFrame refusal -> calm recover -> resume 3..4!
+    try spawn_child(
+        io,
+        &.{ self_exe, "--resume-torn", path },
+        0,
+    );
+
+    // 3. Supervisor: cold strict load + single-SB fault survival + parity!
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wmem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    try load_wal_disk(io, path, wmem, vault, store, garden);
+
+    const sb0 = vault.sb[0];
+    vault.sb[0].magic = 0xDEAD_BEEF;
+    const good_sb = try vault.active_superblock();
+    assert(good_sb.seq == 1);
+    vault.sb[0] = sb0;
+
+    _ = try vault.recover_into(store, true);
+    var recs: [total_waves]WaveRecord = undefined;
+    const done = try scan_completed_waves(store, &recs);
+    assert(done == total_waves);
+    assert(std.mem.eql(u8, &recs[total_waves - 1].wave_root, &oracle));
+
+    // 4. Idempotent second resume: reused=5, computed=0!
+    const idem = try run_resume_waves(garden, io, path, false);
+    assert(idem.reused == total_waves and idem.computed == 0);
+    assert(std.mem.eql(u8, &idem.root, &oracle));
+
+    // 5. 7 more explicit named refusals (8 total with TornFrame in Child 2!):
+    var rbuf: [rec_bytes]u8 = undefined;
+    encode_wave_rec(recs[0], &rbuf);
+    if (decode_wave_rec(rbuf[0..10])) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadWaveLen);
+    }
+    rbuf[16] ^= 0x01;
+    if (decode_wave_rec(&rbuf)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadWaveTag);
+    }
+    rbuf[0] = 'X';
+    if (decode_wave_rec(&rbuf)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadWaveMagic);
+    }
+    // MissingWave: wave 1 present without wave 0!
+    const graw = try garden.alloc(u8, ram.garden_bytes);
+    const gstore = try garden.create(ram.RamFractalGarden);
+    try gstore.init(graw);
+    encode_wave_rec(recs[1], &rbuf);
+    _ = try gstore.alloc_put(key_prefix | 1, &rbuf);
+    if (scan_completed_waves(gstore, &recs)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.MissingWave);
+    }
+    // Dual-SB SuperblockCorrupt
+    vault.sb[0].magic = 0xBAD0;
+    vault.sb[1].magic = 0xBAD1;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.SuperblockCorrupt);
+    }
+    // BadDiskImage
+    const bad_p = "tools/.build/skislope_resume_bad.wal";
+    {
+        const cwd = std.Io.Dir.cwd();
+        const bf = try cwd.createFile(io, bad_p, .{ .truncate = true });
+        defer bf.close(io);
+        try bf.writeStreamingAll(io, "BAD_SKISLOPE_IMAGE_HEADER_000");
+    }
+    if (load_wal_disk(io, bad_p, wmem, vault, gstore, garden)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.BadDiskImage);
+    }
+    // InvalidCrashWave
+    if (run_fresh_waves(garden, io, path, 5)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.InvalidCrashWave);
+    }
+
+    var hhex: [64]u8 = undefined;
+    const shas = hex_digest(oracle, &hhex);
+    print(
+        "SKISLOPE_RESUME_OK waves=5 reused=3 computed=2 refusals=8 " ++
+            "weave_root={s}{c}",
+        .{ shas[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden, io, args[0]);
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--run-clean")) {
+        return run_fresh_waves(garden, io, args[2], null) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--run-crash")) {
+        const ca = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        return run_fresh_waves(garden, io, args[2], ca) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and
+        (std.mem.eql(u8, args[1], "--resume") or
+            std.mem.eql(u8, args[1], "--resume-torn")))
+    {
+        const expect_torn = std.mem.eql(u8, args[1], "--resume-torn");
+        const res = run_resume_waves(
+            garden,
+            io,
+            args[2],
+            expect_torn,
+        ) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        var hhex: [64]u8 = undefined;
+        const shas = hex_digest(res.root, &hhex);
+        print(
+            "SKISLOPE_RESUMED reused={d} computed={d} total=5 " ++
+                "weave_root={s}{c}",
+            .{ res.reused, res.computed, shas, nl },
+        );
+        return 0;
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

@@ -1,0 +1,674 @@
+//! Amphora Multi-Process Loopback Socket AEAD Replication + Ring-0 Atomic WAL.
+//!
+//! 20261206-182200-est | Libra 1222 | Bion #488
+//! Ring 2 -> Ring 0 (`modules/amphora/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Encrypts 48 Amphora vessel cargo items with `ChaCha20Poly1305` directly
+//! into exact 48-byte Ring-0 cache-line AEAD cells (`id(4) + nonce(12) +
+//! tag(16) + ciphertext(16)`) and streams them across real Linux `AF_INET`
+//! `SOCK_DGRAM` loopback sockets (`127.0.0.1`) between spawned OS primary and
+//! replica processes persisted atomically via `vn_fractal_wal.save_disk_atomic`
+//! (`fsync` + `rename` + dir-`fsync`), surviving orphan `.tmp`, crash code 42
+//! + 19 B torn tail, single-SB fault, and wrong-key/tampered AEAD refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const replica_version = "20261206.182200";
+pub const total_bundles: u32 = 48;
+pub const cell_bytes: usize = 48; // 4 id + 12 nonce + 16 tag + 16 ct!
+pub const plain_bytes: usize = 16;
+pub const ack_magic = "AACK";
+pub const ack_bytes: usize = 12;
+pub const disk_magic: [8]u8 = "AMSR0001".*;
+pub const key_prefix: u64 = 0x414D_5352_0000_0000; // "AMSR" << 32
+pub const shoulder_ad = "amphora-oregon-375-v1";
+const nl: u8 = 0x0a;
+
+pub const ReplicaError = error{
+    BadCellLen,
+    AuthFailed,
+    BadAck,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    MissingBundle,
+    ParityMismatch,
+    BadArgs,
+};
+
+fn master_key() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-socket-aead-master-key-v1");
+    var k: [32]u8 = undefined;
+    h.final(&k);
+    return k;
+}
+
+fn bundle_nonce(bundle_id: u32) [12]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-sock-nonce-v1|");
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, bundle_id, .little);
+    h.update(&b);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    var n: [12]u8 = undefined;
+    @memcpy(&n, d[0..12]);
+    return n;
+}
+
+fn bundle_plaintext(bundle_id: u32) [plain_bytes]u8 {
+    var out: [plain_bytes]u8 = undefined;
+    @memcpy(out[0..4], "CARG");
+    std.mem.writeInt(u32, out[4..8], bundle_id, .little);
+    std.mem.writeInt(
+        u64,
+        out[8..16],
+        0x3750_0000_0000_0488 +% @as(u64, bundle_id) * 97,
+        .little,
+    );
+    return out;
+}
+
+fn build_ad(
+    shoulder: []const u8,
+    bundle_id: u32,
+    buf: *[64]u8,
+) []const u8 {
+    assert(shoulder.len + 4 <= buf.len);
+    @memcpy(buf[0..shoulder.len], shoulder);
+    std.mem.writeInt(u32, buf[shoulder.len..][0..4], bundle_id, .little);
+    return buf[0 .. shoulder.len + 4];
+}
+
+/// Seal one 16-byte Amphora cargo item into an exact 48-byte AEAD cell!
+pub fn seal_cell(
+    bundle_id: u32,
+    shoulder: []const u8,
+    key: [32]u8,
+    plain: *const [plain_bytes]u8,
+    out: *[cell_bytes]u8,
+) void {
+    const nonce = bundle_nonce(bundle_id);
+    var ad_buf: [64]u8 = undefined;
+    const ad = build_ad(shoulder, bundle_id, &ad_buf);
+    var tag: [16]u8 = undefined;
+    ChaCha20Poly1305.encrypt(out[32..48], &tag, plain, ad, nonce, key);
+    std.mem.writeInt(u32, out[0..4], bundle_id, .little);
+    @memcpy(out[4..16], &nonce);
+    @memcpy(out[16..32], &tag);
+}
+
+/// Decrypt & authenticate one 48-byte AEAD cell, binding bundle_id + shoulder.
+pub fn open_cell(
+    raw: []const u8,
+    shoulder: []const u8,
+    key: [32]u8,
+) ReplicaError!struct { bundle_id: u32, plain: [plain_bytes]u8 } {
+    if (raw.len != cell_bytes) return error.BadCellLen;
+    const bid = std.mem.readInt(u32, raw[0..4], .little);
+    var nonce: [12]u8 = undefined;
+    @memcpy(&nonce, raw[4..16]);
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, raw[16..32]);
+    var ad_buf: [64]u8 = undefined;
+    const ad = build_ad(shoulder, bid, &ad_buf);
+    var plain: [plain_bytes]u8 = undefined;
+    ChaCha20Poly1305.decrypt(
+        &plain,
+        raw[32..48],
+        tag,
+        ad,
+        nonce,
+        key,
+    ) catch return error.AuthFailed;
+    return .{ .bundle_id = bid, .plain = plain };
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-aead-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn encode_ack(bid: u32, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u32, out[4..8], bid, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) ReplicaError!u32 {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    if (std.mem.readInt(u32, raw[8..12], .little) != ack_tag(raw[0..8])) {
+        return error.BadAck;
+    }
+    return std.mem.readInt(u32, raw[4..8], .little);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_udp_loopback() ReplicaError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&bind_a), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    var actual: linux.sockaddr.in = undefined;
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &alen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn poll_readable(fd: std.posix.fd_t, timeout_ms: i32) ReplicaError!bool {
+    var pfd = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        return rc > 0;
+    }
+}
+
+fn run_primary_send(port: u16, start_id: u32, count: u32) !u8 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const dst = loopback_addr(port);
+    const key = master_key();
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const bid = start_id + i;
+        const pt = bundle_plaintext(bid);
+        var cbuf: [cell_bytes]u8 = undefined;
+        seal_cell(bid, shoulder_ad, key, &pt, &cbuf);
+
+        var acked = false;
+        var tries: u32 = 0;
+        while (!acked and tries < 40) : (tries += 1) {
+            const wrc = linux.sendto(
+                sock.fd,
+                &cbuf,
+                cell_bytes,
+                0,
+                @ptrCast(&dst),
+                @sizeOf(linux.sockaddr.in),
+            );
+            if (linux.errno(wrc) != .SUCCESS or wrc != cell_bytes) {
+                return error.SocketFailed;
+            }
+            if (try poll_readable(sock.fd, 50)) {
+                var abuf: [ack_bytes]u8 = undefined;
+                const rrc = linux.recvfrom(
+                    sock.fd,
+                    &abuf,
+                    ack_bytes,
+                    0,
+                    null,
+                    null,
+                );
+                if (linux.errno(rrc) == .SUCCESS and rrc == ack_bytes) {
+                    const got = decode_ack(&abuf) catch continue;
+                    if (got == bid) acked = true;
+                }
+            }
+        }
+        if (!acked) return error.Timeout;
+    }
+    return 0;
+}
+
+fn recv_aead_batch(
+    io: std.Io,
+    self_exe: []const u8,
+    vault: *wal.VnFractalVault,
+    start_id: u32,
+    count: u32,
+) !u32 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const key = master_key();
+
+    var p_buf: [16]u8 = undefined;
+    var s_buf: [16]u8 = undefined;
+    var c_buf: [16]u8 = undefined;
+    const p_s = std.fmt.bufPrint(&p_buf, "{d}", .{sock.port}) catch
+        return error.BadArgs;
+    const s_s = std.fmt.bufPrint(&s_buf, "{d}", .{start_id}) catch
+        return error.BadArgs;
+    const c_s = std.fmt.bufPrint(&c_buf, "{d}", .{count}) catch
+        return error.BadArgs;
+    const argv = [_][]const u8{ self_exe, "--primary-send", p_s, s_s, c_s };
+    var child = try std.process.spawn(io, .{ .argv = &argv });
+
+    var seen: [total_bundles]bool = undefined;
+    @memset(&seen, false);
+    var got_n: u32 = 0;
+
+    while (got_n < count) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var cbuf: [cell_bytes]u8 = undefined;
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rrc = linux.recvfrom(
+            sock.fd,
+            &cbuf,
+            cell_bytes,
+            0,
+            @ptrCast(&peer),
+            &plen,
+        );
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+
+        // Replica cryptographically authenticates AEAD before admitting!
+        const dec = try open_cell(cbuf[0..rrc], shoulder_ad, key);
+        if (dec.bundle_id < total_bundles and !seen[dec.bundle_id]) {
+            seen[dec.bundle_id] = true;
+            _ = try vault.put(key_prefix | @as(u64, dec.bundle_id), &cbuf);
+            got_n += 1;
+        }
+        var abuf: [ack_bytes]u8 = undefined;
+        encode_ack(dec.bundle_id, &abuf);
+        const src = linux.sendto(
+            sock.fd,
+            &abuf,
+            ack_bytes,
+            0,
+            @ptrCast(&peer),
+            plen,
+        );
+        if (linux.errno(src) != .SUCCESS or src != ack_bytes) {
+            return error.SocketFailed;
+        }
+    }
+
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |c| if (c != 0) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+    return got_n;
+}
+
+fn decrypt_all_root(
+    store: *const ram.RamFractalGarden,
+    key: [32]u8,
+) ReplicaError![32]u8 {
+    var pts: [total_bundles]?[plain_bytes]u8 = undefined;
+    @memset(&pts, null);
+    var count: u32 = 0;
+    var page: usize = 0;
+    while (page < ram.total_pages) : (page += 1) {
+        var mask = store.page_occ[page];
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const view = store.read_view(.{
+                .slot = slot,
+                .gen = store.gens[slot],
+            }) catch return error.MissingBundle;
+            const dec = try open_cell(view, shoulder_ad, key);
+            if (dec.bundle_id >= total_bundles) return error.MissingBundle;
+            pts[dec.bundle_id] = dec.plain;
+            count += 1;
+        }
+    }
+    if (count != total_bundles) return error.MissingBundle;
+    var sha = Sha3_256.init(.{});
+    sha.update("amphora-sock-aead-plain-root-v1|");
+    var i: u32 = 0;
+    while (i < total_bundles) : (i += 1) {
+        const p = pts[i] orelse return error.MissingBundle;
+        sha.update(&p);
+    }
+    var out: [32]u8 = undefined;
+    sha.final(&out);
+    return out;
+}
+
+fn oracle_plain_root() [32]u8 {
+    var sha = Sha3_256.init(.{});
+    sha.update("amphora-sock-aead-plain-root-v1|");
+    var i: u32 = 0;
+    while (i < total_bundles) : (i += 1) {
+        const p = bundle_plaintext(i);
+        sha.update(&p);
+    }
+    var out: [32]u8 = undefined;
+    sha.final(&out);
+    return out;
+}
+
+fn run_replica_crash(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    assert((try vault.recover_and_resume(store, true)) == 24);
+
+    // Wave 2: receive bundles 24..35 over loopback UDP, persist torn, exit 42!
+    assert((try recv_aead_batch(io, self_exe, vault, 24, 12)) == 12);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 19, garden);
+    return 42;
+}
+
+fn run_replica_recover(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+    }
+    try store.init(raw);
+    assert((try vault.recover_and_resume(store, false)) == 36);
+    _ = try vault.demote_to_ram();
+    _ = try vault.promote_to_vn();
+
+    // Wave 3: receive final bundles 36..47 over loopback UDP & save clean!
+    assert((try recv_aead_batch(io, self_exe, vault, 36, 12)) == 12);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+    return 0;
+}
+
+fn run_replicate(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        print("REFUSED PathTooLong{c}", .{nl});
+        return 1;
+    }
+
+    // Wave 1: Primary OS process streams AEAD bundles 0..23 over loopback UDP!
+    const raw1 = try garden.alloc(u8, ram.garden_bytes);
+    const store1 = try garden.create(ram.RamFractalGarden);
+    try store1.init(raw1);
+    const wal1 = try garden.alloc(u8, wal.wal_buf_bytes);
+    const v1 = try garden.create(wal.VnFractalVault);
+    v1.init(store1, wal1, .vn_durable);
+    assert((try recv_aead_batch(io, self_exe, v1, 0, 24)) == 24);
+    _ = try v1.checkpoint();
+    _ = try v1.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+
+    // Plant simulated pre-rename orphan `.tmp`.
+    var tmp_buf: [wal.max_disk_path_bytes + 4]u8 = undefined;
+    @memcpy(tmp_buf[0..wal_path.len], wal_path);
+    @memcpy(tmp_buf[wal_path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. wal_path.len + 4];
+    {
+        var tf = try std.Io.Dir.cwd().createFile(
+            io,
+            tmp_path,
+            .{ .truncate = true },
+        );
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "ORPHAN-AMPHORA-TMP");
+    }
+
+    // Wave 2: Crashing replica child (cleans orphan, receives 12, exits 42).
+    const argv2 = [_][]const u8{ self_exe, "--replica-crash", wal_path };
+    var ch2 = try std.process.spawn(io, .{ .argv = &argv2 });
+    const t2 = try ch2.wait(io);
+    switch (t2) {
+        .exited => |c| if (c != 42) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Wave 3: Recovering replica child (detects TornFrame, compacts, +12).
+    const argv3 = [_][]const u8{ self_exe, "--replica-recover", wal_path };
+    var ch3 = try std.process.spawn(io, .{ .argv = &argv3 });
+    const t3 = try ch3.wait(io);
+    switch (t3) {
+        .exited => |c| if (c != 0) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Final Audit: cold strict load + single-SB fault + AEAD decrypt parity!
+    const raw_f = try garden.alloc(u8, ram.garden_bytes);
+    const store_f = try garden.create(ram.RamFractalGarden);
+    try store_f.init(raw_f);
+    const wal_f = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vf = try garden.create(wal.VnFractalVault);
+    const dbytes = try vf.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_f,
+        store_f,
+        garden,
+    );
+    assert((try vf.recover_and_resume(store_f, true)) == total_bundles);
+
+    const saved_sb0 = vf.sb[0];
+    vf.sb[0].magic ^= 0xffff;
+    assert((try vf.active_superblock()).seq > 0);
+    vf.sb[0] = saved_sb0;
+
+    const key = master_key();
+    const got_root = try decrypt_all_root(store_f, key);
+    const want_root = oracle_plain_root();
+    if (!std.mem.eql(u8, &got_root, &want_root)) {
+        return error.ParityMismatch;
+    }
+
+    // Wrong key must refuse `AuthFailed` on cold-recovered replica!
+    var bad_key = key;
+    bad_key[0] ^= 0xff;
+    if (decrypt_all_root(store_f, bad_key)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.AuthFailed);
+    }
+
+    const hex = std.fmt.bytesToHex(got_root[0..8], .lower);
+    print(
+        "REPLICA_OK procs=6 bundles=48 aead=chacha20poly1305 disk_bytes={d} " ++
+            "crash=42 orphan_cleaned=1 sb_survived=1 plain_sha3={s}{c}",
+        .{ dbytes, hex, nl },
+    );
+    return 0;
+}
+
+fn run_selftest(io: std.Io, garden: std.mem.Allocator) !u8 {
+    var refusals: u32 = 0;
+    const key = master_key();
+    const pt = bundle_plaintext(5);
+    var cbuf: [cell_bytes]u8 = undefined;
+    seal_cell(5, shoulder_ad, key, &pt, &cbuf);
+
+    const ok = try open_cell(&cbuf, shoulder_ad, key);
+    assert(ok.bundle_id == 5 and std.mem.eql(u8, &ok.plain, &pt));
+
+    // Refusals 1..5: bad len, wrong key, wrong shoulder, bit flip, id swap!
+    if (open_cell(cbuf[0..40], shoulder_ad, key)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.BadCellLen);
+        refusals += 1;
+    }
+    var wrong_key = key;
+    wrong_key[31] ^= 0x01;
+    if (open_cell(&cbuf, shoulder_ad, wrong_key)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    if (open_cell(&cbuf, "wrong-shoulder", key)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    cbuf[40] ^= 0x80;
+    if (open_cell(&cbuf, shoulder_ad, key)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    cbuf[40] ^= 0x80;
+    std.mem.writeInt(u32, cbuf[0..4], 6, .little);
+    if (open_cell(&cbuf, shoulder_ad, key)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.AuthFailed);
+        refusals += 1;
+    }
+    std.mem.writeInt(u32, cbuf[0..4], 5, .little);
+
+    // Refusal 6: forged ACK.
+    var abuf: [ack_bytes]u8 = undefined;
+    encode_ack(5, &abuf);
+    assert((try decode_ack(&abuf)) == 5);
+    abuf[9] ^= 0x02;
+    if (decode_ack(&abuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+
+    // Refusals 7..8: Ring-0 torn tail + dual-SB corruption!
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    _ = try vault.put(key_prefix | 5, &cbuf);
+    _ = try vault.checkpoint();
+    const st_wal = "/tmp/amphora_sock_st.wal";
+    _ = try vault.save_disk_atomic(io, st_wal, &disk_magic, 13, garden);
+    defer std.Io.Dir.cwd().deleteFile(io, st_wal) catch {};
+    _ = try vault.load_disk_verified(
+        io,
+        st_wal,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    try store.init(raw);
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+        refusals += 1;
+    }
+    vault.sb[0].magic ^= 0xffff;
+    vault.sb[1].magic ^= 0xffff;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        return run_selftest(io, garden);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--replicate")) {
+        return run_replicate(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--replica-crash")) {
+        return run_replica_crash(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--replica-recover")) {
+        return run_replica_recover(io, garden, args[0], args[2]);
+    }
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--primary-send")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const st = std.fmt.parseInt(u32, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const ct = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        if (port == 0 or ct == 0 or st + ct > total_bundles) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        return run_primary_send(port, st, ct);
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

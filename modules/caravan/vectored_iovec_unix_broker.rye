@@ -1,0 +1,958 @@
+//! Caravan Zero-`-lc` Linux Vectored `writev`/`readv` `AF_UNIX` Frame Broker!
+//!
+//! Stamp: `20261207.072730` | Gemini 1368 | Orbit 42 | Bion #563
+//! Ring 2 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux `socketpair(AF_UNIX)` + `writev(2)` + `readv(2)` scatter-
+//! gather frame broker across `2` forked OS processes proving:
+//!   1. `3`-segment zero-copy `iovec` frames (16 B header + variable body +
+//!      32 B SHA3-256 trailer) gathered via `writev` and scattered via `readv`
+//!      with full partial-transfer `iovec` cursor advancement & `EINTR` retry.
+//!   2. `4` pipelined batches x `8` frames (`32` frames, `96` gathered iovecs,
+//!      `16` `ECHO_HASH` + `16` `XOR_FOLD`, varied `16..240 B` payloads,
+//!      `4,096 B` payload bytes moved, `ok=32`).
+//!   3. Live 1-bit trailer tamper probe over `AF_UNIX` caught by server with
+//!      `st_bad_trailer` (`tamper=1`), clean `OP_SHUTDOWN` + `waitpid` exit
+//!      (`exit=1`), atomic Ed25519 receipt, & `15` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const posix = std.posix;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const broker_version = "20261207.072730";
+pub const frame_magic: [4]u8 = "IOV3".*;
+pub const hdr_bytes: usize = 16;
+pub const trailer_bytes: usize = 32;
+pub const max_body_bytes: usize = 256;
+pub const max_path_len: usize = 200;
+pub const default_batches: u32 = 4;
+pub const frames_per_batch: u32 = 8;
+
+pub const op_echo_hash: u8 = 1;
+pub const op_xor_fold: u8 = 2;
+pub const op_shutdown: u8 = 3;
+pub const op_reply: u8 = 4;
+
+pub const st_ok: u8 = 0;
+pub const st_bad_trailer: u8 = 9;
+
+pub const BrokerError = error{
+    BadArgs,
+    BadPath,
+    BadBatches,
+    BadMagic,
+    BadOpCode,
+    BadBodyLen,
+    BadSeq,
+    BadTrailerDigest,
+    BadReply,
+    EmptyIovec,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const FrameHdr = struct {
+    op: u8,
+    batch_or_st: u8,
+    body_len: u16,
+    seq: u32,
+    tag: u32,
+
+    pub fn encode(self: FrameHdr) BrokerError![hdr_bytes]u8 {
+        if (self.op < op_echo_hash or self.op > op_reply) {
+            return error.BadOpCode;
+        }
+        if (self.body_len > max_body_bytes) return error.BadBodyLen;
+        var out: [hdr_bytes]u8 = undefined;
+        @memcpy(out[0..4], &frame_magic);
+        out[4] = self.op;
+        out[5] = self.batch_or_st;
+        std.mem.writeInt(u16, out[6..8], self.body_len, .little);
+        std.mem.writeInt(u32, out[8..12], self.seq, .little);
+        std.mem.writeInt(u32, out[12..16], self.tag, .little);
+        return out;
+    }
+
+    pub fn decode(raw: *const [hdr_bytes]u8) BrokerError!FrameHdr {
+        if (!std.mem.eql(u8, raw[0..4], &frame_magic)) return error.BadMagic;
+        const op = raw[4];
+        if (op < op_echo_hash or op > op_reply) return error.BadOpCode;
+        const blen = std.mem.readInt(u16, raw[6..8], .little);
+        if (blen > max_body_bytes) return error.BadBodyLen;
+        return .{
+            .op = op,
+            .batch_or_st = raw[5],
+            .body_len = blen,
+            .seq = std.mem.readInt(u32, raw[8..12], .little),
+            .tag = std.mem.readInt(u32, raw[12..16], .little),
+        };
+    }
+};
+
+pub const BrokerReport = struct {
+    procs: u32,
+    batches: u32,
+    frames: u32,
+    iovecs: u32,
+    ok_replies: u32,
+    payload_bytes: u32,
+    tamper: u32,
+    clean_exit: u32,
+    stream_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) BrokerError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn compute_trailer(
+    hdr_raw: *const [hdr_bytes]u8,
+    body: []const u8,
+) [trailer_bytes]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("IOV563-TRL|");
+    h.update(hdr_raw);
+    h.update(body);
+    var out: [trailer_bytes]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn verify_trailer(
+    hdr_raw: *const [hdr_bytes]u8,
+    body: []const u8,
+    trailer: *const [trailer_bytes]u8,
+) BrokerError!void {
+    const want = compute_trailer(hdr_raw, body);
+    if (!std.mem.eql(u8, &want, trailer)) return error.BadTrailerDigest;
+}
+
+fn compute_op_reply(op: u8, body: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    if (op == op_echo_hash) {
+        var h = Sha3_256.init(.{});
+        h.update("IOV563-ECHO|");
+        h.update(body);
+        h.final(&out);
+    } else {
+        var fold: [8]u8 = @splat(0x5a);
+        for (body, 0..) |b, pos| {
+            fold[pos & 7] ^= b +% @as(u8, @truncate(pos));
+        }
+        var h = Sha3_256.init(.{});
+        h.update("IOV563-XOR|");
+        h.update(&fold);
+        h.final(&out);
+    }
+    return out;
+}
+
+pub fn writev_all(
+    fd: i32,
+    iovs_in: []const posix.iovec_const,
+) BrokerError!void {
+    if (iovs_in.len == 0 or iovs_in.len > 4) return error.EmptyIovec;
+    var vecs: [4]posix.iovec_const = undefined;
+    const count: usize = iovs_in.len;
+    @memcpy(vecs[0..count], iovs_in);
+    var first: usize = 0;
+
+    while (first < count) {
+        while (first < count and vecs[first].len == 0) : (first += 1) {}
+        if (first >= count) break;
+        const rc = linux.writev(fd, @ptrCast(&vecs[first]), count - first);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        var adv: usize = rc;
+        while (adv > 0 and first < count) {
+            if (adv >= vecs[first].len) {
+                adv -= vecs[first].len;
+                vecs[first].len = 0;
+                first += 1;
+            } else {
+                vecs[first].base += adv;
+                vecs[first].len -= adv;
+                adv = 0;
+            }
+        }
+    }
+}
+
+pub fn readv_all(fd: i32, iovs_in: []const posix.iovec) BrokerError!void {
+    if (iovs_in.len == 0 or iovs_in.len > 4) return error.EmptyIovec;
+    var vecs: [4]posix.iovec = undefined;
+    const count: usize = iovs_in.len;
+    @memcpy(vecs[0..count], iovs_in);
+    var first: usize = 0;
+
+    while (first < count) {
+        while (first < count and vecs[first].len == 0) : (first += 1) {}
+        if (first >= count) break;
+        const rc = linux.readv(fd, @ptrCast(&vecs[first]), count - first);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        var adv: usize = rc;
+        while (adv > 0 and first < count) {
+            if (adv >= vecs[first].len) {
+                adv -= vecs[first].len;
+                vecs[first].len = 0;
+                first += 1;
+            } else {
+                vecs[first].base += adv;
+                vecs[first].len -= adv;
+                adv = 0;
+            }
+        }
+    }
+}
+
+fn send_frame_iovec(
+    fd: i32,
+    hdr: FrameHdr,
+    body: []const u8,
+    flip_trailer: bool,
+) BrokerError!void {
+    if (body.len != hdr.body_len) return error.BadBodyLen;
+    const hraw = try hdr.encode();
+    var trl = compute_trailer(&hraw, body);
+    if (flip_trailer) trl[0] ^= 0x01;
+
+    if (body.len > 0) {
+        const vecs = [3]posix.iovec_const{
+            .{ .base = &hraw, .len = hraw.len },
+            .{ .base = body.ptr, .len = body.len },
+            .{ .base = &trl, .len = trl.len },
+        };
+        try writev_all(fd, &vecs);
+    } else {
+        const vecs = [2]posix.iovec_const{
+            .{ .base = &hraw, .len = hraw.len },
+            .{ .base = &trl, .len = trl.len },
+        };
+        try writev_all(fd, &vecs);
+    }
+}
+
+const RecvFrame = struct {
+    hdr: FrameHdr,
+    hraw: [hdr_bytes]u8,
+    trailer: [trailer_bytes]u8,
+};
+
+fn recv_frame_iovec(fd: i32, body_buf: []u8) BrokerError!RecvFrame {
+    var hraw: [hdr_bytes]u8 = undefined;
+    const hvec = [1]posix.iovec{
+        .{ .base = &hraw, .len = hraw.len },
+    };
+    try readv_all(fd, &hvec);
+    const hdr = try FrameHdr.decode(&hraw);
+    if (hdr.body_len > body_buf.len) return error.BadBodyLen;
+
+    var trl: [trailer_bytes]u8 = undefined;
+    if (hdr.body_len > 0) {
+        const bvecs = [2]posix.iovec{
+            .{ .base = body_buf.ptr, .len = hdr.body_len },
+            .{ .base = &trl, .len = trl.len },
+        };
+        try readv_all(fd, &bvecs);
+    } else {
+        const tvec = [1]posix.iovec{
+            .{ .base = &trl, .len = trl.len },
+        };
+        try readv_all(fd, &tvec);
+    }
+    return .{ .hdr = hdr, .hraw = hraw, .trailer = trl };
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) BrokerError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) BrokerError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) BrokerError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() BrokerError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("IOVEC-BROKER-563-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const BrokerReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("IOVEC-BROKER-563-ROOT|");
+    h.update(broker_version);
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.procs, .little);
+    std.mem.writeInt(u32, buf[4..8], r.batches, .little);
+    std.mem.writeInt(u32, buf[8..12], r.frames, .little);
+    std.mem.writeInt(u32, buf[12..16], r.iovecs, .little);
+    std.mem.writeInt(u32, buf[16..20], r.ok_replies, .little);
+    std.mem.writeInt(u32, buf[20..24], r.payload_bytes, .little);
+    std.mem.writeInt(u32, buf[24..28], r.tamper, .little);
+    std.mem.writeInt(u32, buf[28..32], r.clean_exit, .little);
+    h.update(&buf);
+    h.update(&r.stream_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *BrokerReport) BrokerError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const BrokerReport) BrokerError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const BrokerReport, out: []u8) BrokerError![]u8 {
+    var sr_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.stream_root, &sr_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.vectored_iovec_unix_broker 1\n" ++
+            "version {s}\n" ++
+            "procs {d}\n" ++
+            "batches {d}\n" ++
+            "frames {d}\n" ++
+            "iovecs {d}\n" ++
+            "ok_replies {d}\n" ++
+            "payload_bytes {d}\n" ++
+            "tamper {d}\n" ++
+            "clean_exit {d}\n" ++
+            "stream_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            broker_version,
+            r.procs,
+            r.batches,
+            r.frames,
+            r.iovecs,
+            r.ok_replies,
+            r.payload_bytes,
+            r.tamper,
+            r.clean_exit,
+            sr_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) BrokerError!BrokerReport {
+    var r: BrokerReport = std.mem.zeroes(BrokerReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.vectored_iovec_unix_broker")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, broker_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "procs")) {
+            r.procs = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "batches")) {
+            r.batches = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "frames")) {
+            r.frames = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "iovecs")) {
+            r.iovecs = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "ok_replies")) {
+            r.ok_replies = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "payload_bytes")) {
+            r.payload_bytes = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "tamper")) {
+            r.tamper = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "clean_exit")) {
+            r.clean_exit = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "stream_root")) {
+            try decode_hex(v, &r.stream_root);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 11;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 12) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) BrokerError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) BrokerError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const BrokerReport,
+) BrokerError!void {
+    try validate_path(path);
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) BrokerError!BrokerReport {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn server_loop(fd: i32) noreturn {
+    const code = server_main(fd);
+    _ = linux.close(fd);
+    linux.exit_group(code);
+}
+
+fn server_main(fd: i32) i32 {
+    var body: [max_body_bytes]u8 = undefined;
+    while (true) {
+        const rf = recv_frame_iovec(fd, &body) catch return 2;
+        const bslice = body[0..rf.hdr.body_len];
+        if (verify_trailer(&rf.hraw, bslice, &rf.trailer)) |_| {
+            if (rf.hdr.op == op_shutdown) {
+                const ack = FrameHdr{
+                    .op = op_reply,
+                    .batch_or_st = st_ok,
+                    .body_len = 0,
+                    .seq = rf.hdr.seq,
+                    .tag = rf.hdr.tag,
+                };
+                send_frame_iovec(fd, ack, "", false) catch return 3;
+                return 0;
+            }
+            const dig = compute_op_reply(rf.hdr.op, bslice);
+            const rep_h = FrameHdr{
+                .op = op_reply,
+                .batch_or_st = st_ok,
+                .body_len = 32,
+                .seq = rf.hdr.seq,
+                .tag = rf.hdr.tag,
+            };
+            send_frame_iovec(fd, rep_h, &dig, false) catch return 4;
+        } else |_| {
+            const rej_h = FrameHdr{
+                .op = op_reply,
+                .batch_or_st = st_bad_trailer,
+                .body_len = 0,
+                .seq = rf.hdr.seq,
+                .tag = rf.hdr.tag,
+            };
+            send_frame_iovec(fd, rej_h, "", false) catch return 5;
+        }
+    }
+}
+
+fn fill_payload(dst: []u8, seq: u32) void {
+    for (dst, 0..) |*b, pos| {
+        const v: u32 = (seq * 97) +% (@as(u32, @intCast(pos)) * 29) +% 17;
+        b.* = @truncate(v ^ (v >> 8));
+    }
+}
+
+pub fn run_live_broker(batches: u32) BrokerError!BrokerReport {
+    if (batches == 0 or batches > 8) return error.BadBatches;
+
+    var fds: [2]i32 = .{ -1, -1 };
+    const stype: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    if (linux.errno(linux.socketpair(
+        linux.AF.UNIX,
+        stype,
+        0,
+        &fds,
+    )) != .SUCCESS) return error.KernelFailed;
+
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+        return error.KernelFailed;
+    }
+    const child_pid: i32 = @intCast(pid_rc);
+    if (child_pid == 0) {
+        _ = linux.close(fds[0]);
+        server_loop(fds[1]);
+    }
+    _ = linux.close(fds[1]);
+    const cfd = fds[0];
+    defer _ = linux.close(cfd);
+
+    var sh = Sha3_256.init(.{});
+    sh.update("IOVEC-BROKER-563-STREAM|");
+
+    var seq: u32 = 1;
+    var ok_replies: u32 = 0;
+    var payload_bytes: u32 = 0;
+    var total_frames: u32 = 0;
+    var total_iovecs: u32 = 0;
+
+    var batch: u32 = 0;
+    while (batch < batches) : (batch += 1) {
+        var exp_digs: [frames_per_batch][32]u8 = undefined;
+        var exp_seqs: [frames_per_batch]u32 = undefined;
+
+        // Pipeline 8 3-segment writev frames into AF_UNIX buffer!
+        var idx: usize = 0;
+        while (idx < frames_per_batch) : (idx += 1) {
+            const blen: u16 = @intCast(16 + (idx * 32));
+            const op: u8 = if ((idx & 1) == 0) op_echo_hash else op_xor_fold;
+            var pbuf: [max_body_bytes]u8 = undefined;
+            fill_payload(pbuf[0..blen], seq);
+
+            const hdr = FrameHdr{
+                .op = op,
+                .batch_or_st = @intCast(batch),
+                .body_len = blen,
+                .seq = seq,
+                .tag = 0x1000 + seq,
+            };
+            try send_frame_iovec(cfd, hdr, pbuf[0..blen], false);
+            exp_digs[idx] = compute_op_reply(op, pbuf[0..blen]);
+            exp_seqs[idx] = seq;
+            payload_bytes += blen;
+            total_frames += 1;
+            total_iovecs += 3;
+            seq += 1;
+        }
+
+        // Scatter-read all 8 3-segment replies via readv!
+        var rbuf: [max_body_bytes]u8 = undefined;
+        idx = 0;
+        while (idx < frames_per_batch) : (idx += 1) {
+            const rf = try recv_frame_iovec(cfd, &rbuf);
+            try verify_trailer(&rf.hraw, rbuf[0..rf.hdr.body_len], &rf.trailer);
+            if (rf.hdr.op != op_reply or rf.hdr.batch_or_st != st_ok) {
+                return error.BadReply;
+            }
+            if (rf.hdr.seq != exp_seqs[idx] or rf.hdr.body_len != 32) {
+                return error.BadReply;
+            }
+            if (!std.mem.eql(u8, rbuf[0..32], &exp_digs[idx])) {
+                return error.VerifyFailed;
+            }
+            sh.update(rbuf[0..32]);
+            ok_replies += 1;
+        }
+    }
+
+    // Live 1-bit trailer tamper probe over AF_UNIX!
+    const probe_body = "IOVEC-TAMPER-563";
+    const thdr = FrameHdr{
+        .op = op_echo_hash,
+        .batch_or_st = 9,
+        .body_len = probe_body.len,
+        .seq = seq,
+        .tag = 0x9999,
+    };
+    try send_frame_iovec(cfd, thdr, probe_body, true);
+    seq += 1;
+
+    var rbuf2: [max_body_bytes]u8 = undefined;
+    const trf = try recv_frame_iovec(cfd, &rbuf2);
+    try verify_trailer(&trf.hraw, rbuf2[0..trf.hdr.body_len], &trf.trailer);
+    if (trf.hdr.op != op_reply or trf.hdr.batch_or_st != st_bad_trailer) {
+        return error.VerifyFailed;
+    }
+    const tamper: u32 = 1;
+
+    // Clean shutdown + waitpid
+    const shdr = FrameHdr{
+        .op = op_shutdown,
+        .batch_or_st = 0,
+        .body_len = 0,
+        .seq = seq,
+        .tag = 0xffff,
+    };
+    try send_frame_iovec(cfd, shdr, "", false);
+    const srf = try recv_frame_iovec(cfd, &rbuf2);
+    try verify_trailer(&srf.hraw, rbuf2[0..srf.hdr.body_len], &srf.trailer);
+    if (srf.hdr.op != op_reply or srf.hdr.batch_or_st != st_ok) {
+        return error.BadReply;
+    }
+
+    var wst: i32 = 0;
+    if (linux.errno(linux.waitpid(child_pid, &wst, 0)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    const clean_exit: u32 = if (wst == 0) 1 else 0;
+    if (clean_exit != 1) return error.VerifyFailed;
+
+    var stream_root: [32]u8 = undefined;
+    sh.final(&stream_root);
+
+    var rep = BrokerReport{
+        .procs = 2,
+        .batches = batches,
+        .frames = total_frames,
+        .iovecs = total_iovecs,
+        .ok_replies = ok_replies,
+        .payload_bytes = payload_bytes,
+        .tamper = tamper,
+        .clean_exit = clean_exit,
+        .stream_root = stream_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: BrokerError) BrokerError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() BrokerError!void {
+    const rep = try run_live_broker(default_batches);
+
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(rtxt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+
+    // 1..3 Batch count & path refusals
+    try expect_err(run_live_broker(0), error.BadBatches);
+    refusals += 1;
+    try expect_err(run_live_broker(99), error.BadBatches);
+    refusals += 1;
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // 4..11 Header, trailer, & iovec refusals
+    const bad_op = FrameHdr{
+        .op = 99,
+        .batch_or_st = 0,
+        .body_len = 8,
+        .seq = 1,
+        .tag = 1,
+    };
+    try expect_err(bad_op.encode(), error.BadOpCode);
+    refusals += 1;
+
+    const bad_len = FrameHdr{
+        .op = op_echo_hash,
+        .batch_or_st = 0,
+        .body_len = 512,
+        .seq = 1,
+        .tag = 1,
+    };
+    try expect_err(bad_len.encode(), error.BadBodyLen);
+    refusals += 1;
+
+    const ok_h = FrameHdr{
+        .op = op_echo_hash,
+        .batch_or_st = 0,
+        .body_len = 4,
+        .seq = 1,
+        .tag = 1,
+    };
+    const raw_ok = try ok_h.encode();
+    var bad_m = raw_ok;
+    bad_m[0] = 'X';
+    try expect_err(FrameHdr.decode(&bad_m), error.BadMagic);
+    refusals += 1;
+
+    var bad_do = raw_ok;
+    bad_do[4] = 0;
+    try expect_err(FrameHdr.decode(&bad_do), error.BadOpCode);
+    refusals += 1;
+
+    var bad_dl = raw_ok;
+    std.mem.writeInt(u16, bad_dl[6..8], 400, .little);
+    try expect_err(FrameHdr.decode(&bad_dl), error.BadBodyLen);
+    refusals += 1;
+
+    var trl = compute_trailer(&raw_ok, "abcd");
+    trl[0] ^= 0x80;
+    try expect_err(
+        verify_trailer(&raw_ok, "abcd", &trl),
+        error.BadTrailerDigest,
+    );
+    refusals += 1;
+
+    const empty_w: []const posix.iovec_const = &.{};
+    try expect_err(writev_all(-1, empty_w), error.EmptyIovec);
+    refusals += 1;
+    const empty_r: []const posix.iovec = &.{};
+    try expect_err(readv_all(-1, empty_r), error.EmptyIovec);
+    refusals += 1;
+
+    // 12..15 Receipt format, hex, tampered receipt, & bad Ed25519 signature
+    try expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.ok_replies += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "IOVEC_BROKER_SELFTEST_OK procs={d} batches={d} frames={d} " ++
+            "iovecs={d} ok={d} bytes={d} tamper={d} exit={d} refusals={d} " ++
+            "root={s}\n",
+        .{
+            rep.procs,
+            rep.batches,
+            rep.frames,
+            rep.iovecs,
+            rep.ok_replies,
+            rep.payload_bytes,
+            rep.tamper,
+            rep.clean_exit,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: vectored_iovec_unix_broker selftest | --demo <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) BrokerError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_broker(default_batches);
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "IOVEC_BROKER_OK procs={d} batches={d} frames={d} iovecs={d} " ++
+                "ok={d} bytes={d} tamper={d} exit={d} atomic=1 root={s}\n",
+            .{
+                rep.procs,
+                rep.batches,
+                rep.frames,
+                rep.iovecs,
+                rep.ok_replies,
+                rep.payload_bytes,
+                rep.tamper,
+                rep.clean_exit,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "IOVEC_BROKER_VERIFY_OK procs={d} frames={d} iovecs={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ rep.procs, rep.frames, rep.iovecs, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

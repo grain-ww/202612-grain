@@ -1,0 +1,605 @@
+//! modules/harness/harness_375_replay_soak.rye -- BION #402!
+//! 8-Core 375-Lane Ring-3 Harness Deterministic Replay Soak!
+//!
+//! Stamp: `20261206.083200`
+//! Ring 3 (`modules/harness`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Suites x `25` Lanes
+//! (`375` deterministic replay lanes) inside a `131,072 B` Ring-0 Tally
+//! `Region` across `8` Oregon OS threads, proving:
+//!   - Exact replay magic (`0x4402`), seed class (`1..5`), bounded trace
+//!     steps (`64..4096`), suite-boundary isolation, monotonic replay epoch,
+//!     & SHA3-256 replay seals,
+//!   - Exact conservation across replay pool (`52,500,000`) + audit reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.083200";
+const nl: u8 = 10;
+
+pub const num_suites: usize = 15;
+pub const lanes_per_suite: usize = 25;
+pub const total_lanes: usize = num_suites * lanes_per_suite; // 375
+pub const replay_magic: u16 = 0x4402;
+pub const init_suite_pool: u64 = 1_000_000;
+pub const init_suite_audit: u64 = 500_000;
+pub const init_lane_pool: u64 = 100_000;
+pub const init_lane_audit: u64 = 50_000;
+pub const expected_pool: u64 = 52_500_000;
+pub const expected_audit: u64 = 26_250_000;
+pub const total_supply: u64 = expected_pool + expected_audit; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const HarnessReplayError = error{
+    SuiteBoundaryViolation,
+    ReplayMagicMismatch,
+    SeedClassOutOfBounds,
+    TraceStepsOutOfBounds,
+    ReplayEpochRegression,
+    InsufficientReplayPool,
+    ReplaySealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const ReplayStepOp = struct {
+    suite_id: u16,
+    lane_id: u16,
+    magic: u16,
+    seed_class: u16,
+    replay_epoch: u32,
+    trace_steps: u32,
+    pool_grant: u64,
+    audit_dues: u64,
+    replay_seal: [32]u8,
+};
+
+pub const SuiteDesk = struct {
+    suite_id: u16,
+    pad: [2]u8,
+    replays_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_steps: u64,
+    replay_pool: u64,
+    audit_reserve: u64,
+    lane_fold: [32]u8,
+    suite_root: [32]u8,
+};
+
+pub const LaneState = struct {
+    pool_bal: u64,
+    audit_bal: u64,
+    last_epoch: u32,
+    replays_ok: u32,
+    guard_hits: u32,
+    suite_id: u16,
+    lane_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    s_start: usize,
+    s_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .s_start = 0, .s_end = 2 },
+    .{ .s_start = 2, .s_end = 4 },
+    .{ .s_start = 4, .s_end = 6 },
+    .{ .s_start = 6, .s_end = 8 },
+    .{ .s_start = 8, .s_end = 10 },
+    .{ .s_start = 10, .s_end = 12 },
+    .{ .s_start = 12, .s_end = 14 },
+    .{ .s_start = 14, .s_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) HarnessReplayError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].s_start != next or
+            slices[idx].s_end <= slices[idx].s_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].s_end;
+    }
+    if (next != num_suites) return error.InvalidLanePartition;
+}
+
+fn compute_replay_seal(op: *const ReplayStepOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.suite_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.lane_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.seed_class, .little);
+    std.mem.writeInt(u32, buf[8..12], op.replay_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.trace_steps, .little);
+    std.mem.writeInt(u64, buf[16..24], op.pool_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.audit_dues, .little);
+    h.update("HARNESS.375.REPLAY.402.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_replay_op(
+    s_idx: usize,
+    l_idx: usize,
+    round: u32,
+) ReplayStepOp {
+    const sclass: u16 = @intCast(1 + ((s_idx + l_idx + round) % 5));
+    const steps: u32 = @intCast(
+        128 + ((s_idx * 211 + l_idx * 131 + round * 59) % 3968),
+    );
+    const grant: u64 = 215 +
+        ((s_idx * 29 + l_idx * 13 + round * 7) % 370);
+    const dues: u64 = 107 +
+        ((s_idx * 19 + l_idx * 11 + round * 5) % 185);
+    var op: ReplayStepOp = .{
+        .suite_id = @intCast(s_idx),
+        .lane_id = @intCast(l_idx),
+        .magic = replay_magic,
+        .seed_class = sclass,
+        .replay_epoch = round + 1,
+        .trace_steps = steps,
+        .pool_grant = grant,
+        .audit_dues = dues,
+        .replay_seal = @splat(0),
+    };
+    op.replay_seal = compute_replay_seal(&op);
+    return op;
+}
+
+pub fn admit_replay_op(
+    desk: *SuiteDesk,
+    st: *LaneState,
+    op: *const ReplayStepOp,
+) HarnessReplayError!void {
+    if (op.suite_id != desk.suite_id or op.suite_id != st.suite_id) {
+        return error.SuiteBoundaryViolation;
+    }
+    if (op.magic != replay_magic) {
+        return error.ReplayMagicMismatch;
+    }
+    if (op.seed_class == 0 or op.seed_class > 5) {
+        return error.SeedClassOutOfBounds;
+    }
+    if (op.trace_steps < 64 or op.trace_steps > 4_096) {
+        return error.TraceStepsOutOfBounds;
+    }
+    if (op.replay_epoch <= st.last_epoch) {
+        return error.ReplayEpochRegression;
+    }
+    if (desk.replay_pool < op.pool_grant or st.audit_bal < op.audit_dues) {
+        return error.InsufficientReplayPool;
+    }
+
+    const expected = compute_replay_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.replay_seal)) {
+        return error.ReplaySealMismatch;
+    }
+
+    desk.replay_pool -= op.pool_grant;
+    st.pool_bal += op.pool_grant;
+    st.audit_bal -= op.audit_dues;
+    desk.audit_reserve += op.audit_dues;
+
+    // Commutative XOR-of-SHA3-256 lane fold into SuiteDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.suite_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.lane_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.replay_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.trace_steps, .little);
+    h.update("HARNESS.375.REPLAY.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.lane_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    st.last_epoch = op.replay_epoch;
+    st.replays_ok += 1;
+    st.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.replays_ok += 1;
+    desk.total_steps += op.trace_steps;
+}
+
+pub fn run_suite(
+    desk: *SuiteDesk,
+    lanes: []LaneState,
+    s_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < lanes_per_suite) : (step += 1) {
+            const l = if (reverse) lanes_per_suite - 1 - step else step;
+            const op = make_replay_op(s_idx, l, r);
+            if ((l + r) % 5 == 0) {
+                var bad = op;
+                const mode = (s_idx + l + r) % 4;
+                if (mode == 0) {
+                    bad.magic = 0x0C0C;
+                } else if (mode == 1) {
+                    bad.seed_class = 8;
+                } else if (mode == 2) {
+                    bad.trace_steps = 16;
+                } else {
+                    bad.replay_seal[0] ^= 0xAA;
+                }
+                const res = admit_replay_op(desk, &lanes[l], &bad);
+                assert(res == error.ReplayMagicMismatch or
+                    res == error.SeedClassOutOfBounds or
+                    res == error.TraceStepsOutOfBounds or
+                    res == error.ReplaySealMismatch);
+                desk.guard_refusals += 1;
+                lanes[l].guard_hits += 1;
+            }
+            admit_replay_op(desk, &lanes[l], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.suite_id, .little);
+    std.mem.writeInt(u16, buf[2..4], replay_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.replays_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_steps, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.replay_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.audit_reserve, .little);
+    h.update("HARNESS.375.REPLAY.SUITE.V1:");
+    h.update(&buf);
+    h.update(&desk.lane_fold);
+    h.final(&desk.suite_root);
+}
+
+const WorkerCtx = struct {
+    desks: []SuiteDesk,
+    lanes: []LaneState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var s = ctx.slice.s_start;
+    while (s < ctx.slice.s_end) : (s += 1) {
+        const base = s * lanes_per_suite;
+        run_suite(
+            &ctx.desks[s],
+            ctx.lanes[base .. base + lanes_per_suite],
+            s,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    replays_ok: u64,
+    guard_refusals: u64,
+    total_steps: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []SuiteDesk, lanes: []LaneState } {
+    const d_bytes = region.alloc(
+        @intCast(num_suites * @sizeOf(SuiteDesk)),
+    ) catch unreachable;
+    const l_bytes = region.alloc(
+        @intCast(total_lanes * @sizeOf(LaneState)),
+    ) catch unreachable;
+    const desks: []SuiteDesk = @alignCast(
+        std.mem.bytesAsSlice(SuiteDesk, d_bytes),
+    );
+    const lanes: []LaneState = @alignCast(
+        std.mem.bytesAsSlice(LaneState, l_bytes),
+    );
+
+    var s: usize = 0;
+    while (s < num_suites) : (s += 1) {
+        desks[s] = .{
+            .suite_id = @intCast(s),
+            .pad = .{ 0, 0 },
+            .replays_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_steps = 0,
+            .replay_pool = init_suite_pool,
+            .audit_reserve = init_suite_audit,
+            .lane_fold = @splat(0),
+            .suite_root = @splat(0),
+        };
+        var l: usize = 0;
+        while (l < lanes_per_suite) : (l += 1) {
+            lanes[s * lanes_per_suite + l] = .{
+                .pool_bal = init_lane_pool,
+                .audit_bal = init_lane_audit,
+                .last_epoch = 0,
+                .replays_ok = 0,
+                .guard_hits = 0,
+                .suite_id = @intCast(s),
+                .lane_id = @intCast(l),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .lanes = lanes };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) HarnessReplayError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .lanes = world.lanes,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var s: usize = 0;
+        while (s < num_suites) : (s += 1) {
+            const base = s * lanes_per_suite;
+            run_suite(
+                &world.desks[s],
+                world.lanes[base .. base + lanes_per_suite],
+                s,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var replays_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var steps_sum: u64 = 0;
+    var pool_sum: u64 = 0;
+    var audit_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("HARNESS.375.REPLAY.ROOT.V1:");
+    for (world.desks) |dk| {
+        replays_ok += dk.replays_ok;
+        guard_ref += dk.guard_refusals;
+        steps_sum += dk.total_steps;
+        pool_sum += dk.replay_pool;
+        audit_sum += dk.audit_reserve;
+        gh.update(&dk.suite_root);
+    }
+    for (world.lanes) |st| {
+        if (st.replays_ok == rounds) quorum += 1;
+        pool_sum += st.pool_bal;
+        audit_sum += st.audit_bal;
+    }
+
+    if (quorum != total_lanes) return error.QuorumShortfall;
+    const supply_sum = pool_sum + audit_sum;
+    if (pool_sum != expected_pool or audit_sum != expected_audit or
+        supply_sum != total_supply or replays_ok != total_lanes * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .replays_ok = replays_ok,
+        .guard_refusals = guard_ref,
+        .total_steps = steps_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: HarnessReplayError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. SuiteBoundaryViolation
+    var w1 = make_replay_op(0, 0, 0);
+    w1.suite_id = 5;
+    expect_err(
+        admit_replay_op(&world.desks[0], &world.lanes[0], &w1),
+        error.SuiteBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. ReplayMagicMismatch
+    var w2 = make_replay_op(0, 0, 0);
+    w2.magic = 0x5555;
+    expect_err(
+        admit_replay_op(&world.desks[0], &world.lanes[0], &w2),
+        error.ReplayMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. SeedClassOutOfBounds
+    var w3 = make_replay_op(0, 0, 0);
+    w3.seed_class = 0;
+    expect_err(
+        admit_replay_op(&world.desks[0], &world.lanes[0], &w3),
+        error.SeedClassOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientReplayPool
+    var w4 = make_replay_op(0, 0, 0);
+    w4.pool_grant = init_suite_pool + 1;
+    expect_err(
+        admit_replay_op(&world.desks[0], &world.lanes[0], &w4),
+        error.InsufficientReplayPool,
+    );
+    ref += 1;
+
+    // 5. ReplaySealMismatch
+    var w5 = make_replay_op(0, 0, 0);
+    w5.replay_seal[0] ^= 0xff;
+    expect_err(
+        admit_replay_op(&world.desks[0], &world.lanes[0], &w5),
+        error.ReplaySealMismatch,
+    );
+    ref += 1;
+
+    // 6. ReplayEpochRegression
+    const w6 = make_replay_op(0, 0, 0);
+    admit_replay_op(&world.desks[0], &world.lanes[0], &w6) catch unreachable;
+    expect_err(
+        admit_replay_op(&world.desks[0], &world.lanes[0], &w6),
+        error.ReplayEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].s_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "HARNESS.375.REPLAY.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: HarnessReplayError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("HARNESS.375.REPLAY.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: harness_375_replay_soak -- 375 lanes (15x25), 8 " ++
+            "workers, {d} rounds, {d} replays ({d} steps, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.replays_ok,
+            par_fwd.total_steps,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

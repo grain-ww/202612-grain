@@ -1,0 +1,1234 @@
+//! modules/pond/apps/con_surface.rye -- Conifer (`con`) unified surface
+//! renderer (Vantage Terminal cell grid + zero-ncurses ANSI CSI + Brushstroke
+//! Skate QOI pixel framebuffer) and `con` CLI entrypoint.
+//!
+//! Stamp: `20261205.203326`
+//! Ring 4 (`modules/pond/apps`), pure 7-bit ASCII, `<= 80` cols, zero `-lc`,
+//! zero `ncurses`. Projects one `ConState` into:
+//!   1. `24 x 80` deterministic Vantage Terminal cells + SHA3-256 frame digest,
+//!   2. Raw VT100/ANSI CSI terminal bytes (inverse video on Kakoune cursors),
+//!   3. Real Brushstroke Skate RGB pixel framebuffer via `text_grid.rye` + QOI!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const cb = @import("con_buffer.rye");
+const ck = @import("con_kak.rye");
+const cc = @import("con_caravan.rye");
+const text_grid = @import("../../brushstroke/image/text_grid.rye");
+const font_ascii = @import("../../brushstroke/image/font5x7_ascii.rye");
+const color = @import("../../brushstroke/image/color.rye");
+const qoi = @import("../../brushstroke/image/qoi.rye");
+
+pub const con_surface_version = "20261205.203326";
+const nl: u8 = 10;
+
+pub const screen_rows: u32 = 24;
+pub const screen_cols: u32 = 80;
+pub const cell_count: u32 = screen_rows * screen_cols;
+pub const gutter_cols: u32 = 5;
+pub const text_cols: u32 = screen_cols - gutter_cols;
+pub const text_rows: u32 = screen_rows - 2;
+pub const max_ansi_bytes: usize = 16384;
+
+pub const SyntaxLang = enum(u8) {
+    none,
+    rye,
+    glow,
+    kyri,
+    rish,
+};
+
+pub fn detect_lang(name: []const u8) SyntaxLang {
+    if (std.mem.endsWith(u8, name, ".rye") or
+        std.mem.endsWith(u8, name, ".zig"))
+    {
+        return .rye;
+    }
+    if (std.mem.endsWith(u8, name, ".glow")) return .glow;
+    if (std.mem.endsWith(u8, name, ".kyri")) return .kyri;
+    if (std.mem.endsWith(u8, name, ".rish")) return .rish;
+    return .none;
+}
+
+pub const GutterMode = enum(u8) {
+    abs,
+    rel,
+    none,
+};
+
+pub fn gutter_from_u8(v: u8) GutterMode {
+    return switch (v) {
+        1 => .rel,
+        2 => .none,
+        else => .abs,
+    };
+}
+
+pub const CellAttr = enum(u8) {
+    plain,
+    gutter,
+    selection,
+    cursor,
+    status,
+    prompt,
+    kw,
+    str,
+    comment,
+    match_hl,
+};
+
+pub const ConFrame = struct {
+    cells: [cell_count]u8,
+    attrs: [cell_count]CellAttr,
+    cursor_row: u32,
+    cursor_col: u32,
+    top_line: u32 = 0,
+    left_col: u32 = 0,
+
+    pub fn clear(self: *ConFrame) void {
+        @memset(&self.cells, ' ');
+        @memset(&self.attrs, .plain);
+        self.cursor_row = 0;
+        self.cursor_col = gutter_cols;
+        self.top_line = 0;
+        self.left_col = 0;
+    }
+
+    pub fn put(self: *ConFrame, r: u32, c: u32, ch: u8, a: CellAttr) void {
+        if (r >= screen_rows or c >= screen_cols) return;
+        const idx = r * screen_cols + c;
+        const safe: u8 = if (ch >= 32 and ch <= 126) ch else '.';
+        self.cells[idx] = safe;
+        self.attrs[idx] = a;
+    }
+
+    pub fn put_str(
+        self: *ConFrame,
+        r: u32,
+        c0: u32,
+        s: []const u8,
+        a: CellAttr,
+    ) void {
+        var i: u32 = 0;
+        while (i < s.len and c0 + i < screen_cols) : (i += 1) {
+            self.put(r, c0 + i, s[i], a);
+        }
+    }
+
+    pub fn sha3_256(self: *const ConFrame) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("con-vantage-frame-v1:");
+        h.update(&self.cells);
+        var i: u32 = 0;
+        var abuf: [cell_count]u8 = undefined;
+        while (i < cell_count) : (i += 1) abuf[i] = @intFromEnum(self.attrs[i]);
+        h.update(&abuf);
+        h.final(&out);
+        return out;
+    }
+};
+
+fn attr_for_offset(st: *const ck.ConState, off: u32) CellAttr {
+    var i: u32 = 0;
+    while (i < st.buf.sel_count) : (i += 1) {
+        const s = st.buf.sels[i];
+        if (off == s.cursor) return .cursor;
+        if (off >= s.lo() and off <= s.hi()) return .selection;
+    }
+    return .plain;
+}
+
+fn mode_label(m: ck.Mode) []const u8 {
+    return switch (m) {
+        .normal => "NORMAL",
+        .insert => "INSERT",
+        .prompt_cmd => "CMD(:)",
+        .prompt_select => "SEL(s)",
+        .prompt_split => "SPL(S)",
+        .prompt_search => "SCH(/)",
+        .prompt_keep => "KPK(k)",
+        .prompt_drop => "DRP(K)",
+        .goto => "GOTO(g)",
+        .object_inner => "OBJ(i)",
+        .object_around => "OBJ(a)",
+        .find_to => "FND(f)",
+        .find_till => "TLL(t)",
+        .find_to_ext => "FND(F)",
+        .find_till_ext => "TLL(T)",
+        .replace_char => "RPL(r)",
+        .select_reg => "REG(\")",
+    };
+}
+
+fn is_ident_char(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+        (ch >= '0' and ch <= '9') or ch == '_';
+}
+
+fn is_rye_keyword(w: []const u8) bool {
+    const kws = [_][]const u8{
+        "pub",    "fn",     "const", "var",    "return", "if",
+        "else",   "while",  "for",   "try",    "catch",  "struct",
+        "enum",   "error",  "switch", "defer", "true",   "false",
+        "void",   "u8",     "u32",   "usize",  "bool",   "assert",
+    };
+    for (kws) |kw| {
+        if (std.mem.eql(u8, w, kw)) return true;
+    }
+    return false;
+}
+
+fn rye_syntax_attr(txt: []const u8, line_start: usize, off: usize) CellAttr {
+    var i: usize = line_start;
+    var in_str = false;
+    while (i <= off and i < txt.len) {
+        const ch = txt[i];
+        if (in_str) {
+            if (ch == '\\' and i + 1 < txt.len) {
+                if (i == off or i + 1 == off) return .str;
+                i += 2;
+                continue;
+            }
+            if (i == off) return .str;
+            if (ch == '"') in_str = false;
+            i += 1;
+            continue;
+        }
+        if (ch == '/' and i + 1 < txt.len and txt[i + 1] == '/') {
+            return .comment;
+        }
+        if (ch == '"') {
+            in_str = true;
+            if (i == off) return .str;
+            i += 1;
+            continue;
+        }
+        if (is_ident_char(ch)) {
+            const w0 = i;
+            while (i < txt.len and is_ident_char(txt[i])) : (i += 1) {}
+            if (off >= w0 and off < i) {
+                return if (is_rye_keyword(txt[w0..i])) .kw else .plain;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return .plain;
+}
+
+fn is_glow_keyword(w: []const u8) bool {
+    const kws = [_][]const u8{
+        "rune",  "mold",  "shape", "gate",   "shop",   "fact",
+        "nest",  "face",  "when",  "then",   "else",   "return",
+        "emit",  "let",   "true",  "false",  "bion",
+    };
+    for (kws) |kw| {
+        if (std.mem.eql(u8, w, kw)) return true;
+    }
+    return false;
+}
+
+fn is_rish_keyword(w: []const u8) bool {
+    const kws = [_][]const u8{
+        "let",      "assert", "else", "run", "say", "contains",
+        "if",       "then",   "for",  "in",  "true", "false",
+    };
+    for (kws) |kw| {
+        if (std.mem.eql(u8, w, kw)) return true;
+    }
+    return false;
+}
+
+fn is_kyri_key_char(ch: u8) bool {
+    return is_ident_char(ch) or ch == '-';
+}
+
+fn is_kyri_keyword(w: []const u8) bool {
+    const kws = [_][]const u8{
+        "format",        "stamp",   "voice",  "bion", "kind",
+        "source",        "run",     "room",   "sec",     "commit",
+        "ceiling",       "bions", "total_ms", "wall_ms",
+        "first-reading", "flag",
+    };
+    for (kws) |kw| {
+        if (std.mem.eql(u8, w, kw)) return true;
+    }
+    return false;
+}
+
+fn hash_lang_attr(
+    lang: SyntaxLang,
+    txt: []const u8,
+    line_start: usize,
+    off: usize,
+) CellAttr {
+    var i: usize = line_start;
+    var quote: u8 = 0;
+    while (i <= off and i < txt.len) {
+        const ch = txt[i];
+        if (quote != 0) {
+            if (ch == '\\' and i + 1 < txt.len) {
+                if (i == off or i + 1 == off) return .str;
+                i += 2;
+                continue;
+            }
+            if (i == off) return .str;
+            if (ch == quote) quote = 0;
+            i += 1;
+            continue;
+        }
+        if (ch == '#') return .comment;
+        if (lang == .glow and ch == '/' and i + 1 < txt.len and
+            txt[i + 1] == '/')
+        {
+            return .comment;
+        }
+        if (ch == '"' or (lang == .rish and ch == '\'')) {
+            quote = ch;
+            if (i == off) return .str;
+            i += 1;
+            continue;
+        }
+        if (lang == .kyri and is_kyri_key_char(ch)) {
+            const w0 = i;
+            while (i < txt.len and is_kyri_key_char(txt[i])) : (i += 1) {}
+            if (off >= w0 and off < i and w0 == line_start) {
+                return if (is_kyri_keyword(txt[w0..i])) .kw else .plain;
+            }
+            continue;
+        }
+        if (is_ident_char(ch)) {
+            const w0 = i;
+            while (i < txt.len and is_ident_char(txt[i])) : (i += 1) {}
+            if (off >= w0 and off < i) {
+                if (lang == .glow) {
+                    return if (is_glow_keyword(txt[w0..i])) .kw else .plain;
+                }
+                if (lang == .rish) {
+                    return if (is_rish_keyword(txt[w0..i])) .kw else .plain;
+                }
+                return .plain;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return .plain;
+}
+
+pub fn syntax_attr(
+    lang: SyntaxLang,
+    txt: []const u8,
+    line_start: usize,
+    off: usize,
+) CellAttr {
+    return switch (lang) {
+        .none => .plain,
+        .rye => rye_syntax_attr(txt, line_start, off),
+        .glow, .kyri, .rish => hash_lang_attr(lang, txt, line_start, off),
+    };
+}
+
+/// Compute clamped 0-based left visible column for a 75-col Vantage viewport.
+pub fn compute_left_col(txt: []const u8, cursor_off: u32, prev_left: u32) u32 {
+    const cur: usize = @min(@as(usize, cursor_off), txt.len);
+    var ls: usize = cur;
+    while (ls > 0 and txt[ls - 1] != '\n') : (ls -= 1) {}
+    const cur_col: u32 = @intCast(cur - ls);
+    var left = prev_left;
+    if (cur_col < left) left = cur_col;
+    if (cur_col >= left + text_cols) left = cur_col - text_cols + 1;
+    return left;
+}
+
+/// Compute clamped 0-based top visible line for a 22-row Vantage viewport.
+pub fn compute_top_line(txt: []const u8, cursor_off: u32, prev_top: u32) u32 {
+    const cur: usize = @min(@as(usize, cursor_off), txt.len);
+    var cur_line: u32 = 0;
+    var total_lines: u32 = 1;
+    for (txt, 0..) |ch, idx| {
+        if (ch == '\n') {
+            if (idx < cur) cur_line += 1;
+            total_lines += 1;
+        }
+    }
+    if (total_lines <= text_rows) return 0;
+    var top = prev_top;
+    if (cur_line < top) top = cur_line;
+    if (cur_line >= top + text_rows) top = cur_line - text_rows + 1;
+    const max_top = total_lines - text_rows;
+    if (top > max_top) top = max_top;
+    return top;
+}
+
+fn is_search_match_at(txt: []const u8, pat: []const u8, off: usize) bool {
+    if (pat.len == 0 or pat.len > txt.len) return false;
+    const s0: usize = if (off >= pat.len - 1) off - (pat.len - 1) else 0;
+    var s: usize = s0;
+    while (s <= off and s + pat.len <= txt.len) : (s += 1) {
+        if (std.mem.eql(u8, txt[s .. s + pat.len], pat)) return true;
+    }
+    return false;
+}
+
+fn format_gutter(
+    mode: GutterMode,
+    line_0: u32,
+    cur_line_0: u32,
+    buf: *[16]u8,
+) []const u8 {
+    return switch (mode) {
+        .none => "",
+        .abs => std.fmt.bufPrint(buf, "{d: >3} |", .{line_0 + 1}) catch "    |",
+        .rel => blk: {
+            if (line_0 == cur_line_0) {
+                break :blk std.fmt.bufPrint(buf, "{d: >3} |", .{
+                    line_0 + 1,
+                }) catch "    |";
+            } else if (line_0 < cur_line_0) {
+                const d = @min(cur_line_0 - line_0, 99);
+                break :blk std.fmt.bufPrint(buf, "-{d: >2} |", .{
+                    d,
+                }) catch " -? |";
+            } else {
+                const d = @min(line_0 - cur_line_0, 99);
+                break :blk std.fmt.bufPrint(buf, "+{d: >2} |", .{
+                    d,
+                }) catch " +? |";
+            }
+        },
+    };
+}
+
+/// Project one `ConState` with vertical + horizontal viewport scroll,
+/// multi-language highlighting, toggleable abs/rel/none gutter, and live
+/// search-match highlighting into a `24 x 80` Vantage frame.
+pub fn render_vantage_ex(
+    st: *const ck.ConState,
+    buf_name: []const u8,
+    prev_top: u32,
+    prev_left: u32,
+    lang: SyntaxLang,
+    gmode: GutterMode,
+    hl_search: bool,
+    frame: *ConFrame,
+) void {
+    frame.clear();
+    const txt = st.text();
+    const main_cur = st.buf.sels[st.buf.main_sel].cursor;
+    const eff_gutter: u32 = if (gmode == .none) 0 else gutter_cols;
+    const eff_text_cols: u32 = screen_cols - eff_gutter;
+
+    var cur_line_0: u32 = 0;
+    const cur_lim: usize = @min(@as(usize, main_cur), txt.len);
+    for (txt[0..cur_lim]) |c| {
+        if (c == '\n') cur_line_0 += 1;
+    }
+
+    const top = compute_top_line(txt, main_cur, prev_top);
+    const left = compute_left_col(txt, main_cur, prev_left);
+    frame.top_line = top;
+    frame.left_col = left;
+    frame.cursor_col = eff_gutter;
+
+    var off: u32 = 0;
+    var skipped: u32 = 0;
+    while (off < txt.len and skipped < top) : (off += 1) {
+        if (txt[off] == '\n') skipped += 1;
+    }
+
+    var row: u32 = 0;
+    var col: u32 = 0;
+    var cur_line: u32 = top + 1;
+    var cur_col_1: u32 = 1;
+    var line_start: usize = off;
+    var found_cur = false;
+    const spat = st.search_pat[0..st.search_len];
+
+    var gbuf: [16]u8 = undefined;
+    if (gmode != .none) {
+        const gn = format_gutter(gmode, top, cur_line_0, &gbuf);
+        frame.put_str(0, 0, gn, .gutter);
+    }
+
+    while (off < txt.len and row < text_rows) : (off += 1) {
+        if (off == main_cur) {
+            cur_line = top + row + 1;
+            cur_col_1 = col + 1;
+            frame.cursor_row = row;
+            const vis_c: u32 = if (col >= left) col - left else 0;
+            frame.cursor_col = @min(eff_gutter + vis_c, screen_cols - 1);
+            found_cur = true;
+        }
+        const ch = txt[off];
+        if (ch == '\n') {
+            row += 1;
+            col = 0;
+            line_start = off + 1;
+            if (row < text_rows and gmode != .none) {
+                const gn = format_gutter(gmode, top + row, cur_line_0, &gbuf);
+                frame.put_str(row, 0, gn, .gutter);
+            }
+            continue;
+        }
+        if (col >= left and col < left + eff_text_cols) {
+            var a = attr_for_offset(st, off);
+            if (a == .plain) {
+                if (hl_search and is_search_match_at(txt, spat, off)) {
+                    a = .match_hl;
+                } else if (lang != .none) {
+                    a = syntax_attr(lang, txt, line_start, off);
+                }
+            }
+            frame.put(row, eff_gutter + (col - left), ch, a);
+        }
+        col += 1;
+    }
+    if (!found_cur and main_cur == txt.len and row < text_rows) {
+        cur_line = top + row + 1;
+        cur_col_1 = col + 1;
+        frame.cursor_row = row;
+        const vis_c: u32 = if (col >= left) col - left else 0;
+        frame.cursor_col = @min(eff_gutter + vis_c, screen_cols - 1);
+    }
+
+    // Fill unused body rows with tilde markers when gutter is visible.
+    if (gmode != .none) {
+        var r = row + 1;
+        while (r < text_rows) : (r += 1) {
+            frame.put_str(r, 0, "  ~ |", .gutter);
+        }
+    }
+
+    // Row 22: Kakoune-style status bar (name, mode, sel count, cursor, dirty).
+    var sc: u32 = 0;
+    while (sc < screen_cols) : (sc += 1) frame.put(22, sc, ' ', .status);
+    var sbuf: [screen_cols]u8 = undefined;
+    const dirty_s: []const u8 = if (st.buf.dirty) "[+]" else "   ";
+    const status_line = std.fmt.bufPrint(
+        &sbuf,
+        " con | {s} {s} | {s} | {d} sel | {d}:{d} | {d}/{d} B",
+        .{
+            buf_name,
+            dirty_s,
+            mode_label(st.mode),
+            st.buf.sel_count,
+            cur_line,
+            cur_col_1,
+            st.buf.len,
+            cb.max_buf_bytes,
+        },
+    ) catch " con | status";
+    frame.put_str(22, 0, status_line, .status);
+
+    // Row 23: Command / Select / Search / Filter / Hint prompt bar.
+    if (st.mode == .prompt_cmd or st.mode == .prompt_select or
+        st.mode == .prompt_split or st.mode == .prompt_search or
+        st.mode == .prompt_keep or st.mode == .prompt_drop)
+    {
+        const pfx: u8 = switch (st.mode) {
+            .prompt_cmd => ':',
+            .prompt_select => 's',
+            .prompt_split => 'S',
+            .prompt_search => '/',
+            .prompt_keep => 'k',
+            .prompt_drop => 'K',
+            else => ':',
+        };
+        frame.put(23, 0, pfx, .prompt);
+        frame.put_str(23, 1, st.prompt[0..st.prompt_len], .prompt);
+    } else if (st.last_subst_count > 0) {
+        var pbuf: [screen_cols]u8 = undefined;
+        const pmsg = std.fmt.bufPrint(
+            &pbuf,
+            " [con] :s replaced={d} | % s S <a-s> c d y p u U :w :q",
+            .{st.last_subst_count},
+        ) catch " [con] :s ok";
+        frame.put_str(23, 0, pmsg, .prompt);
+    } else if (st.grep_hit_total > 0) {
+        var qbuf: [screen_cols]u8 = undefined;
+        const gmsg = std.fmt.bufPrint(
+            &qbuf,
+            " [con] :grep [{d}/{d}] | :gn :gp :ls :bn :bp :w :q",
+            .{ st.grep_hit_idx, st.grep_hit_total },
+        ) catch " [con] :grep ok";
+        frame.put_str(23, 0, gmsg, .prompt);
+    } else {
+        frame.put_str(
+            23,
+            0,
+            " [con] selection->action | % s S <a-s> c d y p u U :w :q",
+            .prompt,
+        );
+    }
+    assert(frame.cursor_row < screen_rows and frame.cursor_col < screen_cols);
+}
+
+/// Project one `ConState` with vertical + horizontal viewport scroll
+/// (`top_line`, `left_col`) and multi-language ANSI syntax highlighting into
+/// a `24 x 80` Vantage frame.
+pub fn render_vantage_viewport(
+    st: *const ck.ConState,
+    buf_name: []const u8,
+    prev_top: u32,
+    prev_left: u32,
+    lang: SyntaxLang,
+    frame: *ConFrame,
+) void {
+    render_vantage_ex(
+        st,
+        buf_name,
+        prev_top,
+        prev_left,
+        lang,
+        .abs,
+        false,
+        frame,
+    );
+}
+
+/// Overlay multi-buffer Caravan tab badge (`[idx/total]`) onto Row 22 when
+/// 2+ buffers are open and optional info text (such as `:ls`) onto Row 23.
+pub fn apply_buffer_tab(
+    frame: *ConFrame,
+    st: *const ck.ConState,
+    buf_name: []const u8,
+    active_1: u32,
+    total: u32,
+    info_msg: []const u8,
+) void {
+    if (total >= 2) {
+        var sc: u32 = 0;
+        while (sc < screen_cols) : (sc += 1) frame.put(22, sc, ' ', .status);
+        var sbuf: [screen_cols]u8 = undefined;
+        const dirty_s: []const u8 = if (st.buf.dirty) "[+]" else "   ";
+        const status_line = std.fmt.bufPrint(
+            &sbuf,
+            " con [{d}/{d}] | {s} {s} | {s} | {d} sel | {d} B",
+            .{
+                active_1,
+                total,
+                buf_name,
+                dirty_s,
+                mode_label(st.mode),
+                st.buf.sel_count,
+                st.buf.len,
+            },
+        ) catch " con | tab";
+        frame.put_str(22, 0, status_line, .status);
+    }
+    if (info_msg.len > 0 and st.mode == .normal) {
+        var ic: u32 = 0;
+        while (ic < screen_cols) : (ic += 1) frame.put(23, ic, ' ', .prompt);
+        frame.put_str(23, 0, info_msg, .prompt);
+    }
+}
+
+/// Project one `ConState` with vertical viewport scroll (`top_line`) and
+/// optional pure-ANSI Rye syntax highlighting into a `24 x 80` Vantage frame.
+pub fn render_vantage_view(
+    st: *const ck.ConState,
+    buf_name: []const u8,
+    prev_top: u32,
+    highlight_rye: bool,
+    frame: *ConFrame,
+) void {
+    const lang: SyntaxLang = if (highlight_rye) .rye else .none;
+    render_vantage_viewport(st, buf_name, prev_top, 0, lang, frame);
+}
+
+/// Project one `ConState` and buffer name into a deterministic `24 x 80`
+/// Vantage frame (`text_rows = 22` body, row 22 status, row 23 prompt).
+pub fn render_vantage(
+    st: *const ck.ConState,
+    buf_name: []const u8,
+    frame: *ConFrame,
+) void {
+    render_vantage_view(st, buf_name, 0, false, frame);
+}
+
+/// Emit pure VT100/ANSI CSI terminal bytes (zero `ncurses`, zero `terminfo`).
+pub fn render_ansi(frame: *const ConFrame, out: []u8) ![]const u8 {
+    assert(out.len >= 4096);
+    var pos: usize = 0;
+    const home = "\x1b[2J\x1b[H";
+    @memcpy(out[pos .. pos + home.len], home);
+    pos += home.len;
+
+    var cur_attr: CellAttr = .plain;
+    var r: u32 = 0;
+    while (r < screen_rows) : (r += 1) {
+        var c: u32 = 0;
+        while (c < screen_cols) : (c += 1) {
+            const idx = r * screen_cols + c;
+            const a = frame.attrs[idx];
+            if (a != cur_attr) {
+                const seq: []const u8 = switch (a) {
+                    .plain => "\x1b[0m",
+                    .gutter => "\x1b[0;36m",
+                    .selection => "\x1b[0;44;37m",
+                    .cursor => "\x1b[0;7m",
+                    .status => "\x1b[0;7m",
+                    .prompt => "\x1b[0;32m",
+                    .kw => "\x1b[1;35m",
+                    .str => "\x1b[0;33m",
+                    .comment => "\x1b[0;90m",
+                    .match_hl => "\x1b[0;30;43m",
+                };
+                if (pos + seq.len >= out.len) return error.AnsiBufferFull;
+                @memcpy(out[pos .. pos + seq.len], seq);
+                pos += seq.len;
+                cur_attr = a;
+            }
+            if (pos + 1 >= out.len) return error.AnsiBufferFull;
+            out[pos] = frame.cells[idx];
+            pos += 1;
+        }
+        if (r + 1 < screen_rows) {
+            if (pos + 1 >= out.len) return error.AnsiBufferFull;
+            out[pos] = nl;
+            pos += 1;
+        }
+    }
+    const rst = "\x1b[0m";
+    if (pos + rst.len > out.len) return error.AnsiBufferFull;
+    @memcpy(out[pos .. pos + rst.len], rst);
+    pos += rst.len;
+    return out[0..pos];
+}
+
+/// Project the exact same `24 x 80` `ConFrame` into a Brushstroke Skate pixel
+/// framebuffer via `text_grid.render_grid_cells` and verify QOI round-trip!
+pub fn render_skate_pixmap(
+    garden: std.mem.Allocator,
+    frame: *const ConFrame,
+) !qoi.Pixmap {
+    const atlas = try font_ascii.build_atlas(garden);
+    const fg = try garden.alloc(color.Rgba, cell_count);
+    const bg = try garden.alloc(color.Rgba, cell_count);
+    const c_ink = color.Rgba{ .r = 232, .g = 236, .b = 240, .a = 255 };
+    const c_bg = color.Rgba{ .r = 18, .g = 22, .b = 28, .a = 255 };
+    const c_gut = color.Rgba{ .r = 120, .g = 175, .b = 185, .a = 255 };
+    const c_sel = color.Rgba{ .r = 45, .g = 90, .b = 140, .a = 255 };
+    const c_cur = color.Rgba{ .r = 245, .g = 195, .b = 90, .a = 255 };
+    const c_stat = color.Rgba{ .r = 40, .g = 75, .b = 65, .a = 255 };
+    const c_prm = color.Rgba{ .r = 140, .g = 220, .b = 160, .a = 255 };
+    const c_kw = color.Rgba{ .r = 210, .g = 145, .b = 245, .a = 255 };
+    const c_str = color.Rgba{ .r = 240, .g = 205, .b = 115, .a = 255 };
+    const c_cmt = color.Rgba{ .r = 130, .g = 140, .b = 155, .a = 255 };
+    const c_mhl = color.Rgba{ .r = 235, .g = 195, .b = 75, .a = 255 };
+
+    var i: u32 = 0;
+    while (i < cell_count) : (i += 1) {
+        switch (frame.attrs[i]) {
+            .plain => {
+                fg[i] = c_ink;
+                bg[i] = c_bg;
+            },
+            .gutter => {
+                fg[i] = c_gut;
+                bg[i] = c_bg;
+            },
+            .selection => {
+                fg[i] = c_ink;
+                bg[i] = c_sel;
+            },
+            .cursor => {
+                fg[i] = c_bg;
+                bg[i] = c_cur;
+            },
+            .status => {
+                fg[i] = c_ink;
+                bg[i] = c_stat;
+            },
+            .prompt => {
+                fg[i] = c_prm;
+                bg[i] = c_bg;
+            },
+            .kw => {
+                fg[i] = c_kw;
+                bg[i] = c_bg;
+            },
+            .str => {
+                fg[i] = c_str;
+                bg[i] = c_bg;
+            },
+            .comment => {
+                fg[i] = c_cmt;
+                bg[i] = c_bg;
+            },
+            .match_hl => {
+                fg[i] = c_bg;
+                bg[i] = c_mhl;
+            },
+        }
+    }
+    return text_grid.render_grid_cells(
+        garden,
+        &atlas,
+        &frame.cells,
+        screen_cols,
+        screen_rows,
+        fg,
+        bg,
+    );
+}
+
+fn hex_digest(d: [32]u8, out: *[64]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..64];
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // 1. Caravan multi-buffer supervision + fault containment + restart cap!
+    const sess = try garden.create(cc.ConSession);
+    sess.init();
+    const b0 = try sess.open_buffer("alpha.rye", "grain and grain\n");
+    const b1 = try sess.open_buffer("beta.rye", "keep me whole\n");
+    try sess.select_buffer(b0);
+    try sess.run_supervised("%sgrain<ret>crye<esc>");
+    if (!std.mem.eql(u8, sess.slots[b0].state.text(), "rye and rye\n")) {
+        return error.CaravanEditFailed;
+    }
+    // Sibling buffer b1 MUST remain completely untouched!
+    if (!std.mem.eql(u8, sess.slots[b1].state.text(), "keep me whole\n")) {
+        return error.SiblingCorrupted;
+    }
+    // Inline Caravan-wide TAME `:check` across both open buffers + `:ls`!
+    if ((try sess.check_all_buffers()) != 2) return error.CaravanCheckFailed;
+    // Cross-buffer `:grep-all` & `:stats-all` workspace telemetry!
+    const ga_all = try sess.grep_all_buffers("e");
+    if (ga_all.matched_bufs != 2 or ga_all.matched_lines != 2 or
+        ga_all.first_buf != b0) return error.CaravanGrepAllFailed;
+    const ga_one = try sess.grep_all_buffers("whole");
+    if (ga_one.matched_bufs != 1 or ga_one.matched_lines != 1 or
+        ga_one.first_buf != b1) return error.CaravanGrepAllFailed;
+    if (sess.grep_all_buffers("zzz")) |_| {
+        return error.CaravanGrepAllFailed;
+    } else |e| if (e != error.NoMatches) return e;
+    if (sess.grep_all_buffers("")) |_| {
+        return error.CaravanGrepAllFailed;
+    } else |e| if (e != error.PatternNotFound) return e;
+    const ws = try sess.workspace_stats();
+    if (ws.buffers != 2 or ws.lines != 2 or ws.words != 6 or
+        ws.bytes != 26 or ws.max_col != 13) return error.CaravanStatsAllFailed;
+    var ls_buf: [512]u8 = undefined;
+    const ls_out = try sess.format_buffer_list(&ls_buf);
+    if (std.mem.indexOf(u8, ls_out, "* 0:alpha.rye [+]") == null or
+        std.mem.indexOf(u8, ls_out, "  1:beta.rye") == null)
+    {
+        return error.CaravanListFailed;
+    }
+    // Multi-buffer `:bn`, `:bp`, `:b <name>`, and `:b ghost` (BufferNotFound)!
+    try sess.run_supervised(":bn<ret>");
+    if (sess.active != b1) return error.BufNextFailed;
+    try sess.run_supervised(":bp<ret>");
+    if (sess.active != b0) return error.BufPrevFailed;
+    try sess.run_supervised(":b beta.rye<ret>");
+    if (sess.active != b1) return error.BufByNameFailed;
+    if (sess.run_supervised(":b ghost.rye<ret>")) |_| {
+        return error.GhostBufAccepted;
+    } else |e| {
+        if (e != error.BufferNotFound) return e;
+    }
+    try sess.select_buffer(b0);
+
+    // Planted fault inside b0 triggers clean checkpoint rollback + restart!
+    var f: u32 = 0;
+    while (f < 4) : (f += 1) {
+        if (sess.run_supervised("%smissing<ret>")) |_| {
+            return error.FaultAccepted;
+        } else |e| {
+            if (e != error.PatternNotFound) return e;
+        }
+    }
+    // 5th fault exhausts max_restarts = 5 -> RestartBudgetExhausted!
+    if (sess.run_supervised("%smissing<ret>")) |_| {
+        return error.BudgetNotExhausted;
+    } else |e| {
+        if (e != error.RestartBudgetExhausted) return e;
+    }
+    if (!std.mem.eql(u8, sess.slots[b0].state.text(), "rye and rye\n")) {
+        return error.CheckpointLost;
+    }
+    if (!std.mem.eql(u8, sess.slots[b1].state.text(), "keep me whole\n")) {
+        return error.SiblingCorruptedAfterExhaust;
+    }
+
+    // 2. Deterministic Vantage Terminal 24x80 frame + SHA3-256 repeatability!
+    const f1 = try garden.create(ConFrame);
+    const f2 = try garden.create(ConFrame);
+    render_vantage(&sess.slots[b0].state, sess.slots[b0].name_slice(), f1);
+    render_vantage(&sess.slots[b0].state, sess.slots[b0].name_slice(), f2);
+    const d1 = f1.sha3_256();
+    const d2 = f2.sha3_256();
+    if (!std.mem.eql(u8, &d1, &d2)) return error.NonDeterministicFrame;
+
+    // 3. Zero-ncurses ANSI CSI renderer check.
+    const abuf = try garden.alloc(u8, max_ansi_bytes);
+    const ansi = try render_ansi(f1, abuf);
+    if (std.mem.indexOf(u8, ansi, "\x1b[2J\x1b[H") == null) {
+        return error.MissingAnsiHome;
+    }
+    if (std.mem.indexOf(u8, &f1.cells, "rye and rye") == null) {
+        return error.MissingVantageText;
+    }
+    if (std.mem.indexOf(u8, ansi, "\x1b[0;7m") == null) {
+        return error.MissingAnsiCursor;
+    }
+
+    // 4. Brushstroke Skate QOI pixel framebuffer projection + round-trip!
+    const pix = try render_skate_pixmap(garden, f1);
+    assert(pix.width > 0 and pix.height > 0);
+    const cap = qoi.encoded_bound(pix.width * pix.height);
+    const enc_buf = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&pix, enc_buf);
+    const dec = try qoi.decode(garden, enc_buf[0..enc.len]);
+    if (!dec.same_bytes(&pix)) return error.SkateQoiRoundTrip;
+
+    var hex: [64]u8 = undefined;
+    const hstr = hex_digest(d1, &hex);
+    print(
+        "GREEN: con_surface -- Caravan ({d}/{d} restarts, isolated), " ++
+            "Vantage 24x80 sha3={s}, ANSI ({d} B), " ++
+            "Skate {d}x{d} QOI ({d} B).{c}",
+        .{
+            sess.slots[b0].restarts,
+            cc.max_restarts,
+            hstr[0..16],
+            ansi.len,
+            pix.width,
+            pix.height,
+            enc.len,
+            nl,
+        },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--render")) {
+        const st = try garden.create(ck.ConState);
+        st.init();
+        try st.load(args[2]);
+        try st.replay(args[3]);
+        const fr = try garden.create(ConFrame);
+        render_vantage(st, "scratch", fr);
+        var hex: [64]u8 = undefined;
+        const hstr = hex_digest(fr.sha3_256(), &hex);
+        print("SHA3 {s}{c}", .{ hstr, nl });
+        var r: u32 = 0;
+        while (r < screen_rows) : (r += 1) {
+            const row_s = fr.cells[r * screen_cols .. (r + 1) * screen_cols];
+            print("{s}{c}", .{ row_s, nl });
+        }
+        return 0;
+    }
+
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--ansi")) {
+        const st = try garden.create(ck.ConState);
+        st.init();
+        try st.load(args[2]);
+        try st.replay(args[3]);
+        const fr = try garden.create(ConFrame);
+        render_vantage(st, "scratch", fr);
+        const abuf = try garden.alloc(u8, max_ansi_bytes);
+        const ansi = try render_ansi(fr, abuf);
+        print("{s}{c}", .{ ansi, nl });
+        return 0;
+    }
+
+    if (args.len >= 4 and std.mem.eql(u8, args[1], "--grep-all")) {
+        const pat = args[2];
+        const sess = try garden.create(cc.ConSession);
+        sess.init();
+        var ai: usize = 3;
+        while (ai < args.len) : (ai += 1) {
+            const p = args[ai];
+            const bs = cwd.readFileAlloc(
+                io,
+                p,
+                garden,
+                .limited(cb.max_buf_bytes),
+            ) catch {
+                print("REFUSED FileUnreadable{c}", .{nl});
+                return 1;
+            };
+            _ = sess.open_buffer(std.fs.path.basename(p), bs) catch |err| {
+                print("REFUSED {s}{c}", .{ @errorName(err), nl });
+                return 1;
+            };
+        }
+        const res = sess.grep_all_buffers(pat) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        print(
+            "GREP_ALL bufs={d} lines={d} first={s}{c}",
+            .{
+                res.matched_bufs,
+                res.matched_lines,
+                sess.slots[res.first_buf].name_slice(),
+                nl,
+            },
+        );
+        return 0;
+    }
+
+    if (args.len >= 3 and std.mem.eql(u8, args[1], "--stats-all")) {
+        const sess = try garden.create(cc.ConSession);
+        sess.init();
+        var ai: usize = 2;
+        while (ai < args.len) : (ai += 1) {
+            const p = args[ai];
+            const bs = cwd.readFileAlloc(
+                io,
+                p,
+                garden,
+                .limited(cb.max_buf_bytes),
+            ) catch {
+                print("REFUSED FileUnreadable{c}", .{nl});
+                return 1;
+            };
+            _ = sess.open_buffer(std.fs.path.basename(p), bs) catch |err| {
+                print("REFUSED {s}{c}", .{ @errorName(err), nl });
+                return 1;
+            };
+        }
+        const ws = sess.workspace_stats() catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        print(
+            "STATS_ALL bufs={d} lines={d} words={d} bytes={d} max_col={d}{c}",
+            .{ ws.buffers, ws.lines, ws.words, ws.bytes, ws.max_col, nl },
+        );
+        return 0;
+    }
+
+    if (args.len >= 5 and std.mem.eql(u8, args[1], "--file") and
+        std.mem.eql(u8, args[3], "--script"))
+    {
+        const path = args[2];
+        const script = args[4];
+        const do_write = args.len >= 6 and std.mem.eql(u8, args[5], "--write");
+        const bytes = cwd.readFileAlloc(
+            io,
+            path,
+            garden,
+            .limited(cb.max_buf_bytes),
+        ) catch {
+            print("REFUSED FileUnreadable{c}", .{nl});
+            return 1;
+        };
+        const sess = try garden.create(cc.ConSession);
+        sess.init();
+        var slot_paths: [cc.max_buffers]?[]const u8 = @splat(null);
+        const idx0 = try sess.open_buffer(std.fs.path.basename(path), bytes);
+        slot_paths[idx0] = path;
+        try sess.select_buffer(idx0);
+
+        var it = std.mem.splitScalar(u8, script, '|');
+        var pbuf: [128]u8 = undefined;
+        while (it.next()) |step| {
+            if (step.len == 0) continue;
+            sess.run_supervised(step) catch |err| {
+                print("REFUSED {s}{c}", .{ @errorName(err), nl });
+                return 1;
+            };
+            if (sess.take_open_path(&pbuf)) |new_p| {
+                const owned_p = try garden.dupe(u8, new_p);
+                const new_bytes = cwd.readFileAlloc(
+                    io,
+                    owned_p,
+                    garden,
+                    .limited(cb.max_buf_bytes),
+                ) catch {
+                    print("REFUSED FileUnreadable{c}", .{nl});
+                    return 1;
+                };
+                const nidx = sess.open_buffer(
+                    std.fs.path.basename(owned_p),
+                    new_bytes,
+                ) catch |err| {
+                    print("REFUSED {s}{c}", .{ @errorName(err), nl });
+                    return 1;
+                };
+                slot_paths[nidx] = owned_p;
+            }
+        }
+
+        var total_writes: u32 = 0;
+        var si: u32 = 0;
+        while (si < cc.max_buffers) : (si += 1) {
+            if (!sess.slots[si].occupied) continue;
+            const wc = sess.slots[si].state.write_count;
+            total_writes += wc;
+            if (do_write and wc > 0) {
+                if (slot_paths[si]) |sp| {
+                    try cwd.writeFile(io, .{
+                        .sub_path = sp,
+                        .data = sess.slots[si].state.text(),
+                    });
+                }
+            }
+        }
+        const act = sess.active;
+        const fr = try garden.create(ConFrame);
+        render_vantage(
+            &sess.slots[act].state,
+            sess.slots[act].name_slice(),
+            fr,
+        );
+        var hex: [64]u8 = undefined;
+        const hstr = hex_digest(fr.sha3_256(), &hex);
+        print("GREEN: con --file {s} bufs={d} writes={d} sha3={s}{c}", .{
+            path,
+            sess.open_count,
+            total_writes,
+            hstr[0..16],
+            nl,
+        });
+        return 0;
+    }
+
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--diff") and
+        std.mem.eql(u8, args[3], "--script"))
+    {
+        const path = args[2];
+        const script = args[4];
+        const orig = cwd.readFileAlloc(
+            io,
+            path,
+            garden,
+            .limited(cb.max_buf_bytes),
+        ) catch {
+            print("REFUSED FileUnreadable{c}", .{nl});
+            return 1;
+        };
+        const st = try garden.create(ck.ConState);
+        st.init();
+        st.load(orig) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        st.replay(script) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        return emit_line_diff(path, orig, st.text());
+    }
+
+    return run_selftest(garden);
+}
+
+fn split_lines_bounded(
+    src: []const u8,
+    out: *[512][]const u8,
+) usize {
+    var n: usize = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < src.len and n < out.len) : (i += 1) {
+        if (src[i] == '\n') {
+            out[n] = src[start..i];
+            n += 1;
+            start = i + 1;
+        }
+    }
+    if (start < src.len and n < out.len) {
+        out[n] = src[start..];
+        n += 1;
+    }
+    return n;
+}
+
+fn emit_line_diff(
+    path: []const u8,
+    orig: []const u8,
+    edited: []const u8,
+) u8 {
+    var a_lines: [512][]const u8 = undefined;
+    var b_lines: [512][]const u8 = undefined;
+    const na = split_lines_bounded(orig, &a_lines);
+    const nb = split_lines_bounded(edited, &b_lines);
+
+    print("--- {s}{c}", .{ path, nl });
+    print("+++ {s} (edited){c}", .{ path, nl });
+
+    var ia: usize = 0;
+    var ib: usize = 0;
+    var added: u32 = 0;
+    var removed: u32 = 0;
+    var unchanged: u32 = 0;
+    while (ia < na or ib < nb) {
+        if (ia < na and ib < nb and std.mem.eql(u8, a_lines[ia], b_lines[ib])) {
+            print(" {s}{c}", .{ a_lines[ia], nl });
+            unchanged += 1;
+            ia += 1;
+            ib += 1;
+            continue;
+        }
+        // Bounded lookahead (<= 8 lines) for clean single-line insert/delete!
+        var found_b: ?usize = null;
+        var found_a: ?usize = null;
+        var k: usize = 1;
+        while (k <= 8) : (k += 1) {
+            if (found_b == null and ia < na and ib + k < nb and
+                std.mem.eql(u8, a_lines[ia], b_lines[ib + k]))
+            {
+                found_b = k;
+            }
+            if (found_a == null and ib < nb and ia + k < na and
+                std.mem.eql(u8, a_lines[ia + k], b_lines[ib]))
+            {
+                found_a = k;
+            }
+        }
+        if (found_b != null and (found_a == null or found_b.? <= found_a.?)) {
+            var j: usize = 0;
+            while (j < found_b.?) : (j += 1) {
+                print("+{s}{c}", .{ b_lines[ib + j], nl });
+                added += 1;
+            }
+            ib += found_b.?;
+        } else if (found_a != null) {
+            var j: usize = 0;
+            while (j < found_a.?) : (j += 1) {
+                print("-{s}{c}", .{ a_lines[ia + j], nl });
+                removed += 1;
+            }
+            ia += found_a.?;
+        } else {
+            if (ia < na) {
+                print("-{s}{c}", .{ a_lines[ia], nl });
+                removed += 1;
+                ia += 1;
+            }
+            if (ib < nb) {
+                print("+{s}{c}", .{ b_lines[ib], nl });
+                added += 1;
+                ib += 1;
+            }
+        }
+    }
+    const ident: u8 = if (added == 0 and removed == 0) 1 else 0;
+    print(
+        "DIFF_SUMMARY added={d} removed={d} unchanged={d} identical={d}{c}",
+        .{ added, removed, unchanged, ident, nl },
+    );
+    return 0;
+}

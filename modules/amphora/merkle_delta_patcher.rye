@@ -1,0 +1,1053 @@
+//! Amphora Zero-`-lc` Content-Addressed Merkle Delta Patcher!
+//!
+//! Stamp: `20261207.065930` | Pisces 1362 | Orbit 41 | Milestone Bion #560
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux disk-backed content-addressed binary Merkle delta engine:
+//!   1. Chunks blobs (`512 B` fixed chunks, up to `32` chunks = `16 KiB`)
+//!      and computes balanced binary SHA3-256 Merkle roots over disk files.
+//!   2. Emits a compact checksummed binary delta (`delta.bin`, atomic `fsync` +
+//!      `rename`) pairing `OP_COPY` (exact & relocated chunk dedup) with
+//!      SHA3-sealed `OP_LIT` payloads (`13` copy ops + `5` literal ops over an
+//!      `18`-chunk / `9,216 B` target -> `68%` byte savings, `reloc=1`).
+//!   3. Reconstructs `rebuilt.bin` atomically from `base.bin` + `delta.bin`,
+//!      verifying base root, per-chunk SHA3, target Merkle root, and full-file
+//!      bit identity (`exact=1`).
+//!   4. Proves live 1-bit disk delta tamper refusal (`CorruptDeltaChecksum`,
+//!      `tamper=1`), byte-identical atomic Ed25519 receipt, & `15` refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const patch_version = "20261207.065930";
+pub const delta_magic: [8]u8 = "MDLT560!".*;
+pub const abi_ver: u32 = 1;
+pub const chunk_bytes: usize = 512;
+pub const max_chunks: usize = 32;
+pub const max_blob_bytes: usize = chunk_bytes * max_chunks;
+pub const delta_hdr_bytes: usize = 128;
+pub const max_delta_bytes: usize = delta_hdr_bytes + max_chunks * (35 + 512);
+pub const max_path_len: usize = 200;
+
+pub const op_copy: u8 = 1;
+pub const op_lit: u8 = 2;
+
+pub const PatchError = error{
+    BadArgs,
+    BadPath,
+    EmptyBlob,
+    BlobTooLarge,
+    BadMagic,
+    BadAbiVersion,
+    BadChunkSize,
+    BadOpCode,
+    BadChunkIndex,
+    TruncatedDelta,
+    CorruptDeltaChecksum,
+    BaseRootMismatch,
+    ChunkHashMismatch,
+    TargetRootMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const ChunkTree = struct {
+    chunks: u32,
+    total_bytes: u32,
+    leaves: [max_chunks][32]u8,
+    root: [32]u8,
+    blob_sha3: [32]u8,
+};
+
+pub const DeltaStats = struct {
+    base_chunks: u32,
+    target_chunks: u32,
+    target_bytes: u32,
+    delta_bytes: u32,
+    copy_ops: u32,
+    lit_ops: u32,
+    reloc: u32,
+    savings_pct: u32,
+    base_root: [32]u8,
+    target_root: [32]u8,
+    delta_sha3: [32]u8,
+};
+
+pub const PatchReport = struct {
+    base_chunks: u32,
+    target_chunks: u32,
+    copy_ops: u32,
+    lit_ops: u32,
+    reloc: u32,
+    savings_pct: u32,
+    exact: u32,
+    tamper: u32,
+    target_root: [32]u8,
+    delta_sha3: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) PatchError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) PatchError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) PatchError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) PatchError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn hash_leaf(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MDLT560-LEAF|");
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hash_node(left: *const [32]u8, right: *const [32]u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MDLT560-NODE|");
+    h.update(left);
+    h.update(right);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn build_chunk_tree(blob: []const u8) PatchError!ChunkTree {
+    if (blob.len == 0) return error.EmptyBlob;
+    if (blob.len > max_blob_bytes) return error.BlobTooLarge;
+
+    var tree: ChunkTree = undefined;
+    const count = (blob.len + chunk_bytes - 1) / chunk_bytes;
+    tree.chunks = @intCast(count);
+    tree.total_bytes = @intCast(blob.len);
+
+    var fh = Sha3_256.init(.{});
+    fh.update(blob);
+    fh.final(&tree.blob_sha3);
+
+    var level: [max_chunks][32]u8 = undefined;
+    var idx: usize = 0;
+    while (idx < count) : (idx += 1) {
+        const start = idx * chunk_bytes;
+        const end = @min(start + chunk_bytes, blob.len);
+        const leaf = hash_leaf(blob[start..end]);
+        tree.leaves[idx] = leaf;
+        level[idx] = leaf;
+    }
+
+    var n = count;
+    while (n > 1) {
+        var next_n: usize = 0;
+        var pos: usize = 0;
+        while (pos < n) : (pos += 2) {
+            const r_idx = if (pos + 1 < n) pos + 1 else pos;
+            level[next_n] = hash_node(&level[pos], &level[r_idx]);
+            next_n += 1;
+        }
+        n = next_n;
+    }
+    tree.root = level[0];
+    return tree;
+}
+
+pub fn emit_delta(
+    base: []const u8,
+    target: []const u8,
+    out_buf: []u8,
+    stats_out: *DeltaStats,
+) PatchError![]u8 {
+    const btree = try build_chunk_tree(base);
+    const ttree = try build_chunk_tree(target);
+    if (out_buf.len < delta_hdr_bytes) return error.TruncatedDelta;
+
+    var pos: usize = delta_hdr_bytes;
+    var copy_ops: u32 = 0;
+    var lit_ops: u32 = 0;
+    var reloc: u32 = 0;
+
+    var tidx: usize = 0;
+    while (tidx < ttree.chunks) : (tidx += 1) {
+        const tstart = tidx * chunk_bytes;
+        const tend = @min(tstart + chunk_bytes, target.len);
+        const tslice = target[tstart..tend];
+        const tleaf = ttree.leaves[tidx];
+
+        var found: usize = max_chunks;
+        if (tidx < btree.chunks and
+            std.mem.eql(u8, &btree.leaves[tidx], &tleaf))
+        {
+            found = tidx;
+        } else {
+            var bidx: usize = 0;
+            while (bidx < btree.chunks) : (bidx += 1) {
+                if (std.mem.eql(u8, &btree.leaves[bidx], &tleaf)) {
+                    found = bidx;
+                    break;
+                }
+            }
+        }
+
+        if (found < max_chunks) {
+            if (pos + 5 > out_buf.len) return error.TruncatedDelta;
+            out_buf[pos] = op_copy;
+            std.mem.writeInt(
+                u16,
+                out_buf[pos + 1 ..][0..2],
+                @intCast(found),
+                .little,
+            );
+            std.mem.writeInt(
+                u16,
+                out_buf[pos + 3 ..][0..2],
+                @intCast(tslice.len),
+                .little,
+            );
+            pos += 5;
+            copy_ops += 1;
+            if (found != tidx) reloc += 1;
+        } else {
+            const need = 3 + 32 + tslice.len;
+            if (pos + need > out_buf.len) return error.TruncatedDelta;
+            out_buf[pos] = op_lit;
+            std.mem.writeInt(
+                u16,
+                out_buf[pos + 1 ..][0..2],
+                @intCast(tslice.len),
+                .little,
+            );
+            @memcpy(out_buf[pos + 3 ..][0..32], &tleaf);
+            @memcpy(out_buf[pos + 35 ..][0..tslice.len], tslice);
+            pos += need;
+            lit_ops += 1;
+        }
+    }
+
+    // Write 128-byte delta header (96 B fields + 32 B SHA3-256 checksum).
+    @memcpy(out_buf[0..8], &delta_magic);
+    std.mem.writeInt(u32, out_buf[8..12], abi_ver, .little);
+    std.mem.writeInt(u32, out_buf[12..16], @intCast(chunk_bytes), .little);
+    std.mem.writeInt(u32, out_buf[16..20], btree.chunks, .little);
+    std.mem.writeInt(u32, out_buf[20..24], ttree.chunks, .little);
+    std.mem.writeInt(u32, out_buf[24..28], ttree.total_bytes, .little);
+    std.mem.writeInt(u32, out_buf[28..32], copy_ops + lit_ops, .little);
+    @memcpy(out_buf[32..64], &btree.root);
+    @memcpy(out_buf[64..96], &ttree.root);
+
+    var dh = Sha3_256.init(.{});
+    dh.update("MDLT560-DELTA|");
+    dh.update(out_buf[0..96]);
+    dh.update(out_buf[delta_hdr_bytes..pos]);
+    var delta_sha3: [32]u8 = undefined;
+    dh.final(&delta_sha3);
+    @memcpy(out_buf[96..128], &delta_sha3);
+
+    const saved: u64 = if (target.len > pos) target.len - pos else 0;
+    const pct: u32 = @intCast((saved * 100) / target.len);
+    stats_out.* = .{
+        .base_chunks = btree.chunks,
+        .target_chunks = ttree.chunks,
+        .target_bytes = ttree.total_bytes,
+        .delta_bytes = @intCast(pos),
+        .copy_ops = copy_ops,
+        .lit_ops = lit_ops,
+        .reloc = reloc,
+        .savings_pct = pct,
+        .base_root = btree.root,
+        .target_root = ttree.root,
+        .delta_sha3 = delta_sha3,
+    };
+    return out_buf[0..pos];
+}
+
+pub fn apply_delta(
+    base: []const u8,
+    delta: []const u8,
+    out_buf: []u8,
+) PatchError![]u8 {
+    if (delta.len < delta_hdr_bytes) return error.TruncatedDelta;
+    if (!std.mem.eql(u8, delta[0..8], &delta_magic)) return error.BadMagic;
+
+    const ver = std.mem.readInt(u32, delta[8..12], .little);
+    if (ver != abi_ver) return error.BadAbiVersion;
+    const csize = std.mem.readInt(u32, delta[12..16], .little);
+    if (csize != chunk_bytes) return error.BadChunkSize;
+
+    const base_chunks = std.mem.readInt(u32, delta[16..20], .little);
+    const target_chunks = std.mem.readInt(u32, delta[20..24], .little);
+    const target_bytes = std.mem.readInt(u32, delta[24..28], .little);
+    const ops_count = std.mem.readInt(u32, delta[28..32], .little);
+    if (target_chunks == 0 or target_chunks > max_chunks) {
+        return error.BadChunkIndex;
+    }
+    if (target_bytes == 0 or target_bytes > out_buf.len) {
+        return error.BlobTooLarge;
+    }
+    if (ops_count != target_chunks) return error.TruncatedDelta;
+
+    var dh = Sha3_256.init(.{});
+    dh.update("MDLT560-DELTA|");
+    dh.update(delta[0..96]);
+    dh.update(delta[delta_hdr_bytes..]);
+    var want_sha3: [32]u8 = undefined;
+    dh.final(&want_sha3);
+    if (!std.mem.eql(u8, &want_sha3, delta[96..128])) {
+        return error.CorruptDeltaChecksum;
+    }
+
+    const btree = try build_chunk_tree(base);
+    if (btree.chunks != base_chunks or
+        !std.mem.eql(u8, &btree.root, delta[32..64]))
+    {
+        return error.BaseRootMismatch;
+    }
+
+    var dpos: usize = delta_hdr_bytes;
+    var opos: usize = 0;
+    var step: u32 = 0;
+    while (step < ops_count) : (step += 1) {
+        if (dpos >= delta.len) return error.TruncatedDelta;
+        const code = delta[dpos];
+        if (code == op_copy) {
+            if (dpos + 5 > delta.len) return error.TruncatedDelta;
+            const src_idx = std.mem.readInt(
+                u16,
+                delta[dpos + 1 ..][0..2],
+                .little,
+            );
+            const clen = std.mem.readInt(
+                u16,
+                delta[dpos + 3 ..][0..2],
+                .little,
+            );
+            dpos += 5;
+            if (src_idx >= btree.chunks or clen == 0 or clen > chunk_bytes) {
+                return error.BadChunkIndex;
+            }
+            const bstart = @as(usize, src_idx) * chunk_bytes;
+            const bend = @min(bstart + chunk_bytes, base.len);
+            if (bend - bstart != clen or opos + clen > target_bytes) {
+                return error.TruncatedDelta;
+            }
+            @memcpy(out_buf[opos..][0..clen], base[bstart..bend]);
+            opos += clen;
+        } else if (code == op_lit) {
+            if (dpos + 35 > delta.len) return error.TruncatedDelta;
+            const clen = std.mem.readInt(
+                u16,
+                delta[dpos + 1 ..][0..2],
+                .little,
+            );
+            if (clen == 0 or clen > chunk_bytes) return error.BadChunkSize;
+            if (dpos + 35 + clen > delta.len or opos + clen > target_bytes) {
+                return error.TruncatedDelta;
+            }
+            const want_leaf = delta[dpos + 3 ..][0..32];
+            const payload = delta[dpos + 35 ..][0..clen];
+            const got_leaf = hash_leaf(payload);
+            if (!std.mem.eql(u8, &got_leaf, want_leaf)) {
+                return error.ChunkHashMismatch;
+            }
+            @memcpy(out_buf[opos..][0..clen], payload);
+            opos += clen;
+            dpos += 35 + clen;
+        } else {
+            return error.BadOpCode;
+        }
+    }
+
+    if (dpos != delta.len or opos != target_bytes) {
+        return error.TruncatedDelta;
+    }
+    const rtree = try build_chunk_tree(out_buf[0..opos]);
+    if (!std.mem.eql(u8, &rtree.root, delta[64..96])) {
+        return error.TargetRootMismatch;
+    }
+    return out_buf[0..opos];
+}
+
+fn deterministic_keypair() PatchError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("MERKLE-DELTA-560-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const PatchReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MERKLE-DELTA-560-ROOT|");
+    h.update(patch_version);
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.base_chunks, .little);
+    std.mem.writeInt(u32, buf[4..8], r.target_chunks, .little);
+    std.mem.writeInt(u32, buf[8..12], r.copy_ops, .little);
+    std.mem.writeInt(u32, buf[12..16], r.lit_ops, .little);
+    std.mem.writeInt(u32, buf[16..20], r.reloc, .little);
+    std.mem.writeInt(u32, buf[20..24], r.savings_pct, .little);
+    std.mem.writeInt(u32, buf[24..28], r.exact, .little);
+    std.mem.writeInt(u32, buf[28..32], r.tamper, .little);
+    h.update(&buf);
+    h.update(&r.target_root);
+    h.update(&r.delta_sha3);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *PatchReport) PatchError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const PatchReport) PatchError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const PatchReport, out: []u8) PatchError![]u8 {
+    var tr_hex: [64]u8 = undefined;
+    var ds_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.target_root, &tr_hex);
+    encode_hex(&r.delta_sha3, &ds_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.merkle_delta_patcher 1\n" ++
+            "version {s}\n" ++
+            "base_chunks {d}\n" ++
+            "target_chunks {d}\n" ++
+            "copy_ops {d}\n" ++
+            "lit_ops {d}\n" ++
+            "reloc {d}\n" ++
+            "savings_pct {d}\n" ++
+            "exact {d}\n" ++
+            "tamper {d}\n" ++
+            "target_root {s}\n" ++
+            "delta_sha3 {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            patch_version,
+            r.base_chunks,
+            r.target_chunks,
+            r.copy_ops,
+            r.lit_ops,
+            r.reloc,
+            r.savings_pct,
+            r.exact,
+            r.tamper,
+            tr_hex,
+            ds_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) PatchError!PatchReport {
+    var r: PatchReport = std.mem.zeroes(PatchReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.merkle_delta_patcher")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, patch_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "base_chunks")) {
+            r.base_chunks = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "target_chunks")) {
+            r.target_chunks = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "copy_ops")) {
+            r.copy_ops = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "lit_ops")) {
+            r.lit_ops = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "reloc")) {
+            r.reloc = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "savings_pct")) {
+            r.savings_pct = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "exact")) {
+            r.exact = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "tamper")) {
+            r.tamper = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "target_root")) {
+            try decode_hex(v, &r.target_root);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "delta_sha3")) {
+            try decode_hex(v, &r.delta_sha3);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 12;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 13) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) PatchError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) PatchError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) PatchError!void {
+    try validate_path(path);
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_all(path: []const u8, out: []u8) PatchError![]u8 {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rc = linux.read(fd, out[total..].ptr, out.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return out[0..total];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const PatchReport,
+) PatchError!void {
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+    try write_file_atomic(path, body);
+}
+
+pub fn read_and_verify_receipt(path: []const u8) PatchError!PatchReport {
+    var buf: [2048]u8 = undefined;
+    const raw = try read_file_all(path, &buf);
+    return parse_receipt(raw);
+}
+
+fn fill_chunk(dst: []u8, tag: u8, salt: u32) void {
+    var idx: usize = 0;
+    while (idx < dst.len) : (idx += 1) {
+        const v: u32 = (@as(u32, tag) * 73) +% (@as(u32, @intCast(idx)) * 19) +%
+            (salt * 31);
+        dst[idx] = @truncate(v ^ (v >> 8));
+    }
+}
+
+fn join_path(
+    dir: []const u8,
+    name: []const u8,
+    out: *[256]u8,
+) PatchError![]u8 {
+    return std.fmt.bufPrint(out, "{s}/{s}", .{ dir, name }) catch {
+        return error.BadPath;
+    };
+}
+
+pub fn run_live_patcher(work_dir: []const u8) PatchError!PatchReport {
+    try validate_path(work_dir);
+
+    // 1. Synthesize deterministic 16-chunk base (8192 B) & 18-chunk target
+    //    (9216 B): 12 identical + 1 relocated chunk + 3 mutated + 2 appended!
+    var base_mem: [16 * chunk_bytes]u8 = undefined;
+    var cidx: usize = 0;
+    while (cidx < 16) : (cidx += 1) {
+        fill_chunk(
+            base_mem[cidx * chunk_bytes ..][0..chunk_bytes],
+            @intCast(cidx + 1),
+            100,
+        );
+    }
+
+    var target_mem: [18 * chunk_bytes]u8 = undefined;
+    cidx = 0;
+    while (cidx < 16) : (cidx += 1) {
+        @memcpy(
+            target_mem[cidx * chunk_bytes ..][0..chunk_bytes],
+            base_mem[cidx * chunk_bytes ..][0..chunk_bytes],
+        );
+    }
+    // Mutate chunks 2, 7, 11 in place
+    fill_chunk(target_mem[2 * chunk_bytes ..][0..chunk_bytes], 92, 200);
+    fill_chunk(target_mem[7 * chunk_bytes ..][0..chunk_bytes], 97, 200);
+    fill_chunk(target_mem[11 * chunk_bytes ..][0..chunk_bytes], 111, 200);
+    // Relocate base chunk 4 into target slot 14 (proves content dedup!)
+    @memcpy(
+        target_mem[14 * chunk_bytes ..][0..chunk_bytes],
+        base_mem[4 * chunk_bytes ..][0..chunk_bytes],
+    );
+    // Append 2 fresh chunks (16 & 17)
+    fill_chunk(target_mem[16 * chunk_bytes ..][0..chunk_bytes], 116, 300);
+    fill_chunk(target_mem[17 * chunk_bytes ..][0..chunk_bytes], 117, 300);
+
+    var p_base: [256]u8 = undefined;
+    var p_targ: [256]u8 = undefined;
+    var p_delt: [256]u8 = undefined;
+    var p_rebt: [256]u8 = undefined;
+    var p_corr: [256]u8 = undefined;
+    const base_path = try join_path(work_dir, "base.bin", &p_base);
+    const targ_path = try join_path(work_dir, "target.bin", &p_targ);
+    const delt_path = try join_path(work_dir, "delta.bin", &p_delt);
+    const rebt_path = try join_path(work_dir, "rebuilt.bin", &p_rebt);
+    const corr_path = try join_path(work_dir, "corrupt.bin", &p_corr);
+
+    try write_file_atomic(base_path, &base_mem);
+    try write_file_atomic(targ_path, &target_mem);
+
+    // 2. Read blobs from disk, emit compact Merkle delta, write atomically!
+    var base_disk: [max_blob_bytes]u8 = undefined;
+    var targ_disk: [max_blob_bytes]u8 = undefined;
+    const base_r = try read_file_all(base_path, &base_disk);
+    const targ_r = try read_file_all(targ_path, &targ_disk);
+
+    var delta_buf: [max_delta_bytes]u8 = undefined;
+    var stats: DeltaStats = undefined;
+    const delta_s = try emit_delta(base_r, targ_r, &delta_buf, &stats);
+    try write_file_atomic(delt_path, delta_s);
+
+    // 3. Read delta back from disk, reconstruct rebuilt.bin atomically!
+    var delta_disk: [max_delta_bytes]u8 = undefined;
+    const delta_r = try read_file_all(delt_path, &delta_disk);
+    var rebt_buf: [max_blob_bytes]u8 = undefined;
+    const rebt_s = try apply_delta(base_r, delta_r, &rebt_buf);
+    try write_file_atomic(rebt_path, rebt_s);
+
+    var rebt_disk: [max_blob_bytes]u8 = undefined;
+    const rebt_r = try read_file_all(rebt_path, &rebt_disk);
+    const exact: u32 = if (std.mem.eql(u8, rebt_r, targ_r)) 1 else 0;
+    if (exact != 1) return error.VerifyFailed;
+
+    // 4. Live 1-bit disk delta tamper probe -> MUST refuse!
+    var corr_buf: [max_delta_bytes]u8 = undefined;
+    @memcpy(corr_buf[0..delta_r.len], delta_r);
+    corr_buf[delta_r.len - 1] ^= 0x01;
+    try write_file_atomic(corr_path, corr_buf[0..delta_r.len]);
+    var corr_disk: [max_delta_bytes]u8 = undefined;
+    const corr_r = try read_file_all(corr_path, &corr_disk);
+
+    var tmp_out: [max_blob_bytes]u8 = undefined;
+    var tamper: u32 = 0;
+    if (apply_delta(base_r, corr_r, &tmp_out)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptDeltaChecksum) return err;
+        tamper = 1;
+    }
+
+    if (stats.base_chunks != 16 or stats.target_chunks != 18) {
+        return error.VerifyFailed;
+    }
+    if (stats.copy_ops != 13 or stats.lit_ops != 5 or stats.reloc != 1) {
+        return error.VerifyFailed;
+    }
+    if (stats.savings_pct < 65) return error.VerifyFailed;
+
+    var rep = PatchReport{
+        .base_chunks = stats.base_chunks,
+        .target_chunks = stats.target_chunks,
+        .copy_ops = stats.copy_ops,
+        .lit_ops = stats.lit_ops,
+        .reloc = stats.reloc,
+        .savings_pct = stats.savings_pct,
+        .exact = exact,
+        .tamper = tamper,
+        .target_root = stats.target_root,
+        .delta_sha3 = stats.delta_sha3,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: PatchError) PatchError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != want) return error.VerifyFailed;
+    }
+}
+
+fn ensure_dir(path: []const u8) PatchError!void {
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const rc = linux.mkdir(p_c, 0o755);
+    const err = linux.errno(rc);
+    if (err != .SUCCESS and err != .EXIST) return error.IoFailed;
+}
+
+pub fn run_selftest() PatchError!void {
+    const wd = "/tmp/merkle_delta_560_st";
+    try ensure_dir(wd);
+    const rep = try run_live_patcher(wd);
+
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(rtxt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+
+    // 1..3 Path, empty blob, & oversized blob refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(build_chunk_tree(""), error.EmptyBlob);
+    refusals += 1;
+    var huge: [max_blob_bytes + 1]u8 = undefined;
+    @memset(&huge, 0x42);
+    try expect_err(build_chunk_tree(&huge), error.BlobTooLarge);
+    refusals += 1;
+
+    // 4..11 Wire delta header, checksum, base root, op, chunk & target checks
+    var b1: [512]u8 = undefined;
+    var t1: [512]u8 = undefined;
+    fill_chunk(&b1, 1, 1);
+    fill_chunk(&t1, 2, 2);
+    var d1: [1024]u8 = undefined;
+    var st1: DeltaStats = undefined;
+    const valid_d = try emit_delta(&b1, &t1, &d1, &st1);
+    var out1: [512]u8 = undefined;
+
+    try expect_err(
+        apply_delta(&b1, valid_d[0..16], &out1),
+        error.TruncatedDelta,
+    );
+    refusals += 1;
+
+    var bad_m: [1024]u8 = undefined;
+    @memcpy(bad_m[0..valid_d.len], valid_d);
+    bad_m[0] = 'X';
+    try expect_err(
+        apply_delta(&b1, bad_m[0..valid_d.len], &out1),
+        error.BadMagic,
+    );
+    refusals += 1;
+
+    var bad_v: [1024]u8 = undefined;
+    @memcpy(bad_v[0..valid_d.len], valid_d);
+    std.mem.writeInt(u32, bad_v[8..12], 99, .little);
+    try expect_err(
+        apply_delta(&b1, bad_v[0..valid_d.len], &out1),
+        error.BadAbiVersion,
+    );
+    refusals += 1;
+
+    var bad_cs: [1024]u8 = undefined;
+    @memcpy(bad_cs[0..valid_d.len], valid_d);
+    std.mem.writeInt(u32, bad_cs[12..16], 128, .little);
+    try expect_err(
+        apply_delta(&b1, bad_cs[0..valid_d.len], &out1),
+        error.BadChunkSize,
+    );
+    refusals += 1;
+
+    var bad_chk: [1024]u8 = undefined;
+    @memcpy(bad_chk[0..valid_d.len], valid_d);
+    bad_chk[delta_hdr_bytes + 40] ^= 0x80;
+    try expect_err(
+        apply_delta(&b1, bad_chk[0..valid_d.len], &out1),
+        error.CorruptDeltaChecksum,
+    );
+    refusals += 1;
+
+    var wrong_b: [512]u8 = undefined;
+    fill_chunk(&wrong_b, 9, 9);
+    try expect_err(
+        apply_delta(&wrong_b, valid_d, &out1),
+        error.BaseRootMismatch,
+    );
+    refusals += 1;
+
+    // Craft delta with valid outer checksum yet bad op code (99)
+    var bad_op: [1024]u8 = undefined;
+    @memcpy(bad_op[0..valid_d.len], valid_d);
+    bad_op[delta_hdr_bytes] = 99;
+    var h_op = Sha3_256.init(.{});
+    h_op.update("MDLT560-DELTA|");
+    h_op.update(bad_op[0..96]);
+    h_op.update(bad_op[delta_hdr_bytes..valid_d.len]);
+    h_op.final(bad_op[96..128]);
+    try expect_err(
+        apply_delta(&b1, bad_op[0..valid_d.len], &out1),
+        error.BadOpCode,
+    );
+    refusals += 1;
+
+    // Craft delta with valid outer checksum yet bad literal chunk SHA3
+    var bad_lh: [1024]u8 = undefined;
+    @memcpy(bad_lh[0..valid_d.len], valid_d);
+    bad_lh[delta_hdr_bytes + 3] ^= 0xff;
+    var h_lh = Sha3_256.init(.{});
+    h_lh.update("MDLT560-DELTA|");
+    h_lh.update(bad_lh[0..96]);
+    h_lh.update(bad_lh[delta_hdr_bytes..valid_d.len]);
+    h_lh.final(bad_lh[96..128]);
+    try expect_err(
+        apply_delta(&b1, bad_lh[0..valid_d.len], &out1),
+        error.ChunkHashMismatch,
+    );
+    refusals += 1;
+
+    // 12..15 Receipt format, hex, tampered receipt, & bad Ed25519 signature
+    try expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.copy_ops += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MERKLE_DELTA_SELFTEST_OK base={d} targ={d} copy={d} lit={d} " ++
+            "reloc={d} save={d} exact={d} tamper={d} refusals={d} root={s}\n",
+        .{
+            rep.base_chunks,
+            rep.target_chunks,
+            rep.copy_ops,
+            rep.lit_ops,
+            rep.reloc,
+            rep.savings_pct,
+            rep.exact,
+            rep.tamper,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: merkle_delta_patcher selftest | --demo <dir> <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) PatchError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        const rep = try run_live_patcher(args[2]);
+        try write_receipt_atomic(args[3], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "MERKLE_DELTA_OK base={d} targ={d} copy={d} lit={d} reloc={d} " ++
+                "save={d} exact={d} tamper={d} atomic=1 root={s}\n",
+            .{
+                rep.base_chunks,
+                rep.target_chunks,
+                rep.copy_ops,
+                rep.lit_ops,
+                rep.reloc,
+                rep.savings_pct,
+                rep.exact,
+                rep.tamper,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "MERKLE_DELTA_VERIFY_OK targ={d} copy={d} lit={d} save={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rep.target_chunks,
+                rep.copy_ops,
+                rep.lit_ops,
+                rep.savings_pct,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

@@ -1,0 +1,801 @@
+//! Market Linengrow Bharani Harvest 6-Token Bioregional Clearing Engine.
+//!
+//! Stamp: `20261207.043930` | Libra 1342 | Orbit 40 | Bion #549
+//! Ring 4 (`modules/market/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Quest 18 Capstone (`Bharani Harvest`) ecological civic linen clearing:
+//!   1. Five watershed tiers (`tier_id 0..4`): dew-ret rainwater capture
+//!      (`2..=5 L/g`), heritage flax seed saved (`10%..=40%` of linen weight),
+//!      solar/wind scutching (`1..=2 Wh/g`, `>= 70%` clean floor), shive
+//!      compost soil return (`25%..=85%` of linen weight), & seva (`200..=2500`
+//!      bps).
+//!   2. Six-token Mycelium conservation (`NALA`, `WOOD`, `WOV`, `AEGE`, `DAR`,
+//!      `ORE`, `drift == 0`) across 15 canonical Bharani harvest lots.
+//!   3. Order-independent `fwd == rev` cloth root + exact `512 B` atomic
+//!      Ed25519 `.kyri` receipt (`--settle` / `--verify`) + 16 named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const bharani_version = "20261207.043930";
+pub const max_path_len: usize = 200;
+pub const max_lots: usize = 32;
+pub const tier_count: u8 = 5;
+pub const min_linen_g: u32 = 1_000;
+pub const max_linen_g: u32 = 60_000;
+pub const min_clean_bps: u16 = 7_000;
+pub const max_bps: u16 = 10_000;
+pub const min_seva_bps: u16 = 200;
+pub const max_seva_bps: u16 = 2_500;
+pub const token_count: usize = 6;
+pub const account_count: usize = 6;
+pub const init_balance: u64 = 1_000_000;
+pub const receipt_bytes_exact: usize = 512;
+
+pub const BharaniError = error{
+    BadArgs,
+    BadPath,
+    EmptyBatch,
+    TooManyLots,
+    DuplicateLotId,
+    BadTier,
+    LinenOutOfRange,
+    DewShortfall,
+    DewExcess,
+    SeedOutOfRange,
+    ZeroSolarPower,
+    SolarCapExceeded,
+    CleanFloorBreached,
+    CompostOutOfRange,
+    SevaBpsOutOfRange,
+    InsufficientFunds,
+    TokenDrift,
+    MissingField,
+    BadFormat,
+    BadHexChar,
+    DigestMismatch,
+    BadSignature,
+    IoWriteFailed,
+    IoReadFailed,
+    VerifyFailed,
+};
+
+pub const HarvestLot = struct {
+    lot_id: u32,
+    tier_id: u8,
+    payer: u8,
+    payee: u8,
+    linen_grams: u32,
+    dew_liters: u32,
+    seed_grams: u32,
+    solar_wh: u32,
+    compost_grams: u32,
+    clean_bps: u16,
+    seva_bps: u16,
+    tokens: [token_count]u32,
+};
+
+pub const BharaniSummary = struct {
+    lots: u32,
+    linen_grams: u64,
+    dew_liters: u64,
+    seed_grams: u64,
+    solar_wh: u64,
+    compost_grams: u64,
+    avg_clean_bps: u32,
+    seva_total: u64,
+    token_volume: u64,
+    drift: u64,
+    cloth_root: [32]u8,
+};
+
+pub const BharaniReceipt = struct {
+    summary: BharaniSummary,
+    sha3: [32]u8,
+    pk: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) BharaniError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn validate_lot(lot: HarvestLot) BharaniError!void {
+    if (lot.lot_id == 0) return error.BadArgs;
+    if (lot.tier_id >= tier_count) return error.BadTier;
+    if (lot.payer >= account_count or lot.payee >= account_count or
+        lot.payer == lot.payee)
+    {
+        return error.BadArgs;
+    }
+    if (lot.linen_grams < min_linen_g or lot.linen_grams > max_linen_g) {
+        return error.LinenOutOfRange;
+    }
+    if (lot.dew_liters < lot.linen_grams * 2) return error.DewShortfall;
+    if (lot.dew_liters > lot.linen_grams * 5) return error.DewExcess;
+    if (lot.seed_grams * 10 < lot.linen_grams or
+        lot.seed_grams * 10 > lot.linen_grams * 4)
+    {
+        return error.SeedOutOfRange;
+    }
+    if (lot.solar_wh == 0) return error.ZeroSolarPower;
+    if (lot.solar_wh > lot.linen_grams * 2) return error.SolarCapExceeded;
+    if (lot.clean_bps < min_clean_bps or lot.clean_bps > max_bps) {
+        return error.CleanFloorBreached;
+    }
+    if (lot.compost_grams * 4 < lot.linen_grams or
+        lot.compost_grams * 20 > lot.linen_grams * 17)
+    {
+        return error.CompostOutOfRange;
+    }
+    if (lot.seva_bps < min_seva_bps or lot.seva_bps > max_seva_bps) {
+        return error.SevaBpsOutOfRange;
+    }
+}
+
+fn hash_one_lot(lot: HarvestLot) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MARKET-BHARANI-HARVEST-LOT-549|");
+    var b4: [4]u8 = undefined;
+    const flds = [_]u32{
+        lot.lot_id,
+        lot.tier_id,
+        lot.payer,
+        lot.payee,
+        lot.linen_grams,
+        lot.dew_liters,
+        lot.seed_grams,
+        lot.solar_wh,
+        lot.compost_grams,
+        lot.clean_bps,
+        lot.seva_bps,
+    };
+    for (flds) |v| {
+        std.mem.writeInt(u32, &b4, v, .little);
+        h.update(&b4);
+    }
+    for (lot.tokens) |tv| {
+        std.mem.writeInt(u32, &b4, tv, .little);
+        h.update(&b4);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn settle_batch(lots: []const HarvestLot) BharaniError!BharaniSummary {
+    if (lots.len == 0) return error.EmptyBatch;
+    if (lots.len > max_lots) return error.TooManyLots;
+
+    var idx: usize = 0;
+    while (idx < lots.len) : (idx += 1) {
+        try validate_lot(lots[idx]);
+        var jdx: usize = idx + 1;
+        while (jdx < lots.len) : (jdx += 1) {
+            if (lots[idx].lot_id == lots[jdx].lot_id) {
+                return error.DuplicateLotId;
+            }
+        }
+    }
+
+    var bal: [token_count][account_count]u64 = undefined;
+    for (&bal) |*row| {
+        for (row) |*cell| cell.* = init_balance;
+    }
+    const init_sum: u64 = init_balance * account_count * token_count;
+
+    var sum_linen: u64 = 0;
+    var sum_dew: u64 = 0;
+    var sum_seed: u64 = 0;
+    var sum_solar: u64 = 0;
+    var sum_compost: u64 = 0;
+    var sum_clean: u64 = 0;
+    var sum_seva: u64 = 0;
+    var sum_vol: u64 = 0;
+    var xor_acc: [32]u8 = @splat(0);
+    var add_acc: [4]u64 = @splat(0);
+
+    for (lots) |lot| {
+        sum_linen += lot.linen_grams;
+        sum_dew += lot.dew_liters;
+        sum_seed += lot.seed_grams;
+        sum_solar += lot.solar_wh;
+        sum_compost += lot.compost_grams;
+        sum_clean += lot.clean_bps;
+
+        var t: usize = 0;
+        while (t < token_count) : (t += 1) {
+            const amt: u64 = lot.tokens[t];
+            if (bal[t][lot.payer] < amt) return error.InsufficientFunds;
+            const seva: u64 = (amt * lot.seva_bps) / max_bps;
+            const net: u64 = amt - seva;
+            bal[t][lot.payer] -= amt;
+            bal[t][lot.payee] += net;
+            bal[t][0] += seva;
+            sum_seva += seva;
+            sum_vol += amt;
+        }
+
+        const lh = hash_one_lot(lot);
+        for (&xor_acc, lh) |*xa, b| xa.* ^= b;
+        var k: usize = 0;
+        while (k < 4) : (k += 1) {
+            const w = std.mem.readInt(u64, lh[k * 8 ..][0..8], .little);
+            add_acc[k] +%= w;
+        }
+    }
+
+    var end_sum: u64 = 0;
+    for (bal) |row| {
+        for (row) |cell| end_sum += cell;
+    }
+    const drift: u64 = if (end_sum >= init_sum)
+        end_sum - init_sum
+    else
+        init_sum - end_sum;
+    if (drift != 0) return error.TokenDrift;
+
+    var ch = Sha3_256.init(.{});
+    ch.update("MARKET-BHARANI-HARVEST-CLOTH-549|");
+    ch.update(&xor_acc);
+    var b8: [8]u8 = undefined;
+    for (add_acc) |w| {
+        std.mem.writeInt(u64, &b8, w, .little);
+        ch.update(&b8);
+    }
+    var cloth_root: [32]u8 = undefined;
+    ch.final(&cloth_root);
+
+    return BharaniSummary{
+        .lots = @intCast(lots.len),
+        .linen_grams = sum_linen,
+        .dew_liters = sum_dew,
+        .seed_grams = sum_seed,
+        .solar_wh = sum_solar,
+        .compost_grams = sum_compost,
+        .avg_clean_bps = @intCast(sum_clean / lots.len),
+        .seva_total = sum_seva,
+        .token_volume = sum_vol,
+        .drift = drift,
+        .cloth_root = cloth_root,
+    };
+}
+
+pub fn canonical_bharani_lots() [15]HarvestLot {
+    var out: [15]HarvestLot = undefined;
+    var idx: u32 = 0;
+    while (idx < 15) : (idx += 1) {
+        const lg: u32 = 16_000 + idx * 1_200;
+        const dw: u32 = lg * (3 + (idx % 2));
+        const sd: u32 = (lg * (15 + (idx % 4) * 5)) / 100;
+        const sw: u32 = lg + (idx * 380);
+        const cp: u32 = (lg * 9) / 20 + (idx * 140);
+        const cbps: u16 = @intCast(7_600 + (idx % 5) * 400);
+        const sbps: u16 = @intCast(400 + (idx % 5) * 200);
+        const payer: u8 = @intCast((idx % 5) + 1);
+        const payee: u8 = @intCast(((idx + 2) % 5) + 1);
+        const base_t: u32 = 2_600 + idx * 300;
+        out[idx] = HarvestLot{
+            .lot_id = 54901 + idx,
+            .tier_id = @intCast(idx % tier_count),
+            .payer = payer,
+            .payee = payee,
+            .linen_grams = lg,
+            .dew_liters = dw,
+            .seed_grams = sd,
+            .solar_wh = sw,
+            .compost_grams = cp,
+            .clean_bps = cbps,
+            .seva_bps = sbps,
+            .tokens = .{
+                base_t,
+                base_t + 150,
+                base_t + 300,
+                base_t + 450,
+                base_t + 600,
+                base_t + 750,
+            },
+        };
+    }
+    return out;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    assert(dst.len >= src.len * 2);
+    for (src, 0..) |b, pos| {
+        dst[pos * 2] = lut[b >> 4];
+        dst[pos * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) BharaniError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) BharaniError!void {
+    if (src.len != dst.len * 2) return error.BadFormat;
+    var pos: usize = 0;
+    while (pos < dst.len) : (pos += 1) {
+        const hi = try hex_nibble(src[pos * 2]);
+        const lo = try hex_nibble(src[pos * 2 + 1]);
+        dst[pos] = (hi << 4) | lo;
+    }
+}
+
+fn signer_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("MARKET-BHARANI-HARVEST-SIGNER-549");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn format_receipt_512(
+    sum: BharaniSummary,
+    out: *[receipt_bytes_exact]u8,
+) BharaniError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&sum.cloth_root, &rh);
+    var body_buf: [280]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "format bharani-v1\n" ++
+            "stamp {s}\n" ++
+            "lots {d}\n" ++
+            "linen {d}\n" ++
+            "dew {d}\n" ++
+            "seed {d}\n" ++
+            "solar {d}\n" ++
+            "comp {d}\n" ++
+            "clean {d}\n" ++
+            "seva {d}\n" ++
+            "vol {d}\n" ++
+            "drift {d}\n" ++
+            "root {s}\n",
+        .{
+            bharani_version,
+            sum.lots,
+            sum.linen_grams,
+            sum.dew_liters,
+            sum.seed_grams,
+            sum.solar_wh,
+            sum.compost_grams,
+            sum.avg_clean_bps,
+            sum.seva_total,
+            sum.token_volume,
+            sum.drift,
+            rs,
+        },
+    ) catch return error.IoWriteFailed;
+
+    var dh = Sha3_256.init(.{});
+    dh.update(body);
+    var dig: [32]u8 = undefined;
+    dh.final(&dig);
+
+    const kp = signer_keypair();
+    const sig = kp.sign(&dig, null) catch return error.VerifyFailed;
+
+    var sh: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const ss = hex_encode(&dig, &sh);
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+
+    var raw_buf: [512]u8 = undefined;
+    const core = std.fmt.bufPrint(
+        &raw_buf,
+        "{s}sha3 {s}\ned25519_pk {s}\ned25519_sig {s}\n",
+        .{ body, ss, pks, sigs },
+    ) catch return error.IoWriteFailed;
+
+    if (core.len > receipt_bytes_exact) return error.IoWriteFailed;
+    @memcpy(out[0..core.len], core);
+    if (core.len < receipt_bytes_exact) {
+        const rem = receipt_bytes_exact - core.len;
+        if (rem >= 2) {
+            out[core.len] = '#';
+            @memset(out[core.len + 1 .. receipt_bytes_exact - 1], '.');
+            out[receipt_bytes_exact - 1] = '\n';
+        } else {
+            out[core.len] = '\n';
+        }
+    }
+    return out[0..receipt_bytes_exact];
+}
+
+fn parse_u64_line(line: []const u8, key: []const u8) BharaniError!u64 {
+    if (!std.mem.startsWith(u8, line, key)) return error.MissingField;
+    return std.fmt.parseInt(u64, line[key.len..], 10) catch {
+        return error.BadFormat;
+    };
+}
+
+pub fn verify_receipt_512(txt: []const u8) BharaniError!BharaniReceipt {
+    if (txt.len != receipt_bytes_exact) return error.BadFormat;
+    const sha_mark = "\nsha3 ";
+    const sha_pos = std.mem.indexOf(u8, txt, sha_mark) orelse {
+        return error.MissingField;
+    };
+    const body = txt[0 .. sha_pos + 1];
+    const tail = txt[sha_pos + 1 ..];
+
+    var it = std.mem.splitScalar(u8, body, '\n');
+    const fmt = it.next() orelse return error.MissingField;
+    if (!std.mem.eql(u8, fmt, "format bharani-v1")) {
+        return error.BadFormat;
+    }
+    const stm = it.next() orelse return error.MissingField;
+    if (!std.mem.startsWith(u8, stm, "stamp ")) return error.MissingField;
+    const lots = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "lots ",
+    );
+    const linen = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "linen ",
+    );
+    const dew = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "dew ",
+    );
+    const seed = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "seed ",
+    );
+    const solar = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "solar ",
+    );
+    const comp = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "comp ",
+    );
+    const clean = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "clean ",
+    );
+    const seva = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "seva ",
+    );
+    const vol = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "vol ",
+    );
+    const drift = try parse_u64_line(
+        it.next() orelse return error.MissingField,
+        "drift ",
+    );
+    if (drift != 0) return error.TokenDrift;
+
+    const rline = it.next() orelse return error.MissingField;
+    if (!std.mem.startsWith(u8, rline, "root ")) return error.MissingField;
+    var root: [32]u8 = undefined;
+    try hex_decode(rline[5..], &root);
+
+    var tit = std.mem.splitScalar(u8, tail, '\n');
+    const sline = tit.next() orelse return error.MissingField;
+    if (!std.mem.startsWith(u8, sline, "sha3 ")) return error.MissingField;
+    var claimed_sha: [32]u8 = undefined;
+    try hex_decode(sline[5..], &claimed_sha);
+
+    var dh = Sha3_256.init(.{});
+    dh.update(body);
+    var actual_sha: [32]u8 = undefined;
+    dh.final(&actual_sha);
+    if (!std.mem.eql(u8, &actual_sha, &claimed_sha)) {
+        return error.DigestMismatch;
+    }
+
+    const pkline = tit.next() orelse return error.MissingField;
+    if (!std.mem.startsWith(u8, pkline, "ed25519_pk ")) {
+        return error.MissingField;
+    }
+    var pk_bytes: [32]u8 = undefined;
+    try hex_decode(pkline[11..], &pk_bytes);
+
+    const sigline = tit.next() orelse return error.MissingField;
+    if (!std.mem.startsWith(u8, sigline, "ed25519_sig ")) {
+        return error.MissingField;
+    }
+    var sig_bytes: [64]u8 = undefined;
+    try hex_decode(sigline[12..], &sig_bytes);
+
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(&actual_sha, pk) catch return error.BadSignature;
+
+    return BharaniReceipt{
+        .summary = .{
+            .lots = @intCast(lots),
+            .linen_grams = linen,
+            .dew_liters = dew,
+            .seed_grams = seed,
+            .solar_wh = solar,
+            .compost_grams = comp,
+            .avg_clean_bps = @intCast(clean),
+            .seva_total = seva,
+            .token_volume = vol,
+            .drift = drift,
+            .cloth_root = root,
+        },
+        .sha3 = actual_sha,
+        .pk = pk_bytes,
+        .sig = sig_bytes,
+    };
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) BharaniError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) BharaniError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoWriteFailed;
+        off += rc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    sum: BharaniSummary,
+) BharaniError!void {
+    try validate_path(path);
+    var rec: [receipt_bytes_exact]u8 = undefined;
+    const body = try format_receipt_512(sum, &rec);
+
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, body);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoWriteFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoWriteFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) BharaniError!BharaniReceipt {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoReadFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [1024]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoReadFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return verify_receipt_512(buf[0..total]);
+}
+
+fn expect_err(res: anytype, want: BharaniError) BharaniError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() BharaniError!void {
+    const fwd_lots = canonical_bharani_lots();
+    var rev_lots: [15]HarvestLot = undefined;
+    for (0..15) |pos| rev_lots[pos] = fwd_lots[14 - pos];
+
+    const s_fwd = try settle_batch(&fwd_lots);
+    const s_rev = try settle_batch(&rev_lots);
+    if (!std.mem.eql(u8, &s_fwd.cloth_root, &s_rev.cloth_root)) {
+        return error.VerifyFailed;
+    }
+    if (s_fwd.drift != 0 or s_rev.drift != 0) return error.TokenDrift;
+
+    var rec: [receipt_bytes_exact]u8 = undefined;
+    const body = try format_receipt_512(s_fwd, &rec);
+    assert(body.len == receipt_bytes_exact);
+    const vr = try verify_receipt_512(body);
+    if (!std.mem.eql(u8, &vr.summary.cloth_root, &s_fwd.cloth_root)) {
+        return error.VerifyFailed;
+    }
+
+    var refusals: u32 = 0;
+    // 1..2 Empty & overflow batch
+    const empty: [0]HarvestLot = .{};
+    try expect_err(settle_batch(&empty), error.EmptyBatch);
+    refusals += 1;
+    var over: [33]HarvestLot = undefined;
+    for (0..33) |pos| {
+        over[pos] = fwd_lots[pos % 15];
+        over[pos].lot_id = @intCast(60000 + pos);
+    }
+    try expect_err(settle_batch(&over), error.TooManyLots);
+    refusals += 1;
+
+    // 3 Duplicate lot id
+    var dup = [2]HarvestLot{ fwd_lots[0], fwd_lots[0] };
+    try expect_err(settle_batch(&dup), error.DuplicateLotId);
+    refusals += 1;
+
+    // 4..12 Ecological & seva invariants
+    var bad = fwd_lots[0];
+    bad.tier_id = tier_count;
+    try expect_err(validate_lot(bad), error.BadTier);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.linen_grams = 500;
+    try expect_err(validate_lot(bad), error.LinenOutOfRange);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.dew_liters = 100;
+    try expect_err(validate_lot(bad), error.DewShortfall);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.dew_liters = bad.linen_grams * 6;
+    try expect_err(validate_lot(bad), error.DewExcess);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.seed_grams = 10;
+    try expect_err(validate_lot(bad), error.SeedOutOfRange);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.solar_wh = 0;
+    try expect_err(validate_lot(bad), error.ZeroSolarPower);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.solar_wh = bad.linen_grams * 3;
+    try expect_err(validate_lot(bad), error.SolarCapExceeded);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.clean_bps = 6_000;
+    try expect_err(validate_lot(bad), error.CleanFloorBreached);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.compost_grams = 10;
+    try expect_err(validate_lot(bad), error.CompostOutOfRange);
+    refusals += 1;
+
+    // 13..14 Seva & overdraft
+    bad = fwd_lots[0];
+    bad.seva_bps = 3_000;
+    try expect_err(validate_lot(bad), error.SevaBpsOutOfRange);
+    refusals += 1;
+
+    bad = fwd_lots[0];
+    bad.tokens[0] = 2_000_000;
+    const over_arr = [1]HarvestLot{bad};
+    try expect_err(settle_batch(&over_arr), error.InsufficientFunds);
+    refusals += 1;
+
+    // 15..16 Path & bad receipt length
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(verify_receipt_512("short"), error.BadFormat);
+    refusals += 1;
+
+    assert(refusals == 16);
+    var rh: [16]u8 = undefined;
+    _ = hex_encode(s_fwd.cloth_root[0..8], &rh);
+    print(
+        "BHARANI_HARVEST_SELFTEST_OK lots={d} tokens={d} drift={d} " ++
+            "fwd_eq_rev=1 refusals={d} root={s}\n",
+        .{ s_fwd.lots, token_count, s_fwd.drift, refusals, rh },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) BharaniError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--settle")) {
+        if (args.len != 3) return error.BadArgs;
+        const lots = canonical_bharani_lots();
+        var rev: [15]HarvestLot = undefined;
+        for (0..15) |pos| rev[pos] = lots[14 - pos];
+        const sum = try settle_batch(&lots);
+        const srev = try settle_batch(&rev);
+        if (!std.mem.eql(u8, &sum.cloth_root, &srev.cloth_root)) {
+            return error.VerifyFailed;
+        }
+        try write_receipt_atomic(args[2], sum);
+        var rh: [16]u8 = undefined;
+        _ = hex_encode(sum.cloth_root[0..8], &rh);
+        print(
+            "BHARANI_HARVEST_OK lots={d} linen_g={d} dew_l={d} seed_g={d} " ++
+                "solar_wh={d} comp_g={d} tokens={d} drift={d} fwd_eq_rev=1 " ++
+                "atomic=1 root={s}\n",
+            .{
+                sum.lots,
+                sum.linen_grams,
+                sum.dew_liters,
+                sum.seed_grams,
+                sum.solar_wh,
+                sum.compost_grams,
+                token_count,
+                sum.drift,
+                rh,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const vr = try read_and_verify_receipt(args[2]);
+        print(
+            "BHARANI_HARVEST_VERIFY_OK lots={d} drift={d} ed25519=1 " ++
+                "bytes={d}\n",
+            .{ vr.summary.lots, vr.summary.drift, receipt_bytes_exact },
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("BHARANI_HARVEST_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("BHARANI_HARVEST_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

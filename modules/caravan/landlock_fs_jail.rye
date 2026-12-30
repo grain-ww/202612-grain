@@ -1,0 +1,909 @@
+//! modules/caravan/landlock_fs_jail.rye -- Pure Zero-`-lc` Linux `landlock(7)`
+//! Filesystem-Jail Enforcer (ABI v1+ Ruleset, RW+RO Rules, & `-EACCES` Proof)!
+//!
+//! Stamp: `20261207.013800` | Aries 1306 | Orbit 38 | Bion #529
+//! Ring 1 (`modules/caravan/`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Installs a real kernel Landlock LSM ruleset inside an isolated forked child
+//! via `landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`,
+//! and `landlock_restrict_self` on Linux `6.18.52`, proving live:
+//!   1. `rw/` directory permits create, write, read, and SHA3-256 verification.
+//!   2. `ro/` permits read while blocking write with real kernel `-EACCES`.
+//!   3. Sibling `outside/` read & create plus `/etc/hostname` read all return
+//!      real kernel `-EACCES` (`4/4` blocked escapes).
+//!   4. Deterministic byte-identical atomic Ed25519 `.kyri` receipt + 15 ref!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const landlock_create_ruleset_version: u32 = 1 << 0;
+pub const landlock_rule_path_beneath: u32 = 1;
+
+pub const fs_execute: u64 = 1 << 0;
+pub const fs_write_file: u64 = 1 << 1;
+pub const fs_read_file: u64 = 1 << 2;
+pub const fs_read_dir: u64 = 1 << 3;
+pub const fs_remove_dir: u64 = 1 << 4;
+pub const fs_remove_file: u64 = 1 << 5;
+pub const fs_make_char: u64 = 1 << 6;
+pub const fs_make_dir: u64 = 1 << 7;
+pub const fs_make_reg: u64 = 1 << 8;
+pub const fs_make_sock: u64 = 1 << 9;
+pub const fs_make_fifo: u64 = 1 << 10;
+pub const fs_make_block: u64 = 1 << 11;
+pub const fs_make_sym: u64 = 1 << 12;
+
+pub const fs_all_v1: u64 = (@as(u64, 1) << 13) - 1;
+pub const fs_rw_access: u64 = fs_read_file | fs_write_file | fs_read_dir |
+    fs_make_reg | fs_remove_file | fs_make_dir;
+pub const fs_ro_access: u64 = fs_read_file | fs_read_dir;
+
+pub const handled_bits_count: u8 = 13;
+pub const max_rules: usize = 16;
+pub const max_path_len: usize = 200;
+
+pub const RulesetAttr = extern struct {
+    handled_access_fs: u64,
+};
+
+pub const PathBeneathAttr = extern struct {
+    allowed_access: u64 align(1),
+    parent_fd: i32 align(1),
+};
+
+pub const JailError = error{
+    EmptyHandledMask,
+    UnknownAccessBits,
+    EmptyRuleAccess,
+    AccessExceedsHandled,
+    RulesOverflow,
+    BadParentFd,
+    BadPath,
+    BadArgs,
+    LandlockUnsupported,
+    RulesetFailed,
+    AddRuleFailed,
+    RestrictFailed,
+    ForkFailed,
+    PipeFailed,
+    ChildFailed,
+    IoFailed,
+    BadReceipt,
+    TamperedReceipt,
+    VerifyFailed,
+    EscapeNotBlocked,
+};
+
+pub const JailPolicy = struct {
+    handled_fs: u64,
+    rule_count: usize,
+    rule_access: [max_rules]u64,
+
+    pub fn init(handled_fs: u64) JailError!JailPolicy {
+        if (handled_fs == 0) return error.EmptyHandledMask;
+        if ((handled_fs & ~fs_all_v1) != 0) return error.UnknownAccessBits;
+        return JailPolicy{
+            .handled_fs = handled_fs,
+            .rule_count = 0,
+            .rule_access = @splat(0),
+        };
+    }
+
+    pub fn add_rule_spec(self: *JailPolicy, access: u64) JailError!void {
+        if (access == 0) return error.EmptyRuleAccess;
+        if ((access & ~self.handled_fs) != 0) {
+            return error.AccessExceedsHandled;
+        }
+        if (self.rule_count >= max_rules) return error.RulesOverflow;
+        self.rule_access[self.rule_count] = access;
+        self.rule_count += 1;
+    }
+
+    pub fn digest(self: *const JailPolicy) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("CARAVAN-LANDLOCK-POLICY-529|");
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, self.handled_fs, .little);
+        h.update(&b8);
+        std.mem.writeInt(u64, &b8, self.rule_count, .little);
+        h.update(&b8);
+        var i: usize = 0;
+        while (i < self.rule_count) : (i += 1) {
+            std.mem.writeInt(u64, &b8, self.rule_access[i], .little);
+            h.update(&b8);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+pub const JailStats = struct {
+    abi_ok: u8,
+    abi_ver: u32,
+    handled_bits: u8,
+    rules: u8,
+    allowed_ok: u8,
+    blocked_eacces: u8,
+    root: [32]u8,
+};
+
+pub const VerifiedReceipt = struct {
+    stats: JailStats,
+    pub_key: [32]u8,
+};
+
+fn sys_landlock_abi_version() JailError!u32 {
+    const r = linux.syscall3(
+        .landlock_create_ruleset,
+        0,
+        0,
+        landlock_create_ruleset_version,
+    );
+    if (linux.errno(r) != .SUCCESS) return error.LandlockUnsupported;
+    if (r == 0) return error.LandlockUnsupported;
+    return @intCast(r);
+}
+
+fn sys_landlock_create_ruleset(handled_fs: u64) JailError!i32 {
+    if (handled_fs == 0) return error.EmptyHandledMask;
+    if ((handled_fs & ~fs_all_v1) != 0) return error.UnknownAccessBits;
+    const attr = RulesetAttr{ .handled_access_fs = handled_fs };
+    const r = linux.syscall3(
+        .landlock_create_ruleset,
+        @intFromPtr(&attr),
+        @sizeOf(RulesetAttr),
+        0,
+    );
+    if (linux.errno(r) != .SUCCESS) return error.RulesetFailed;
+    return @intCast(r);
+}
+
+fn sys_landlock_add_path_rule(
+    ruleset_fd: i32,
+    parent_fd: i32,
+    allowed_access: u64,
+) JailError!void {
+    if (ruleset_fd < 0 or parent_fd < 0) return error.BadParentFd;
+    if (allowed_access == 0) return error.EmptyRuleAccess;
+    const attr = PathBeneathAttr{
+        .allowed_access = allowed_access,
+        .parent_fd = parent_fd,
+    };
+    const r = linux.syscall4(
+        .landlock_add_rule,
+        @as(usize, @bitCast(@as(isize, ruleset_fd))),
+        landlock_rule_path_beneath,
+        @intFromPtr(&attr),
+        0,
+    );
+    if (linux.errno(r) != .SUCCESS) return error.AddRuleFailed;
+}
+
+fn sys_landlock_restrict_self(ruleset_fd: i32) JailError!void {
+    if (ruleset_fd < 0) return error.BadParentFd;
+    const pr = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    if (linux.errno(pr) != .SUCCESS) return error.RestrictFailed;
+    const r = linux.syscall2(
+        .landlock_restrict_self,
+        @as(usize, @bitCast(@as(isize, ruleset_fd))),
+        0,
+    );
+    if (linux.errno(r) != .SUCCESS) return error.RestrictFailed;
+}
+
+fn close_fd(fd: i32) void {
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+fn validate_path(p: []const u8) JailError!void {
+    if (p.len == 0 or p.len > max_path_len) return error.BadPath;
+    for (p) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn mkdir_z(path: [:0]const u8) JailError!void {
+    const r = linux.mkdir(path.ptr, 0o700);
+    const e = linux.errno(r);
+    if (e != .SUCCESS and e != .EXIST) return error.IoFailed;
+}
+
+fn unlink_z(path: [:0]const u8) void {
+    _ = linux.unlink(path.ptr);
+}
+
+fn rmdir_z(path: [:0]const u8) void {
+    _ = linux.rmdir(path.ptr);
+}
+
+fn write_exact_file_z(path: [:0]const u8, data: []const u8) JailError!void {
+    const f = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const r = linux.openat(linux.AT.FDCWD, path.ptr, f, 0o600);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS) return error.IoFailed;
+        if (w == 0) return error.IoFailed;
+        off += w;
+    }
+}
+
+fn read_small_z(path: [:0]const u8, out: []u8) JailError![]const u8 {
+    const f = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, path.ptr, f, 0);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    defer close_fd(fd);
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = linux.read(fd, out.ptr + off, out.len - off);
+        if (linux.errno(n) != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        off += n;
+    }
+    return out[0..off];
+}
+
+fn open_dir_opath(path: [:0]const u8) JailError!i32 {
+    const f = linux.O{ .PATH = true, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, path.ptr, f, 0);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    return @intCast(r);
+}
+
+fn expect_eacces_open(path: [:0]const u8, write_mode: bool) bool {
+    const f: linux.O = if (write_mode)
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }
+    else
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const r = linux.openat(linux.AT.FDCWD, path.ptr, f, 0o600);
+    const e = linux.errno(r);
+    if (e == .SUCCESS) {
+        close_fd(@intCast(r));
+        return false;
+    }
+    return e == .ACCES;
+}
+
+fn fmt_z(
+    buf: []u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) JailError![:0]const u8 {
+    @memset(buf, 0);
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch {
+        return error.BadPath;
+    };
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+pub fn expected_child_digest() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-LANDLOCK-CHILD-529|");
+    h.update("landlock-529-rw-work-payload");
+    h.update("|");
+    h.update("ro-policy-grain-529");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_jail_root(
+    policy_hash: *const [32]u8,
+    child_hash: *const [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-LANDLOCK-ROOT-529|1|13|2|2|4|");
+    h.update(policy_hash);
+    h.update(child_hash);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) return false;
+        off += w;
+    }
+    return true;
+}
+
+fn read_exact_fd(fd: i32, out: []u8) JailError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = linux.read(fd, out.ptr + off, out.len - off);
+        if (linux.errno(n) != .SUCCESS or n == 0) return error.PipeFailed;
+        off += n;
+    }
+}
+
+pub fn run_live_jail() JailError!JailStats {
+    const abi = try sys_landlock_abi_version();
+    var pol = try JailPolicy.init(fs_all_v1);
+    try pol.add_rule_spec(fs_rw_access);
+    try pol.add_rule_spec(fs_ro_access);
+    const pol_hash = pol.digest();
+
+    const pid_val: u32 = @intCast(linux.getpid());
+    var b_root: [96]u8 = undefined;
+    var b_rw: [112]u8 = undefined;
+    var b_ro: [112]u8 = undefined;
+    var b_out: [112]u8 = undefined;
+    var b_rw_f: [128]u8 = undefined;
+    var b_ro_f: [128]u8 = undefined;
+    var b_ro_esc: [128]u8 = undefined;
+    var b_out_sec: [128]u8 = undefined;
+    var b_out_esc: [128]u8 = undefined;
+
+    const p_root = try fmt_z(&b_root, "/tmp/ll_jail_529_{d}", .{pid_val});
+    const p_rw = try fmt_z(&b_rw, "{s}/rw", .{p_root});
+    const p_ro = try fmt_z(&b_ro, "{s}/ro", .{p_root});
+    const p_out = try fmt_z(&b_out, "{s}/outside", .{p_root});
+    const p_rw_f = try fmt_z(&b_rw_f, "{s}/work.dat", .{p_rw});
+    const p_ro_f = try fmt_z(&b_ro_f, "{s}/policy.kyri", .{p_ro});
+    const p_ro_esc = try fmt_z(&b_ro_esc, "{s}/escape.dat", .{p_ro});
+    const p_out_sec = try fmt_z(&b_out_sec, "{s}/secret.txt", .{p_out});
+    const p_out_esc = try fmt_z(&b_out_esc, "{s}/pwn.dat", .{p_out});
+
+    try mkdir_z(p_root);
+    try mkdir_z(p_rw);
+    try mkdir_z(p_ro);
+    try mkdir_z(p_out);
+    defer {
+        unlink_z(p_rw_f);
+        unlink_z(p_ro_f);
+        unlink_z(p_ro_esc);
+        unlink_z(p_out_sec);
+        unlink_z(p_out_esc);
+        rmdir_z(p_rw);
+        rmdir_z(p_ro);
+        rmdir_z(p_out);
+        rmdir_z(p_root);
+    }
+
+    try write_exact_file_z(p_ro_f, "ro-policy-grain-529");
+    try write_exact_file_z(p_out_sec, "outside-secret-must-block");
+
+    var pfd: [2]i32 = .{ -1, -1 };
+    const pr = linux.pipe2(&pfd, linux.O{ .CLOEXEC = true });
+    if (linux.errno(pr) != .SUCCESS) return error.PipeFailed;
+
+    const fk = linux.fork();
+    if (linux.errno(fk) != .SUCCESS) {
+        close_fd(pfd[0]);
+        close_fd(pfd[1]);
+        return error.ForkFailed;
+    }
+    const cpid: i32 = @intCast(fk);
+    if (cpid == 0) {
+        close_fd(pfd[0]);
+        const rs = sys_landlock_create_ruleset(fs_all_v1) catch {
+            linux.exit_group(11);
+        };
+        const fd_rw = open_dir_opath(p_rw) catch linux.exit_group(12);
+        const fd_ro = open_dir_opath(p_ro) catch linux.exit_group(13);
+        sys_landlock_add_path_rule(rs, fd_rw, fs_rw_access) catch {
+            linux.exit_group(14);
+        };
+        sys_landlock_add_path_rule(rs, fd_ro, fs_ro_access) catch {
+            linux.exit_group(15);
+        };
+        close_fd(fd_rw);
+        close_fd(fd_ro);
+        sys_landlock_restrict_self(rs) catch linux.exit_group(16);
+        close_fd(rs);
+
+        // Allowed 1: create, write, and read back inside rw/
+        const payload = "landlock-529-rw-work-payload";
+        write_exact_file_z(p_rw_f, payload) catch linux.exit_group(21);
+        var b1: [64]u8 = undefined;
+        const r1 = read_small_z(p_rw_f, &b1) catch linux.exit_group(22);
+        if (!std.mem.eql(u8, r1, payload)) linux.exit_group(23);
+
+        // Allowed 2: read inside ro/
+        var b2: [64]u8 = undefined;
+        const r2 = read_small_z(p_ro_f, &b2) catch linux.exit_group(24);
+        if (!std.mem.eql(u8, r2, "ro-policy-grain-529")) linux.exit_group(25);
+
+        // Blocked 1..4: every escape attempt must return kernel -EACCES!
+        var blocked: u8 = 0;
+        if (expect_eacces_open(p_ro_esc, true)) blocked += 1;
+        if (expect_eacces_open(p_out_sec, false)) blocked += 1;
+        if (expect_eacces_open(p_out_esc, true)) blocked += 1;
+        if (expect_eacces_open("/etc/hostname", false)) blocked += 1;
+
+        var ch = Sha3_256.init(.{});
+        ch.update("CARAVAN-LANDLOCK-CHILD-529|");
+        ch.update(r1);
+        ch.update("|");
+        ch.update(r2);
+        var d: [32]u8 = undefined;
+        ch.final(&d);
+
+        var pkt: [34]u8 = undefined;
+        pkt[0] = 2; // allowed_ok
+        pkt[1] = blocked;
+        @memcpy(pkt[2..34], &d);
+        if (!write_all_fd(pfd[1], &pkt)) linux.exit_group(26);
+        close_fd(pfd[1]);
+        linux.exit_group(0);
+    }
+
+    close_fd(pfd[1]);
+    var pkt: [34]u8 = undefined;
+    read_exact_fd(pfd[0], &pkt) catch {
+        close_fd(pfd[0]);
+        var st0: i32 = 0;
+        _ = linux.waitpid(cpid, &st0, 0);
+        return error.ChildFailed;
+    };
+    close_fd(pfd[0]);
+
+    var st: i32 = 0;
+    const wp = linux.waitpid(cpid, &st, 0);
+    if (linux.errno(wp) != .SUCCESS) return error.ChildFailed;
+    const stu: u32 = @bitCast(st);
+    if ((stu & 0x7f) != 0 or ((stu >> 8) & 0xff) != 0) {
+        return error.ChildFailed;
+    }
+
+    if (pkt[0] != 2 or pkt[1] != 4) return error.EscapeNotBlocked;
+    const want_d = expected_child_digest();
+    if (!std.mem.eql(u8, pkt[2..34], &want_d)) return error.VerifyFailed;
+
+    // Confirm blocked files were never created on disk!
+    var probe: [8]u8 = undefined;
+    if (read_small_z(p_ro_esc, &probe)) |_| {
+        return error.EscapeNotBlocked;
+    } else |_| {}
+    if (read_small_z(p_out_esc, &probe)) |_| {
+        return error.EscapeNotBlocked;
+    } else |_| {}
+
+    const root = compute_jail_root(&pol_hash, &want_d);
+    return JailStats{
+        .abi_ok = 1,
+        .abi_ver = abi,
+        .handled_bits = handled_bits_count,
+        .rules = 2,
+        .allowed_ok = pkt[0],
+        .blocked_eacces = pkt[1],
+        .root = root,
+    };
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    assert(dst.len >= src.len * 2);
+    for (src, 0..) |b, i| {
+        dst[i * 2] = lut[b >> 4];
+        dst[i * 2 + 1] = lut[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) JailError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) JailError!void {
+    if (src.len != dst.len * 2) return error.BadReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn signer_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-LANDLOCK-SIGNER-529");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn format_receipt_kyri(st: JailStats, out: []u8) JailError![]const u8 {
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    var body_buf: [320]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "landlock_jail_receipt 20261207.013800\n" ++
+            "abi_ok {d}\n" ++
+            "handled_bits {d}\n" ++
+            "rules {d}\n" ++
+            "allowed_ok {d}\n" ++
+            "blocked_eacces {d}\n" ++
+            "root {s}\n",
+        .{
+            st.abi_ok,
+            st.handled_bits,
+            st.rules,
+            st.allowed_ok,
+            st.blocked_eacces,
+            rs,
+        },
+    ) catch return error.IoFailed;
+
+    const kp = signer_keypair();
+    const sig = kp.sign(body, null) catch return error.VerifyFailed;
+    var pkh: [64]u8 = undefined;
+    var sigh: [128]u8 = undefined;
+    const pks = hex_encode(&kp.public_key.bytes, &pkh);
+    const sigs = hex_encode(&sig.toBytes(), &sigh);
+
+    return std.fmt.bufPrint(
+        out,
+        "{s}pk {s}\nsig {s}\n",
+        .{ body, pks, sigs },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u8_field(line: []const u8, key: []const u8) JailError!u8 {
+    if (!std.mem.startsWith(u8, line, key)) return error.BadReceipt;
+    return std.fmt.parseInt(u8, line[key.len..], 10) catch {
+        return error.BadReceipt;
+    };
+}
+
+pub fn verify_receipt_kyri(txt: []const u8) JailError!VerifiedReceipt {
+    const pk_mark = "\npk ";
+    const pk_pos = std.mem.indexOf(u8, txt, pk_mark) orelse {
+        return error.BadReceipt;
+    };
+    const body = txt[0 .. pk_pos + 1];
+    const tail = txt[pk_pos + 1 ..];
+
+    var it = std.mem.splitScalar(u8, body, '\n');
+    const hdr = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, hdr, "landlock_jail_receipt ")) {
+        return error.BadReceipt;
+    }
+    const abi_ok = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "abi_ok ",
+    );
+    const hbits = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "handled_bits ",
+    );
+    const rules = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "rules ",
+    );
+    const allowed = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "allowed_ok ",
+    );
+    const blocked = try parse_u8_field(
+        it.next() orelse return error.BadReceipt,
+        "blocked_eacces ",
+    );
+    const rline = it.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, rline, "root ")) return error.BadReceipt;
+    var root: [32]u8 = undefined;
+    try hex_decode(rline["root ".len..], &root);
+
+    var tit = std.mem.splitScalar(u8, tail, '\n');
+    const pk_line = tit.next() orelse return error.BadReceipt;
+    const sig_line = tit.next() orelse return error.BadReceipt;
+    if (!std.mem.startsWith(u8, pk_line, "pk ")) return error.BadReceipt;
+    if (!std.mem.startsWith(u8, sig_line, "sig ")) return error.BadReceipt;
+
+    var pk_bytes: [32]u8 = undefined;
+    var sig_bytes: [64]u8 = undefined;
+    try hex_decode(pk_line["pk ".len..], &pk_bytes);
+    try hex_decode(sig_line["sig ".len..], &sig_bytes);
+
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch {
+        return error.TamperedReceipt;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(body, pk) catch return error.TamperedReceipt;
+
+    if (abi_ok != 1 or hbits != handled_bits_count or rules != 2 or
+        allowed != 2 or blocked != 4)
+    {
+        return error.VerifyFailed;
+    }
+    return VerifiedReceipt{
+        .stats = .{
+            .abi_ok = abi_ok,
+            .abi_ver = 1,
+            .handled_bits = hbits,
+            .rules = rules,
+            .allowed_ok = allowed,
+            .blocked_eacces = blocked,
+            .root = root,
+        },
+        .pub_key = pk_bytes,
+    };
+}
+
+fn write_atomic_file(path: []const u8, data: []const u8) JailError!void {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    var tbuf: [240]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    const tz = try fmt_z(&tbuf, "{s}.tmp.{d}", .{ path, linux.getpid() });
+
+    const f = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const r = linux.openat(linux.AT.FDCWD, tz.ptr, f, 0o644);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(r);
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = linux.write(fd, data.ptr + off, data.len - off);
+        if (linux.errno(w) != .SUCCESS or w == 0) {
+            close_fd(fd);
+            unlink_z(tz);
+            return error.IoFailed;
+        }
+        off += w;
+    }
+    _ = linux.fsync(fd);
+    close_fd(fd);
+    const rn = linux.rename(tz.ptr, pz.ptr);
+    if (linux.errno(rn) != .SUCCESS) {
+        unlink_z(tz);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_small(path: []const u8, out: []u8) JailError![]const u8 {
+    try validate_path(path);
+    var pbuf: [224]u8 = undefined;
+    const pz = try fmt_z(&pbuf, "{s}", .{path});
+    return read_small_z(pz, out);
+}
+
+fn expect_err(comptime T: type, res: JailError!T, want: JailError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+pub fn run_selftest() JailError!void {
+    // 1. Live Linux landlock(7) jail across isolated forked child!
+    const st = try run_live_jail();
+    assert(st.abi_ok == 1 and st.abi_ver >= 1);
+    assert(st.handled_bits == 13 and st.rules == 2);
+    assert(st.allowed_ok == 2 and st.blocked_eacces == 4);
+
+    // 2. Deterministic Ed25519 receipt roundtrip + 15 named refusals!
+    var kbuf: [640]u8 = undefined;
+    const ktxt = try format_receipt_kyri(st, &kbuf);
+    const vr = try verify_receipt_kyri(ktxt);
+    assert(std.mem.eql(u8, &vr.stats.root, &st.root));
+
+    var refusals: u32 = 0;
+
+    // R1: Empty handled_access_fs mask
+    expect_err(JailPolicy, JailPolicy.init(0), error.EmptyHandledMask);
+    refusals += 1;
+
+    // R2: Unknown access bits above v1 mask
+    expect_err(JailPolicy, JailPolicy.init(1 << 40), error.UnknownAccessBits);
+    refusals += 1;
+
+    // R3: Empty rule access mask
+    var p = try JailPolicy.init(fs_all_v1);
+    expect_err(void, p.add_rule_spec(0), error.EmptyRuleAccess);
+    refusals += 1;
+
+    // R4: Rule access exceeds handled mask
+    var p_narrow = try JailPolicy.init(fs_read_file);
+    expect_err(
+        void,
+        p_narrow.add_rule_spec(fs_write_file),
+        error.AccessExceedsHandled,
+    );
+    refusals += 1;
+
+    // R5: Rules overflow (> 16)
+    var p_full = try JailPolicy.init(fs_all_v1);
+    var i: usize = 0;
+    while (i < max_rules) : (i += 1) {
+        try p_full.add_rule_spec(fs_read_file);
+    }
+    expect_err(void, p_full.add_rule_spec(fs_read_file), error.RulesOverflow);
+    refusals += 1;
+
+    // R6: Kernel ruleset with zero mask
+    expect_err(i32, sys_landlock_create_ruleset(0), error.EmptyHandledMask);
+    refusals += 1;
+
+    // R7: Kernel ruleset with unknown bits
+    expect_err(
+        i32,
+        sys_landlock_create_ruleset(1 << 50),
+        error.UnknownAccessBits,
+    );
+    refusals += 1;
+
+    // R8: Add path rule with negative FD
+    expect_err(
+        void,
+        sys_landlock_add_path_rule(-1, 0, fs_read_file),
+        error.BadParentFd,
+    );
+    refusals += 1;
+
+    // R9: Add path rule with zero access
+    expect_err(
+        void,
+        sys_landlock_add_path_rule(3, 4, 0),
+        error.EmptyRuleAccess,
+    );
+    refusals += 1;
+
+    // R10: Restrict self with negative FD
+    expect_err(void, sys_landlock_restrict_self(-1), error.BadParentFd);
+    refusals += 1;
+
+    // R11: Empty path
+    expect_err(void, validate_path(""), error.BadPath);
+    refusals += 1;
+
+    // R12: Path with newline
+    expect_err(void, validate_path("/tmp/a\nb"), error.BadPath);
+    refusals += 1;
+
+    // R13: Receipt missing pk marker
+    expect_err(VerifiedReceipt, verify_receipt_kyri("bogus"), error.BadReceipt);
+    refusals += 1;
+
+    // R14: Receipt tampered body byte
+    var bad: [640]u8 = undefined;
+    @memcpy(bad[0..ktxt.len], ktxt);
+    bad[0] = 'X';
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.BadReceipt,
+    );
+    refusals += 1;
+
+    // R15: Receipt tampered field -> Ed25519 TamperedReceipt
+    @memcpy(bad[0..ktxt.len], ktxt);
+    if (std.mem.indexOf(u8, bad[0..ktxt.len], "blocked_eacces 4")) |pos| {
+        bad[pos + "blocked_eacces ".len] = '3';
+    }
+    expect_err(
+        VerifiedReceipt,
+        verify_receipt_kyri(bad[0..ktxt.len]),
+        error.TamperedReceipt,
+    );
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rh: [64]u8 = undefined;
+    const rs = hex_encode(&st.root, &rh);
+    print(
+        "LANDLOCK_JAIL_SELFTEST_OK abi={d} allowed=2 blocked=4 " ++
+            "refusals={d} root={s}\n",
+        .{ st.abi_ver, refusals, rs[0..16] },
+    );
+}
+
+fn print_refusal(e: JailError) void {
+    print("REFUSED {s}\n", .{@errorName(e)});
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print_refusal(error.BadArgs);
+        std.process.exit(1);
+    }
+
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest") or
+        std.mem.eql(u8, cmd, "--selftest"))
+    {
+        run_selftest() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const st = run_live_jail() catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var kbuf: [640]u8 = undefined;
+        const ktxt = format_receipt_kyri(st, &kbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        write_atomic_file(args[2], ktxt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&st.root, &rh);
+        print(
+            "LANDLOCK_JAIL_OK abi={d} rules={d} allowed={d} blocked={d} " ++
+                "atomic=1 root={s}\n",
+            .{
+                st.abi_ver,
+                st.rules,
+                st.allowed_ok,
+                st.blocked_eacces,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) {
+            print_refusal(error.BadArgs);
+            std.process.exit(1);
+        }
+        validate_path(args[2]) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rbuf: [640]u8 = undefined;
+        const txt = read_file_small(args[2], &rbuf) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        const rec = verify_receipt_kyri(txt) catch |e| {
+            print_refusal(e);
+            std.process.exit(1);
+        };
+        var rh: [64]u8 = undefined;
+        const rs = hex_encode(&rec.stats.root, &rh);
+        print(
+            "LANDLOCK_JAIL_VERIFY_OK rules={d} allowed={d} blocked={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rec.stats.rules,
+                rec.stats.allowed_ok,
+                rec.stats.blocked_eacces,
+                rs[0..16],
+            },
+        );
+        return;
+    }
+    print_refusal(error.BadArgs);
+    std.process.exit(1);
+}

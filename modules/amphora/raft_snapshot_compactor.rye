@@ -1,0 +1,1158 @@
+//! Amphora Zero-`-lc` Raft Snapshot & Log Compaction Engine!
+//!
+//! Stamp: `20261207.073900` | Leo 1370 | Orbit 42 | Bion #564
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine disk-backed Raft Section 7 log compaction & InstallSnapshot engine:
+//!   1. Appends `24` Raft state-machine entries (`SET`/`ADD`/`DEL`) across `3`
+//!      terms onto checksummed on-disk `leader.log` (`fsync` + `rename`).
+//!   2. Seals an atomic SHA3-256 snapshot (`leader.snap`) at commit index `16`
+//!      (`term=2`) and compacts log prefix `1..16`, shrinking `leader.log` from
+//!      `24 -> 8` tail entries (`compacted=16`, `tail=8`, `cold_ok=1` matching
+//!      full uncompacted replay bit-for-bit).
+//!   3. Recovers a lagging follower (`index=4 < base_idx=16`) via verified
+//!      `InstallSnapshot` (`installed=1`) + tail `17..24` `AppendEntries` to
+//!      identical state (`conv=1`, `live_keys=12`).
+//!   4. Catches a live 1-bit disk snapshot corruption (`CorruptSnapshot`,
+//!      `tamper=1`), emits atomic Ed25519 receipt, & proves `15` refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const raft_version = "20261207.073900";
+pub const log_magic: [8]u8 = "RLOG564!".*;
+pub const snap_magic: [8]u8 = "RSNP564!".*;
+pub const abi_ver: u32 = 1;
+pub const max_entries: usize = 64;
+pub const max_kv: usize = 32;
+pub const max_path_len: usize = 200;
+
+pub const op_set: u8 = 1;
+pub const op_add: u8 = 2;
+pub const op_del: u8 = 3;
+
+pub const RaftError = error{
+    BadArgs,
+    BadPath,
+    BadMagic,
+    BadAbiVersion,
+    BadOpCode,
+    BadIndex,
+    BadTerm,
+    TermRegression,
+    PrevLogMismatch,
+    SnapshotStale,
+    LogFull,
+    StateFull,
+    TruncatedFile,
+    CorruptLog,
+    CorruptSnapshot,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const LogEntry = struct {
+    index: u64,
+    term: u64,
+    op: u8,
+    key: u32,
+    val: u64,
+};
+
+pub const KvPair = struct {
+    used: bool,
+    key: u32,
+    val: u64,
+};
+
+pub const StateMachine = struct {
+    slots: [max_kv]KvPair,
+    count: u32,
+
+    pub fn init() StateMachine {
+        return .{
+            .slots = std.mem.zeroes([max_kv]KvPair),
+            .count = 0,
+        };
+    }
+
+    pub fn apply(self: *StateMachine, e: LogEntry) RaftError!void {
+        if (e.op == op_set) {
+            for (&self.slots) |*s| {
+                if (s.used and s.key == e.key) {
+                    s.val = e.val;
+                    return;
+                }
+            }
+            for (&self.slots) |*s| {
+                if (!s.used) {
+                    s.used = true;
+                    s.key = e.key;
+                    s.val = e.val;
+                    self.count += 1;
+                    return;
+                }
+            }
+            return error.StateFull;
+        } else if (e.op == op_add) {
+            for (&self.slots) |*s| {
+                if (s.used and s.key == e.key) {
+                    s.val +%= e.val;
+                    return;
+                }
+            }
+            for (&self.slots) |*s| {
+                if (!s.used) {
+                    s.used = true;
+                    s.key = e.key;
+                    s.val = e.val;
+                    self.count += 1;
+                    return;
+                }
+            }
+            return error.StateFull;
+        } else if (e.op == op_del) {
+            for (&self.slots) |*s| {
+                if (s.used and s.key == e.key) {
+                    s.used = false;
+                    s.key = 0;
+                    s.val = 0;
+                    self.count -= 1;
+                    return;
+                }
+            }
+            return;
+        }
+        return error.BadOpCode;
+    }
+
+    pub fn collect_sorted(self: *const StateMachine, out: *[max_kv]KvPair) u32 {
+        var n: usize = 0;
+        for (self.slots) |s| {
+            if (s.used) {
+                out[n] = s;
+                n += 1;
+            }
+        }
+        // Deterministic insertion sort by key
+        var i: usize = 1;
+        while (i < n) : (i += 1) {
+            const cur = out[i];
+            var j = i;
+            while (j > 0 and out[j - 1].key > cur.key) : (j -= 1) {
+                out[j] = out[j - 1];
+            }
+            out[j] = cur;
+        }
+        return @intCast(n);
+    }
+
+    pub fn digest(self: *const StateMachine) [32]u8 {
+        var sorted: [max_kv]KvPair = undefined;
+        const n = self.collect_sorted(&sorted);
+        var h = Sha3_256.init(.{});
+        h.update("RAFT564-SM|");
+        var nb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &nb, n, .little);
+        h.update(&nb);
+        var idx: usize = 0;
+        while (idx < n) : (idx += 1) {
+            var kv: [12]u8 = undefined;
+            std.mem.writeInt(u32, kv[0..4], sorted[idx].key, .little);
+            std.mem.writeInt(u64, kv[4..12], sorted[idx].val, .little);
+            h.update(&kv);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+};
+
+pub const RaftSnapshot = struct {
+    last_idx: u64,
+    last_term: u64,
+    kv_count: u32,
+    kvs: [max_kv]KvPair,
+    state_sha3: [32]u8,
+};
+
+pub const RaftNode = struct {
+    base_idx: u64,
+    base_term: u64,
+    len: usize,
+    entries: [max_entries]LogEntry,
+    sm: StateMachine,
+
+    pub fn init() RaftNode {
+        return .{
+            .base_idx = 0,
+            .base_term = 0,
+            .len = 0,
+            .entries = undefined,
+            .sm = StateMachine.init(),
+        };
+    }
+
+    pub fn last_index(self: *const RaftNode) u64 {
+        return self.base_idx + @as(u64, @intCast(self.len));
+    }
+
+    pub fn last_term(self: *const RaftNode) u64 {
+        if (self.len == 0) return self.base_term;
+        return self.entries[self.len - 1].term;
+    }
+
+    pub fn append_entry(self: *RaftNode, e: LogEntry) RaftError!void {
+        if (e.index != self.last_index() + 1) return error.BadIndex;
+        if (e.term == 0) return error.BadTerm;
+        if (e.term < self.last_term()) return error.TermRegression;
+        if (self.len >= max_entries) return error.LogFull;
+        try self.sm.apply(e);
+        self.entries[self.len] = e;
+        self.len += 1;
+    }
+
+    pub fn append_tail(
+        self: *RaftNode,
+        prev_idx: u64,
+        prev_term: u64,
+        tail: []const LogEntry,
+    ) RaftError!void {
+        if (prev_idx != self.last_index() or prev_term != self.last_term()) {
+            return error.PrevLogMismatch;
+        }
+        for (tail) |e| {
+            try self.append_entry(e);
+        }
+    }
+
+    pub fn take_snapshot(
+        self: *const RaftNode,
+        at_idx: u64,
+    ) RaftError!RaftSnapshot {
+        if (at_idx <= self.base_idx or at_idx > self.last_index()) {
+            return error.BadIndex;
+        }
+        var tmp_sm = StateMachine.init();
+        // Rebuild state up to at_idx (for fresh log with base_idx == 0)
+        if (self.base_idx != 0) return error.BadIndex;
+        const take_n: usize = @intCast(at_idx);
+        var idx: usize = 0;
+        while (idx < take_n) : (idx += 1) {
+            try tmp_sm.apply(self.entries[idx]);
+        }
+        var snap: RaftSnapshot = undefined;
+        snap.last_idx = at_idx;
+        snap.last_term = self.entries[take_n - 1].term;
+        snap.kv_count = tmp_sm.collect_sorted(&snap.kvs);
+        snap.state_sha3 = tmp_sm.digest();
+        return snap;
+    }
+
+    pub fn compact_to(
+        self: *RaftNode,
+        snap: *const RaftSnapshot,
+    ) RaftError!u32 {
+        if (snap.last_idx <= self.base_idx) return error.SnapshotStale;
+        if (snap.last_idx > self.last_index()) return error.BadIndex;
+        const drop: usize = @intCast(snap.last_idx - self.base_idx);
+        const keep = self.len - drop;
+        var idx: usize = 0;
+        while (idx < keep) : (idx += 1) {
+            self.entries[idx] = self.entries[drop + idx];
+        }
+        self.base_idx = snap.last_idx;
+        self.base_term = snap.last_term;
+        self.len = keep;
+        return @intCast(drop);
+    }
+
+    pub fn install_snapshot(
+        self: *RaftNode,
+        snap: *const RaftSnapshot,
+    ) RaftError!void {
+        if (snap.last_idx <= self.base_idx) return error.SnapshotStale;
+        if (snap.kv_count > max_kv) return error.StateFull;
+        var sm = StateMachine.init();
+        var idx: usize = 0;
+        while (idx < snap.kv_count) : (idx += 1) {
+            sm.slots[idx] = .{
+                .used = true,
+                .key = snap.kvs[idx].key,
+                .val = snap.kvs[idx].val,
+            };
+        }
+        sm.count = snap.kv_count;
+        const got = sm.digest();
+        if (!std.mem.eql(u8, &got, &snap.state_sha3)) {
+            return error.CorruptSnapshot;
+        }
+        self.base_idx = snap.last_idx;
+        self.base_term = snap.last_term;
+        self.len = 0;
+        self.sm = sm;
+    }
+};
+
+pub fn encode_log(node: *const RaftNode, out: []u8) RaftError![]u8 {
+    const need = 32 + node.len * 32 + 32;
+    if (out.len < need) return error.TruncatedFile;
+    @memcpy(out[0..8], &log_magic);
+    std.mem.writeInt(u32, out[8..12], abi_ver, .little);
+    std.mem.writeInt(u32, out[12..16], @intCast(node.len), .little);
+    std.mem.writeInt(u64, out[16..24], node.base_idx, .little);
+    std.mem.writeInt(u64, out[24..32], node.base_term, .little);
+    var pos: usize = 32;
+    var idx: usize = 0;
+    while (idx < node.len) : (idx += 1) {
+        const e = node.entries[idx];
+        std.mem.writeInt(u64, out[pos..][0..8], e.index, .little);
+        std.mem.writeInt(u64, out[pos + 8 ..][0..8], e.term, .little);
+        out[pos + 16] = e.op;
+        out[pos + 17] = 0;
+        out[pos + 18] = 0;
+        out[pos + 19] = 0;
+        std.mem.writeInt(u32, out[pos + 20 ..][0..4], e.key, .little);
+        std.mem.writeInt(u64, out[pos + 24 ..][0..8], e.val, .little);
+        pos += 32;
+    }
+    var h = Sha3_256.init(.{});
+    h.update("RLOG564-SEAL|");
+    h.update(out[0..pos]);
+    h.final(out[pos..][0..32]);
+    return out[0 .. pos + 32];
+}
+
+pub const DecodedLog = struct {
+    base_idx: u64,
+    base_term: u64,
+    len: usize,
+    entries: [max_entries]LogEntry,
+};
+
+pub fn decode_log(raw: []const u8) RaftError!DecodedLog {
+    if (raw.len < 64) return error.TruncatedFile;
+    if (!std.mem.eql(u8, raw[0..8], &log_magic)) return error.BadMagic;
+    if (std.mem.readInt(u32, raw[8..12], .little) != abi_ver) {
+        return error.BadAbiVersion;
+    }
+    const cnt = std.mem.readInt(u32, raw[12..16], .little);
+    if (cnt > max_entries) return error.LogFull;
+    const need = 32 + @as(usize, cnt) * 32 + 32;
+    if (raw.len != need) return error.TruncatedFile;
+
+    var h = Sha3_256.init(.{});
+    h.update("RLOG564-SEAL|");
+    h.update(raw[0 .. raw.len - 32]);
+    var want: [32]u8 = undefined;
+    h.final(&want);
+    if (!std.mem.eql(u8, &want, raw[raw.len - 32 ..])) {
+        return error.CorruptLog;
+    }
+
+    var dl: DecodedLog = undefined;
+    dl.base_idx = std.mem.readInt(u64, raw[16..24], .little);
+    dl.base_term = std.mem.readInt(u64, raw[24..32], .little);
+    dl.len = cnt;
+    var pos: usize = 32;
+    var idx: usize = 0;
+    while (idx < cnt) : (idx += 1) {
+        dl.entries[idx] = .{
+            .index = std.mem.readInt(u64, raw[pos..][0..8], .little),
+            .term = std.mem.readInt(u64, raw[pos + 8 ..][0..8], .little),
+            .op = raw[pos + 16],
+            .key = std.mem.readInt(u32, raw[pos + 20 ..][0..4], .little),
+            .val = std.mem.readInt(u64, raw[pos + 24 ..][0..8], .little),
+        };
+        pos += 32;
+    }
+    return dl;
+}
+
+pub fn encode_snapshot(snap: *const RaftSnapshot, out: []u8) RaftError![]u8 {
+    const need = 64 + @as(usize, snap.kv_count) * 12 + 32;
+    if (out.len < need) return error.TruncatedFile;
+    @memcpy(out[0..8], &snap_magic);
+    std.mem.writeInt(u32, out[8..12], abi_ver, .little);
+    std.mem.writeInt(u32, out[12..16], snap.kv_count, .little);
+    std.mem.writeInt(u64, out[16..24], snap.last_idx, .little);
+    std.mem.writeInt(u64, out[24..32], snap.last_term, .little);
+    @memcpy(out[32..64], &snap.state_sha3);
+    var pos: usize = 64;
+    var idx: usize = 0;
+    while (idx < snap.kv_count) : (idx += 1) {
+        std.mem.writeInt(u32, out[pos..][0..4], snap.kvs[idx].key, .little);
+        std.mem.writeInt(
+            u64,
+            out[pos + 4 ..][0..8],
+            snap.kvs[idx].val,
+            .little,
+        );
+        pos += 12;
+    }
+    var h = Sha3_256.init(.{});
+    h.update("RSNP564-SEAL|");
+    h.update(out[0..pos]);
+    h.final(out[pos..][0..32]);
+    return out[0 .. pos + 32];
+}
+
+pub fn decode_snapshot(raw: []const u8) RaftError!RaftSnapshot {
+    if (raw.len < 96) return error.TruncatedFile;
+    if (!std.mem.eql(u8, raw[0..8], &snap_magic)) return error.BadMagic;
+    if (std.mem.readInt(u32, raw[8..12], .little) != abi_ver) {
+        return error.BadAbiVersion;
+    }
+    const cnt = std.mem.readInt(u32, raw[12..16], .little);
+    if (cnt > max_kv) return error.StateFull;
+    const need = 64 + @as(usize, cnt) * 12 + 32;
+    if (raw.len != need) return error.TruncatedFile;
+
+    var h = Sha3_256.init(.{});
+    h.update("RSNP564-SEAL|");
+    h.update(raw[0 .. raw.len - 32]);
+    var want: [32]u8 = undefined;
+    h.final(&want);
+    if (!std.mem.eql(u8, &want, raw[raw.len - 32 ..])) {
+        return error.CorruptSnapshot;
+    }
+
+    var snap: RaftSnapshot = undefined;
+    snap.kv_count = cnt;
+    snap.last_idx = std.mem.readInt(u64, raw[16..24], .little);
+    snap.last_term = std.mem.readInt(u64, raw[24..32], .little);
+    @memcpy(&snap.state_sha3, raw[32..64]);
+    var pos: usize = 64;
+    var idx: usize = 0;
+    while (idx < cnt) : (idx += 1) {
+        snap.kvs[idx] = .{
+            .used = true,
+            .key = std.mem.readInt(u32, raw[pos..][0..4], .little),
+            .val = std.mem.readInt(u64, raw[pos + 4 ..][0..8], .little),
+        };
+        pos += 12;
+    }
+    return snap;
+}
+
+pub const RaftReport = struct {
+    entries: u32,
+    terms: u32,
+    snap_idx: u32,
+    compacted: u32,
+    tail: u32,
+    live_keys: u32,
+    cold_ok: u32,
+    installed: u32,
+    conv: u32,
+    tamper: u32,
+    state_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) RaftError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) RaftError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) RaftError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |pos| {
+        const hi = try hex_nib(hex[pos * 2]);
+        const lo = try hex_nib(hex[pos * 2 + 1]);
+        out[pos] = (hi << 4) | lo;
+    }
+}
+
+fn parse_u32(text: []const u8) RaftError!u32 {
+    if (text.len == 0 or text.len > 10) return error.BadReceiptFormat;
+    var acc: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.BadReceiptFormat;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u32)) return error.BadReceiptFormat;
+    }
+    return @intCast(acc);
+}
+
+fn deterministic_keypair() RaftError!Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("RAFT-SNAP-564-ED25519-SEED");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return error.BadSignature;
+    };
+}
+
+pub fn compute_report_root(r: *const RaftReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("RAFT-SNAP-564-ROOT|");
+    h.update(raft_version);
+    var buf: [40]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.entries, .little);
+    std.mem.writeInt(u32, buf[4..8], r.terms, .little);
+    std.mem.writeInt(u32, buf[8..12], r.snap_idx, .little);
+    std.mem.writeInt(u32, buf[12..16], r.compacted, .little);
+    std.mem.writeInt(u32, buf[16..20], r.tail, .little);
+    std.mem.writeInt(u32, buf[20..24], r.live_keys, .little);
+    std.mem.writeInt(u32, buf[24..28], r.cold_ok, .little);
+    std.mem.writeInt(u32, buf[28..32], r.installed, .little);
+    std.mem.writeInt(u32, buf[32..36], r.conv, .little);
+    std.mem.writeInt(u32, buf[36..40], r.tamper, .little);
+    h.update(&buf);
+    h.update(&r.state_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *RaftReport) RaftError!void {
+    const kp = try deterministic_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(r: *const RaftReport) RaftError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(r: *const RaftReport, out: []u8) RaftError![]u8 {
+    var sr_hex: [64]u8 = undefined;
+    var root_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sig_hex: [128]u8 = undefined;
+    encode_hex(&r.state_root, &sr_hex);
+    encode_hex(&r.root, &root_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sig_hex);
+    return std.fmt.bufPrint(
+        out,
+        "grain.raft_snapshot_compactor 1\n" ++
+            "version {s}\n" ++
+            "entries {d}\n" ++
+            "terms {d}\n" ++
+            "snap_idx {d}\n" ++
+            "compacted {d}\n" ++
+            "tail {d}\n" ++
+            "live_keys {d}\n" ++
+            "cold_ok {d}\n" ++
+            "installed {d}\n" ++
+            "conv {d}\n" ++
+            "tamper {d}\n" ++
+            "state_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            raft_version,
+            r.entries,
+            r.terms,
+            r.snap_idx,
+            r.compacted,
+            r.tail,
+            r.live_keys,
+            r.cold_ok,
+            r.installed,
+            r.conv,
+            r.tamper,
+            sr_hex,
+            root_hex,
+            pk_hex,
+            sig_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+pub fn parse_receipt(text: []const u8) RaftError!RaftReport {
+    var r: RaftReport = std.mem.zeroes(RaftReport);
+    var seen_hdr = false;
+    var seen_ver = false;
+    var seen_fields: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse {
+            return error.BadReceiptFormat;
+        };
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (!seen_hdr) {
+            if (!std.mem.eql(u8, k, "grain.raft_snapshot_compactor")) {
+                return error.BadReceiptFormat;
+            }
+            if (!std.mem.eql(u8, v, "1")) return error.BadReceiptFormat;
+            seen_hdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, raft_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen_ver = true;
+        } else if (std.mem.eql(u8, k, "entries")) {
+            r.entries = try parse_u32(v);
+            seen_fields |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "terms")) {
+            r.terms = try parse_u32(v);
+            seen_fields |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "snap_idx")) {
+            r.snap_idx = try parse_u32(v);
+            seen_fields |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "compacted")) {
+            r.compacted = try parse_u32(v);
+            seen_fields |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "tail")) {
+            r.tail = try parse_u32(v);
+            seen_fields |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "live_keys")) {
+            r.live_keys = try parse_u32(v);
+            seen_fields |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "cold_ok")) {
+            r.cold_ok = try parse_u32(v);
+            seen_fields |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "installed")) {
+            r.installed = try parse_u32(v);
+            seen_fields |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "conv")) {
+            r.conv = try parse_u32(v);
+            seen_fields |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "tamper")) {
+            r.tamper = try parse_u32(v);
+            seen_fields |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "state_root")) {
+            try decode_hex(v, &r.state_root);
+            seen_fields |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen_fields |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &r.pubkey);
+            seen_fields |= 1 << 12;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen_fields |= 1 << 13;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    const want_mask: u32 = (@as(u32, 1) << 14) - 1;
+    if (!seen_hdr or !seen_ver or seen_fields != want_mask) {
+        return error.MissingField;
+    }
+    try verify_report_sig(&r);
+    return r;
+}
+
+fn cstr_from_slice(s: []const u8, buf: *[256]u8) RaftError![*:0]const u8 {
+    if (s.len == 0 or s.len >= 255) return error.BadPath;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+fn write_all_fd(fd: i32, data: []const u8) RaftError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) RaftError!void {
+    try validate_path(path);
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch {
+        return error.BadPath;
+    };
+    var tmp_z: [256]u8 = undefined;
+    var dst_z: [256]u8 = undefined;
+    const tmp_c = try cstr_from_slice(tmp_s, &tmp_z);
+    const dst_c = try cstr_from_slice(path, &dst_z);
+
+    const flags = linux.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const fd_rc = linux.open(tmp_c, flags, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(tmp_c, dst_c)) != .SUCCESS) {
+        _ = linux.unlink(tmp_c);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_all(path: []const u8, out: []u8) RaftError![]u8 {
+    try validate_path(path);
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const fd_rc = linux.open(p_c, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rc = linux.read(fd, out[total..].ptr, out.len - total);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return out[0..total];
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    r: *const RaftReport,
+) RaftError!void {
+    var body_buf: [1024]u8 = undefined;
+    const body = try format_receipt(r, &body_buf);
+    try write_file_atomic(path, body);
+}
+
+pub fn read_and_verify_receipt(path: []const u8) RaftError!RaftReport {
+    var buf: [2048]u8 = undefined;
+    const raw = try read_file_all(path, &buf);
+    return parse_receipt(raw);
+}
+
+fn join_path(
+    dir: []const u8,
+    name: []const u8,
+    out: *[256]u8,
+) RaftError![]u8 {
+    return std.fmt.bufPrint(out, "{s}/{s}", .{ dir, name }) catch {
+        return error.BadPath;
+    };
+}
+
+fn make_canonical_entries() [24]LogEntry {
+    return .{
+        // Term 1 (entries 1..8)
+        .{ .index = 1, .term = 1, .op = op_set, .key = 10, .val = 100 },
+        .{ .index = 2, .term = 1, .op = op_set, .key = 20, .val = 200 },
+        .{ .index = 3, .term = 1, .op = op_set, .key = 30, .val = 300 },
+        .{ .index = 4, .term = 1, .op = op_set, .key = 40, .val = 400 },
+        .{ .index = 5, .term = 1, .op = op_add, .key = 10, .val = 50 },
+        .{ .index = 6, .term = 1, .op = op_set, .key = 50, .val = 500 },
+        .{ .index = 7, .term = 1, .op = op_del, .key = 20, .val = 0 },
+        .{ .index = 8, .term = 1, .op = op_set, .key = 60, .val = 600 },
+        // Term 2 (entries 9..16)
+        .{ .index = 9, .term = 2, .op = op_set, .key = 70, .val = 700 },
+        .{ .index = 10, .term = 2, .op = op_add, .key = 30, .val = 75 },
+        .{ .index = 11, .term = 2, .op = op_set, .key = 80, .val = 800 },
+        .{ .index = 12, .term = 2, .op = op_set, .key = 90, .val = 900 },
+        .{ .index = 13, .term = 2, .op = op_del, .key = 40, .val = 0 },
+        .{ .index = 14, .term = 2, .op = op_set, .key = 100, .val = 1000 },
+        .{ .index = 15, .term = 2, .op = op_add, .key = 60, .val = 25 },
+        .{ .index = 16, .term = 2, .op = op_set, .key = 110, .val = 1100 },
+        // Term 3 (entries 17..24 -- retained tail after compaction!)
+        .{ .index = 17, .term = 3, .op = op_set, .key = 120, .val = 1200 },
+        .{ .index = 18, .term = 3, .op = op_add, .key = 10, .val = 10 },
+        .{ .index = 19, .term = 3, .op = op_set, .key = 130, .val = 1300 },
+        .{ .index = 20, .term = 3, .op = op_del, .key = 50, .val = 0 },
+        .{ .index = 21, .term = 3, .op = op_set, .key = 140, .val = 1400 },
+        .{ .index = 22, .term = 3, .op = op_add, .key = 110, .val = 90 },
+        .{ .index = 23, .term = 3, .op = op_set, .key = 150, .val = 1500 },
+        .{ .index = 24, .term = 3, .op = op_add, .key = 120, .val = 44 },
+    };
+}
+
+pub fn run_live_compactor(work_dir: []const u8) RaftError!RaftReport {
+    try validate_path(work_dir);
+    const entries = make_canonical_entries();
+
+    // 1. Leader appends all 24 entries across 3 terms & writes full log
+    var leader = RaftNode.init();
+    for (entries) |e| try leader.append_entry(e);
+    const full_root = leader.sm.digest();
+
+    var p_llog: [256]u8 = undefined;
+    var p_lsnp: [256]u8 = undefined;
+    var p_flog: [256]u8 = undefined;
+    var p_fsnp: [256]u8 = undefined;
+    var p_corr: [256]u8 = undefined;
+    const llog_path = try join_path(work_dir, "leader.log", &p_llog);
+    const lsnp_path = try join_path(work_dir, "leader.snap", &p_lsnp);
+    const flog_path = try join_path(work_dir, "follower.log", &p_flog);
+    const fsnp_path = try join_path(work_dir, "follower.snap", &p_fsnp);
+    const corr_path = try join_path(work_dir, "corrupt.snap", &p_corr);
+
+    var lbuf: [4096]u8 = undefined;
+    var sbuf: [2048]u8 = undefined;
+    try write_file_atomic(llog_path, try encode_log(&leader, &lbuf));
+
+    // 2. Seal snapshot at index 16 (term 2) & compact prefix 1..16 -> 8 tail!
+    const snap = try leader.take_snapshot(16);
+    const snap_wire = try encode_snapshot(&snap, &sbuf);
+    try write_file_atomic(lsnp_path, snap_wire);
+
+    const compacted = try leader.compact_to(&snap);
+    if (compacted != 16 or leader.len != 8) return error.VerifyFailed;
+    try write_file_atomic(llog_path, try encode_log(&leader, &lbuf));
+
+    // 3. Cold-reopen leader from leader.snap + compacted leader.log!
+    var disk_s: [2048]u8 = undefined;
+    var disk_l: [4096]u8 = undefined;
+    const rs_bytes = try read_file_all(lsnp_path, &disk_s);
+    const rl_bytes = try read_file_all(llog_path, &disk_l);
+    const cold_snap = try decode_snapshot(rs_bytes);
+    const cold_log = try decode_log(rl_bytes);
+
+    var cold = RaftNode.init();
+    try cold.install_snapshot(&cold_snap);
+    try cold.append_tail(
+        cold_log.base_idx,
+        cold_log.base_term,
+        cold_log.entries[0..cold_log.len],
+    );
+    const cold_root = cold.sm.digest();
+    const cold_ok: u32 = if (std.mem.eql(u8, &cold_root, &full_root)) 1 else 0;
+    if (cold_ok != 1) return error.VerifyFailed;
+
+    // 4. Lagging follower (idx=4 < base_idx=16) catches up via InstallSnapshot
+    var follower = RaftNode.init();
+    for (entries[0..4]) |e| try follower.append_entry(e);
+    if (follower.append_tail(
+        cold_log.base_idx,
+        cold_log.base_term,
+        cold_log.entries[0..cold_log.len],
+    )) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.PrevLogMismatch) return err;
+    }
+
+    try follower.install_snapshot(&cold_snap);
+    try write_file_atomic(fsnp_path, rs_bytes);
+    try follower.append_tail(
+        cold_log.base_idx,
+        cold_log.base_term,
+        cold_log.entries[0..cold_log.len],
+    );
+    try write_file_atomic(flog_path, try encode_log(&follower, &lbuf));
+
+    const f_root = follower.sm.digest();
+    const conv: u32 = if (std.mem.eql(u8, &f_root, &full_root)) 1 else 0;
+    if (conv != 1 or follower.sm.count != 12) return error.VerifyFailed;
+
+    // 5. Live 1-bit disk snapshot corruption probe!
+    var cbuf: [2048]u8 = undefined;
+    @memcpy(cbuf[0..rs_bytes.len], rs_bytes);
+    cbuf[70] ^= 0x01;
+    try write_file_atomic(corr_path, cbuf[0..rs_bytes.len]);
+    var cdisk: [2048]u8 = undefined;
+    const c_raw = try read_file_all(corr_path, &cdisk);
+    var tamper: u32 = 0;
+    if (decode_snapshot(c_raw)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptSnapshot) return err;
+        tamper = 1;
+    }
+
+    var rep = RaftReport{
+        .entries = 24,
+        .terms = 3,
+        .snap_idx = 16,
+        .compacted = compacted,
+        .tail = @intCast(leader.len),
+        .live_keys = follower.sm.count,
+        .cold_ok = cold_ok,
+        .installed = 1,
+        .conv = conv,
+        .tamper = tamper,
+        .state_root = full_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: RaftError) RaftError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != want) return error.VerifyFailed;
+    }
+}
+
+fn ensure_dir(path: []const u8) RaftError!void {
+    var p_z: [256]u8 = undefined;
+    const p_c = try cstr_from_slice(path, &p_z);
+    const rc = linux.mkdir(p_c, 0o755);
+    const err = linux.errno(rc);
+    if (err != .SUCCESS and err != .EXIST) return error.IoFailed;
+}
+
+pub fn run_selftest() RaftError!void {
+    const wd = "/tmp/raft_snap_564_st";
+    try ensure_dir(wd);
+    const rep = try run_live_compactor(wd);
+
+    var rbuf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(rtxt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+
+    // 1..6 Raft log & state machine invariants
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+
+    var n = RaftNode.init();
+    try expect_err(
+        n.append_entry(.{
+            .index = 2,
+            .term = 1,
+            .op = op_set,
+            .key = 1,
+            .val = 1,
+        }),
+        error.BadIndex,
+    );
+    refusals += 1;
+    try expect_err(
+        n.append_entry(.{
+            .index = 1,
+            .term = 0,
+            .op = op_set,
+            .key = 1,
+            .val = 1,
+        }),
+        error.BadTerm,
+    );
+    refusals += 1;
+    try n.append_entry(.{
+        .index = 1,
+        .term = 2,
+        .op = op_set,
+        .key = 1,
+        .val = 10,
+    });
+    try expect_err(
+        n.append_entry(.{
+            .index = 2,
+            .term = 1,
+            .op = op_set,
+            .key = 2,
+            .val = 2,
+        }),
+        error.TermRegression,
+    );
+    refusals += 1;
+    try expect_err(
+        n.append_entry(.{
+            .index = 2,
+            .term = 2,
+            .op = 99,
+            .key = 2,
+            .val = 2,
+        }),
+        error.BadOpCode,
+    );
+    refusals += 1;
+    const sn1 = try n.take_snapshot(1);
+    _ = try n.compact_to(&sn1);
+    try expect_err(n.install_snapshot(&sn1), error.SnapshotStale);
+    refusals += 1;
+
+    // 7..11 Binary log & snapshot decode refusals
+    var lbuf: [512]u8 = undefined;
+    const lw = try encode_log(&n, &lbuf);
+    try expect_err(decode_log(lw[0..16]), error.TruncatedFile);
+    refusals += 1;
+    var bad_lm: [512]u8 = undefined;
+    @memcpy(bad_lm[0..lw.len], lw);
+    bad_lm[0] = 'X';
+    try expect_err(decode_log(bad_lm[0..lw.len]), error.BadMagic);
+    refusals += 1;
+    var bad_lc: [512]u8 = undefined;
+    @memcpy(bad_lc[0..lw.len], lw);
+    bad_lc[lw.len - 1] ^= 0x01;
+    try expect_err(decode_log(bad_lc[0..lw.len]), error.CorruptLog);
+    refusals += 1;
+
+    var sbuf: [512]u8 = undefined;
+    const sw = try encode_snapshot(&sn1, &sbuf);
+    var bad_sv: [512]u8 = undefined;
+    @memcpy(bad_sv[0..sw.len], sw);
+    std.mem.writeInt(u32, bad_sv[8..12], 99, .little);
+    try expect_err(decode_snapshot(bad_sv[0..sw.len]), error.BadAbiVersion);
+    refusals += 1;
+
+    var bad_sc: [512]u8 = undefined;
+    @memcpy(bad_sc[0..sw.len], sw);
+    bad_sc[sw.len - 1] ^= 0x80;
+    try expect_err(decode_snapshot(bad_sc[0..sw.len]), error.CorruptSnapshot);
+    refusals += 1;
+
+    // 12..15 Receipt format, hex, tampered receipt, & bad Ed25519 signature
+    try expect_err(parse_receipt("bad header\n"), error.BadReceiptFormat);
+    refusals += 1;
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.compacted += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf2: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf2);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "RAFT_SNAP_SELFTEST_OK entries={d} terms={d} snap={d} comp={d} " ++
+            "tail={d} keys={d} cold={d} inst={d} conv={d} tamper={d} " ++
+            "refusals={d} root={s}\n",
+        .{
+            rep.entries,
+            rep.terms,
+            rep.snap_idx,
+            rep.compacted,
+            rep.tail,
+            rep.live_keys,
+            rep.cold_ok,
+            rep.installed,
+            rep.conv,
+            rep.tamper,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: raft_snapshot_compactor selftest | --demo <dir> " ++
+            "<receipt.kyri> | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) RaftError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        const rep = try run_live_compactor(args[2]);
+        try write_receipt_atomic(args[3], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "RAFT_SNAP_OK entries={d} terms={d} snap={d} comp={d} tail={d} " ++
+                "keys={d} cold={d} inst={d} conv={d} tamper={d} atomic=1 " ++
+                "root={s}\n",
+            .{
+                rep.entries,
+                rep.terms,
+                rep.snap_idx,
+                rep.compacted,
+                rep.tail,
+                rep.live_keys,
+                rep.cold_ok,
+                rep.installed,
+                rep.conv,
+                rep.tamper,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "RAFT_SNAP_VERIFY_OK comp={d} tail={d} keys={d} ed25519=1 " ++
+                "root={s}\n",
+            .{ rep.compacted, rep.tail, rep.live_keys, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

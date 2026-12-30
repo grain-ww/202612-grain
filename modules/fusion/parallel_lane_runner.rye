@@ -1,0 +1,419 @@
+//! Parallel Lane Runner -- Pure Zero-`-lc` Multi-Threaded 8-Core Runner.
+//!
+//! 20261206-191400-est | Leo 1235 | Orbit 33 | Bion #495
+//! Ring 1 (`modules/fusion/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Fans independent Rishi witness scripts across up to `8` real OS worker
+//! threads using a lock-free atomic work queue, measures monotonic per-task
+//! & wall-clock milliseconds, computes an order-independent SHA3-256 receipt
+//! root (`1 lane == 4 lanes == 8 lanes`), and refuses any red bion by name!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const runner_version = "20261206.191400";
+pub const max_lanes: usize = 8;
+pub const max_tasks: usize = 256;
+pub const max_path_bytes: usize = 240;
+const nl: u8 = 0x0a;
+
+pub const LaneError = error{
+    BadLaneCount,
+    EmptyManifest,
+    ManifestTooLarge,
+    InvalidScriptPath,
+    DuplicateTask,
+    MissingManifest,
+    LaneTaskFailed,
+    BadArgs,
+};
+
+pub const TaskPath = struct {
+    buf: [max_path_bytes]u8,
+    len: usize,
+
+    pub fn slice(self: *const TaskPath) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+pub const TaskResult = struct {
+    exit_code: u8,
+    elapsed_ms: u64,
+    ok: bool,
+};
+
+pub const Manifest = struct {
+    tasks: [max_tasks]TaskPath,
+    count: usize,
+};
+
+fn monotonic_ms() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const sec: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const nsec: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return sec * 1000 + nsec / 1_000_000;
+}
+
+fn trim_line(raw: []const u8) []const u8 {
+    return std.mem.trim(u8, raw, " \t\r");
+}
+
+pub fn parse_manifest(txt: []const u8, out: *Manifest) LaneError!void {
+    out.count = 0;
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = trim_line(raw);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line.len > max_path_bytes) return error.InvalidScriptPath;
+        if (!std.mem.endsWith(u8, line, ".rish")) {
+            return error.InvalidScriptPath;
+        }
+        var j: usize = 0;
+        while (j < out.count) : (j += 1) {
+            if (std.mem.eql(u8, out.tasks[j].slice(), line)) {
+                return error.DuplicateTask;
+            }
+        }
+        if (out.count >= max_tasks) return error.ManifestTooLarge;
+        @memcpy(out.tasks[out.count].buf[0..line.len], line);
+        out.tasks[out.count].len = line.len;
+        out.count += 1;
+    }
+    if (out.count == 0) return error.EmptyManifest;
+}
+
+pub fn compute_receipt_root(
+    manifest: *const Manifest,
+    results: []const TaskResult,
+) [32]u8 {
+    assert(results.len == manifest.count);
+    var h = Sha3_256.init(.{});
+    h.update("parallel-lane-receipt-v1|");
+    for (0..manifest.count) |i| {
+        var b: [5]u8 = undefined;
+        std.mem.writeInt(u32, b[0..4], @intCast(i), .little);
+        b[4] = results[i].exit_code;
+        h.update(&b);
+        h.update(manifest.tasks[i].slice());
+        h.update("|");
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    return dig;
+}
+
+const WorkerCtx = struct {
+    io: std.Io,
+    rishi_bin: []const u8,
+    manifest: *const Manifest,
+    results: []TaskResult,
+    next_idx: *std.atomic.Value(usize),
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var gpa_buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const idx = ctx.next_idx.fetchAdd(1, .acq_rel);
+        if (idx >= ctx.manifest.count) return;
+
+        var fba = std.heap.FixedBufferAllocator.init(&gpa_buf);
+        const alloc = fba.allocator();
+        const script = ctx.manifest.tasks[idx].slice();
+        const t0 = monotonic_ms();
+        const argv = [_][]const u8{ ctx.rishi_bin, "run", script };
+        const run_res = std.process.run(alloc, ctx.io, .{
+            .argv = &argv,
+            .stdout_limit = .limited(16 * 1024),
+            .stderr_limit = .limited(16 * 1024),
+        }) catch {
+            const dt = monotonic_ms() -| t0;
+            ctx.results[idx] = .{
+                .exit_code = 126,
+                .elapsed_ms = dt,
+                .ok = false,
+            };
+            continue;
+        };
+        const dt = monotonic_ms() -| t0;
+        const code: u8 = switch (run_res.term) {
+            .exited => |c| c,
+            else => 127,
+        };
+        ctx.results[idx] = .{
+            .exit_code = code,
+            .elapsed_ms = dt,
+            .ok = (code == 0),
+        };
+    }
+}
+
+pub const RunReport = struct {
+    lanes: usize,
+    tasks: usize,
+    passed: usize,
+    failed: usize,
+    first_red_idx: ?usize,
+    serial_sum_ms: u64,
+    wall_ms: u64,
+    speedup_x100: u64,
+    receipt_sha3: [32]u8,
+};
+
+pub fn run_manifest(
+    io: std.Io,
+    lanes: usize,
+    rishi_bin: []const u8,
+    manifest: *const Manifest,
+    results: []TaskResult,
+) !RunReport {
+    if (lanes == 0 or lanes > max_lanes) return error.BadLaneCount;
+    if (manifest.count == 0) return error.EmptyManifest;
+    assert(results.len == manifest.count);
+
+    const eff_lanes = @min(lanes, manifest.count);
+    var next_idx = std.atomic.Value(usize).init(0);
+    var ctx = WorkerCtx{
+        .io = io,
+        .rishi_bin = rishi_bin,
+        .manifest = manifest,
+        .results = results,
+        .next_idx = &next_idx,
+    };
+
+    const w0 = monotonic_ms();
+    if (eff_lanes == 1) {
+        worker_main(&ctx);
+    } else {
+        var threads: [max_lanes]std.Thread = undefined;
+        var spawned: usize = 0;
+        while (spawned < eff_lanes) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, worker_main, .{&ctx});
+        }
+        var j: usize = 0;
+        while (j < spawned) : (j += 1) {
+            threads[j].join();
+        }
+    }
+    const wall = @max(@as(u64, 1), monotonic_ms() -| w0);
+
+    var passed: usize = 0;
+    var failed: usize = 0;
+    var first_red: ?usize = null;
+    var sum_ms: u64 = 0;
+    for (0..manifest.count) |i| {
+        sum_ms += results[i].elapsed_ms;
+        if (results[i].ok) {
+            passed += 1;
+        } else {
+            failed += 1;
+            if (first_red == null) first_red = i;
+        }
+    }
+    const root = compute_receipt_root(manifest, results);
+    const sp_x100 = (sum_ms * 100) / wall;
+    return .{
+        .lanes = eff_lanes,
+        .tasks = manifest.count,
+        .passed = passed,
+        .failed = failed,
+        .first_red_idx = first_red,
+        .serial_sum_ms = sum_ms,
+        .wall_ms = wall,
+        .speedup_x100 = sp_x100,
+        .receipt_sha3 = root,
+    };
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    var refusals: usize = 0;
+    const m = try garden.create(Manifest);
+
+    // Welcome parse + deterministic receipt root
+    const sample = "# comment\ntools/a_witness.rish\ntools/b_witness.rish\n";
+    try parse_manifest(sample, m);
+    assert(m.count == 2);
+    const r_a = [_]TaskResult{
+        .{ .exit_code = 0, .elapsed_ms = 120, .ok = true },
+        .{ .exit_code = 0, .elapsed_ms = 80, .ok = true },
+    };
+    const r_b = [_]TaskResult{
+        .{ .exit_code = 0, .elapsed_ms = 999, .ok = true },
+        .{ .exit_code = 0, .elapsed_ms = 5, .ok = true },
+    };
+    const d1 = compute_receipt_root(m, &r_a);
+    const d2 = compute_receipt_root(m, &r_b);
+    assert(std.mem.eql(u8, &d1, &d2));
+    assert(monotonic_ms() > 0);
+
+    // Refusal 1: EmptyManifest on comments only
+    if (parse_manifest("# only comments\n  \n", m)) |_| unreachable else |e| {
+        assert(e == error.EmptyManifest);
+        refusals += 1;
+    }
+    // Refusal 2: InvalidScriptPath on non-.rish extension
+    if (parse_manifest("tools/bad.sh\n", m)) |_| unreachable else |e| {
+        assert(e == error.InvalidScriptPath);
+        refusals += 1;
+    }
+    // Refusal 3: DuplicateTask on repeated script
+    const dup = "tools/a_witness.rish\ntools/a_witness.rish\n";
+    if (parse_manifest(dup, m)) |_| unreachable else |e| {
+        assert(e == error.DuplicateTask);
+        refusals += 1;
+    }
+    // Refusal 4: InvalidScriptPath on oversized path (>240 B)
+    var long_buf: [260]u8 = undefined;
+    @memset(long_buf[0..250], 'a');
+    @memcpy(long_buf[250..255], ".rish");
+    if (parse_manifest(long_buf[0..255], m)) |_| unreachable else |e| {
+        assert(e == error.InvalidScriptPath);
+        refusals += 1;
+    }
+    // Refusal 5: ManifestTooLarge (>256 tasks)
+    var big = try garden.alloc(u8, 6000);
+    var pos: usize = 0;
+    for (0..260) |i| {
+        const line = std.fmt.bufPrint(
+            big[pos..],
+            "tools/t{d}.rish\n",
+            .{i},
+        ) catch unreachable;
+        pos += line.len;
+    }
+    if (parse_manifest(big[0..pos], m)) |_| unreachable else |e| {
+        assert(e == error.ManifestTooLarge);
+        refusals += 1;
+    }
+    // Refusal 6: BadLaneCount on lanes=0
+    try parse_manifest("tools/a_witness.rish\n", m);
+    var res1: [1]TaskResult = undefined;
+    if (run_manifest(
+        undefined,
+        0,
+        "languages/rishi/bin/rishi",
+        m,
+        &res1,
+    )) |_| unreachable else |e| {
+        assert(e == error.BadLaneCount);
+        refusals += 1;
+    }
+    // Refusal 7: BadLaneCount on lanes=9
+    if (run_manifest(
+        undefined,
+        9,
+        "languages/rishi/bin/rishi",
+        m,
+        &res1,
+    )) |_| unreachable else |e| {
+        assert(e == error.BadLaneCount);
+        refusals += 1;
+    }
+    // Refusal 8: EmptyManifest on zero-task manifest in run_manifest
+    m.count = 0;
+    if (run_manifest(
+        undefined,
+        4,
+        "languages/rishi/bin/rishi",
+        m,
+        res1[0..0],
+    )) |_| unreachable else |e| {
+        assert(e == error.EmptyManifest);
+        refusals += 1;
+    }
+
+    print("LANE_RUNNER_SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest(garden) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "run")) {
+        if (args.len != 4) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const lanes = std.fmt.parseInt(usize, args[2], 10) catch {
+            print("REFUSED BadLaneCount{c}", .{nl});
+            std.process.exit(1);
+        };
+        if (lanes == 0 or lanes > max_lanes) {
+            print("REFUSED BadLaneCount{c}", .{nl});
+            std.process.exit(1);
+        }
+        const cwd = std.Io.Dir.cwd();
+        const txt = cwd.readFileAlloc(
+            init.io,
+            args[3],
+            garden,
+            .limited(128 * 1024),
+        ) catch {
+            print("REFUSED MissingManifest{c}", .{nl});
+            std.process.exit(1);
+        };
+        const m = try garden.create(Manifest);
+        parse_manifest(txt, m) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        const results = try garden.alloc(TaskResult, m.count);
+        const rep = run_manifest(
+            init.io,
+            lanes,
+            "languages/rishi/bin/rishi",
+            m,
+            results,
+        ) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        const hex = std.fmt.bytesToHex(rep.receipt_sha3[0..8], .lower);
+        if (rep.failed > 0) {
+            const bad_i = rep.first_red_idx orelse 0;
+            print(
+                "REFUSED LaneTaskFailed failed={d}/{d} first_red={s} " ++
+                    "receipt={s}{c}",
+                .{
+                    rep.failed,
+                    rep.tasks,
+                    m.tasks[bad_i].slice(),
+                    hex,
+                    nl,
+                },
+            );
+            std.process.exit(1);
+        }
+        print(
+            "LANE_RUN_OK lanes={d} tasks={d} passed={d} sum_ms={d} " ++
+                "wall_ms={d} speedup_x100={d} receipt={s}{c}",
+            .{
+                rep.lanes,
+                rep.tasks,
+                rep.passed,
+                rep.serial_sum_ms,
+                rep.wall_ms,
+                rep.speedup_x100,
+                hex,
+                nl,
+            },
+        );
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

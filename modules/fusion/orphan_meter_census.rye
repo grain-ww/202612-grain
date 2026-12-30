@@ -1,0 +1,570 @@
+//! modules/fusion/orphan_meter_census.rye -- Orphan Meter Census for
+//! `tools/fixtures/*.sh` (Cancer 859).
+//!
+//! Stamp: `20261205.184200`
+//! Measures every tracked `.sh` script under `tools/fixtures/` against live
+//! executable callers (`.rish`, `.rye`, `.sh`, `.glow`, `.brix`, `.nix`, and
+//! `tools/witness/registry.kyri` outside `yonder/` and `tools/fixtures/`),
+//! propagating transitive `fixture -> fixture` calls, splitting unreached
+//! scripts into `yonder` (named by `yonder/`) and `zero` (zero callers), and
+//! holding both `orphans` and `zero` beneath ceilings that only fall.
+//!
+//!   orphan_meter_census selftest
+//!   orphan_meter_census census LIST [ROOT]
+//!   orphan_meter_census check TABLE LIST [ROOT]
+//!   orphan_meter_census emit TABLE STAMP LIST [ROOT]
+//!
+//! Pure TAME Rye: fixed static tables, zero recursion, zero `-lc`, <= 80 cols.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Dir = std.Io.Dir;
+
+pub const version = "20261205.184200";
+const nl: u8 = 10;
+const tab: u8 = 9;
+const ws = [_]u8{ 32, 9, 13 };
+const read_cap: usize = 4 << 20;
+const format_name = "orphan-meter-census-v1";
+const max_fixtures: usize = 2048;
+const hash_cap: usize = 4096;
+const max_edges: usize = 8192;
+const max_base: usize = 96;
+const empty_slot: u16 = 0xffff;
+
+const Counts = struct {
+    fixtures: u32 = 0,
+    live: u32 = 0,
+    orphans: u32 = 0,
+    yonder: u32 = 0,
+    zero: u32 = 0,
+};
+
+const Table = struct {
+    first: Counts = .{},
+    ceil_orphans: u32 = 0,
+    ceil_zero: u32 = 0,
+    has_first: bool = false,
+};
+
+const Edge = struct {
+    from: u16 = 0,
+    to: u16 = 0,
+};
+
+const Meter = struct {
+    bases: [max_fixtures][max_base]u8 = undefined,
+    blens: [max_fixtures]u8 = @splat(0),
+    n_fix: usize = 0,
+    slots: [hash_cap]u16 = @splat(empty_slot),
+    live: [max_fixtures]bool = @splat(false),
+    yonder: [max_fixtures]bool = @splat(false),
+    edges: [max_edges]Edge = undefined,
+    n_edges: usize = 0,
+
+    fn reset(self: *Meter) void {
+        self.n_fix = 0;
+        self.n_edges = 0;
+        @memset(&self.slots, empty_slot);
+        @memset(&self.live, false);
+        @memset(&self.yonder, false);
+    }
+
+    fn base_slice(self: *const Meter, idx: usize) []const u8 {
+        return self.bases[idx][0..self.blens[idx]];
+    }
+
+    fn fnv(s: []const u8) usize {
+        var h: u64 = 14695981039346656037;
+        for (s) |c| {
+            h ^= c;
+            h *%= 1099511628211;
+        }
+        return @intCast(h & (hash_cap - 1));
+    }
+
+    fn find(self: *const Meter, base: []const u8) ?u16 {
+        var pos = fnv(base);
+        var probes: usize = 0;
+        while (probes < hash_cap) : (probes += 1) {
+            const s = self.slots[pos];
+            if (s == empty_slot) return null;
+            if (std.mem.eql(u8, self.base_slice(s), base)) return s;
+            pos = (pos + 1) & (hash_cap - 1);
+        }
+        return null;
+    }
+
+    fn add_fixture(self: *Meter, base: []const u8) !u16 {
+        if (self.find(base)) |idx| return idx;
+        if (self.n_fix >= max_fixtures or base.len > max_base) {
+            return error.TooManyFixtures;
+        }
+        const idx: u16 = @intCast(self.n_fix);
+        @memcpy(self.bases[idx][0..base.len], base);
+        self.blens[idx] = @intCast(base.len);
+        self.n_fix += 1;
+        var pos = fnv(base);
+        var probes: usize = 0;
+        while (probes < hash_cap) : (probes += 1) {
+            if (self.slots[pos] == empty_slot) {
+                self.slots[pos] = idx;
+                // invariant: inserted index is strictly below n_fix.
+                assert(idx < self.n_fix);
+                return idx;
+            }
+            pos = (pos + 1) & (hash_cap - 1);
+        }
+        return error.HashFull;
+    }
+
+    fn add_edge(self: *Meter, from: u16, to: u16) void {
+        if (from == to or self.n_edges >= max_edges) return;
+        self.edges[self.n_edges] = .{ .from = from, .to = to };
+        self.n_edges += 1;
+    }
+
+    /// Scans `text` once for `<name>.sh` tokens and records live, yonder, or
+    /// fixture->fixture hits in O(|text|) time.
+    fn scan_tokens(
+        self: *Meter,
+        text: []const u8,
+        mode: enum { live_caller, yonder_caller, fixture_caller },
+        self_idx: u16,
+    ) void {
+        if (text.len < 4) return;
+        var i: usize = 0;
+        while (i + 3 <= text.len) : (i += 1) {
+            if (text[i] == '.' and text[i + 1] == 's' and text[i + 2] == 'h') {
+                const after_ok = (i + 3 == text.len) or
+                    !is_tok_char(text[i + 3]);
+                if (!after_ok) continue;
+                var start = i;
+                while (start > 0 and is_tok_char(text[start - 1])) : (
+                    start -= 1
+                ) {}
+                const tok = text[start .. i + 3];
+                if (self.find(tok)) |hit| {
+                    switch (mode) {
+                        .live_caller => self.live[hit] = true,
+                        .yonder_caller => self.yonder[hit] = true,
+                        .fixture_caller => self.add_edge(self_idx, hit),
+                    }
+                }
+            }
+        }
+        // invariant: scanned entire caller buffer.
+        assert(i + 3 > text.len);
+    }
+
+    /// Bounded BFS propagating `live` across `fixture -> fixture` calls.
+    fn close_and_count(self: *Meter) Counts {
+        var queue: [max_fixtures]u16 = undefined;
+        var qh: usize = 0;
+        var qt: usize = 0;
+        var i: usize = 0;
+        while (i < self.n_fix) : (i += 1) {
+            if (self.live[i]) {
+                queue[qt] = @intCast(i);
+                qt += 1;
+            }
+        }
+        while (qh < qt) : (qh += 1) {
+            const cur = queue[qh];
+            var e: usize = 0;
+            while (e < self.n_edges) : (e += 1) {
+                if (self.edges[e].from == cur) {
+                    const nxt = self.edges[e].to;
+                    if (!self.live[nxt]) {
+                        self.live[nxt] = true;
+                        queue[qt] = nxt;
+                        qt += 1;
+                    }
+                }
+            }
+        }
+        var c = Counts{ .fixtures = @intCast(self.n_fix) };
+        var k: usize = 0;
+        while (k < self.n_fix) : (k += 1) {
+            if (self.live[k]) {
+                c.live += 1;
+            } else {
+                c.orphans += 1;
+                if (self.yonder[k]) c.yonder += 1 else c.zero += 1;
+            }
+        }
+        // invariant: live + orphans == fixtures and yonder + zero == orphans.
+        assert(c.live + c.orphans == c.fixtures);
+        assert(c.yonder + c.zero == c.orphans);
+        return c;
+    }
+};
+
+fn is_tok_char(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.';
+}
+
+fn basename_of(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| return path[s + 1 ..];
+    return path;
+}
+
+fn is_live_caller_path(path: []const u8) bool {
+    if (std.mem.startsWith(u8, path, "yonder/")) return false;
+    if (std.mem.startsWith(u8, path, "tools/fixtures/")) return false;
+    if (std.mem.eql(u8, path, "modules/fusion/orphan_meter_census.rye") or
+        std.mem.eql(u8, path, "modules/fusion/orphan_meter_census.kyri") or
+        std.mem.eql(u8, path, "tools/fusion/orphan_meter_census_witness.rish"))
+    {
+        return false;
+    }
+    if (std.mem.eql(u8, path, "tools/witness/registry.kyri")) return true;
+    const exts = [_][]const u8{
+        ".rish", ".rye", ".sh", ".glow", ".brix", ".nix",
+    };
+    for (exts) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return true;
+    }
+    return false;
+}
+
+fn parse_table(text: []const u8, t: *Table) error{BadTable}!void {
+    t.* = .{};
+    var seen_fmt = false;
+    var seen_o = false;
+    var seen_z = false;
+    var it = std.mem.splitScalar(u8, text, nl);
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &ws);
+        if (line.len == 0 or line[0] == '#') continue;
+        var tok = std.mem.tokenizeAny(u8, line, &[_]u8{ 32, tab });
+        const verb = tok.next() orelse continue;
+        if (std.mem.eql(u8, verb, "format")) {
+            const v = tok.next() orelse return error.BadTable;
+            if (!std.mem.eql(u8, v, format_name)) return error.BadTable;
+            seen_fmt = true;
+        } else if (std.mem.eql(u8, verb, "stamp") or
+            std.mem.eql(u8, verb, "voice"))
+        {
+            _ = tok.next() orelse return error.BadTable;
+        } else if (std.mem.eql(u8, verb, "first-reading")) {
+            if (!std.mem.eql(u8, tok.next() orelse "", "fixtures"))
+                return error.BadTable;
+            t.first.fixtures = std.fmt.parseInt(
+                u32,
+                tok.next() orelse "",
+                10,
+            ) catch return error.BadTable;
+            if (!std.mem.eql(u8, tok.next() orelse "", "live"))
+                return error.BadTable;
+            t.first.live = std.fmt.parseInt(
+                u32,
+                tok.next() orelse "",
+                10,
+            ) catch return error.BadTable;
+            if (!std.mem.eql(u8, tok.next() orelse "", "orphans"))
+                return error.BadTable;
+            t.first.orphans = std.fmt.parseInt(
+                u32,
+                tok.next() orelse "",
+                10,
+            ) catch return error.BadTable;
+            if (!std.mem.eql(u8, tok.next() orelse "", "yonder"))
+                return error.BadTable;
+            t.first.yonder = std.fmt.parseInt(
+                u32,
+                tok.next() orelse "",
+                10,
+            ) catch return error.BadTable;
+            if (!std.mem.eql(u8, tok.next() orelse "", "zero"))
+                return error.BadTable;
+            t.first.zero = std.fmt.parseInt(
+                u32,
+                tok.next() orelse "",
+                10,
+            ) catch return error.BadTable;
+            t.has_first = true;
+        } else if (std.mem.eql(u8, verb, "ceiling")) {
+            const k = tok.next() orelse return error.BadTable;
+            const n = std.fmt.parseInt(u32, tok.next() orelse "", 10) catch
+                return error.BadTable;
+            if (std.mem.eql(u8, k, "orphans")) {
+                t.ceil_orphans = n;
+                seen_o = true;
+            } else if (std.mem.eql(u8, k, "zero")) {
+                t.ceil_zero = n;
+                seen_z = true;
+            } else return error.BadTable;
+        } else {
+            return error.BadTable;
+        }
+        if (tok.next() != null) return error.BadTable;
+    }
+    if (!seen_fmt or !t.has_first or !seen_o or !seen_z) return error.BadTable;
+}
+
+fn read_rel(
+    io: std.Io,
+    a: std.mem.Allocator,
+    root_dir: []const u8,
+    rel: []const u8,
+) ?[]const u8 {
+    const full = std.fmt.allocPrint(a, "{s}/{s}", .{ root_dir, rel }) catch
+        return null;
+    defer a.free(full);
+    return Dir.cwd().readFileAlloc(
+        io,
+        full,
+        a,
+        .limited(read_cap),
+    ) catch null;
+}
+
+fn parse_list_path(raw: []const u8) ?[]const u8 {
+    const line = std.mem.trim(u8, raw, &ws);
+    if (line.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, line, tab)) |idx| {
+        const reg = std.mem.startsWith(u8, line, "100644 ") or
+            std.mem.startsWith(u8, line, "100755 ");
+        if (!reg) return null;
+        return line[idx + 1 ..];
+    }
+    return line;
+}
+
+fn measure_tree(
+    io: std.Io,
+    a: std.mem.Allocator,
+    meter: *Meter,
+    ltxt: []const u8,
+    root_dir: []const u8,
+) !Counts {
+    meter.reset();
+    // Pass 1: register all tracked tools/fixtures/**/*.sh scripts.
+    var it1 = std.mem.splitScalar(u8, ltxt, nl);
+    while (it1.next()) |raw| {
+        const path = parse_list_path(raw) orelse continue;
+        if (std.mem.startsWith(u8, path, "tools/fixtures/") and
+            std.mem.endsWith(u8, path, ".sh"))
+        {
+            _ = try meter.add_fixture(basename_of(path));
+        }
+    }
+    // Pass 2: scan every live executable caller, yonder file, & fixture file.
+    var it2 = std.mem.splitScalar(u8, ltxt, nl);
+    while (it2.next()) |raw| {
+        const path = parse_list_path(raw) orelse continue;
+        if (std.mem.startsWith(u8, path, "tools/fixtures/") and
+            std.mem.endsWith(u8, path, ".sh"))
+        {
+            const idx = meter.find(basename_of(path)) orelse continue;
+            if (read_rel(io, a, root_dir, path)) |body| {
+                defer a.free(body);
+                meter.scan_tokens(body, .fixture_caller, idx);
+            }
+        } else if (std.mem.startsWith(u8, path, "yonder/")) {
+            if (read_rel(io, a, root_dir, path)) |body| {
+                defer a.free(body);
+                meter.scan_tokens(body, .yonder_caller, 0);
+            }
+        } else if (is_live_caller_path(path)) {
+            if (read_rel(io, a, root_dir, path)) |body| {
+                defer a.free(body);
+                meter.scan_tokens(body, .live_caller, 0);
+            }
+        }
+    }
+    return meter.close_and_count();
+}
+
+var global_meter: Meter = .{};
+
+fn run_selftest() !u32 {
+    global_meter.reset();
+    const f_live = try global_meter.add_fixture("a_live.sh");
+    const f_help = try global_meter.add_fixture("b_helper.sh");
+    _ = try global_meter.add_fixture("c_yonder.sh");
+    _ = try global_meter.add_fixture("d_zero.sh");
+    global_meter.scan_tokens("sh tools/fixtures/a/a_live.sh", .live_caller, 0);
+    global_meter.scan_tokens(
+        "sh tools/fixtures/b/b_helper.sh",
+        .fixture_caller,
+        f_live,
+    );
+    global_meter.scan_tokens(
+        "sh tools/fixtures/c/c_yonder.sh",
+        .yonder_caller,
+        0,
+    );
+    // Token boundary: a_live.shx must not match a_live.sh.
+    global_meter.scan_tokens("d_zero.shx", .live_caller, 0);
+    const c = global_meter.close_and_count();
+    assert(c.fixtures == 4 and c.live == 2 and c.orphans == 2);
+    assert(c.yonder == 1 and c.zero == 1 and global_meter.live[f_help]);
+
+    var t: Table = undefined;
+    try parse_table(
+        "format orphan-meter-census-v1\nstamp 20261205.184200\nvoice Kyri\n" ++
+            "first-reading fixtures 4 live 2 orphans 2 yonder 1 zero 1\n" ++
+            "ceiling orphans 2\nceiling zero 1\n",
+        &t,
+    );
+    assert(t.ceil_orphans == 2 and t.ceil_zero == 1);
+    if (parse_table("format wrong\n", &t)) |_| {
+        return error.BadTableAccepted;
+    } else |err| assert(err == error.BadTable);
+    assert(is_live_caller_path("tools/witness/registry.kyri"));
+    assert(!is_live_caller_path("yonder/old.rish"));
+    assert(!is_live_caller_path("tools/fixtures/a/x.sh"));
+    return 10;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "selftest")) {
+        const n = try run_selftest();
+        print("GREEN: orphan_meter_census selftest -- {d} checks passed.{c}", .{
+            n, nl,
+        });
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "census") and args.len >= 3) {
+        const root_dir = if (args.len >= 4) args[3] else ".";
+        const ltxt = Dir.cwd().readFileAlloc(
+            init.io,
+            args[2],
+            garden,
+            .limited(read_cap),
+        ) catch return 2;
+        const c = try measure_tree(
+            init.io,
+            garden,
+            &global_meter,
+            ltxt,
+            root_dir,
+        );
+        print("CENSUS: orphan_meter -- fixtures={d} live={d} orphans={d} " ++
+            "(yonder={d} zero={d}).{c}", .{
+            c.fixtures, c.live, c.orphans, c.yonder, c.zero, nl,
+        });
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "check") and args.len >= 4) {
+        const root_dir = if (args.len >= 5) args[4] else ".";
+        const ttxt = Dir.cwd().readFileAlloc(
+            init.io,
+            args[2],
+            garden,
+            .limited(read_cap),
+        ) catch return 2;
+        var t: Table = undefined;
+        parse_table(ttxt, &t) catch {
+            print("REFUSED BadTable path={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        const ltxt = Dir.cwd().readFileAlloc(
+            init.io,
+            args[3],
+            garden,
+            .limited(read_cap),
+        ) catch return 2;
+        const c = try measure_tree(
+            init.io,
+            garden,
+            &global_meter,
+            ltxt,
+            root_dir,
+        );
+        var red = false;
+        if (c.orphans > t.ceil_orphans) {
+            print("REFUSED OrphansRose now={d} ceiling={d}{c}", .{
+                c.orphans, t.ceil_orphans, nl,
+            });
+            red = true;
+        }
+        if (c.zero > t.ceil_zero) {
+            print("REFUSED ZeroCallersRose now={d} ceiling={d}{c}", .{
+                c.zero, t.ceil_zero, nl,
+            });
+            red = true;
+        }
+        if (red) return 1;
+        print("GREEN: orphan_meter_census -- fixtures={d} live={d} " ++
+            "orphans={d} (yonder={d} zero={d}, ceiling {d}/{d}).{c}", .{
+            c.fixtures, c.live, c.orphans, c.yonder, c.zero,
+            t.ceil_orphans, t.ceil_zero, nl,
+        });
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "emit") and args.len >= 5) {
+        const tbl_path = args[2];
+        const stamp = args[3];
+        const list_path = args[4];
+        const root_dir = if (args.len >= 6) args[5] else ".";
+        const ltxt = Dir.cwd().readFileAlloc(
+            init.io,
+            list_path,
+            garden,
+            .limited(read_cap),
+        ) catch return 2;
+        const c = try measure_tree(
+            init.io,
+            garden,
+            &global_meter,
+            ltxt,
+            root_dir,
+        );
+        var first = c;
+        if (Dir.cwd().readFileAlloc(
+            init.io,
+            tbl_path,
+            garden,
+            .limited(read_cap),
+        )) |old_txt| {
+            var old_t: Table = undefined;
+            parse_table(old_txt, &old_t) catch {
+                print("REFUSED BadTable path={s}{c}", .{ tbl_path, nl });
+                return 1;
+            };
+            if (c.orphans > old_t.ceil_orphans or c.zero > old_t.ceil_zero) {
+                print("REFUSED CeilingRose orphans={d}/{d} zero={d}/{d}{c}", .{
+                    c.orphans, old_t.ceil_orphans, c.zero, old_t.ceil_zero, nl,
+                });
+                return 1;
+            }
+            first = old_t.first;
+        } else |_| {}
+        var out_buf: [4096]u8 = undefined;
+        const out = std.fmt.bufPrint(
+            &out_buf,
+            "format {s}\nstamp {s}\nvoice Kyri\n" ++
+                "# Orphan meter census over tools/fixtures/*.sh.\n" ++
+                "# Counts fixture scripts reached from live code\n" ++
+                "# and holds orphans and zero to falling ceilings.\n" ++
+                "first-reading fixtures {d} live {d} orphans {d} " ++
+                "yonder {d} zero {d}\n" ++
+                "ceiling orphans {d}\nceiling zero {d}\n",
+            .{
+                format_name, stamp,
+                first.fixtures, first.live, first.orphans,
+                first.yonder, first.zero,
+                c.orphans, c.zero,
+            },
+        ) catch return 1;
+        Dir.cwd().writeFile(
+            init.io,
+            .{ .sub_path = tbl_path, .data = out },
+        ) catch return 1;
+        print("GREEN: orphan_meter_census emit -- fixtures={d} live={d} " ++
+            "orphans={d} (yonder={d} zero={d}) written to {s}.{c}", .{
+            c.fixtures, c.live, c.orphans, c.yonder, c.zero, tbl_path, nl,
+        });
+        return 0;
+    }
+    print("usage: orphan_meter_census [selftest | census L [R] | " ++
+        "check T L [R] | emit T S L [R]]{c}", .{nl});
+    return 2;
+}

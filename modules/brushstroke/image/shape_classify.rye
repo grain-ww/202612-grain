@@ -1,0 +1,595 @@
+//! image/shape_classify.rye -- NAME an unknown
+//! shape by the CLOSEST of a labeled set of
+//! template fingerprints: argmin over
+//! shape_match's distance, the payoff that
+//! closes the loop hu_moments -> shape_match ->
+//! classify.
+//!
+//! Chapter G (Open Media Primitives) --
+//! hu_moments reads a component's seven Hu
+//! invariant moments (the fingerprint stable
+//! under rotation, translation, scale).
+//! shape_match reads the DISTANCE between two
+//! fingerprints. This rung reads the CHOICE:
+//! given an unknown mark's Hu set and a small
+//! library of named templates, it names the
+//! class of the closest one.
+//!
+//! The choice is a plain argmin with an honest
+//! MARGIN. Ties broken by earliest template
+//! (deterministic). Returns winning index,
+//! class_id, distance, and margin (gap to
+//! second-closest). Wide margin = confident;
+//! thin margin = two near-equal candidates.
+//!
+//! Two classifiers: `classify` uses
+//! reflection-INVARIANT metric (a mark and its
+//! mirror read as one class); `classify_oriented`
+//! uses chirality-SENSITIVE metric (the mirror
+//! is a different class). The decisive crux:
+//! with a chiral template AND its mirror both in
+//! the library, the blind classifier reads
+//! mirror as indistinguishable from either,
+//! while the oriented one names the correct
+//! handed class.
+//!
+//! Compose not braid. Owns only the argmin and
+//! margin scan. shape_match owns the metric;
+//! hu_moments owns the fingerprints; label owns
+//! the LabelMap. No pixels read, no image
+//! written, no codec or color. Template set
+//! bounded by shape_classify_max_templates
+//! (256). Empty refuses EmptyTemplates,
+//! over-long refuses TooManyTemplates.
+//! No network, no key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/shape_classify.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const qoi = @import("qoi.rye");
+const label = @import("label.rye");
+const hu_moments =
+    @import("hu_moments.rye");
+const shape_match =
+    @import("shape_match.rye");
+
+pub const shape_classify_version =
+    "20260818.182326";
+
+pub const ShapeClassifyError = error{
+    EmptyTemplates,
+    TooManyTemplates,
+};
+
+/// Max template library size for one scan.
+pub const shape_classify_max_templates: u32 =
+    256;
+
+/// One named template: a class_id the caller
+/// assigns and the Hu fingerprint.
+pub const Template = struct {
+    class_id: u32 = 0,
+    hu: hu_moments.HuSet = .{},
+};
+
+/// Classification result: winning template,
+/// distance, and margin to runner-up.
+pub const Match = struct {
+    index: u32 = 0,
+    class_id: u32 = 0,
+    distance: f64 = 0,
+    margin: f64 = 0,
+};
+
+/// Distance under chosen metric.
+fn metric(
+    a: hu_moments.HuSet,
+    b: hu_moments.HuSet,
+    oriented: bool,
+) f64 {
+    const d = if (oriented)
+        shape_match.shape_distance_oriented(a, b)
+    else
+        shape_match.shape_distance(a, b);
+    // invariant: distance is non-negative.
+    assert(d >= 0.0);
+    return d;
+}
+
+/// Nearest-template choice: scan library for
+/// smallest distance, track second for margin.
+fn nearest(
+    unknown: hu_moments.HuSet,
+    templates: []const Template,
+    oriented: bool,
+) !Match {
+    // invariant: need at least one template.
+    if (templates.len == 0)
+        return error.EmptyTemplates;
+    // invariant: within named ceiling.
+    if (templates.len >
+        @as(usize,
+            shape_classify_max_templates))
+        return error.TooManyTemplates;
+
+    var best_i: u32 = 0;
+    var best_d: f64 = metric(
+        unknown, templates[0].hu, oriented,
+    );
+    var second_d: f64 = std.math.inf(f64);
+
+    var k: u32 = 1;
+    while (k < @as(
+        u32, @intCast(templates.len),
+    )) : (k += 1) {
+        const d = metric(
+            unknown, templates[k].hu, oriented,
+        );
+        if (d < best_d) {
+            second_d = best_d;
+            best_d = d;
+            best_i = k;
+        } else if (d < second_d) {
+            second_d = d;
+        }
+    }
+
+    // invariant: winner names real template.
+    assert(best_i < @as(
+        u32, @intCast(templates.len),
+    ));
+    // invariant: runner-up >= winner.
+    assert(second_d >= best_d);
+
+    const margin: f64 =
+        if (std.math.isFinite(second_d))
+            second_d - best_d
+        else
+            0.0;
+    // invariant: margin non-negative.
+    assert(margin >= 0.0);
+
+    return Match{
+        .index = best_i,
+        .class_id =
+            templates[best_i].class_id,
+        .distance = best_d,
+        .margin = margin,
+    };
+}
+
+/// Reflection-INVARIANT nearest template.
+pub fn classify(
+    unknown: hu_moments.HuSet,
+    templates: []const Template,
+) !Match {
+    return nearest(
+        unknown, templates, false,
+    );
+}
+
+/// Chirality-SENSITIVE nearest template.
+pub fn classify_oriented(
+    unknown: hu_moments.HuSet,
+    templates: []const Template,
+) !Match {
+    return nearest(
+        unknown, templates, true,
+    );
+}
+
+// --- selftest: recognition among decoys,
+//     margin, exact-template zero,
+//     oriented-vs-blind chirality crux,
+//     refusals, determinism.
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: real extent within ceiling.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 =
+        @as(u64, w) * @as(u64, h);
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+) void {
+    // invariant: inside buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// True when foreground pixel at (x, y).
+fn is_set(
+    img: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) bool {
+    // invariant: inside buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    return img.pixels[(@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4] >= 128;
+}
+
+/// Paint a filled scalene right triangle at
+/// (ox,oy): horizontal leg 13, vertical leg 7.
+fn paint_chiral(
+    img: *qoi.Pixmap,
+    ox: u32,
+    oy: u32,
+) void {
+    var k: u32 = 0;
+    while (k < 7) : (k += 1) {
+        const row_w: u32 = 13 - 2 * k;
+        var x: u32 = 0;
+        while (x < row_w) : (x += 1)
+            set_dot(img, ox + x, oy + k);
+    }
+}
+
+/// Rotate src 90 degrees clockwise.
+fn rotate90_cw(
+    garden: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    const sw: u32 = src.width;
+    const sh: u32 = src.height;
+    var dst = try make_canvas(
+        garden, sh, sw, 0,
+    );
+    var dy: u32 = 0;
+    while (dy < dst.height) : (dy += 1) {
+        var dx: u32 = 0;
+        while (dx < dst.width) : (dx += 1) {
+            // invariant: source coord in bounds.
+            assert(dx < sh);
+            assert((sh - 1 - dx) < sh);
+            if (is_set(
+                src, dy, sh - 1 - dx,
+            ))
+                set_dot(&dst, dx, dy);
+        }
+    }
+    return dst;
+}
+
+/// Mirror src left-to-right.
+fn mirror_x(
+    garden: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+) !qoi.Pixmap {
+    const sw: u32 = src.width;
+    const sh: u32 = src.height;
+    var dst = try make_canvas(
+        garden, sw, sh, 0,
+    );
+    var yy: u32 = 0;
+    while (yy < sh) : (yy += 1) {
+        var xx: u32 = 0;
+        while (xx < sw) : (xx += 1) {
+            // invariant: mirrored col in bounds.
+            assert((sw - 1 - xx) < sw);
+            if (is_set(
+                src, sw - 1 - xx, yy,
+            ))
+                set_dot(&dst, xx, yy);
+        }
+    }
+    return dst;
+}
+
+/// Scale src up by integer factor.
+fn upscale(
+    garden: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    factor: u32,
+) !qoi.Pixmap {
+    // invariant: real magnification >= 2x.
+    assert(factor >= 2);
+    var dst = try make_canvas(
+        garden,
+        src.width * factor,
+        src.height * factor,
+        0,
+    );
+    var yy: u32 = 0;
+    while (yy < src.height) : (yy += 1) {
+        var xx: u32 = 0;
+        while (xx < src.width) : (xx += 1) {
+            if (!is_set(src, xx, yy)) continue;
+            var by: u32 = 0;
+            while (by < factor) : (by += 1) {
+                var bx: u32 = 0;
+                while (bx < factor) : (bx += 1)
+                    set_dot(
+                        &dst,
+                        xx * factor + bx,
+                        yy * factor + by,
+                    );
+            }
+        }
+    }
+    return dst;
+}
+
+/// Hu invariants of single-component image.
+fn hu_of_image(
+    garden: std.mem.Allocator,
+    img: *const qoi.Pixmap,
+) !hu_moments.HuSet {
+    const map =
+        try label.label_components(garden, img);
+    // invariant: exactly one component.
+    assert(map.count == 1);
+    const sets =
+        try hu_moments.hu_moments(garden, &map);
+    return sets[0];
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    // Four template classes: chiral triangle,
+    // symmetric plus, solid block, L-shape.
+    var tri = try make_canvas(
+        garden, 17, 11, 0,
+    );
+    paint_chiral(&tri, 2, 2);
+    const hu_tri =
+        try hu_of_image(garden, &tri);
+
+    var plus = try make_canvas(
+        garden, 7, 7, 0,
+    );
+    set_dot(&plus, 3, 1);
+    set_dot(&plus, 3, 2);
+    set_dot(&plus, 1, 3);
+    set_dot(&plus, 2, 3);
+    set_dot(&plus, 3, 3);
+    set_dot(&plus, 4, 3);
+    set_dot(&plus, 5, 3);
+    set_dot(&plus, 3, 4);
+    set_dot(&plus, 3, 5);
+    const hu_plus =
+        try hu_of_image(garden, &plus);
+
+    var block = try make_canvas(
+        garden, 8, 8, 0,
+    );
+    var by: u32 = 1;
+    while (by < 7) : (by += 1) {
+        var bx: u32 = 1;
+        while (bx < 7) : (bx += 1)
+            set_dot(&block, bx, by);
+    }
+    const hu_block =
+        try hu_of_image(garden, &block);
+
+    var el = try make_canvas(
+        garden, 8, 8, 0,
+    );
+    var ey: u32 = 1;
+    while (ey < 7) : (ey += 1)
+        set_dot(&el, 1, ey);
+    var ex: u32 = 2;
+    while (ex < 6) : (ex += 1)
+        set_dot(&el, ex, 6);
+    const hu_el =
+        try hu_of_image(garden, &el);
+
+    const library = [_]Template{
+        .{ .class_id = 10, .hu = hu_tri },
+        .{ .class_id = 20, .hu = hu_plus },
+        .{ .class_id = 30, .hu = hu_block },
+        .{ .class_id = 40, .hu = hu_el },
+    };
+
+    // --- RECOGNITION AMONG DECOYS: triangle
+    //     rotated 90, mirrored, scaled 4x
+    //     names class 10 with wide margin -----
+    const rot = try rotate90_cw(garden, &tri);
+    const mir = try mirror_x(garden, &rot);
+    const big = try upscale(garden, &mir, 4);
+    const hu_unknown =
+        try hu_of_image(garden, &big);
+
+    const m = try classify(
+        hu_unknown, &library,
+    );
+    if (m.class_id != 10)
+        return error.TriangleNotRecognized;
+    if (m.index != 0)
+        return error.WrongTemplateIndex;
+    if (!(m.distance < 0.2))
+        return error.RecognizedDistanceTooLarge;
+    if (!(m.margin > m.distance * 10.0))
+        return error.MarginTooThin;
+    if (!(m.margin > 1.0))
+        return error.MarginNotConfident;
+
+    // --- EXACT-TEMPLATE ZERO: L reads dist 0,
+    //     wide margin -------------------------
+    const ml = try classify(
+        hu_el, &library,
+    );
+    if (ml.class_id != 40)
+        return error.LNotItself;
+    if (ml.distance != 0.0)
+        return error.ExactTemplateNotZero;
+    if (!(ml.margin > 1.0))
+        return error.LMarginNotConfident;
+
+    // --- THIN MARGIN: plus and block are
+    //     near-twins to Hu, margin < 0.5 ------
+    const mp = try classify(
+        hu_plus, &library,
+    );
+    if (mp.class_id != 20)
+        return error.PlusNotItself;
+    if (mp.distance != 0.0)
+        return error.PlusExactNotZero;
+    if (!(mp.margin > 0.0))
+        return error.PlusMarginNotPositive;
+    if (!(mp.margin < 0.5))
+        return error.PlusMarginNotThin;
+
+    // --- SINGLE TEMPLATE: always wins,
+    //     margin honestly zero ----------------
+    const one = [_]Template{
+        .{ .class_id = 99, .hu = hu_block },
+    };
+    const ms = try classify(
+        hu_tri, &one,
+    );
+    if (ms.class_id != 99)
+        return error.SingleNotChosen;
+    if (ms.margin != 0.0)
+        return error.SingleMarginNotZero;
+
+    // --- ORIENTED-vs-BLIND CHIRALITY CRUX:
+    //     chiral shape + mirror as two classes;
+    //     blind reads indistinguishable,
+    //     oriented names correct hand ----------
+    const tri_mirror =
+        try mirror_x(garden, &tri);
+    const hu_tri_mirror =
+        try hu_of_image(garden, &tri_mirror);
+    const handed = [_]Template{
+        .{ .class_id = 100, .hu = hu_tri },
+        .{
+            .class_id = 101,
+            .hu = hu_tri_mirror,
+        },
+    };
+
+    const blind = try classify(
+        hu_tri_mirror, &handed,
+    );
+    if (!(blind.distance < 0.00000001) or
+        !(blind.margin < 0.00000001))
+        return error
+            .BlindSeparatedHandedness;
+
+    const seen = try classify_oriented(
+        hu_tri_mirror, &handed,
+    );
+    if (seen.class_id != 101)
+        return error.OrientedWrongHand;
+    if (seen.index != 1)
+        return error.OrientedWrongIndex;
+    if (!(seen.distance < 0.2))
+        return error.OrientedMatchTooFar;
+    if (!(seen.margin > 0.2))
+        return error.OrientedMarginTooThin;
+
+    // --- DETERMINISM -------------------------
+    const d1 = try classify(
+        hu_unknown, &library,
+    );
+    const d2 = try classify(
+        hu_unknown, &library,
+    );
+    if (d1.class_id != d2.class_id or
+        d1.index != d2.index or
+        d1.distance != d2.distance or
+        d1.margin != d2.margin)
+    {
+        return error
+            .ClassifyNotDeterministic;
+    }
+
+    // --- REFUSALS ----------------------------
+    const empty = [_]Template{};
+    if (classify(hu_tri, &empty)) |_|
+        return error.EmptyNotRefused
+    else |err| {
+        if (err != error.EmptyTemplates)
+            return error.WrongEmptyError;
+    }
+
+    const over = try garden.alloc(
+        Template,
+        @as(usize,
+            shape_classify_max_templates) + 1,
+    );
+    var oi: usize = 0;
+    while (oi < over.len) : (oi += 1)
+        over[oi] = Template{
+            .class_id = 0,
+            .hu = hu_block,
+        };
+    if (classify(hu_tri, over)) |_|
+        return error.OverLongNotRefused
+    else |err| {
+        if (err != error.TooManyTemplates)
+            return error.WrongOverLongError;
+    }
+
+    print("GREEN image-shape-classify: " ++
+        "NAME unknown shape by CLOSEST " ++
+        "template; recognition among " ++
+        "decoys (rotated+mirrored+" ++
+        "scaled triangle names class " ++
+        "10 wide margin); exact-template" ++
+        " zero; thin margin honest; " ++
+        "oriented-vs-blind chirality " ++
+        "crux; single template; " ++
+        "refusals proven; deterministic" ++
+        "\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args =
+        try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and
+        std.mem.eql(u8, args[1], "selftest"))
+    {
+        return run_selftest(garden);
+    }
+    print("usage: shape_classify" ++
+        " selftest\n", .{});
+    return 1;
+}

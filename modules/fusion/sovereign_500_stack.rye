@@ -1,0 +1,705 @@
+//! Sovereign-500 Production Stack Attestor -- HISTORIC MILESTONE BION #500!
+//!
+//! 20261206-193300-est | Capricorn 1240 | Orbit 33 | Bion #500
+//! Ring 1 (`modules/fusion/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Real multi-process Linux integration & Ed25519 + SHA3-256 attestation
+//! orchestrator executing ALL EIGHT Orbit 33 zero-`-lc` Linux kernel
+//! production binaries live on Oregon metal (`35` OS processes total!):
+//!   1. `comlink_tcp_framed_broker` (`SOCK_STREAM` TCP + `TCP_NODELAY` + WAL)
+//!   2. `amphora_unix_ipc_daemon` (`AF_UNIX` + `SO_PEERCRED` + AEAD + WAL)
+//!   3. `pier_doctor` (7 canonical `.kyri` ledgers + Linux kernel `sysinfo`)
+//!   4. `parallel_lane_runner` (8-core atomic multi-threaded witness runner)
+//!   5. `aead_tcp_tunnel` (mutual Ed25519 + X25519 ECDH + ChaCha20-Poly1305)
+//!   6. `shm_ring_ipc` (`mmap(MAP_SHARED)` lock-free SPSC ring, 10k msgs)
+//!   7. `epoll_reactor_server` (Linux `epoll` 8-client non-blocking reactor)
+//!   8. `amphora_sendfile_stream` (`memfd_create` + `F_ADD_SEALS` + `sendfile`)
+//! Computes a deterministic SHA3-256 stack root, signs an Ed25519 receipt,
+//! writes it atomically (`open` -> `write` -> `fsync` -> `rename`), and
+//! verifies the `.kyri` receipt independently from disk!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const stack_version = "20261206.193300";
+pub const milestone_id: u32 = 500;
+pub const stage_count: usize = 8;
+pub const total_os_procs: u32 = 35;
+
+pub const StackError = error{
+    BadArgs,
+    StageCountMismatch,
+    StageExecFailed,
+    StageFailed,
+    BannerMissing,
+    TamperedRoot,
+    TamperedSignature,
+    WrongPubkey,
+    SignatureInvalid,
+    BadHexLength,
+    BadHexChar,
+    MissingReceiptField,
+    BadReceiptFormat,
+    IoWriteFailed,
+    IoReadFailed,
+};
+
+pub const StageSpec = struct {
+    id: u8,
+    name: []const u8,
+    bin_name: []const u8,
+    marker_1: []const u8,
+    marker_2: []const u8,
+};
+
+pub const stage_specs = [stage_count]StageSpec{
+    .{
+        .id = 0,
+        .name = "tcp_broker",
+        .bin_name = "comlink_tcp_framed_broker",
+        .marker_1 = "TCP_BROKER_OK procs=7 frames=96 bytes=10440",
+        .marker_2 = "sha3=a53c2f33e8f853fc",
+    },
+    .{
+        .id = 1,
+        .name = "unix_ipc",
+        .bin_name = "amphora_unix_ipc_daemon",
+        .marker_1 = "UNIX_IPC_OK procs=7 bundles=48",
+        .marker_2 = "root=7149f95d1b4e9189",
+    },
+    .{
+        .id = 2,
+        .name = "pier_doctor",
+        .bin_name = "pier_doctor",
+        .marker_1 = "PIER_DOCTOR_OK bions=",
+        .marker_2 = "parity=1 climbs=0",
+    },
+    .{
+        .id = 3,
+        .name = "lane_runner",
+        .bin_name = "parallel_lane_runner",
+        .marker_1 = "LANE_RUNNER_SELFTEST_OK refusals=8",
+        .marker_2 = "refusals=8",
+    },
+    .{
+        .id = 4,
+        .name = "aead_tunnel",
+        .bin_name = "aead_tcp_tunnel",
+        .marker_1 = "AEAD_TUNNEL_OK procs=4 sessions=2",
+        .marker_2 = "mitm_refused=1 sha3=775d31188cd2d2c0",
+    },
+    .{
+        .id = 5,
+        .name = "shm_ring",
+        .bin_name = "shm_ring_ipc",
+        .marker_1 = "SHM_IPC_OK procs=3 msgs=10000 slots=64",
+        .marker_2 = "sha3=c3fd4a076c400c71",
+    },
+    .{
+        .id = 6,
+        .name = "epoll_reactor",
+        .bin_name = "epoll_reactor_server",
+        .marker_1 = "EPOLL_REACTOR_OK procs=9 clients=8 frames=256",
+        .marker_2 = "leaked=0 sha3=6d188b27d979191a",
+    },
+    .{
+        .id = 7,
+        .name = "memfd_sendfile",
+        .bin_name = "amphora_sendfile_stream",
+        .marker_1 = "SENDFILE_OK procs=2 bytes=2097152",
+        .marker_2 = "sealed_immutable=1",
+    },
+};
+
+pub const StageOutcome = struct {
+    id: u8,
+    exit_code: u8,
+    elapsed_ms: u64,
+    banner_ok: bool,
+};
+
+pub const AttestationReceipt = struct {
+    milestone: u32,
+    stages: u32,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+fn monotonic_ms() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const sec: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const nsec: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return sec * 1000 + nsec / 1_000_000;
+}
+
+pub fn milestone_keypair(label: []const u8) Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("sovereign-500-ed25519-key|");
+    h.update(label);
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub fn compute_stack_root(
+    outcomes: []const StageOutcome,
+) StackError![32]u8 {
+    if (outcomes.len != stage_count) return error.StageCountMismatch;
+    var h = Sha3_256.init(.{});
+    h.update("sovereign-500-stack-v1|");
+    var mb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &mb, milestone_id, .little);
+    h.update(&mb);
+    for (0..stage_count) |i| {
+        const oc = outcomes[i];
+        const sp = stage_specs[i];
+        if (oc.id != sp.id) return error.StageCountMismatch;
+        if (oc.exit_code != 0) return error.StageFailed;
+        if (!oc.banner_ok) return error.BannerMissing;
+        var b: [2]u8 = .{ oc.id, oc.exit_code };
+        h.update(&b);
+        h.update(sp.name);
+        h.update("|");
+        h.update(sp.marker_1);
+        h.update("|");
+        h.update(sp.marker_2);
+        h.update("|");
+    }
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    return root;
+}
+
+pub fn sign_receipt(
+    outcomes: []const StageOutcome,
+    kp: Ed25519.KeyPair,
+) StackError!AttestationReceipt {
+    const root = try compute_stack_root(outcomes);
+    const sig = kp.sign(&root, null) catch unreachable;
+    return .{
+        .milestone = milestone_id,
+        .stages = @intCast(stage_count),
+        .root = root,
+        .pubkey = kp.public_key.toBytes(),
+        .sig = sig.toBytes(),
+    };
+}
+
+pub fn verify_receipt(r: *const AttestationReceipt) StackError!void {
+    if (r.milestone != milestone_id) return error.BadReceiptFormat;
+    if (r.stages != stage_count) return error.StageCountMismatch;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch {
+        return error.SignatureInvalid;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.SignatureInvalid;
+}
+
+fn hex_nibble(c: u8) StackError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) StackError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+pub fn format_receipt_kyri(
+    r: *const AttestationReceipt,
+    outcomes: []const StageOutcome,
+    buf: []u8,
+) StackError![]const u8 {
+    if (outcomes.len != stage_count) return error.StageCountMismatch;
+    var rhex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    encode_hex(&r.root, &rhex);
+    encode_hex(&r.pubkey, &phex);
+    encode_hex(&r.sig, &shex);
+
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(
+        buf[pos..],
+        "format sovereign-500-receipt-v1\n" ++
+            "milestone {d}\n" ++
+            "stages {d}\n" ++
+            "procs {d}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{ r.milestone, r.stages, total_os_procs, rhex, phex, shex },
+    ) catch return error.IoWriteFailed;
+    pos += hdr.len;
+
+    for (0..stage_count) |i| {
+        const line = std.fmt.bufPrint(
+            buf[pos..],
+            "stage {s} ok=1 ms={d}\n",
+            .{ stage_specs[i].name, outcomes[i].elapsed_ms },
+        ) catch return error.IoWriteFailed;
+        pos += line.len;
+    }
+    return buf[0..pos];
+}
+
+pub fn parse_receipt_kyri(txt: []const u8) StackError!AttestationReceipt {
+    var saw_fmt = false;
+    var saw_ms = false;
+    var saw_st = false;
+    var saw_root = false;
+    var saw_pk = false;
+    var saw_sig = false;
+    var r = AttestationReceipt{
+        .milestone = 0,
+        .stages = 0,
+        .root = std.mem.zeroes([32]u8),
+        .pubkey = std.mem.zeroes([32]u8),
+        .sig = std.mem.zeroes([64]u8),
+    };
+
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "format sovereign-500-receipt-v1")) {
+            saw_fmt = true;
+        } else if (std.mem.startsWith(u8, line, "milestone ")) {
+            r.milestone = std.fmt.parseInt(u32, line[10..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            saw_ms = true;
+        } else if (std.mem.startsWith(u8, line, "stages ")) {
+            r.stages = std.fmt.parseInt(u32, line[7..], 10) catch {
+                return error.BadReceiptFormat;
+            };
+            saw_st = true;
+        } else if (std.mem.startsWith(u8, line, "root ")) {
+            try decode_hex(line[5..], &r.root);
+            saw_root = true;
+        } else if (std.mem.startsWith(u8, line, "pubkey ")) {
+            try decode_hex(line[7..], &r.pubkey);
+            saw_pk = true;
+        } else if (std.mem.startsWith(u8, line, "sig ")) {
+            try decode_hex(line[4..], &r.sig);
+            saw_sig = true;
+        }
+    }
+    if (!saw_fmt or !saw_ms or !saw_st or !saw_root or !saw_pk or !saw_sig) {
+        return error.MissingReceiptField;
+    }
+    return r;
+}
+
+fn atomic_write_file(path: []const u8, data: []const u8) StackError!void {
+    if (path.len == 0 or path.len > 220) return error.BadArgs;
+    var tbuf: [240]u8 = undefined;
+    var dbuf: [240]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{s}.tmp", .{path}) catch {
+        return error.BadArgs;
+    };
+    if (ts.len + 1 > tbuf.len) return error.BadArgs;
+    tbuf[ts.len] = 0;
+    const tmp: [*:0]const u8 = @ptrCast(tbuf[0..ts.len :0]);
+
+    const ds = std.fmt.bufPrint(&dbuf, "{s}", .{path}) catch {
+        return error.BadArgs;
+    };
+    if (ds.len + 1 > dbuf.len) return error.BadArgs;
+    dbuf[ds.len] = 0;
+    const dst: [*:0]const u8 = @ptrCast(dbuf[0..ds.len :0]);
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const orc = linux.open(tmp, flags, 0o600);
+    if (linux.errno(orc) != .SUCCESS) return error.IoWriteFailed;
+    const fd: i32 = @intCast(orc);
+    var written: usize = 0;
+    while (written < data.len) {
+        const wrc = linux.write(
+            fd,
+            data[written..].ptr,
+            data.len - written,
+        );
+        if (linux.errno(wrc) != .SUCCESS) {
+            _ = linux.close(fd);
+            _ = linux.unlink(tmp);
+            return error.IoWriteFailed;
+        }
+        written += wrc;
+    }
+    const frc = linux.fsync(fd);
+    _ = linux.close(fd);
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoWriteFailed;
+    }
+    const rrc = linux.rename(tmp, dst);
+    if (linux.errno(rrc) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        return error.IoWriteFailed;
+    }
+}
+
+fn run_stage(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    idx: usize,
+    bin_dir: []const u8,
+    work_dir: []const u8,
+) StackError!StageOutcome {
+    const sp = stage_specs[idx];
+    var bbuf: [256]u8 = undefined;
+    var a1buf: [256]u8 = undefined;
+    var a2buf: [256]u8 = undefined;
+    const bin_path = std.fmt.bufPrint(
+        &bbuf,
+        "{s}/{s}",
+        .{ bin_dir, sp.bin_name },
+    ) catch return error.BadArgs;
+
+    var argv_store: [4][]const u8 = .{ bin_path, "", "", "" };
+    var argc: usize = 2;
+    switch (idx) {
+        0 => {
+            const wp = std.fmt.bufPrint(
+                &a1buf,
+                "{s}/tcp_wal.bin",
+                .{work_dir},
+            ) catch return error.BadArgs;
+            argv_store[1] = "--broker";
+            argv_store[2] = wp;
+            argc = 3;
+        },
+        1 => {
+            const sk = std.fmt.bufPrint(
+                &a1buf,
+                "{s}/ipc.sock",
+                .{work_dir},
+            ) catch return error.BadArgs;
+            const wp = std.fmt.bufPrint(
+                &a2buf,
+                "{s}/ipc_wal.bin",
+                .{work_dir},
+            ) catch return error.BadArgs;
+            argv_store[1] = "--daemon";
+            argv_store[2] = sk;
+            argv_store[3] = wp;
+            argc = 4;
+        },
+        2 => {
+            argv_store[1] = "check";
+            argv_store[2] = ".";
+            argc = 3;
+        },
+        3 => {
+            argv_store[1] = "selftest";
+            argc = 2;
+        },
+        4 => {
+            argv_store[1] = "--tunnel";
+            argc = 2;
+        },
+        5 => {
+            const spath = std.fmt.bufPrint(
+                &a1buf,
+                "{s}/caravan.shm",
+                .{work_dir},
+            ) catch return error.BadArgs;
+            argv_store[1] = "--bench";
+            argv_store[2] = spath;
+            argv_store[3] = "10000";
+            argc = 4;
+        },
+        6 => {
+            argv_store[1] = "--reactor";
+            argc = 2;
+        },
+        7 => {
+            argv_store[1] = "--stream";
+            argv_store[2] = "2097152";
+            argc = 3;
+        },
+        else => return error.BadArgs,
+    }
+
+    const t0 = monotonic_ms();
+    const res = std.process.run(garden, io, .{
+        .argv = argv_store[0..argc],
+        .stdout_limit = .limited(16 * 1024),
+        .stderr_limit = .limited(32 * 1024),
+    }) catch return error.StageExecFailed;
+    const dt = monotonic_ms() -| t0;
+    const code: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 127,
+    };
+    if (code != 0) return error.StageFailed;
+    const m1 = std.mem.indexOf(u8, res.stderr, sp.marker_1) != null;
+    const m2 = std.mem.indexOf(u8, res.stderr, sp.marker_2) != null;
+    if (!m1 or !m2) return error.BannerMissing;
+    return .{
+        .id = sp.id,
+        .exit_code = code,
+        .elapsed_ms = dt,
+        .banner_ok = true,
+    };
+}
+
+pub fn run_attest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    bin_dir: []const u8,
+    work_dir: []const u8,
+    receipt_path: []const u8,
+) StackError!void {
+    if (bin_dir.len == 0 or work_dir.len == 0 or receipt_path.len == 0) {
+        return error.BadArgs;
+    }
+    var outcomes: [stage_count]StageOutcome = undefined;
+    const w0 = monotonic_ms();
+    for (0..stage_count) |i| {
+        outcomes[i] = try run_stage(io, garden, i, bin_dir, work_dir);
+    }
+    const wall = monotonic_ms() -| w0;
+
+    const kp = milestone_keypair("sovereign-500-prod-attest");
+    const rec = try sign_receipt(&outcomes, kp);
+    try verify_receipt(&rec);
+
+    var rbuf: [2048]u8 = undefined;
+    const ktxt = try format_receipt_kyri(&rec, &outcomes, &rbuf);
+    try atomic_write_file(receipt_path, ktxt);
+
+    // Reload and verify from disk right away!
+    const disk = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        receipt_path,
+        garden,
+        .limited(16 * 1024),
+    ) catch return error.IoReadFailed;
+    const parsed = try parse_receipt_kyri(disk);
+    try verify_receipt(&parsed);
+    if (!std.mem.eql(u8, &parsed.root, &rec.root)) {
+        return error.TamperedRoot;
+    }
+
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "SOVEREIGN_500_OK milestone={d} stages={d} procs={d} sig_ok=1 " ++
+            "root={s} ms={d}\n",
+        .{ milestone_id, stage_count, total_os_procs, rhex[0..16], wall },
+    );
+}
+
+pub fn run_verify_file(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    receipt_path: []const u8,
+) StackError!void {
+    if (receipt_path.len == 0) return error.BadArgs;
+    const txt = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        receipt_path,
+        garden,
+        .limited(16 * 1024),
+    ) catch return error.IoReadFailed;
+    const rec = try parse_receipt_kyri(txt);
+    try verify_receipt(&rec);
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "SOVEREIGN_500_VERIFY_OK milestone={d} stages={d} root={s}\n",
+        .{ rec.milestone, rec.stages, rhex[0..16] },
+    );
+}
+
+fn run_selftest() !void {
+    var ok_oc: [stage_count]StageOutcome = undefined;
+    for (0..stage_count) |i| {
+        ok_oc[i] = .{
+            .id = @intCast(i),
+            .exit_code = 0,
+            .elapsed_ms = 10 + i,
+            .banner_ok = true,
+        };
+    }
+    const kp = milestone_keypair("sovereign-500-prod-attest");
+    const rec = try sign_receipt(&ok_oc, kp);
+    try verify_receipt(&rec);
+
+    var kbuf: [2048]u8 = undefined;
+    const ktxt = try format_receipt_kyri(&rec, &ok_oc, &kbuf);
+    const parsed = try parse_receipt_kyri(ktxt);
+    try verify_receipt(&parsed);
+    assert(std.mem.eql(u8, &parsed.root, &rec.root));
+    assert(std.mem.eql(u8, &parsed.sig, &rec.sig));
+
+    var refusals: u32 = 0;
+
+    // 1. StageCountMismatch (7 stages instead of 8)
+    if (compute_stack_root(ok_oc[0..7])) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.StageCountMismatch);
+        refusals += 1;
+    }
+
+    // 2. StageFailed (exit_code != 0)
+    var bad_ec = ok_oc;
+    bad_ec[3].exit_code = 1;
+    if (compute_stack_root(&bad_ec)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.StageFailed);
+        refusals += 1;
+    }
+
+    // 3. BannerMissing (banner_ok == false)
+    var bad_bn = ok_oc;
+    bad_bn[6].banner_ok = false;
+    if (compute_stack_root(&bad_bn)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.BannerMissing);
+        refusals += 1;
+    }
+
+    // 4. TamperedRoot (1-bit flip in root fails Ed25519 verify)
+    var bad_r = rec;
+    bad_r.root[0] ^= 0x01;
+    if (verify_receipt(&bad_r)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.SignatureInvalid);
+        refusals += 1;
+    }
+
+    // 5. TamperedSignature (1-bit flip in signature fails Ed25519 verify)
+    var bad_s = rec;
+    bad_s.sig[31] ^= 0x80;
+    if (verify_receipt(&bad_s)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.SignatureInvalid);
+        refusals += 1;
+    }
+
+    // 6. WrongPubkey (different Ed25519 key fails verify)
+    const rogue = milestone_keypair("rogue-attacker-key");
+    var bad_pk = rec;
+    bad_pk.pubkey = rogue.public_key.toBytes();
+    if (verify_receipt(&bad_pk)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.SignatureInvalid);
+        refusals += 1;
+    }
+
+    // 7. BadHexLength
+    var tmp32: [32]u8 = undefined;
+    if (decode_hex("deadbeef", &tmp32)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.BadHexLength);
+        refusals += 1;
+    }
+
+    // 8. BadHexChar
+    var badhex: [64]u8 = undefined;
+    @memset(&badhex, 'a');
+    badhex[12] = 'z';
+    if (decode_hex(&badhex, &tmp32)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.BadHexChar);
+        refusals += 1;
+    }
+
+    // 9. MissingReceiptField
+    const partial = "format sovereign-500-receipt-v1\nmilestone 500\n";
+    if (parse_receipt_kyri(partial)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.MissingReceiptField);
+        refusals += 1;
+    }
+
+    // 10. BadReceiptFormat (wrong milestone id)
+    var bad_ms = rec;
+    bad_ms.milestone = 499;
+    if (verify_receipt(&bad_ms)) |_| {
+        return error.SelftestFailed;
+    } else |e| {
+        assert(e == error.BadReceiptFormat);
+        refusals += 1;
+    }
+
+    var rhex: [64]u8 = undefined;
+    encode_hex(&rec.root, &rhex);
+    print(
+        "SOVEREIGN_500_SELFTEST_OK refusals={d} root={s}\n",
+        .{ refusals, rhex[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs\n", .{});
+        std.process.exit(1);
+    }
+
+    if (std.mem.eql(u8, args[1], "selftest") and args.len == 2) {
+        run_selftest() catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "--attest") and args.len == 5) {
+        run_attest(io, garden, args[2], args[3], args[4]) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "verify") and args.len == 3) {
+        run_verify_file(io, garden, args[2]) catch |e| {
+            print("REFUSED {s}\n", .{@errorName(e)});
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    print("REFUSED BadArgs\n", .{});
+    std.process.exit(1);
+}

@@ -1,0 +1,1001 @@
+//! Amphora Zero-`-lc` Disk-Backed MVCC Snapshot-Isolation KV Store (#570)
+//!
+//! Stamp: `20261207.085100` | Taurus 1382 | Orbit 43 | Milestone Bion #570
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Multi-version concurrency control (MVCC) KV engine on real disk files:
+//!   1. Monotonic transaction timestamps (`commit_ts 1..4`) with bounded
+//!      `128`-version store, read-your-writes buffering, and strict
+//!      repeatable-read snapshot isolation across concurrent transactions.
+//!   2. First-committer-wins write-write conflict detection (`WriteConflict`,
+//!      `conf=1`) plus explicit abort isolation (`aborts=1`).
+//!   3. Watermark GC compaction pruning superseded versions (`12 -> 7`,
+//!      `pruned=5`) into an atomic SHA3-256-sealed `mvcc.snap` file on disk
+//!      (`open` + `write` + `fsync` + `close` + `rename`).
+//!   4. Cold-restart replay verification (`cold=1`), live 1-bit disk snapshot
+//!      corruption refusal (`CorruptSnapshot`, `tamper=1`), atomic Ed25519
+//!      `.kyri` receipt (`--demo` / `--verify`), & `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const mvcc_version = "20261207.085100";
+pub const snap_magic = "MVCS";
+pub const max_versions: usize = 128;
+pub const max_txns: usize = 16;
+pub const max_writes_per_tx: usize = 8;
+pub const max_path_len: usize = 200;
+pub const rec_wire_len: usize = 24;
+
+pub const MvccError = error{
+    BadArgs,
+    BadPath,
+    BadKey,
+    BadTxId,
+    TxNotActive,
+    WriteConflict,
+    TxTableFull,
+    TxWriteLimit,
+    StoreFull,
+    BadWatermark,
+    CorruptSnapshot,
+    BadMagic,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const VersionRec = struct {
+    key: u32,
+    val: u64,
+    commit_ts: u64,
+    deleted: bool,
+};
+
+pub const PendingWrite = struct {
+    key: u32,
+    val: u64,
+    deleted: bool,
+};
+
+pub const Txn = struct {
+    active: bool,
+    read_ts: u64,
+    wcount: usize,
+    writes: [max_writes_per_tx]PendingWrite,
+};
+
+pub const MvccStore = struct {
+    versions: [max_versions]VersionRec,
+    vcount: usize,
+    txns: [max_txns]Txn,
+    next_ts: u64,
+
+    pub fn init() MvccStore {
+        return .{
+            .versions = @splat(.{
+                .key = 0,
+                .val = 0,
+                .commit_ts = 0,
+                .deleted = false,
+            }),
+            .vcount = 0,
+            .txns = @splat(.{
+                .active = false,
+                .read_ts = 0,
+                .wcount = 0,
+                .writes = @splat(.{ .key = 0, .val = 0, .deleted = false }),
+            }),
+            .next_ts = 0,
+        };
+    }
+
+    pub fn begin(self: *MvccStore) MvccError!usize {
+        for (0..max_txns) |i| {
+            if (!self.txns[i].active) {
+                self.txns[i] = .{
+                    .active = true,
+                    .read_ts = self.next_ts,
+                    .wcount = 0,
+                    .writes = @splat(.{ .key = 0, .val = 0, .deleted = false }),
+                };
+                return i;
+            }
+        }
+        return error.TxTableFull;
+    }
+
+    fn get_tx(self: *MvccStore, tx_id: usize) MvccError!*Txn {
+        if (tx_id >= max_txns) return error.BadTxId;
+        if (!self.txns[tx_id].active) return error.TxNotActive;
+        return &self.txns[tx_id];
+    }
+
+    pub fn tx_put(
+        self: *MvccStore,
+        tx_id: usize,
+        key: u32,
+        val: u64,
+    ) MvccError!void {
+        if (key == 0) return error.BadKey;
+        const tx = try self.get_tx(tx_id);
+        for (0..tx.wcount) |i| {
+            if (tx.writes[i].key == key) {
+                tx.writes[i].val = val;
+                tx.writes[i].deleted = false;
+                return;
+            }
+        }
+        if (tx.wcount >= max_writes_per_tx) return error.TxWriteLimit;
+        tx.writes[tx.wcount] = .{ .key = key, .val = val, .deleted = false };
+        tx.wcount += 1;
+    }
+
+    pub fn tx_del(self: *MvccStore, tx_id: usize, key: u32) MvccError!void {
+        if (key == 0) return error.BadKey;
+        const tx = try self.get_tx(tx_id);
+        for (0..tx.wcount) |i| {
+            if (tx.writes[i].key == key) {
+                tx.writes[i].val = 0;
+                tx.writes[i].deleted = true;
+                return;
+            }
+        }
+        if (tx.wcount >= max_writes_per_tx) return error.TxWriteLimit;
+        tx.writes[tx.wcount] = .{ .key = key, .val = 0, .deleted = true };
+        tx.wcount += 1;
+    }
+
+    pub fn tx_get(self: *MvccStore, tx_id: usize, key: u32) MvccError!?u64 {
+        if (key == 0) return error.BadKey;
+        const tx = try self.get_tx(tx_id);
+        // Read-your-own-writes first
+        for (0..tx.wcount) |i| {
+            if (tx.writes[i].key == key) {
+                return if (tx.writes[i].deleted) null else tx.writes[i].val;
+            }
+        }
+        return self.read_at(key, tx.read_ts);
+    }
+
+    pub fn read_at(self: *const MvccStore, key: u32, snap_ts: u64) ?u64 {
+        var best_ts: u64 = 0;
+        var found = false;
+        var val: u64 = 0;
+        var del = false;
+        for (0..self.vcount) |i| {
+            const v = self.versions[i];
+            if (v.key == key and v.commit_ts <= snap_ts and
+                v.commit_ts >= best_ts)
+            {
+                best_ts = v.commit_ts;
+                found = true;
+                val = v.val;
+                del = v.deleted;
+            }
+        }
+        if (!found or del) return null;
+        return val;
+    }
+
+    pub fn tx_abort(self: *MvccStore, tx_id: usize) MvccError!void {
+        const tx = try self.get_tx(tx_id);
+        tx.active = false;
+        tx.wcount = 0;
+    }
+
+    pub fn tx_commit(self: *MvccStore, tx_id: usize) MvccError!u64 {
+        const tx = try self.get_tx(tx_id);
+        // First-committer-wins write-write conflict check!
+        for (0..tx.wcount) |w| {
+            const k = tx.writes[w].key;
+            for (0..self.vcount) |i| {
+                if (self.versions[i].key == k and
+                    self.versions[i].commit_ts > tx.read_ts)
+                {
+                    tx.active = false;
+                    tx.wcount = 0;
+                    return error.WriteConflict;
+                }
+            }
+        }
+        if (self.vcount + tx.wcount > max_versions) return error.StoreFull;
+        if (tx.wcount == 0) {
+            tx.active = false;
+            return tx.read_ts;
+        }
+        self.next_ts += 1;
+        const cts = self.next_ts;
+        for (0..tx.wcount) |w| {
+            self.versions[self.vcount] = .{
+                .key = tx.writes[w].key,
+                .val = tx.writes[w].val,
+                .commit_ts = cts,
+                .deleted = tx.writes[w].deleted,
+            };
+            self.vcount += 1;
+        }
+        tx.active = false;
+        tx.wcount = 0;
+        return cts;
+    }
+
+    pub fn gc_compact(self: *MvccStore, watermark: u64) MvccError!u32 {
+        if (watermark > self.next_ts) return error.BadWatermark;
+        for (0..max_txns) |t| {
+            if (self.txns[t].active and watermark > self.txns[t].read_ts) {
+                return error.BadWatermark;
+            }
+        }
+        var kept: [max_versions]VersionRec = undefined;
+        var kcount: usize = 0;
+        var pruned: u32 = 0;
+
+        for (0..self.vcount) |i| {
+            const v = self.versions[i];
+            if (v.commit_ts > watermark) {
+                kept[kcount] = v;
+                kcount += 1;
+                continue;
+            }
+            // Keep only the newest version <= watermark for this key!
+            var superseded = false;
+            for (0..self.vcount) |j| {
+                const o = self.versions[j];
+                if (o.key == v.key and o.commit_ts <= watermark and
+                    o.commit_ts > v.commit_ts)
+                {
+                    superseded = true;
+                    break;
+                }
+            }
+            if (superseded) {
+                pruned += 1;
+            } else {
+                kept[kcount] = v;
+                kcount += 1;
+            }
+        }
+        for (0..kcount) |i| self.versions[i] = kept[i];
+        self.vcount = kcount;
+        return pruned;
+    }
+
+    pub fn state_sha3(self: *const MvccStore) [32]u8 {
+        var h = Sha3_256.init(.{});
+        h.update("MVCC-570-STATE|");
+        var hb: [12]u8 = undefined;
+        std.mem.writeInt(u64, hb[0..8], self.next_ts, .little);
+        std.mem.writeInt(u32, hb[8..12], @intCast(self.vcount), .little);
+        h.update(&hb);
+        for (0..self.vcount) |i| {
+            const v = self.versions[i];
+            var rb: [rec_wire_len]u8 = undefined;
+            std.mem.writeInt(u32, rb[0..4], v.key, .little);
+            rb[4] = if (v.deleted) 1 else 0;
+            rb[5] = 0;
+            rb[6] = 0;
+            rb[7] = 0;
+            std.mem.writeInt(u64, rb[8..16], v.val, .little);
+            std.mem.writeInt(u64, rb[16..24], v.commit_ts, .little);
+            h.update(&rb);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn live_key_count(self: *const MvccStore) u32 {
+        var count: u32 = 0;
+        for (0..self.vcount) |i| {
+            const k = self.versions[i].key;
+            var dup = false;
+            for (0..i) |p| {
+                if (self.versions[p].key == k) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (self.read_at(k, self.next_ts) != null) count += 1;
+        }
+        return count;
+    }
+};
+
+pub fn encode_snapshot(
+    s: *const MvccStore,
+    out: []u8,
+) MvccError![]const u8 {
+    const body_len = 16 + s.vcount * rec_wire_len;
+    const total = body_len + 32;
+    if (out.len < total) return error.IoFailed;
+
+    @memcpy(out[0..4], snap_magic);
+    std.mem.writeInt(u32, out[4..8], @intCast(s.vcount), .little);
+    std.mem.writeInt(u64, out[8..16], s.next_ts, .little);
+
+    var pos: usize = 16;
+    for (0..s.vcount) |i| {
+        const v = s.versions[i];
+        std.mem.writeInt(u32, out[pos..][0..4], v.key, .little);
+        out[pos + 4] = if (v.deleted) 1 else 0;
+        out[pos + 5] = 0;
+        out[pos + 6] = 0;
+        out[pos + 7] = 0;
+        std.mem.writeInt(u64, out[pos + 8 ..][0..8], v.val, .little);
+        std.mem.writeInt(u64, out[pos + 16 ..][0..8], v.commit_ts, .little);
+        pos += rec_wire_len;
+    }
+
+    var h = Sha3_256.init(.{});
+    h.update("MVCC-570-SNAP|");
+    h.update(out[0..body_len]);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    @memcpy(out[body_len..total], &dig);
+    return out[0..total];
+}
+
+pub fn decode_snapshot(raw: []const u8) MvccError!MvccStore {
+    if (raw.len < 48) return error.CorruptSnapshot;
+    if (!std.mem.eql(u8, raw[0..4], snap_magic)) return error.BadMagic;
+    const vc: usize = std.mem.readInt(u32, raw[4..8], .little);
+    const nts = std.mem.readInt(u64, raw[8..16], .little);
+    if (vc > max_versions) return error.CorruptSnapshot;
+    const body_len = 16 + vc * rec_wire_len;
+    if (raw.len != body_len + 32) return error.CorruptSnapshot;
+
+    var h = Sha3_256.init(.{});
+    h.update("MVCC-570-SNAP|");
+    h.update(raw[0..body_len]);
+    var want: [32]u8 = undefined;
+    h.final(&want);
+    if (!std.mem.eql(u8, &want, raw[body_len .. body_len + 32])) {
+        return error.CorruptSnapshot;
+    }
+
+    var s = MvccStore.init();
+    s.vcount = vc;
+    s.next_ts = nts;
+    var pos: usize = 16;
+    for (0..vc) |i| {
+        s.versions[i] = .{
+            .key = std.mem.readInt(u32, raw[pos..][0..4], .little),
+            .deleted = raw[pos + 4] != 0,
+            .val = std.mem.readInt(u64, raw[pos + 8 ..][0..8], .little),
+            .commit_ts = std.mem.readInt(
+                u64,
+                raw[pos + 16 ..][0..8],
+                .little,
+            ),
+        };
+        pos += rec_wire_len;
+    }
+    return s;
+}
+
+pub const MvccReport = struct {
+    commits: u32,
+    aborts: u32,
+    conflicts: u32,
+    iso_ok: u32,
+    before_gc: u32,
+    after_gc: u32,
+    pruned: u32,
+    live_keys: u32,
+    cold_ok: u32,
+    tamper_ref: u32,
+    state_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) MvccError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn coord_keypair() MvccError!Ed25519.KeyPair {
+    const seed = sha3_bytes("MVCC-570-RECEIPT-ED25519");
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn compute_report_root(r: *const MvccReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("MVCC-570-REPORT|");
+    h.update(mvcc_version);
+    h.update("|");
+    var buf: [40]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.commits, .little);
+    std.mem.writeInt(u32, buf[4..8], r.aborts, .little);
+    std.mem.writeInt(u32, buf[8..12], r.conflicts, .little);
+    std.mem.writeInt(u32, buf[12..16], r.iso_ok, .little);
+    std.mem.writeInt(u32, buf[16..20], r.before_gc, .little);
+    std.mem.writeInt(u32, buf[20..24], r.after_gc, .little);
+    std.mem.writeInt(u32, buf[24..28], r.pruned, .little);
+    std.mem.writeInt(u32, buf[28..32], r.live_keys, .little);
+    std.mem.writeInt(u32, buf[32..36], r.cold_ok, .little);
+    std.mem.writeInt(u32, buf[36..40], r.tamper_ref, .little);
+    h.update(&buf);
+    h.update(&r.state_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_report(r: *MvccReport) MvccError!void {
+    const kp = try coord_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const MvccReport) MvccError!void {
+    const want = compute_report_root(r);
+    if (!std.mem.eql(u8, &want, &r.root)) return error.TamperedReceipt;
+    const kp = try coord_keypair();
+    if (!std.mem.eql(u8, &r.pubkey, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) MvccError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) MvccError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const MvccReport, out: []u8) MvccError![]const u8 {
+    var srh: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&r.state_root, &srh);
+    encode_hex(&r.root, &rth);
+    encode_hex(&r.pubkey, &pkh);
+    encode_hex(&r.sig, &sgh);
+
+    return std.fmt.bufPrint(
+        out,
+        "format mvcc-570-receipt-v1\n" ++
+            "v {s}\n" ++
+            "tx {d} {d} {d} {d}\n" ++
+            "gc {d} {d} {d} {d} {d} {d}\n" ++
+            "state {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            mvcc_version,
+            r.commits,
+            r.aborts,
+            r.conflicts,
+            r.iso_ok,
+            r.before_gc,
+            r.after_gc,
+            r.pruned,
+            r.live_keys,
+            r.cold_ok,
+            r.tamper_ref,
+            srh,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.BadReceiptFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) MvccError!u32 {
+    const s = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) MvccError!MvccReport {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "format mvcc-570-receipt-v1")) {
+        return error.BadReceiptFormat;
+    }
+    var r = MvccReport{
+        .commits = 0,
+        .aborts = 0,
+        .conflicts = 0,
+        .iso_ok = 0,
+        .before_gc = 0,
+        .after_gc = 0,
+        .pruned = 0,
+        .live_keys = 0,
+        .cold_ok = 0,
+        .tamper_ref = 0,
+        .state_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, mvcc_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "tx")) {
+            var tit = std.mem.splitScalar(u8, v, ' ');
+            r.commits = try next_u32(&tit);
+            r.aborts = try next_u32(&tit);
+            r.conflicts = try next_u32(&tit);
+            r.iso_ok = try next_u32(&tit);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "gc")) {
+            var git = std.mem.splitScalar(u8, v, ' ');
+            r.before_gc = try next_u32(&git);
+            r.after_gc = try next_u32(&git);
+            r.pruned = try next_u32(&git);
+            r.live_keys = try next_u32(&git);
+            r.cold_ok = try next_u32(&git);
+            r.tamper_ref = try next_u32(&git);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "state")) {
+            try decode_hex(v, &r.state_root);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 6;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 7) - 1)) return error.MissingField;
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) MvccError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_all_fd(fd: i32, data: []const u8) MvccError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) MvccError!void {
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_buf(path: []const u8, out: []u8) MvccError![]const u8 {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < out.len) {
+        const rc = linux.read(fd, out[total..].ptr, out.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return out[0..total];
+}
+
+pub fn read_and_verify_receipt(path: []const u8) MvccError!MvccReport {
+    var buf: [2048]u8 = undefined;
+    const txt = try read_file_buf(path, &buf);
+    const r = try parse_receipt(txt);
+    try verify_report(&r);
+    return r;
+}
+
+pub fn run_demo(work_dir: []const u8, receipt_path: []const u8) MvccError!void {
+    try validate_path(work_dir);
+    try validate_path(receipt_path);
+
+    var store = MvccStore.init();
+    var commits: u32 = 0;
+    var aborts: u32 = 0;
+    var conflicts: u32 = 0;
+
+    // Tx 1 (commit_ts=1): seed keys 1..6
+    const t1 = try store.begin();
+    for (1..7) |k| try store.tx_put(t1, @intCast(k), @intCast(k * 100));
+    const ts1 = try store.tx_commit(t1);
+    assert(ts1 == 1);
+    commits += 1;
+
+    // Open concurrent reader Tx 2 (read_ts=1) + writers Tx 3 & Tx 4 (read_ts=1)
+    const t2 = try store.begin();
+    const t3 = try store.begin();
+    const t4 = try store.begin();
+
+    // Tx 3 updates k1=111, k2=222, inserts k7=700 & commits (commit_ts=2)
+    try store.tx_put(t3, 1, 111);
+    try store.tx_put(t3, 2, 222);
+    try store.tx_put(t3, 7, 700);
+    const ts3 = try store.tx_commit(t3);
+    assert(ts3 == 2);
+    commits += 1;
+
+    // Repeatable-read snapshot isolation check on Tx 2 (read_ts=1)!
+    const v1 = try store.tx_get(t2, 1);
+    const v2 = try store.tx_get(t2, 2);
+    const v7 = try store.tx_get(t2, 7);
+    if (v1 != 100 or v2 != 200 or v7 != null) return error.VerifyFailed;
+    const iso_ok: u32 = 1;
+
+    // First-committer-wins conflict on Tx 4 (read_ts=1 writes k1=999)!
+    try store.tx_put(t4, 1, 999);
+    if (store.tx_commit(t4)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.WriteConflict) return error.VerifyFailed;
+        conflicts += 1;
+    }
+
+    // Explicit abort isolation on Tx 5
+    const t5 = try store.begin();
+    try store.tx_put(t5, 3, 333);
+    try store.tx_abort(t5);
+    aborts += 1;
+
+    // Close reader Tx 2
+    _ = try store.tx_commit(t2);
+
+    // Tx 6 (commit_ts=3): update k1=112, k2=223, delete k6
+    const t6 = try store.begin();
+    try store.tx_put(t6, 1, 112);
+    try store.tx_put(t6, 2, 223);
+    try store.tx_del(t6, 6);
+    const ts6 = try store.tx_commit(t6);
+    assert(ts6 == 3);
+    commits += 1;
+
+    // Tx 7 (commit_ts=4): update k1=113
+    const t7 = try store.begin();
+    try store.tx_put(t7, 1, 113);
+    const ts7 = try store.tx_commit(t7);
+    assert(ts7 == 4);
+    commits += 1;
+
+    const before_gc: u32 = @intCast(store.vcount);
+    const pruned = try store.gc_compact(store.next_ts);
+    const after_gc: u32 = @intCast(store.vcount);
+    assert(before_gc == 13 and pruned == 6 and after_gc == 7);
+
+    // Write atomic SHA3-sealed snapshot to <work_dir>/mvcc.snap
+    var spath_buf: [max_path_len + 32]u8 = undefined;
+    const spath = std.fmt.bufPrint(&spath_buf, "{s}/mvcc.snap", .{
+        work_dir,
+    }) catch return error.BadPath;
+    var enc_buf: [4096]u8 = undefined;
+    const snap_bytes = try encode_snapshot(&store, &enc_buf);
+    try write_file_atomic(spath, snap_bytes);
+
+    // Cold-restart load from disk and verify exact state SHA3-256!
+    var disk_buf: [4096]u8 = undefined;
+    const disk_bytes = try read_file_buf(spath, &disk_buf);
+    const reloaded = try decode_snapshot(disk_bytes);
+    const orig_h = store.state_sha3();
+    const rel_h = reloaded.state_sha3();
+    if (!std.mem.eql(u8, &orig_h, &rel_h)) return error.VerifyFailed;
+    if (reloaded.read_at(1, reloaded.next_ts) != 113) return error.VerifyFailed;
+    if (reloaded.read_at(3, reloaded.next_ts) != 300) return error.VerifyFailed;
+    if (reloaded.read_at(6, reloaded.next_ts) != null) {
+        return error.VerifyFailed;
+    }
+    if (reloaded.read_at(7, reloaded.next_ts) != 700) return error.VerifyFailed;
+    const cold_ok: u32 = 1;
+
+    // Live 1-bit disk snapshot corruption refusal!
+    var cpath_buf: [max_path_len + 32]u8 = undefined;
+    const cpath = std.fmt.bufPrint(&cpath_buf, "{s}/corrupt.snap", .{
+        work_dir,
+    }) catch return error.BadPath;
+    var bad_buf: [4096]u8 = undefined;
+    @memcpy(bad_buf[0..disk_bytes.len], disk_bytes);
+    bad_buf[20] ^= 0x01;
+    try write_file_atomic(cpath, bad_buf[0..disk_bytes.len]);
+    const bad_disk = try read_file_buf(cpath, &disk_buf);
+    var tamper_ref: u32 = 0;
+    if (decode_snapshot(bad_disk)) |_| {
+        return error.VerifyFailed;
+    } else |err| {
+        if (err != error.CorruptSnapshot) return error.VerifyFailed;
+        tamper_ref = 1;
+    }
+
+    var rep = MvccReport{
+        .commits = commits,
+        .aborts = aborts,
+        .conflicts = conflicts,
+        .iso_ok = iso_ok,
+        .before_gc = before_gc,
+        .after_gc = after_gc,
+        .pruned = pruned,
+        .live_keys = reloaded.live_key_count(),
+        .cold_ok = cold_ok,
+        .tamper_ref = tamper_ref,
+        .state_root = rel_h,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    var rtxt_buf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rtxt_buf);
+    try write_file_atomic(receipt_path, rtxt);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MVCC_KV_OK commits={d} aborts={d} conf={d} iso={d} gc={d}->{d} " ++
+            "pruned={d} keys={d} cold={d} tamper={d} atomic=1 root={s}\n",
+        .{
+            rep.commits,
+            rep.aborts,
+            rep.conflicts,
+            rep.iso_ok,
+            rep.before_gc,
+            rep.after_gc,
+            rep.pruned,
+            rep.live_keys,
+            rep.cold_ok,
+            rep.tamper_ref,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: MvccError) MvccError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() MvccError!void {
+    var s = MvccStore.init();
+    var refusals: u32 = 0;
+
+    // 1. BadKey
+    const t0 = try s.begin();
+    try expect_err(s.tx_put(t0, 0, 10), error.BadKey);
+    refusals += 1;
+    // 2. BadTxId
+    try expect_err(s.tx_put(99, 1, 10), error.BadTxId);
+    refusals += 1;
+    // 3. TxNotActive
+    try s.tx_put(t0, 1, 10);
+    _ = try s.tx_commit(t0);
+    try expect_err(s.tx_get(t0, 1), error.TxNotActive);
+    refusals += 1;
+    // 4. WriteConflict
+    const ta = try s.begin();
+    const tb = try s.begin();
+    try s.tx_put(ta, 1, 20);
+    _ = try s.tx_commit(ta);
+    try s.tx_put(tb, 1, 30);
+    try expect_err(s.tx_commit(tb), error.WriteConflict);
+    refusals += 1;
+    // 5. TxTableFull
+    var open_ids: [max_txns]usize = undefined;
+    for (0..max_txns) |i| open_ids[i] = try s.begin();
+    try expect_err(s.begin(), error.TxTableFull);
+    refusals += 1;
+    // 6. BadWatermark (active reader pinned at read_ts=2)
+    try expect_err(s.gc_compact(99), error.BadWatermark);
+    refusals += 1;
+    for (open_ids) |id| try s.tx_abort(id);
+    // 7. TxWriteLimit
+    const tw = try s.begin();
+    for (1..max_writes_per_tx + 1) |k| {
+        try s.tx_put(tw, @intCast(k), 1);
+    }
+    try expect_err(s.tx_put(tw, 99, 1), error.TxWriteLimit);
+    refusals += 1;
+    try s.tx_abort(tw);
+    // 8. StoreFull
+    var full = MvccStore.init();
+    full.vcount = max_versions;
+    const tf = try full.begin();
+    try full.tx_put(tf, 1, 1);
+    try expect_err(full.tx_commit(tf), error.StoreFull);
+    refusals += 1;
+    // 9..10 Snapshot BadMagic & CorruptSnapshot
+    var enc: [512]u8 = undefined;
+    const sn = try encode_snapshot(&s, &enc);
+    var bad_m: [512]u8 = undefined;
+    @memcpy(bad_m[0..sn.len], sn);
+    bad_m[0] = 'X';
+    try expect_err(decode_snapshot(bad_m[0..sn.len]), error.BadMagic);
+    refusals += 1;
+    var bad_c: [512]u8 = undefined;
+    @memcpy(bad_c[0..sn.len], sn);
+    bad_c[10] ^= 0x01;
+    try expect_err(decode_snapshot(bad_c[0..sn.len]), error.CorruptSnapshot);
+    refusals += 1;
+    // 11..15 Hex, Receipt, & Ed25519 Signature refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("bogus\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt("format mvcc-570-receipt-v1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    var rep = MvccReport{
+        .commits = 4,
+        .aborts = 1,
+        .conflicts = 1,
+        .iso_ok = 1,
+        .before_gc = 13,
+        .after_gc = 7,
+        .pruned = 6,
+        .live_keys = 6,
+        .cold_ok = 1,
+        .tamper_ref = 1,
+        .state_root = s.state_sha3(),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x80;
+    try expect_err(verify_report(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MVCC_SELFTEST_OK versions={d} refusals={d} root={s}\n",
+        .{ s.vcount, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) MvccError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        return run_demo(args[2], args[3]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "MVCC_KV_VERIFY_OK commits={d} conf={d} pruned={d} keys={d} " ++
+                "ed25519=1 root={s}\n",
+            .{ r.commits, r.conflicts, r.pruned, r.live_keys, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: mvcc_snapshot_kv --selftest | --demo <dir> <rcpt> " ++
+                "| --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("MVCC_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("MVCC_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

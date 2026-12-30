@@ -1,0 +1,849 @@
+//! modules/tally/vn_fractal_wal.rye -- Bion #463 (Fractal Storage 2/4).
+//!
+//! Ring-0 VN-Mode (Virtual-Nonvolatile) durable WAL & atomic A/B ping-pong
+//! superblock checkpoints layered directly over `ram_fractal_store.rye`
+//! (zero heap after boot, zero `-lc`, <= 80 cols):
+//!   - Dual-mode engine: `ram_only` <-> `vn_durable` promotion/demotion with
+//!     zero handle rewrite (`FractalHandle` stays valid across transitions!).
+//!   - Hash-chained 96-byte WAL frames (SHA3-256 chain tag) for Put, Update,
+//!     Free, SealStripe, UnsealStripe.
+//!   - Atomic A/B superblocks (`seq % 2`) surviving single-superblock power-cut
+//!     corruption while refusing dual-SB corruption (`SuperblockCorrupt`).
+//!   - Bit-exact crash recovery proving `cold_replay.epoch_root() == live_ram`.
+//!   - Shared Ring-0 atomic NVMe persistence (`save_disk_atomic`,
+//!     `load_disk_verified`, `cleanup_stale_tmp`, `recover_and_resume`) using
+//!     file `fsync(2)`, POSIX `rename(2)`, and parent-directory `fsync(2)`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("ram_fractal_store.rye");
+
+pub const wal_version = "20261206.175800";
+
+pub const wal_magic: u32 = 0x564E_4657; // "VNFW"
+pub const sb_magic: u32 = 0x564E_5342; // "VNSB"
+pub const disk_magic: [8]u8 = "VNFWDSK1".*;
+pub const max_disk_path_bytes: usize = 240;
+pub const frame_bytes: usize = 96;
+pub const frame_body_bytes: usize = 76;
+pub const frame_tag_bytes: usize = 20;
+pub const max_wal_frames: usize = 4096;
+pub const wal_buf_bytes: usize = max_wal_frames * frame_bytes; // 384 KiB
+pub const disk_hdr_bytes: usize = 8 + 2 * @sizeOf(Superblock) + 4;
+pub const max_disk_bytes: usize = disk_hdr_bytes + wal_buf_bytes;
+
+pub const StorageMode = enum(u8) {
+    ram_only = 0,
+    vn_durable = 1,
+};
+
+pub const WalOp = enum(u8) {
+    put = 1,
+    update = 2,
+    free = 3,
+    seal_stripe = 4,
+    unseal_stripe = 5,
+};
+
+pub const WalError = error{
+    TornFrame,
+    CorruptWalFrame,
+    OutOfOrderLsn,
+    SuperblockCorrupt,
+    WalFull,
+    ModeMismatch,
+    BadDiskImage,
+    PathTooLong,
+    DirSyncFailed,
+    BadArgs,
+};
+
+pub const Superblock = struct {
+    magic: u32,
+    seq: u64,
+    last_lsn: u64,
+    live_count: u32,
+    epoch_root: [32]u8,
+    chain_tip: [20]u8,
+    self_digest: [32]u8,
+
+    pub fn compute_digest(self: *const Superblock) [32]u8 {
+        var sha = Sha3_256.init(.{});
+        var hdr: [24]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], self.magic, .little);
+        std.mem.writeInt(u64, hdr[4..12], self.seq, .little);
+        std.mem.writeInt(u64, hdr[12..20], self.last_lsn, .little);
+        std.mem.writeInt(u32, hdr[20..24], self.live_count, .little);
+        sha.update(&hdr);
+        sha.update(&self.epoch_root);
+        sha.update(&self.chain_tip);
+        var out: [32]u8 = undefined;
+        sha.final(&out);
+        return out;
+    }
+
+    pub fn is_valid(self: *const Superblock) bool {
+        if (self.magic != sb_magic or self.seq == 0) return false;
+        const want = self.compute_digest();
+        return std.mem.eql(u8, &self.self_digest, &want);
+    }
+};
+
+fn compute_frame_tag(
+    prev_tip: *const [20]u8,
+    body: []const u8,
+) [20]u8 {
+    assert(body.len == frame_body_bytes);
+    var sha = Sha3_256.init(.{});
+    sha.update(prev_tip);
+    sha.update(body);
+    var full: [32]u8 = undefined;
+    sha.final(&full);
+    var tag: [20]u8 = undefined;
+    @memcpy(&tag, full[0..20]);
+    return tag;
+}
+
+pub const VnFractalVault = struct {
+    mode: StorageMode,
+    store: *ram.RamFractalGarden,
+    wal_buf: []u8,
+    wal_len: usize,
+    next_lsn: u64,
+    chain_tip: [20]u8,
+    sb: [2]Superblock,
+    sb_seq: u64,
+
+    pub fn init(
+        self: *VnFractalVault,
+        store: *ram.RamFractalGarden,
+        wal_backing: []u8,
+        initial_mode: StorageMode,
+    ) void {
+        assert(wal_backing.len >= wal_buf_bytes);
+        self.mode = initial_mode;
+        self.store = store;
+        self.wal_buf = wal_backing[0..wal_buf_bytes];
+        @memset(self.wal_buf, 0);
+        self.wal_len = 0;
+        self.next_lsn = 1;
+        self.chain_tip = std.mem.zeroes([20]u8);
+        self.sb = std.mem.zeroes([2]Superblock);
+        self.sb_seq = 0;
+    }
+
+    fn append_frame(
+        self: *VnFractalVault,
+        op: WalOp,
+        slot: u16,
+        gen: u32,
+        key: u64,
+        payload: []const u8,
+    ) WalError!void {
+        if (self.wal_len + frame_bytes > self.wal_buf.len) {
+            return error.WalFull;
+        }
+        assert(payload.len <= ram.max_payload);
+        var frame: [frame_bytes]u8 = std.mem.zeroes([frame_bytes]u8);
+        std.mem.writeInt(u32, frame[0..4], wal_magic, .little);
+        frame[4] = @intFromEnum(op);
+        frame[5] = @intCast(payload.len);
+        std.mem.writeInt(u16, frame[6..8], slot, .little);
+        std.mem.writeInt(u64, frame[8..16], self.next_lsn, .little);
+        std.mem.writeInt(u64, frame[16..24], key, .little);
+        std.mem.writeInt(u32, frame[24..28], gen, .little);
+        if (payload.len > 0) {
+            @memcpy(frame[28 .. 28 + payload.len], payload);
+        }
+        const tag = compute_frame_tag(&self.chain_tip, frame[0..76]);
+        @memcpy(frame[76..96], &tag);
+
+        const dst = self.wal_buf[self.wal_len .. self.wal_len + frame_bytes];
+        @memcpy(dst, &frame);
+        self.wal_len += frame_bytes;
+        self.chain_tip = tag;
+        self.next_lsn += 1;
+    }
+
+    /// Promote a live RAM-only garden into VN-Mode keeping handles valid.
+    pub fn promote_to_vn(self: *VnFractalVault) WalError!u64 {
+        if (self.mode != .ram_only) return error.ModeMismatch;
+        self.mode = .vn_durable;
+        self.wal_len = 0;
+        self.next_lsn = 1;
+        self.chain_tip = std.mem.zeroes([20]u8);
+        // Log all currently live cells so cold recovery reproduces them.
+        var slot: usize = 0;
+        while (slot < ram.total_cells) : (slot += 1) {
+            const h = ram.FractalHandle{
+                .slot = @intCast(slot),
+                .gen = self.store.gens[slot],
+            };
+            if (self.store.read_view(h)) |view| {
+                const off = slot * ram.cell_bytes;
+                const key = std.mem.readInt(
+                    u64,
+                    self.store.backing[off..][0..8],
+                    .little,
+                );
+                try self.append_frame(.put, h.slot, h.gen, key, view);
+            } else |_| {}
+        }
+        var s: usize = 0;
+        while (s < ram.stripes_per_garden) : (s += 1) {
+            if (self.store.stripe_sealed[s]) {
+                try self.append_frame(.seal_stripe, @intCast(s), 0, 0, &.{});
+            }
+        }
+        return try self.checkpoint();
+    }
+
+    /// Demote back to RAM-only after sealing a clean A/B checkpoint.
+    pub fn demote_to_ram(self: *VnFractalVault) WalError!u64 {
+        if (self.mode != .vn_durable) return error.ModeMismatch;
+        const seq = try self.checkpoint();
+        self.mode = .ram_only;
+        return seq;
+    }
+
+    /// Atomic ping-pong A/B superblock checkpoint (writes slot `seq % 2`).
+    pub fn checkpoint(self: *VnFractalVault) WalError!u64 {
+        if (self.mode != .vn_durable) return error.ModeMismatch;
+        self.sb_seq += 1;
+        const idx: usize = @intCast(self.sb_seq & 1);
+        var next_sb = Superblock{
+            .magic = sb_magic,
+            .seq = self.sb_seq,
+            .last_lsn = self.next_lsn - 1,
+            .live_count = self.store.live_count,
+            .epoch_root = self.store.epoch_root(),
+            .chain_tip = self.chain_tip,
+            .self_digest = std.mem.zeroes([32]u8),
+        };
+        next_sb.self_digest = next_sb.compute_digest();
+        self.sb[idx] = next_sb;
+        return self.sb_seq;
+    }
+
+    pub fn put(
+        self: *VnFractalVault,
+        key: u64,
+        payload: []const u8,
+    ) !ram.FractalHandle {
+        const h = try self.store.alloc_put(key, payload);
+        if (self.mode == .vn_durable) {
+            self.append_frame(.put, h.slot, h.gen, key, payload) catch |err| {
+                self.store.free(h) catch {};
+                return err;
+            };
+        }
+        return h;
+    }
+
+    pub fn update(
+        self: *VnFractalVault,
+        h: ram.FractalHandle,
+        key: u64,
+        payload: []const u8,
+    ) !void {
+        if (self.mode == .vn_durable and
+            self.wal_len + frame_bytes > self.wal_buf.len)
+        {
+            return error.WalFull;
+        }
+        try self.store.update(h, key, payload);
+        if (self.mode == .vn_durable) {
+            try self.append_frame(.update, h.slot, h.gen, key, payload);
+        }
+    }
+
+    pub fn free(self: *VnFractalVault, h: ram.FractalHandle) !void {
+        if (self.mode == .vn_durable and
+            self.wal_len + frame_bytes > self.wal_buf.len)
+        {
+            return error.WalFull;
+        }
+        try self.store.free(h);
+        if (self.mode == .vn_durable) {
+            try self.append_frame(.free, h.slot, h.gen, 0, &.{});
+        }
+    }
+
+    pub fn seal_stripe(self: *VnFractalVault, stripe: usize) !u32 {
+        const ep = try self.store.seal_stripe(stripe);
+        if (self.mode == .vn_durable) {
+            try self.append_frame(.seal_stripe, @intCast(stripe), ep, 0, &.{});
+        }
+        return ep;
+    }
+
+    pub fn unseal_stripe(self: *VnFractalVault, stripe: usize) !void {
+        try self.store.unseal_stripe(stripe);
+        if (self.mode == .vn_durable) {
+            try self.append_frame(.unseal_stripe, @intCast(stripe), 0, 0, &.{});
+        }
+    }
+
+    /// Select the highest valid A/B superblock (surviving single-slot fault).
+    pub fn active_superblock(self: *const VnFractalVault) WalError!Superblock {
+        const a_ok = self.sb[0].is_valid();
+        const b_ok = self.sb[1].is_valid();
+        if (!a_ok and !b_ok) return error.SuperblockCorrupt;
+        if (a_ok and !b_ok) return self.sb[0];
+        if (!a_ok and b_ok) return self.sb[1];
+        return if (self.sb[0].seq >= self.sb[1].seq) self.sb[0] else self.sb[1];
+    }
+
+    /// Cold crash-recovery replay into a clean RamFractalGarden.
+    pub fn recover_into(
+        self: *const VnFractalVault,
+        target: *ram.RamFractalGarden,
+        strict_tail: bool,
+    ) !u64 {
+        _ = try self.active_superblock();
+        if (strict_tail and (self.wal_len % frame_bytes != 0)) {
+            return error.TornFrame;
+        }
+        const full_frames = self.wal_len / frame_bytes;
+        var tip: [20]u8 = std.mem.zeroes([20]u8);
+        var expect_lsn: u64 = 1;
+        var f: usize = 0;
+        while (f < full_frames) : (f += 1) {
+            const off = f * frame_bytes;
+            const raw = self.wal_buf[off .. off + frame_bytes];
+            const magic = std.mem.readInt(u32, raw[0..4], .little);
+            if (magic != wal_magic) return error.CorruptWalFrame;
+            const want_tag = compute_frame_tag(&tip, raw[0..76]);
+            if (!std.mem.eql(u8, raw[76..96], &want_tag)) {
+                return error.CorruptWalFrame;
+            }
+            const lsn = std.mem.readInt(u64, raw[8..16], .little);
+            if (lsn != expect_lsn) return error.OutOfOrderLsn;
+
+            const op_u8 = raw[4];
+            const plen: usize = raw[5];
+            if (plen > ram.max_payload) return error.CorruptWalFrame;
+            const slot = std.mem.readInt(u16, raw[6..8], .little);
+            const key = std.mem.readInt(u64, raw[16..24], .little);
+            const gen = std.mem.readInt(u32, raw[24..28], .little);
+            const payload = raw[28 .. 28 + plen];
+
+            switch (op_u8) {
+                @intFromEnum(WalOp.put) => {
+                    const h = try target.alloc_put(key, payload);
+                    assert(h.slot == slot and h.gen == gen);
+                },
+                @intFromEnum(WalOp.update) => {
+                    const uh = ram.FractalHandle{ .slot = slot, .gen = gen };
+                    try target.update(uh, key, payload);
+                },
+                @intFromEnum(WalOp.free) => {
+                    try target.free(.{ .slot = slot, .gen = gen });
+                },
+                @intFromEnum(WalOp.seal_stripe) => {
+                    _ = try target.seal_stripe(slot);
+                },
+                @intFromEnum(WalOp.unseal_stripe) => {
+                    try target.unseal_stripe(slot);
+                },
+                else => return error.CorruptWalFrame,
+            }
+            tip = want_tag;
+            expect_lsn += 1;
+        }
+        return expect_lsn - 1;
+    }
+
+    /// Replay WAL frames into `target`, trim any tolerated torn tail, and
+    /// restore `next_lsn`, `chain_tip`, and `sb_seq` for immediate live writes.
+    pub fn recover_and_resume(
+        self: *VnFractalVault,
+        target: *ram.RamFractalGarden,
+        strict_tail: bool,
+    ) !u64 {
+        const replayed = try self.recover_into(target, strict_tail);
+        const clean_len = @as(usize, @intCast(replayed)) * frame_bytes;
+        self.wal_len = clean_len;
+        self.next_lsn = replayed + 1;
+        if (replayed == 0) {
+            self.chain_tip = std.mem.zeroes([20]u8);
+        } else {
+            const tag_off = clean_len - frame_tag_bytes;
+            @memcpy(&self.chain_tip, self.wal_buf[tag_off..clean_len]);
+        }
+        if (self.active_superblock()) |sb| {
+            self.sb_seq = sb.seq;
+        } else |_| {}
+        return replayed;
+    }
+
+    /// Atomically persist A/B superblocks + hash-chained WAL to `path`:
+    /// write `<path>.tmp` -> file `fsync` -> POSIX `rename` -> dir `fsync`.
+    pub fn save_disk_atomic(
+        self: *const VnFractalVault,
+        io: std.Io,
+        path: []const u8,
+        magic: *const [8]u8,
+        torn_junk: usize,
+        garden: std.mem.Allocator,
+    ) !usize {
+        var tmp_buf: [max_disk_path_bytes + 4]u8 = undefined;
+        const tmp_path = try build_tmp_path(path, &tmp_buf);
+        if (self.wal_len > wal_buf_bytes or
+            torn_junk > wal_buf_bytes - self.wal_len)
+        {
+            return error.WalFull;
+        }
+        const total_wlen = self.wal_len + torn_junk;
+        const img = try garden.alloc(u8, disk_hdr_bytes + total_wlen);
+        const sb_sz = @sizeOf(Superblock);
+        @memcpy(img[0..8], magic);
+        @memcpy(img[8 .. 8 + sb_sz], std.mem.asBytes(&self.sb[0]));
+        @memcpy(
+            img[8 + sb_sz .. 8 + 2 * sb_sz],
+            std.mem.asBytes(&self.sb[1]),
+        );
+        std.mem.writeInt(
+            u32,
+            img[8 + 2 * sb_sz ..][0..4],
+            @intCast(total_wlen),
+            .little,
+        );
+        @memcpy(
+            img[disk_hdr_bytes .. disk_hdr_bytes + self.wal_len],
+            self.wal_buf[0..self.wal_len],
+        );
+        if (torn_junk > 0) {
+            const j0 = disk_hdr_bytes + self.wal_len;
+            @memset(img[j0 .. j0 + torn_junk], 0xA5);
+        }
+
+        const cwd = std.Io.Dir.cwd();
+        var f = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+        var open = true;
+        errdefer if (open) f.close(io);
+        try f.writeStreamingAll(io, img);
+        try f.sync(io);
+        f.close(io);
+        open = false;
+
+        try cwd.rename(tmp_path, cwd, path, io);
+        try sync_parent_dir(io, path);
+        return img.len;
+    }
+
+    /// Cold-load and verify an atomic WAL disk image from `path`.
+    pub fn load_disk_verified(
+        self: *VnFractalVault,
+        io: std.Io,
+        path: []const u8,
+        magic: *const [8]u8,
+        wal_mem: []u8,
+        store: *ram.RamFractalGarden,
+        garden: std.mem.Allocator,
+    ) !usize {
+        if (path.len == 0 or path.len > max_disk_path_bytes) {
+            return error.PathTooLong;
+        }
+        const cwd = std.Io.Dir.cwd();
+        const img = cwd.readFileAlloc(
+            io,
+            path,
+            garden,
+            .limited(max_disk_bytes),
+        ) catch |err| switch (err) {
+            error.StreamTooLong => return error.BadDiskImage,
+            else => return err,
+        };
+        if (img.len < disk_hdr_bytes) return error.BadDiskImage;
+        if (!std.mem.eql(u8, img[0..8], magic)) return error.BadDiskImage;
+
+        const sb_sz = @sizeOf(Superblock);
+        const wlen = std.mem.readInt(
+            u32,
+            img[8 + 2 * sb_sz ..][0..4],
+            .little,
+        );
+        if (wlen > wal_buf_bytes or disk_hdr_bytes + wlen != img.len) {
+            return error.BadDiskImage;
+        }
+        self.init(store, wal_mem, .vn_durable);
+        @memcpy(std.mem.asBytes(&self.sb[0]), img[8 .. 8 + sb_sz]);
+        @memcpy(
+            std.mem.asBytes(&self.sb[1]),
+            img[8 + sb_sz .. 8 + 2 * sb_sz],
+        );
+        self.wal_len = wlen;
+        @memcpy(
+            self.wal_buf[0..wlen],
+            img[disk_hdr_bytes .. disk_hdr_bytes + wlen],
+        );
+        const s0: u64 = if (self.sb[0].is_valid()) self.sb[0].seq else 0;
+        const s1: u64 = if (self.sb[1].is_valid()) self.sb[1].seq else 0;
+        self.sb_seq = @max(s0, s1);
+        return img.len;
+    }
+};
+
+fn build_tmp_path(
+    path: []const u8,
+    buf: *[max_disk_path_bytes + 4]u8,
+) WalError![]const u8 {
+    if (path.len == 0 or path.len > max_disk_path_bytes) {
+        return error.PathTooLong;
+    }
+    @memcpy(buf[0..path.len], path);
+    @memcpy(buf[path.len..][0..4], ".tmp");
+    return buf[0 .. path.len + 4];
+}
+
+pub fn sync_parent_dir(io: std.Io, path: []const u8) !void {
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, parent, .{ .iterate = true });
+    defer dir.close(io);
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.fsync(dir.handle);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS and err != .INVAL and err != .ROFS) {
+            return error.DirSyncFailed;
+        }
+    }
+}
+
+/// Remove an orphaned `<path>.tmp` left behind by a pre-rename crash.
+pub fn cleanup_stale_tmp(io: std.Io, path: []const u8) !bool {
+    var tmp_buf: [max_disk_path_bytes + 4]u8 = undefined;
+    const tmp_path = try build_tmp_path(path, &tmp_buf);
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteFile(io, tmp_path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    try sync_parent_dir(io, path);
+    return true;
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    const raw_live = try garden.alloc(u8, ram.garden_bytes);
+    const live_store = try garden.create(ram.RamFractalGarden);
+    try live_store.init(raw_live);
+    const wal_mem = try garden.alloc(u8, wal_buf_bytes);
+    const vault = try garden.create(VnFractalVault);
+    vault.init(live_store, wal_mem, .ram_only);
+
+    // 1. Start in RAM-Only mode, allocate, then promote live to VN-Mode!
+    const h1 = try vault.put(11, "ram-only-seed-alpha");
+    const h2 = try vault.put(22, "ram-only-seed-beta");
+    assert(vault.wal_len == 0);
+    const seq1 = try vault.promote_to_vn();
+    assert(seq1 == 1 and vault.mode == .vn_durable);
+
+    // 2. Durable VN-Mode mutations (handles stay valid across promotion!).
+    try vault.update(h1, 11, "vn-durable-alpha-v2");
+    const h3 = try vault.put(33, "vn-durable-gamma");
+    try vault.free(h2);
+    _ = try vault.seal_stripe(0);
+    const h4 = try vault.put(44, "vn-stripe1-delta");
+    assert(h4.stripe_idx() == 1);
+    const seq2 = try vault.checkpoint();
+    assert(seq2 == 2);
+    const live_root = live_store.epoch_root();
+
+    // 3. Bit-exact cold crash-recovery replay into fresh RamFractalGarden!
+    const raw_rec = try garden.alloc(u8, ram.garden_bytes);
+    const rec_store = try garden.create(ram.RamFractalGarden);
+    try rec_store.init(raw_rec);
+    const replayed = try vault.recover_into(rec_store, true);
+    assert(replayed == 7);
+    const rec_root = rec_store.epoch_root();
+    assert(std.mem.eql(u8, &live_root, &rec_root));
+    assert(std.mem.eql(u8, try rec_store.read_view(h1), "vn-durable-alpha-v2"));
+    assert(std.mem.eql(u8, try rec_store.read_view(h3), "vn-durable-gamma"));
+    assert(std.mem.eql(u8, try rec_store.read_view(h4), "vn-stripe1-delta"));
+
+    // 4. Single-superblock corruption survives via A/B ping-pong peer!
+    var refusals: u32 = 0;
+    const saved_sb0 = vault.sb[0];
+    vault.sb[0].magic ^= 0xffff;
+    const survivor = try vault.active_superblock();
+    assert(survivor.seq == 1); // fell back cleanly to valid SB B!
+
+    // Refusal 1: Dual-superblock corruption -> SuperblockCorrupt.
+    const saved_sb1 = vault.sb[1];
+    vault.sb[1].epoch_root[0] ^= 0x01;
+    if (vault.active_superblock()) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+    vault.sb[0] = saved_sb0;
+    vault.sb[1] = saved_sb1;
+
+    // Refusal 2: Torn power-cut tail -> TornFrame (strict), recovers tolerant!
+    vault.wal_len += 19; // partial 19-byte torn tail
+    try rec_store.init(raw_rec);
+    if (vault.recover_into(rec_store, true)) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.TornFrame);
+        refusals += 1;
+    }
+    try rec_store.init(raw_rec);
+    const tol_n = try vault.recover_into(rec_store, false);
+    assert(tol_n == 7);
+    const tol_root = rec_store.epoch_root();
+    assert(std.mem.eql(u8, &live_root, &tol_root));
+    vault.wal_len -= 19;
+
+    // Refusal 3: 1-bit flip inside WAL payload -> CorruptWalFrame!
+    vault.wal_buf[frame_bytes + 30] ^= 0x80;
+    try rec_store.init(raw_rec);
+    if (vault.recover_into(rec_store, true)) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.CorruptWalFrame);
+        refusals += 1;
+    }
+    vault.wal_buf[frame_bytes + 30] ^= 0x80;
+
+    // Refusal 4: Out-of-order LSN (forged tag with skipped LSN) -> OutOfOrder!
+    var saved_f2: [frame_bytes]u8 = undefined;
+    @memcpy(&saved_f2, vault.wal_buf[frame_bytes .. 2 * frame_bytes]);
+    const lsn_off = frame_bytes + 8;
+    std.mem.writeInt(u64, vault.wal_buf[lsn_off..][0..8], 99, .little);
+    const f1_tip: *const [20]u8 = @ptrCast(vault.wal_buf[76..96]);
+    const forged = compute_frame_tag(
+        f1_tip,
+        vault.wal_buf[frame_bytes .. frame_bytes + 76],
+    );
+    @memcpy(vault.wal_buf[frame_bytes + 76 .. 2 * frame_bytes], &forged);
+    try rec_store.init(raw_rec);
+    if (vault.recover_into(rec_store, true)) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.OutOfOrderLsn);
+        refusals += 1;
+    }
+    @memcpy(vault.wal_buf[frame_bytes .. 2 * frame_bytes], &saved_f2);
+
+    // Refusal 5: ModeMismatch on double promote & demote-then-checkpoint!
+    if (vault.promote_to_vn()) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.ModeMismatch);
+        refusals += 1;
+    }
+    const seq3 = try vault.demote_to_ram();
+    assert(seq3 == 3 and vault.mode == .ram_only);
+    if (vault.checkpoint()) |_| return error.ExpectedRefusal else |err| {
+        assert(err == error.ModeMismatch);
+        refusals += 1;
+    }
+
+    // Refusal 6: WalFull when WAL capacity reaches max_wal_frames!
+    _ = try vault.promote_to_vn();
+    vault.wal_len = wal_buf_bytes;
+    if (vault.put(999, "overflow-wal")) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.WalFull);
+        refusals += 1;
+    }
+
+    const hex = std.fmt.bytesToHex(live_root[0..8], .lower);
+    print(
+        "GREEN: vn_fractal_wal -- RAM<->VN promote/demote, A/B superblocks, " ++
+            "replay==live ({d} frames, sha3={s}), {d} refusals.\n",
+        .{ replayed, hex, refusals },
+    );
+}
+
+fn run_bench(garden: std.mem.Allocator, cycles: u32) !void {
+    const raw_live = try garden.alloc(u8, ram.garden_bytes);
+    const live_store = try garden.create(ram.RamFractalGarden);
+    try live_store.init(raw_live);
+    const wal_mem = try garden.alloc(u8, wal_buf_bytes);
+    const vault = try garden.create(VnFractalVault);
+    vault.init(live_store, wal_mem, .vn_durable);
+
+    var i: u32 = 0;
+    while (i < cycles) : (i += 1) {
+        const h = try vault.put(i, "vn-durable-bench-frame");
+        try vault.update(h, i, "vn-durable-bench-upd");
+        try vault.free(h);
+    }
+    const seq = try vault.checkpoint();
+    const raw_rec = try garden.alloc(u8, ram.garden_bytes);
+    const rec_store = try garden.create(ram.RamFractalGarden);
+    try rec_store.init(raw_rec);
+    const n = try vault.recover_into(rec_store, true);
+    assert(n == cycles * 3);
+    const r_live = live_store.epoch_root();
+    const r_rec = rec_store.epoch_root();
+    assert(std.mem.eql(u8, &r_live, &r_rec));
+    const hex = std.fmt.bytesToHex(r_live[0..8], .lower);
+    print(
+        "GREEN: vn_fractal_bench -- {d} durable cycles " ++
+            "({d} SHA3 WAL frames), " ++
+            "sb_seq={d}, replay==live, sha3={s}.\n",
+        .{ cycles, n, seq, hex },
+    );
+}
+
+fn run_disk_selftest(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    path: []const u8,
+) !void {
+    const raw1 = try garden.alloc(u8, ram.garden_bytes);
+    const store1 = try garden.create(ram.RamFractalGarden);
+    try store1.init(raw1);
+    const wal1 = try garden.alloc(u8, wal_buf_bytes);
+    const v1 = try garden.create(VnFractalVault);
+    v1.init(store1, wal1, .vn_durable);
+
+    const h1 = try v1.put(101, "atomic-v1-alpha");
+    _ = try v1.put(102, "atomic-v1-beta");
+    _ = try v1.checkpoint();
+    const root1 = store1.epoch_root();
+    const bytes1 = try v1.save_disk_atomic(io, path, &disk_magic, 0, garden);
+    assert(bytes1 == disk_hdr_bytes + 2 * frame_bytes);
+
+    // Simulate pre-rename crash: write corrupt orphan `<path>.tmp`.
+    var tmp_buf: [max_disk_path_bytes + 4]u8 = undefined;
+    const tmp_path = try build_tmp_path(path, &tmp_buf);
+    const cwd = std.Io.Dir.cwd();
+    {
+        var tf = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "PARTIAL-POWERCUT-TMP");
+    }
+
+    // Main image stays untouched; cold reload matches v1 bit-exact!
+    const raw2 = try garden.alloc(u8, ram.garden_bytes);
+    const store2 = try garden.create(ram.RamFractalGarden);
+    try store2.init(raw2);
+    const wal2 = try garden.alloc(u8, wal_buf_bytes);
+    const v2 = try garden.create(VnFractalVault);
+    _ = try v2.load_disk_verified(io, path, &disk_magic, wal2, store2, garden);
+    const n1 = try v2.recover_and_resume(store2, true);
+    assert(n1 == 2);
+    const rec1 = store2.epoch_root();
+    assert(std.mem.eql(u8, &root1, &rec1));
+
+    // Orphan `.tmp` cleanup returns true once, then false cleanly.
+    assert(try cleanup_stale_tmp(io, path));
+    assert(!(try cleanup_stale_tmp(io, path)));
+
+    // Append live frame AFTER cold resume (chain continuity) & cut over to v2.
+    try v2.update(h1, 101, "atomic-v2-alpha");
+    _ = try v2.put(103, "atomic-v2-gamma");
+    const seq2 = try v2.checkpoint();
+    assert(seq2 == 2);
+    const root2 = store2.epoch_root();
+    const bytes2 = try v2.save_disk_atomic(io, path, &disk_magic, 0, garden);
+    assert(bytes2 == disk_hdr_bytes + 4 * frame_bytes);
+
+    // Cold reload verifies atomic v2 cutover bit-exact.
+    const raw3 = try garden.alloc(u8, ram.garden_bytes);
+    const store3 = try garden.create(ram.RamFractalGarden);
+    try store3.init(raw3);
+    const wal3 = try garden.alloc(u8, wal_buf_bytes);
+    const v3 = try garden.create(VnFractalVault);
+    _ = try v3.load_disk_verified(io, path, &disk_magic, wal3, store3, garden);
+    const n2 = try v3.recover_and_resume(store3, true);
+    assert(n2 == 4);
+    const rec2 = store3.epoch_root();
+    assert(std.mem.eql(u8, &root2, &rec2));
+
+    // 3 named disk refusals: PathTooLong, bad magic, truncated image.
+    var refusals: u32 = 0;
+    var long_path: [max_disk_path_bytes + 8]u8 = undefined;
+    @memset(&long_path, 'x');
+    if (v2.save_disk_atomic(io, &long_path, &disk_magic, 0, garden)) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.PathTooLong);
+        refusals += 1;
+    }
+
+    const wrong_magic: [8]u8 = "BADMAGIC".*;
+    if (v3.load_disk_verified(
+        io,
+        path,
+        &wrong_magic,
+        wal3,
+        store3,
+        garden,
+    )) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.BadDiskImage);
+        refusals += 1;
+    }
+
+    {
+        var bf = try cwd.createFile(io, path, .{ .truncate = true });
+        defer bf.close(io);
+        try bf.writeStreamingAll(io, "VNFWDSK1short");
+    }
+    if (v3.load_disk_verified(
+        io,
+        path,
+        &disk_magic,
+        wal3,
+        store3,
+        garden,
+    )) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        assert(err == error.BadDiskImage);
+        refusals += 1;
+    }
+
+    // Restore clean v2 image on disk so caller leaves valid state.
+    _ = try v2.save_disk_atomic(io, path, &disk_magic, 0, garden);
+    const hex = std.fmt.bytesToHex(root2[0..8], .lower);
+    print(
+        "GREEN: vn_fractal_disk_atomic -- fsync+rename+dirsync v1->v2 " ++
+            "cutover, stale .tmp survival, cold resume chain " ++
+            "(bytes={d}, sha3={s}), {d} refusals.\n",
+        .{ bytes2, hex, refusals },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        try run_selftest(garden);
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--bench")) {
+        const cycles = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadArgs\n", .{});
+            return 1;
+        };
+        if (cycles == 0 or cycles > 1300) {
+            print("REFUSED BadArgs\n", .{});
+            return 1;
+        }
+        try run_bench(garden, cycles);
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--disk-selftest")) {
+        if (args[2].len == 0 or args[2].len > max_disk_path_bytes) {
+            print("REFUSED PathTooLong\n", .{});
+            return 1;
+        }
+        try run_disk_selftest(init.io, garden, args[2]);
+        return 0;
+    }
+    print("REFUSED BadArgs\n", .{});
+    return 1;
+}

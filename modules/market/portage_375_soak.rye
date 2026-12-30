@@ -1,0 +1,603 @@
+//! modules/market/portage_375_soak.rye -- 8-Core 375-Peer Mycelium Portage
+//! Atomic Transfer & Offline Ed25519 Testament Quorum Certificate Soak.
+//!
+//! Stamp: `20261205.231746`
+//! Ring 2 (`modules/market`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `375` peers (`15` galaxies x
+//! `25` peers) into a `131072 B` Ring-0 Tally `Region`, executes atomic
+//! lock -> Ed25519 Chorus/Muster Testament verification -> release or revert
+//! across `8` Oregon OS threads, proves strictly conserved six-token supply
+//! (`NALA/WOOD/WOV/AEGE/DAR/ORE`, `225,000,000`, `drift=0`), byte-identical
+//! atomic reverts on refused Testaments, `quorum=375/375`, and
+//! `serial == parallel` Ed25519 + SHA3-256 (zero `-lc`, `<= 80` cols, pure
+//! 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261205.231746";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const peers_per_galaxy: usize = 25;
+pub const total_peers: usize = num_galaxies * peers_per_galaxy; // 375
+pub const num_tokens: usize = 6; // NALA, WOOD, WOV, AEGE, DAR, ORE
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const muster_size: usize = 5;
+pub const quorum_min: usize = 4;
+pub const active_epoch: u32 = 13;
+pub const init_balance: u64 = 100_000;
+pub const expected_supply: u64 = total_peers * num_tokens * init_balance;
+pub const region_cap: usize = 131072;
+
+pub const PortageError = error{
+    ZeroAmount,
+    InsufficientBalance,
+    InvalidToken,
+    SelfPortage,
+    QuorumShortfall,
+    DuplicateValidator,
+    StaleMusterEpoch,
+    InvalidVoucherSig,
+    InvalidLanePartition,
+    EscrowLeak,
+    SupplyDrift,
+};
+
+pub const PortagePeer = struct {
+    balances: [num_tokens]u64,
+    escrow_locked: [num_tokens]u64,
+    testament_xor: [32]u8,
+    commits: u32,
+    reverts: u32,
+    nonce: u32,
+    verified: bool,
+};
+
+pub const Voucher = struct {
+    validator_id: u8,
+    sig: Ed25519.Signature,
+};
+
+pub const Testament = struct {
+    galaxy: u16,
+    round: u32,
+    epoch: u32,
+    bundle_hash: [32]u8,
+    vouchers: [muster_size]Voucher,
+    voucher_count: u8,
+};
+
+pub const Muster = struct {
+    keys: [muster_size]Ed25519.KeyPair,
+    epoch: u32,
+
+    pub fn init() Muster {
+        var m: Muster = undefined;
+        m.epoch = active_epoch;
+        var i: usize = 0;
+        while (i < muster_size) : (i += 1) {
+            var seed: [32]u8 = @splat(@intCast(0x31 + i));
+            seed[0] = @intCast(i + 1);
+            m.keys[i] = Ed25519.KeyPair.generateDeterministic(seed)
+                catch unreachable;
+        }
+        return m;
+    }
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) PortageError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+fn bundle_digest(g: usize, r: u32, epoch: u32) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("mycelium-portage-bundle-v1:");
+    var hdr: [12]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(g), .little);
+    std.mem.writeInt(u32, hdr[4..8], r, .little);
+    std.mem.writeInt(u32, hdr[8..12], epoch, .little);
+    h.update(&hdr);
+    h.final(&out);
+    return out;
+}
+
+pub fn mint_testament(
+    muster: *const Muster,
+    g: usize,
+    r: u32,
+    count: u8,
+) !Testament {
+    const dig = bundle_digest(g, r, muster.epoch);
+    var t = Testament{
+        .galaxy = @intCast(g),
+        .round = r,
+        .epoch = muster.epoch,
+        .bundle_hash = dig,
+        .vouchers = undefined,
+        .voucher_count = count,
+    };
+    var i: usize = 0;
+    while (i < count and i < muster_size) : (i += 1) {
+        const vid: usize = (i + g + r) % muster_size;
+        t.vouchers[i] = .{
+            .validator_id = @intCast(vid),
+            .sig = try muster.keys[vid].sign(&dig, null),
+        };
+    }
+    return t;
+}
+
+pub fn verify_testament(
+    muster: *const Muster,
+    t: *const Testament,
+) PortageError!void {
+    if (t.epoch != muster.epoch) return error.StaleMusterEpoch;
+    if (t.voucher_count < quorum_min or t.voucher_count > muster_size) {
+        return error.QuorumShortfall;
+    }
+    var seen: [muster_size]bool = @splat(false);
+    var i: usize = 0;
+    while (i < t.voucher_count) : (i += 1) {
+        const vid = t.vouchers[i].validator_id;
+        if (vid >= muster_size) return error.InvalidVoucherSig;
+        if (seen[vid]) return error.DuplicateValidator;
+        seen[vid] = true;
+        t.vouchers[i].sig.verify(
+            &t.bundle_hash,
+            muster.keys[vid].public_key,
+        ) catch return error.InvalidVoucherSig;
+    }
+}
+
+pub fn lock_portage(
+    from: *PortagePeer,
+    from_id: usize,
+    to_id: usize,
+    tok: usize,
+    amt: u64,
+) PortageError!void {
+    if (from_id == to_id) return error.SelfPortage;
+    if (tok >= num_tokens) return error.InvalidToken;
+    if (amt == 0) return error.ZeroAmount;
+    if (from.balances[tok] < amt) return error.InsufficientBalance;
+    from.balances[tok] -= amt;
+    from.escrow_locked[tok] += amt;
+}
+
+pub fn release_portage(
+    from: *PortagePeer,
+    to: *PortagePeer,
+    tok: usize,
+    amt: u64,
+    dig: *const [32]u8,
+) void {
+    assert(from.escrow_locked[tok] >= amt);
+    from.escrow_locked[tok] -= amt;
+    to.balances[tok] += amt;
+    var b: usize = 0;
+    while (b < 32) : (b += 1) {
+        from.testament_xor[b] ^= dig[b];
+        to.testament_xor[b] ^= dig[b];
+    }
+    from.commits += 1;
+    from.nonce += 1;
+}
+
+pub fn revert_portage(from: *PortagePeer, tok: usize, amt: u64) void {
+    assert(from.escrow_locked[tok] >= amt);
+    from.escrow_locked[tok] -= amt;
+    from.balances[tok] += amt;
+    from.reverts += 1;
+}
+
+fn fold_galaxy_root(peers: []const PortagePeer) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("mycelium-portage-375-galaxy-v1:");
+    var i: usize = 0;
+    while (i < peers.len) : (i += 1) {
+        var t: usize = 0;
+        while (t < num_tokens) : (t += 1) {
+            var b8: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b8, peers[i].balances[t], .little);
+            h.update(&b8);
+        }
+        h.update(&peers[i].testament_xor);
+        var b8c: [8]u8 = undefined;
+        std.mem.writeInt(u32, b8c[0..4], peers[i].commits, .little);
+        std.mem.writeInt(u32, b8c[4..8], peers[i].reverts, .little);
+        h.update(&b8c);
+    }
+    h.final(&out);
+    return out;
+}
+
+pub const PortageMesh = struct {
+    backing: [region_cap]u8 align(8),
+    region: Region,
+    peers: []PortagePeer,
+    muster: Muster,
+    galaxy_roots: [num_galaxies][32]u8,
+    galaxy_commits: [num_galaxies]u64,
+    galaxy_reverts: [num_galaxies]u64,
+
+    pub fn init(self: *PortageMesh, muster: Muster) void {
+        self.backing = @splat(0);
+        self.region = Region.init(&self.backing);
+        const need = total_peers * @sizeOf(PortagePeer);
+        const bytes = self.region.alloc(need) catch unreachable;
+        self.peers = @as(
+            [*]PortagePeer,
+            @ptrCast(@alignCast(bytes.ptr)),
+        )[0..total_peers];
+        self.muster = muster;
+
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            self.peers[i].balances = @splat(init_balance);
+            self.peers[i].escrow_locked = @splat(0);
+            self.peers[i].testament_xor = @splat(0);
+            self.peers[i].commits = 0;
+            self.peers[i].reverts = 0;
+            self.peers[i].nonce = 0;
+            self.peers[i].verified = false;
+        }
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            self.galaxy_roots[g] = @splat(0);
+            self.galaxy_commits[g] = 0;
+            self.galaxy_reverts[g] = 0;
+        }
+        assert(self.region.used() + self.region.remaining() ==
+            self.region.capacity());
+    }
+
+    fn run_galaxy(self: *PortageMesh, g: usize, rounds: u32) !void {
+        const base = g * peers_per_galaxy;
+        const cohort = self.peers[base .. base + peers_per_galaxy];
+
+        var r: u32 = 1;
+        while (r <= rounds) : (r += 1) {
+            // 1. Atomic committed Portage backed by 4-of-5 Ed25519 Testament!
+            const test_ok = try mint_testament(&self.muster, g, r, quorum_min);
+            var p: usize = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                const d = (p + 1 + (r % 5)) % peers_per_galaxy;
+                const to = if (d == p) (p + 1) % peers_per_galaxy else d;
+                const tok = (g + p + r) % num_tokens;
+                const amt: u64 = 15 + ((p + r) % 30);
+                try lock_portage(&cohort[p], p, to, tok, amt);
+            }
+            try verify_testament(&self.muster, &test_ok);
+            p = 0;
+            while (p < peers_per_galaxy) : (p += 1) {
+                const d = (p + 1 + (r % 5)) % peers_per_galaxy;
+                const to = if (d == p) (p + 1) % peers_per_galaxy else d;
+                const tok = (g + p + r) % num_tokens;
+                const amt: u64 = 15 + ((p + r) % 30);
+                release_portage(
+                    &cohort[p],
+                    &cohort[to],
+                    tok,
+                    amt,
+                    &test_ok.bundle_hash,
+                );
+                self.galaxy_commits[g] += 1;
+            }
+
+            // 2. Every 4th round, prove atomic revert on refused Testament!
+            if (r % 4 == 0) {
+                const bad_t = try mint_testament(&self.muster, g, r, 3);
+                var pre_bal: [peers_per_galaxy]u64 = undefined;
+                p = 0;
+                while (p < peers_per_galaxy) : (p += 1) {
+                    const tok = (g + p) % num_tokens;
+                    const amt: u64 = 50;
+                    const dst_idx = (p + 2) % peers_per_galaxy;
+                    pre_bal[p] = cohort[p].balances[tok];
+                    try lock_portage(&cohort[p], p, dst_idx, tok, amt);
+                }
+                if (verify_testament(&self.muster, &bad_t)) |_| {
+                    return error.QuorumShortfall;
+                } else |_| {
+                    p = 0;
+                    while (p < peers_per_galaxy) : (p += 1) {
+                        const tok = (g + p) % num_tokens;
+                        revert_portage(&cohort[p], tok, 50);
+                        assert(cohort[p].balances[tok] == pre_bal[p]);
+                        self.galaxy_reverts[g] += 1;
+                    }
+                }
+            }
+        }
+
+        // Verify zero residual escrow across all 25 peers in galaxy g.
+        var i: usize = 0;
+        while (i < peers_per_galaxy) : (i += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                if (cohort[i].escrow_locked[t] != 0) return error.EscrowLeak;
+            }
+            cohort[i].verified = true;
+        }
+        self.galaxy_roots[g] = fold_galaxy_root(cohort);
+    }
+
+    pub fn run_serial(self: *PortageMesh, rounds: u32) !void {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) try self.run_galaxy(g, rounds);
+    }
+
+    pub fn run_parallel(self: *PortageMesh, rounds: u32) !void {
+        try validate_lanes(&canonical_lanes);
+        var threads: [num_lanes]std.Thread = undefined;
+        var lane_errs: [num_lanes]?anyerror = @splat(null);
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            threads[l] = try std.Thread.spawn(
+                .{},
+                lane_worker,
+                .{ self, canonical_lanes[l], rounds, &lane_errs[l] },
+            );
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (lane_errs[l]) |e| return e;
+        }
+    }
+
+    pub fn total_supply(self: *const PortageMesh) u64 {
+        var s: u64 = 0;
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            var t: usize = 0;
+            while (t < num_tokens) : (t += 1) {
+                s += self.peers[i].balances[t] + self.peers[i].escrow_locked[t];
+            }
+        }
+        return s;
+    }
+
+    pub fn verified_count(self: *const PortageMesh) u32 {
+        var c: u32 = 0;
+        var i: usize = 0;
+        while (i < total_peers) : (i += 1) {
+            if (self.peers[i].verified) c += 1;
+        }
+        return c;
+    }
+
+    pub fn total_commits(self: *const PortageMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_commits[g];
+        return s;
+    }
+
+    pub fn total_reverts(self: *const PortageMesh) u64 {
+        var s: u64 = 0;
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) s += self.galaxy_reverts[g];
+        return s;
+    }
+
+    pub fn composite_root(self: *const PortageMesh) [32]u8 {
+        var out: [32]u8 = undefined;
+        var h = Sha3_256.init(.{});
+        h.update("mycelium-portage-375-composite-v1:");
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) h.update(&self.galaxy_roots[g]);
+        h.final(&out);
+        return out;
+    }
+};
+
+fn lane_worker(
+    mesh: *PortageMesh,
+    slice: LaneSlice,
+    rounds: u32,
+    err_slot: *?anyerror,
+) void {
+    var g = slice.g_start;
+    while (g < slice.g_end) : (g += 1) {
+        mesh.run_galaxy(g, rounds) catch |e| {
+            err_slot.* = e;
+            return;
+        };
+    }
+}
+
+fn verify_refusals(muster: *const Muster) !u32 {
+    var refs: u32 = 0;
+    var pa = PortagePeer{
+        .balances = @splat(100),
+        .escrow_locked = @splat(0),
+        .testament_xor = @splat(0),
+        .commits = 0,
+        .reverts = 0,
+        .nonce = 0,
+        .verified = false,
+    };
+
+    // 1. ZeroAmount
+    if (lock_portage(&pa, 0, 1, 0, 0)) |_| return error.ZAccepted else |e| {
+        if (e != error.ZeroAmount) return e;
+    }
+    refs += 1;
+
+    // 2. InsufficientBalance
+    if (lock_portage(&pa, 0, 1, 0, 999)) |_| return error.IAccepted else |e| {
+        if (e != error.InsufficientBalance) return e;
+    }
+    refs += 1;
+
+    // 3. InvalidToken
+    if (lock_portage(&pa, 0, 1, 9, 10)) |_| return error.TAccepted else |e| {
+        if (e != error.InvalidToken) return e;
+    }
+    refs += 1;
+
+    // 4. SelfPortage
+    if (lock_portage(&pa, 2, 2, 0, 10)) |_| return error.SAccepted else |e| {
+        if (e != error.SelfPortage) return e;
+    }
+    refs += 1;
+
+    // 5. QuorumShortfall
+    const t_short = try mint_testament(muster, 0, 1, 3);
+    if (verify_testament(muster, &t_short)) |_| {
+        return error.QAccepted;
+    } else |e| {
+        if (e != error.QuorumShortfall) return e;
+    }
+    refs += 1;
+
+    // 6. DuplicateValidator
+    var t_dup = try mint_testament(muster, 0, 1, quorum_min);
+    t_dup.vouchers[1] = t_dup.vouchers[0];
+    if (verify_testament(muster, &t_dup)) |_| return error.DAccepted else |e| {
+        if (e != error.DuplicateValidator) return e;
+    }
+    refs += 1;
+
+    // 7. StaleMusterEpoch
+    var t_stale = try mint_testament(muster, 0, 1, quorum_min);
+    t_stale.epoch = 1;
+    if (verify_testament(muster, &t_stale)) |_| {
+        return error.EAccepted;
+    } else |e| {
+        if (e != error.StaleMusterEpoch) return e;
+    }
+    refs += 1;
+
+    // 8. InvalidVoucherSig
+    var t_bad = try mint_testament(muster, 0, 1, quorum_min);
+    t_bad.bundle_hash[0] ^= 0xff;
+    if (verify_testament(muster, &t_bad)) |_| return error.VAccepted else |e| {
+        if (e != error.InvalidVoucherSig) return e;
+    }
+    refs += 1;
+
+    assert(refs == 8);
+    return refs;
+}
+
+fn hex_prefix(d: [32]u8, out: *[16]u8) []const u8 {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 0x0f];
+    }
+    return out[0..16];
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const muster = Muster.init();
+
+    const m_ser = try garden.create(PortageMesh);
+    m_ser.init(muster);
+    try m_ser.run_serial(rounds);
+    const root_s = m_ser.composite_root();
+
+    const m_par = try garden.create(PortageMesh);
+    m_par.init(muster);
+    try m_par.run_parallel(rounds);
+    const root_p = m_par.composite_root();
+
+    if (!std.mem.eql(u8, &root_s, &root_p)) {
+        print("REFUSED ParallelRootDrift{c}", .{nl});
+        return 1;
+    }
+    const q = m_par.verified_count();
+    if (q != total_peers) {
+        print("REFUSED QuorumShortfall{c}", .{nl});
+        return 1;
+    }
+    const sup = m_par.total_supply();
+    if (sup != expected_supply) {
+        print("REFUSED SupplyDrift{c}", .{nl});
+        return 1;
+    }
+
+    const sig = try muster.keys[0].sign(&root_p, null);
+    sig.verify(&root_p, muster.keys[0].public_key) catch {
+        print("REFUSED InvalidSignature{c}", .{nl});
+        return 1;
+    };
+
+    const refs = try verify_refusals(&muster);
+    var hex: [16]u8 = undefined;
+    print(
+        "GREEN: mycelium_portage_375 -- 375 peers (15x25), {d} lanes, " ++
+            "{d} rounds, {d} commits, {d} atomic reverts, supply={d} " ++
+            "(drift=0), quorum={d}/375, region={d}/{d} B, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            m_par.total_commits(),
+            m_par.total_reverts(),
+            sup,
+            q,
+            m_par.region.used(),
+            m_par.region.capacity(),
+            hex_prefix(root_p, &hex),
+            refs,
+            nl,
+        },
+    );
+    return 0;
+}

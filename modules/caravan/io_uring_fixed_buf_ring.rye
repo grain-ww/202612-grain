@@ -1,0 +1,740 @@
+//! Caravan Zero-`-lc` Linux `io_uring` Registered Fixed-Buffer/File Ring (#571)
+//!
+//! Stamp: `20261207.085530` | Gemini 1383 | Orbit 43 | Bion #571
+//! Ring 2 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux kernel `io_uring_register(2)` + `io_uring_enter(2)` engine:
+//!   1. Opens a real kernel SQ/CQ ring (`entries=32`) via `linux.IoUring` and
+//!      registers `16` pinned `4 KiB` buffers (`REGISTER_BUFFERS`: `8` TX +
+//!      `8` RX = `64 KiB`) and `1` fixed disk file (`REGISTER_FILES` slot `0`).
+//!   2. Submits `8` batched `IORING_OP_WRITE_FIXED` + `IOSQE_FIXED_FILE` SQEs
+//!      (`32,768 B` in 1 submit), `1` fixed-file `IORING_OP_FSYNC`, and `8`
+//!      batched `IORING_OP_READ_FIXED` + `IOSQE_FIXED_FILE` SQEs (`1` submit).
+//!   3. Proves bit-exact `8/8` buffer SHA3-256 roundtrip (`exact=8`), live
+//!      out-of-range fixed-buffer index kernel refusal (`bad_idx=1`), clean
+//!      unregister (`unreg=1`), atomic Ed25519 `.kyri` receipt, & `15 + 4` ref!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const posix = std.posix;
+const IoUring = linux.IoUring;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const fixed_version = "20261207.085530";
+pub const max_path_len: usize = 200;
+pub const ring_entries: u16 = 32;
+pub const page_bytes: usize = 4096;
+pub const num_pages: usize = 8;
+pub const reg_buf_count: usize = num_pages * 2;
+pub const total_bytes: u32 = @intCast(num_pages * page_bytes);
+
+pub const FixedError = error{
+    BadArgs,
+    BadPath,
+    BadBufIndex,
+    BadFileSlot,
+    BadLength,
+    UnalignedLen,
+    RingInitFailed,
+    RegisterFailed,
+    UnregisterFailed,
+    SqeFull,
+    SubmitFailed,
+    CqeWaitFailed,
+    ShortCqe,
+    KernelCqeError,
+    ByteMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const FixedPlan = struct {
+    buf_idx: u16,
+    file_slot: u16,
+    offset: u64,
+    len: u32,
+
+    pub fn validate(self: FixedPlan) FixedError!void {
+        if (self.buf_idx >= reg_buf_count) return error.BadBufIndex;
+        if (self.file_slot != 0) return error.BadFileSlot;
+        if (self.len == 0 or self.len > page_bytes) return error.BadLength;
+        if ((self.len % 64) != 0) return error.UnalignedLen;
+    }
+};
+
+pub const FixedReport = struct {
+    reg_bufs: u32,
+    reg_files: u32,
+    pages: u32,
+    bytes: u32,
+    wr_cqes: u32,
+    rd_cqes: u32,
+    fsync_cqes: u32,
+    submits: u32,
+    exact: u32,
+    bad_idx_ref: u32,
+    unreg: u32,
+    data_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) FixedError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn fill_page(idx: usize, out: *[page_bytes]u8) void {
+    const p: u32 = @intCast(idx);
+    for (0..page_bytes) |i| {
+        const mix: u32 = (p *% 2654435761) ^
+            (@as(u32, @intCast(i)) *% 2246822519);
+        out[i] = @truncate((mix >> 16) ^ (mix >> 8) ^ mix ^ 0x5a);
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn coord_keypair() FixedError!Ed25519.KeyPair {
+    const seed = sha3_bytes("URING-FIXED-571-ED25519");
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+pub fn compute_report_root(r: *const FixedReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("URING-FIXED-571-REPORT|");
+    h.update(fixed_version);
+    h.update("|");
+    var buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], r.reg_bufs, .little);
+    std.mem.writeInt(u32, buf[4..8], r.reg_files, .little);
+    std.mem.writeInt(u32, buf[8..12], r.pages, .little);
+    std.mem.writeInt(u32, buf[12..16], r.bytes, .little);
+    std.mem.writeInt(u32, buf[16..20], r.wr_cqes, .little);
+    std.mem.writeInt(u32, buf[20..24], r.rd_cqes, .little);
+    std.mem.writeInt(u32, buf[24..28], r.fsync_cqes, .little);
+    std.mem.writeInt(u32, buf[28..32], r.submits, .little);
+    std.mem.writeInt(u32, buf[32..36], r.exact, .little);
+    std.mem.writeInt(u32, buf[36..40], r.bad_idx_ref, .little);
+    std.mem.writeInt(u32, buf[40..44], r.unreg, .little);
+    h.update(&buf);
+    h.update(&r.data_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn sign_report(r: *FixedReport) FixedError!void {
+    const kp = try coord_keypair();
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const FixedReport) FixedError!void {
+    const want = compute_report_root(r);
+    if (!std.mem.eql(u8, &want, &r.root)) return error.TamperedReceipt;
+    const kp = try coord_keypair();
+    if (!std.mem.eql(u8, &r.pubkey, &kp.public_key.bytes)) {
+        return error.BadSignature;
+    }
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) FixedError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(hex: []const u8, out: []u8) FixedError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn format_receipt(r: *const FixedReport, out: []u8) FixedError![]const u8 {
+    var drh: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&r.data_root, &drh);
+    encode_hex(&r.root, &rth);
+    encode_hex(&r.pubkey, &pkh);
+    encode_hex(&r.sig, &sgh);
+
+    return std.fmt.bufPrint(
+        out,
+        "format uring-fixed-571-v1\n" ++
+            "v {s}\n" ++
+            "reg {d} {d} {d} {d}\n" ++
+            "cqes {d} {d} {d} {d}\n" ++
+            "check {d} {d} {d}\n" ++
+            "data_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            fixed_version,
+            r.reg_bufs,
+            r.reg_files,
+            r.pages,
+            r.bytes,
+            r.wr_cqes,
+            r.rd_cqes,
+            r.fsync_cqes,
+            r.submits,
+            r.exact,
+            r.bad_idx_ref,
+            r.unreg,
+            drh,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.BadReceiptFormat;
+}
+
+fn next_u32(it: *std.mem.SplitIterator(u8, .scalar)) FixedError!u32 {
+    const s = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, s, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) FixedError!FixedReport {
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "format uring-fixed-571-v1")) {
+        return error.BadReceiptFormat;
+    }
+    var r = FixedReport{
+        .reg_bufs = 0,
+        .reg_files = 0,
+        .pages = 0,
+        .bytes = 0,
+        .wr_cqes = 0,
+        .rd_cqes = 0,
+        .fsync_cqes = 0,
+        .submits = 0,
+        .exact = 0,
+        .bad_idx_ref = 0,
+        .unreg = 0,
+        .data_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "v")) {
+            if (!std.mem.eql(u8, v, fixed_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "reg")) {
+            var rit = std.mem.splitScalar(u8, v, ' ');
+            r.reg_bufs = try next_u32(&rit);
+            r.reg_files = try next_u32(&rit);
+            r.pages = try next_u32(&rit);
+            r.bytes = try next_u32(&rit);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "cqes")) {
+            var cit = std.mem.splitScalar(u8, v, ' ');
+            r.wr_cqes = try next_u32(&cit);
+            r.rd_cqes = try next_u32(&cit);
+            r.fsync_cqes = try next_u32(&cit);
+            r.submits = try next_u32(&cit);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "check")) {
+            var kit = std.mem.splitScalar(u8, v, ' ');
+            r.exact = try next_u32(&kit);
+            r.bad_idx_ref = try next_u32(&kit);
+            r.unreg = try next_u32(&kit);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "data_root")) {
+            try decode_hex(v, &r.data_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) FixedError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_all_fd(fd: i32, data: []const u8) FixedError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) FixedError!void {
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) FixedError!FixedReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    const r = try parse_receipt(buf[0..total]);
+    try verify_report(&r);
+    return r;
+}
+
+pub fn run_demo(
+    garden: std.mem.Allocator,
+    work_dir: []const u8,
+    receipt_path: []const u8,
+) FixedError!void {
+    try validate_path(work_dir);
+    try validate_path(receipt_path);
+
+    var dpath_buf: [max_path_len + 32]u8 = undefined;
+    const dpath = std.fmt.bufPrint(&dpath_buf, "{s}/fixed.dat", .{
+        work_dir,
+    }) catch return error.BadPath;
+    var zbuf: [max_path_len + 33]u8 = undefined;
+    const zpath = try path_to_z(dpath, &zbuf);
+
+    const orc = linux.open(
+        zpath,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var ring = IoUring.init(ring_entries, 0) catch return error.RingInitFailed;
+    defer ring.deinit();
+
+    // Allocate 16 pinned 4 KiB buffers (0..7 TX, 8..15 RX)
+    const pages = garden.alloc([page_bytes]u8, reg_buf_count) catch
+        return error.IoFailed;
+    for (0..num_pages) |i| {
+        fill_page(i, &pages[i]);
+        @memset(&pages[num_pages + i], 0);
+    }
+
+    var iovs: [reg_buf_count]posix.iovec = undefined;
+    for (0..reg_buf_count) |i| {
+        iovs[i] = .{ .base = &pages[i], .len = page_bytes };
+    }
+    ring.register_buffers(&iovs) catch return error.RegisterFailed;
+
+    const reg_fds = [1]linux.fd_t{fd};
+    ring.register_files(&reg_fds) catch return error.RegisterFailed;
+
+    var cqes: [ring_entries]linux.io_uring_cqe = undefined;
+    var submits: u32 = 0;
+
+    // 1. Batched WRITE_FIXED + IOSQE_FIXED_FILE (8 x 4 KiB = 32 KiB in 1!)
+    for (0..num_pages) |i| {
+        const off: u64 = @intCast(i * page_bytes);
+        const sqe = ring.write_fixed(
+            0x100 + i,
+            0,
+            &iovs[i],
+            off,
+            @intCast(i),
+        ) catch return error.SqeFull;
+        sqe.flags |= linux.IOSQE_FIXED_FILE;
+    }
+    const sw = ring.submit_and_wait(num_pages) catch return error.SubmitFailed;
+    if (sw != num_pages) return error.SubmitFailed;
+    submits += 1;
+    const gw = ring.copy_cqes(cqes[0..num_pages], num_pages) catch
+        return error.CqeWaitFailed;
+    if (gw != num_pages) return error.ShortCqe;
+    for (cqes[0..gw]) |c| {
+        if (c.res != @as(i32, @intCast(page_bytes))) {
+            return error.KernelCqeError;
+        }
+    }
+
+    // 2. Fixed-file FSYNC (1 submit)
+    const fsqe = ring.fsync(0x200, 0, 0) catch return error.SqeFull;
+    fsqe.flags |= linux.IOSQE_FIXED_FILE;
+    const sf = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    if (sf != 1) return error.SubmitFailed;
+    submits += 1;
+    const gf = ring.copy_cqes(cqes[0..1], 1) catch return error.CqeWaitFailed;
+    if (gf != 1 or cqes[0].res != 0) return error.KernelCqeError;
+
+    // 3. Batched READ_FIXED + IOSQE_FIXED_FILE into buffers 8..15 (1 submit)
+    for (0..num_pages) |i| {
+        const off: u64 = @intCast(i * page_bytes);
+        const sqe = ring.read_fixed(
+            0x300 + i,
+            0,
+            &iovs[num_pages + i],
+            off,
+            @intCast(num_pages + i),
+        ) catch return error.SqeFull;
+        sqe.flags |= linux.IOSQE_FIXED_FILE;
+    }
+    const sr = ring.submit_and_wait(num_pages) catch return error.SubmitFailed;
+    if (sr != num_pages) return error.SubmitFailed;
+    submits += 1;
+    const gr = ring.copy_cqes(cqes[0..num_pages], num_pages) catch
+        return error.CqeWaitFailed;
+    if (gr != num_pages) return error.ShortCqe;
+    for (cqes[0..gr]) |c| {
+        if (c.res != @as(i32, @intCast(page_bytes))) {
+            return error.KernelCqeError;
+        }
+    }
+
+    // Verify all 8 buffers bit-for-bit & compute SHA3-256 data_root
+    var dh = Sha3_256.init(.{});
+    dh.update("URING-FIXED-571-DATA|");
+    var exact: u32 = 0;
+    for (0..num_pages) |i| {
+        if (!std.mem.eql(u8, &pages[i], &pages[num_pages + i])) {
+            return error.ByteMismatch;
+        }
+        dh.update(&pages[num_pages + i]);
+        exact += 1;
+    }
+    var data_root: [32]u8 = undefined;
+    dh.final(&data_root);
+
+    // 4. Live kernel refusal: out-of-range fixed buffer index (99)!
+    const bsqe = ring.write_fixed(
+        0x400,
+        0,
+        &iovs[0],
+        0,
+        99,
+    ) catch return error.SqeFull;
+    bsqe.flags |= linux.IOSQE_FIXED_FILE;
+    _ = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    submits += 1;
+    const gb = ring.copy_cqes(cqes[0..1], 1) catch return error.CqeWaitFailed;
+    if (gb != 1 or cqes[0].res >= 0) return error.VerifyFailed;
+    const bad_idx_ref: u32 = 1;
+
+    // 5. Clean kernel unregister of fixed files & buffers!
+    if (linux.errno(linux.io_uring_register(
+        ring.fd,
+        .UNREGISTER_FILES,
+        null,
+        0,
+    )) != .SUCCESS) return error.UnregisterFailed;
+    if (linux.errno(linux.io_uring_register(
+        ring.fd,
+        .UNREGISTER_BUFFERS,
+        null,
+        0,
+    )) != .SUCCESS) return error.UnregisterFailed;
+    const unreg: u32 = 1;
+
+    var rep = FixedReport{
+        .reg_bufs = reg_buf_count,
+        .reg_files = 1,
+        .pages = num_pages,
+        .bytes = total_bytes,
+        .wr_cqes = num_pages,
+        .rd_cqes = num_pages,
+        .fsync_cqes = 1,
+        .submits = submits,
+        .exact = exact,
+        .bad_idx_ref = bad_idx_ref,
+        .unreg = unreg,
+        .data_root = data_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    var rtxt_buf: [1024]u8 = undefined;
+    const rtxt = try format_receipt(&rep, &rtxt_buf);
+    try write_file_atomic(receipt_path, rtxt);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "URING_FIXED_OK bufs={d} files={d} pages={d} bytes={d} wr={d} " ++
+            "rd={d} fsync={d} sub={d} exact={d} bad_idx={d} unreg={d} " ++
+            "atomic=1 root={s}\n",
+        .{
+            rep.reg_bufs,
+            rep.reg_files,
+            rep.pages,
+            rep.bytes,
+            rep.wr_cqes,
+            rep.rd_cqes,
+            rep.fsync_cqes,
+            rep.submits,
+            rep.exact,
+            rep.bad_idx_ref,
+            rep.unreg,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: FixedError) FixedError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() FixedError!void {
+    const ok_p = FixedPlan{
+        .buf_idx = 0,
+        .file_slot = 0,
+        .offset = 0,
+        .len = 4096,
+    };
+    try ok_p.validate();
+
+    var refusals: u32 = 0;
+    // 1..5 Plan & path refusals
+    const p1 = FixedPlan{
+        .buf_idx = 99,
+        .file_slot = 0,
+        .offset = 0,
+        .len = 4096,
+    };
+    try expect_err(p1.validate(), error.BadBufIndex);
+    refusals += 1;
+    const p2 = FixedPlan{
+        .buf_idx = 0,
+        .file_slot = 2,
+        .offset = 0,
+        .len = 4096,
+    };
+    try expect_err(p2.validate(), error.BadFileSlot);
+    refusals += 1;
+    const p3 = FixedPlan{ .buf_idx = 0, .file_slot = 0, .offset = 0, .len = 0 };
+    try expect_err(p3.validate(), error.BadLength);
+    refusals += 1;
+    const p4 = FixedPlan{
+        .buf_idx = 0,
+        .file_slot = 0,
+        .offset = 0,
+        .len = 8192,
+    };
+    try expect_err(p4.validate(), error.BadLength);
+    refusals += 1;
+    const p5 = FixedPlan{
+        .buf_idx = 0,
+        .file_slot = 0,
+        .offset = 0,
+        .len = 65,
+    };
+    try expect_err(p5.validate(), error.UnalignedLen);
+    refusals += 1;
+    // 6..8 Path refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(validate_path("bad\npath"), error.BadPath);
+    refusals += 1;
+    try expect_err(validate_path("bad\rpath"), error.BadPath);
+    refusals += 1;
+    // 9..15 Hex, Receipt, & Ed25519 Signature refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("bogus\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt("format uring-fixed-571-v1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+    try expect_err(
+        parse_receipt("format uring-fixed-571-v1\nv 0000\n"),
+        error.BadReceiptFormat,
+    );
+    refusals += 1;
+
+    var rep = FixedReport{
+        .reg_bufs = reg_buf_count,
+        .reg_files = 1,
+        .pages = num_pages,
+        .bytes = total_bytes,
+        .wr_cqes = num_pages,
+        .rd_cqes = num_pages,
+        .fsync_cqes = 1,
+        .submits = 4,
+        .exact = num_pages,
+        .bad_idx_ref = 1,
+        .unreg = 1,
+        .data_root = sha3_bytes("SELFTEST-571"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+    var bad_r = rep;
+    bad_r.pages = 99;
+    try expect_err(verify_report(&bad_r), error.TamperedReceipt);
+    refusals += 1;
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x80;
+    try expect_err(verify_report(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "URING_FIXED_SELFTEST_OK bufs={d} pages={d} refusals={d} root={s}\n",
+        .{ reg_buf_count, num_pages, refusals, rhex },
+    );
+}
+
+fn dispatch(
+    garden: std.mem.Allocator,
+    args: []const [:0]const u8,
+) FixedError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        return run_demo(garden, args[2], args[3]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "URING_FIXED_VERIFY_OK bufs={d} bytes={d} exact={d} " ++
+                "bad_idx={d} ed25519=1 root={s}\n",
+            .{ r.reg_bufs, r.bytes, r.exact, r.bad_idx_ref, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: io_uring_fixed_buf_ring --selftest | --demo <dir> <rcpt>" ++
+                " | --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("URING_FIXED_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(garden, args) catch |err| {
+        print("URING_FIXED_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

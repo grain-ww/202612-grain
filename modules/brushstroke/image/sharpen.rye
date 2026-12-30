@@ -1,0 +1,575 @@
+//! image/sharpen.rye -- an RGBA image SHARPENED
+//! by the unsharp mask (Chapter G, the image
+//! MINUS its own blur).
+//!
+//! Chapter G (Open Media Primitives) -- the
+//! FIRST rung that reads its own blur back,
+//! standing on image/gaussian.rye (which stands
+//! on image/blur.rye). Where a blur softens
+//! detail, a sharpen restores it: the classic
+//! UNSHARP MASK adds back the difference between
+//! an image and a blurred copy of itself, so
+//! every edge the blur eased is made STEEPER
+//! than it began. The name is a photographer's
+//! inheritance -- a soft ("unsharp") copy is
+//! subtracted to leave only the fine detail,
+//! and that detail is amplified onto the
+//! original.
+//!
+//! The math is one honest line per channel.
+//! Let `orig` be the source pixel and `blur`
+//! its Gaussian-blurred value. The DETAIL (the
+//! high-pass) is `orig - blur`: positive on
+//! the bright side of an edge, negative on the
+//! dark side, near zero on a flat field. The
+//! sharpened pixel is
+//! `orig + amount * detail`, clamped to a real
+//! byte. `amount` is a PERCENT over
+//! `sharpen_amount_scale` (100): amount 0 adds
+//! no detail (the identity), amount 100 adds
+//! the full detail once, amount 200 doubles it.
+//!
+//! This rung owns ONE new operation -- the
+//! signed detail added back with a clamp -- and
+//! composes it over gaussian.rye for the blur
+//! and qoi.rye for the grid; it adds no blur
+//! math of its own, no codec, no color model.
+//! Because a flat region has zero detail, a
+//! sharpen amplifies NOTHING on smooth areas --
+//! only edges move, so a sharpen never
+//! manufactures noise on a clear sky. The
+//! arithmetic is integer-only (i32 intermediate,
+//! truncated toward zero so bright and dark
+//! overshoot stay symmetric), deterministic
+//! byte-for-byte, and the clamp means an
+//! overshoot past 255 or an undershoot below 0
+//! lands exactly on the rail rather than
+//! wrapping. No network, no key, no funds.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run \
+//!     image/sharpen.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const gaussian = @import("gaussian.rye");
+
+pub const sharpen_version =
+    "20260818.093500";
+
+/// Widest blur radius a sharpen may name.
+pub const sharpen_max_radius: u32 =
+    gaussian.gaussian_max_radius;
+
+/// Amount band, percent of detail over scale.
+pub const sharpen_min_amount: u32 = 0;
+pub const sharpen_max_amount: u32 = 500;
+pub const sharpen_default_amount: u32 = 100;
+
+/// Fixed denominator: amount 100 = 100%.
+pub const sharpen_amount_scale: u32 = 100;
+
+const amount_scale_i: i32 =
+    @intCast(sharpen_amount_scale);
+
+pub const SharpenError = error{
+    EmptySource,
+    SharpenRadiusTooLarge,
+    SharpenAmountTooLarge,
+};
+
+/// Clamp a signed sharpened value to 0..255.
+fn clamp_byte(v: i32) u8 {
+    // invariant: below floor pins to 0.
+    if (v < 0) return 0;
+    // invariant: above ceiling pins to 255.
+    if (v > 255) return 255;
+    // invariant: past both rails, real byte.
+    assert(v >= 0);
+    assert(v <= 255);
+    return @intCast(v);
+}
+
+/// Write unsharp mask of orig (with blurred
+/// its Gaussian blur) into out. Each byte =
+/// clamp(orig + amount*(orig-blur)/scale).
+fn apply_unsharp(
+    out: []u8,
+    orig: []const u8,
+    blurred: []const u8,
+    amount: u32,
+) void {
+    // invariant: all buffers same byte count.
+    assert(out.len == orig.len);
+    assert(orig.len == blurred.len);
+    // invariant: amount in band.
+    assert(amount <= sharpen_max_amount);
+    const amt: i32 = @intCast(amount);
+
+    var i: usize = 0;
+    while (i < out.len) : (i += 1) {
+        const o: i32 = @as(i32, orig[i]);
+        const b: i32 =
+            @as(i32, blurred[i]);
+        const detail: i32 = o - b;
+        const contribution: i32 =
+            @divTrunc(
+                amt * detail,
+                amount_scale_i,
+            );
+        out[i] = clamp_byte(o + contribution);
+    }
+}
+
+/// Guard source, radius, and amount shared
+/// by both public verbs.
+fn guard(
+    src: *const qoi.Pixmap,
+    radius: u32,
+    amount: u32,
+) SharpenError!void {
+    // invariant: real source has extent.
+    if (src.width == 0 or src.height == 0)
+        return error.EmptySource;
+    // invariant: within Gaussian ceiling.
+    if (radius > sharpen_max_radius)
+        return error.SharpenRadiusTooLarge;
+    // invariant: amount in named band.
+    if (amount > sharpen_max_amount)
+        return error.SharpenAmountTooLarge;
+}
+
+/// Sharpen src by unsharp mask: blur src with
+/// Gaussian of radius, then add amount% of
+/// detail back, clamping each channel. Returns
+/// a newly allocated Pixmap; src untouched.
+pub fn unsharp_mask(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    radius: u32,
+    amount: u32,
+) !qoi.Pixmap {
+    try guard(src, radius, amount);
+    // invariant: guard proved real source.
+    assert(src.width >= 1);
+    assert(src.height >= 1);
+
+    const blurred = try gaussian.gaussian_blur(
+        allocator, src, radius,
+    );
+    defer allocator.free(blurred.pixels);
+    const n = src.pixels.len;
+    // invariant: Gaussian preserves extent.
+    assert(blurred.pixels.len == n);
+
+    const out = try allocator.alloc(u8, n);
+    apply_unsharp(
+        out, src.pixels, blurred.pixels,
+        amount,
+    );
+    return qoi.Pixmap{
+        .width = src.width,
+        .height = src.height,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = out,
+    };
+}
+
+/// Sharpen src at the standard default amount.
+pub fn sharpen(
+    allocator: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    radius: u32,
+) !qoi.Pixmap {
+    // invariant: default in named band.
+    assert(sharpen_default_amount >=
+        sharpen_min_amount);
+    assert(sharpen_default_amount <=
+        sharpen_max_amount);
+    return unsharp_mask(
+        allocator, src, radius,
+        sharpen_default_amount,
+    );
+}
+
+// --- selftest: identity, unsharp composition,
+//     flat stays flat, edge overshoot, clamp,
+//     alpha, round-trip, refusals,
+//     determinism ------------------------------
+
+/// Mint a one-color RGBA canvas.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: color.Rgba,
+) !qoi.Pixmap {
+    // invariant: real extent.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 =
+        @as(u64, w) * @as(u64, h);
+    // invariant: within pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8,
+        @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill.r;
+        pixels[i + 1] = fill.g;
+        pixels[i + 2] = fill.b;
+        pixels[i + 3] = fill.a;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Read one pixel RGBA at (x, y).
+fn pixel_at(
+    img: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) color.Rgba {
+    // invariant: read inside buffer, x.
+    assert(x < img.width);
+    // invariant: read inside buffer, y.
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+/// Set one pixel RGBA at (x, y).
+fn set_pixel(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    c: color.Rgba,
+) void {
+    // invariant: write inside buffer, x.
+    assert(x < img.width);
+    // invariant: write inside buffer, y.
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    img.pixels[di] = c.r;
+    img.pixels[di + 1] = c.g;
+    img.pixels[di + 2] = c.b;
+    img.pixels[di + 3] = c.a;
+}
+
+/// Build unsharp mask INDEPENDENTLY of module
+/// to prove composition crux.
+fn expected_unsharp(
+    garden: std.mem.Allocator,
+    src: *const qoi.Pixmap,
+    radius: u32,
+    amount: u32,
+) !qoi.Pixmap {
+    const blurred = try gaussian.gaussian_blur(
+        garden, src, radius,
+    );
+    const n = src.pixels.len;
+    // invariant: Gaussian preserves extent.
+    assert(blurred.pixels.len == n);
+    const out = try garden.alloc(u8, n);
+    const amt: i32 = @intCast(amount);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const o: i32 =
+            @as(i32, src.pixels[i]);
+        const b: i32 =
+            @as(i32, blurred.pixels[i]);
+        const c: i32 = @divTrunc(
+            amt * (o - b), amount_scale_i,
+        );
+        var v: i32 = o + c;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        out[i] = @intCast(v);
+    }
+    return qoi.Pixmap{
+        .width = src.width,
+        .height = src.height,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = out,
+    };
+}
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    const black = color.Rgba{
+        .r = 0, .g = 0, .b = 0, .a = 255,
+    };
+    const white = color.Rgba{
+        .r = 255, .g = 255,
+        .b = 255, .a = 255,
+    };
+    const red = color.Rgba{
+        .r = 255, .g = 0, .b = 0, .a = 255,
+    };
+    const green = color.Rgba{
+        .r = 0, .g = 255, .b = 0, .a = 255,
+    };
+    const blue = color.Rgba{
+        .r = 0, .g = 0, .b = 255, .a = 255,
+    };
+    var pattern = try make_canvas(
+        garden, 2, 2, red,
+    );
+    set_pixel(&pattern, 1, 0, green);
+    set_pixel(&pattern, 0, 1, blue);
+    set_pixel(&pattern, 1, 1, black);
+
+    // amount 0 = identity at any radius.
+    const zero_amt = try unsharp_mask(
+        garden, &pattern, 2, 0,
+    );
+    if (!zero_amt.same_bytes(&pattern))
+        return error.ZeroAmountNotIdentity;
+
+    // radius 0 = identity (1x1 blur = source).
+    const zero_rad = try unsharp_mask(
+        garden, &pattern, 0,
+        sharpen_default_amount,
+    );
+    if (!zero_rad.same_bytes(&pattern))
+        return error.ZeroRadiusNotIdentity;
+
+    // composition crux: sharpen equals hand-
+    // composed unsharp mask byte-for-byte.
+    var checker = try make_canvas(
+        garden, 5, 5, black,
+    );
+    var cy: u32 = 0;
+    while (cy < 5) : (cy += 1) {
+        var cx: u32 = 0;
+        while (cx < 5) : (cx += 1) {
+            if ((cx + cy) % 2 == 0)
+                set_pixel(
+                    &checker, cx, cy, white,
+                );
+        }
+    }
+    const composed = try unsharp_mask(
+        garden, &checker, 1, 150,
+    );
+    const by_hand = try expected_unsharp(
+        garden, &checker, 1, 150,
+    );
+    if (!composed.same_bytes(&by_hand))
+        return error.NotTheUnsharpMask;
+
+    // flat image stays byte-for-byte.
+    const teal = color.Rgba{
+        .r = 0, .g = 128, .b = 128, .a = 255,
+    };
+    var flat = try make_canvas(
+        garden, 6, 6, teal,
+    );
+    _ = &flat;
+    const flat_sharp = try unsharp_mask(
+        garden, &flat, 2,
+        sharpen_max_amount,
+    );
+    if (!flat_sharp.same_bytes(&flat))
+        return error.FlatFieldGainedDetail;
+
+    // edge crux: midtone step gains halo.
+    const dim = color.Rgba{
+        .r = 64, .g = 64, .b = 64, .a = 255,
+    };
+    const brightish = color.Rgba{
+        .r = 192, .g = 192,
+        .b = 192, .a = 255,
+    };
+    var step = try make_canvas(
+        garden, 16, 1, dim,
+    );
+    var sx: u32 = 8;
+    while (sx < 16) : (sx += 1)
+        set_pixel(&step, sx, 0, brightish);
+    const sharp_step = try unsharp_mask(
+        garden, &step, 2,
+        sharpen_default_amount,
+    );
+    const left_edge =
+        pixel_at(&sharp_step, 7, 0).r;
+    const right_edge =
+        pixel_at(&sharp_step, 8, 0).r;
+    if (!(left_edge < 64))
+        return error.DarkSideDidNotDarken;
+    if (!(right_edge > 192))
+        return error.BrightSideDidNotBrighten;
+    if (!(@as(u32, right_edge) -
+        @as(u32, left_edge) > 128))
+        return error.ContrastDidNotExpand;
+    if (pixel_at(&sharp_step, 0, 0).r != 64)
+        return error.FlatInteriorMoved;
+
+    // clamp, no wrap: strong amount hits rails.
+    const two_hundred = color.Rgba{
+        .r = 200, .g = 200,
+        .b = 200, .a = 255,
+    };
+    var rail = try make_canvas(
+        garden, 2, 1, black,
+    );
+    set_pixel(&rail, 1, 0, two_hundred);
+    const railed = try unsharp_mask(
+        garden, &rail, 1, 300,
+    );
+    if (pixel_at(&railed, 0, 0).r != 0)
+        return error
+            .UndershootDidNotClampToZero;
+    if (pixel_at(&railed, 1, 0).r != 255)
+        return error
+            .OvershootDidNotClampTo255;
+
+    // alpha sharpened like any channel.
+    const opaque_g = color.Rgba{
+        .r = 0, .g = 128, .b = 0, .a = 64,
+    };
+    const solid_g = color.Rgba{
+        .r = 0, .g = 128, .b = 0, .a = 192,
+    };
+    var astep = try make_canvas(
+        garden, 8, 1, opaque_g,
+    );
+    var ax: u32 = 4;
+    while (ax < 8) : (ax += 1)
+        set_pixel(&astep, ax, 0, solid_g);
+    const asharp = try unsharp_mask(
+        garden, &astep, 2,
+        sharpen_default_amount,
+    );
+    if (!(pixel_at(&asharp, 3, 0).a < 64))
+        return error
+            .AlphaDarkSideDidNotDarken;
+    if (!(pixel_at(&asharp, 4, 0).a > 192))
+        return error
+            .AlphaBrightSideDidNotBrighten;
+
+    // QOI round-trip.
+    const shown = try unsharp_mask(
+        garden, &checker, 1,
+        sharpen_default_amount,
+    );
+    const cap =
+        qoi.encoded_bound(shown.pixel_count());
+    const dst = try garden.alloc(u8, cap);
+    const enc = try qoi.encode(&shown, dst);
+    const back = try qoi.decode(
+        garden, dst[0..enc.len],
+    );
+    if (!back.same_bytes(&shown))
+        return error.SharpenDidNotRoundTrip;
+
+    // --- refusals ----------------------------
+    if (unsharp_mask(
+        garden, &pattern,
+        sharpen_max_radius + 1, 100,
+    )) |_|
+        return error.OverRadiusNotRefused
+    else |err| {
+        if (err !=
+            error.SharpenRadiusTooLarge)
+            return error.WrongRadiusError;
+    }
+    if (unsharp_mask(
+        garden, &pattern, 1,
+        sharpen_max_amount + 1,
+    )) |_|
+        return error.OverAmountNotRefused
+    else |err| {
+        if (err !=
+            error.SharpenAmountTooLarge)
+            return error.WrongAmountError;
+    }
+    var empty = qoi.Pixmap{
+        .width = 0,
+        .height = 0,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = &[_]u8{},
+    };
+    if (unsharp_mask(
+        garden, &empty, 1, 100,
+    )) |_|
+        return error.EmptySourceNotRefused
+    else |err| {
+        if (err != error.EmptySource)
+            return error.WrongEmptyError;
+    }
+
+    // default = general at default amount.
+    const by_default = try sharpen(
+        garden, &checker, 1,
+    );
+    const by_general = try unsharp_mask(
+        garden, &checker, 1,
+        sharpen_default_amount,
+    );
+    if (!by_default.same_bytes(&by_general))
+        return error
+            .DefaultIsNotGeneralAtDefaultAmount;
+
+    // determinism.
+    const sharp_a = try unsharp_mask(
+        garden, &checker, 1, 150,
+    );
+    const sharp_b = try unsharp_mask(
+        garden, &checker, 1, 150,
+    );
+    if (!sharp_a.same_bytes(&sharp_b))
+        return error.SharpenNotDeterministic;
+
+    print("GREEN image-sharpen: " ++
+        "unsharp mask; amount 0 and " ++
+        "radius 0 both identity; " ++
+        "composition crux matches " ++
+        "hand-built mask; flat field " ++
+        "gains no detail; edge crux " ++
+        "dark darkens, bright brightens" ++
+        ", contrast expands; clamp no " ++
+        "wrap; alpha sharpened alike; " ++
+        "QOI round-trip; refusals by " ++
+        "name; default = general at " ++
+        "default amount; " ++
+        "deterministic\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args =
+        try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and
+        std.mem.eql(u8, args[1], "selftest"))
+    {
+        return run_selftest(garden);
+    }
+    print("usage: sharpen" ++
+        " selftest\n", .{});
+    return 1;
+}

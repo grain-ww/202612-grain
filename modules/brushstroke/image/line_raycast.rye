@@ -1,0 +1,803 @@
+//! image/line_raycast.rye -- read ONE directed line,
+//! named by two anchor taps (A toward B), as a RAY
+//! CAST: objects the FINITE stroke pierces, ordered
+//! by entry parameter into each box -- true
+//! front-to-back. line_slice orders by CLUSTER
+//! center; line_raycast orders by NEAR FACE via the
+//! slab method over each object's OWN box. NO float,
+//! NO tolerance, NO sqrt; exact rational cross-mul.
+//!
+//! Chapter G (Open Media Primitives) -- the crux:
+//! nearest crossing is the NEAR FACE, not midpoint,
+//! exact with integers by slab method. Stroke
+//! A + t*(B-A) enters box x/y slabs each at one
+//! param; box entered at max(t_x_lo, t_y_lo).
+//! Each axis entry is (near_face - a) / d; zero d
+//! gives -inf sentinel. entry_param is (num, den)
+//! den > 0; pierced labels sorted by fraction,
+//! ties by ascending label. All i128 compares;
+//! only alloc is the pierced set.
+//!
+//! Three facts on metal say the crux:
+//!
+//!   BOX YOU ENTER FIRST != CLUSTER ORDER FIRST.
+//!   Narrow Q nested in wide L-shape P -- boxes
+//!   overlap into one cluster -- horizontal A->B
+//!   casts [A,P,Q,B] (P's left face first), while
+//!   line_slice gives [A,Q,P,B] (tied cluster,
+//!   label fallback). Near face on OWN box sees
+//!   what cluster read is blind to.
+//!
+//!   ENTRY PARAMETER IS EXACT AND RATIONAL.
+//!   Start anchor A entry is NEGATIVE (inside its
+//!   box before t=0); entries strictly ascend.
+//!   Oblique A->D: max(-1/18,-1/14) = -1/18.
+//!
+//!   RAY CAST IS DIRECTION-TRUTHFUL, NOT MIRROR.
+//!   B->A casts [B,P,Q,A] NOT reverse [B,Q,P,A];
+//!   nested Q entered AFTER P from BOTH ends.
+//!   Pierced SET invariant; order is honest.
+//!
+//! Compose not braid. This rung OWNS only entry-
+//! parameter geometry. line_pierce.rye owns
+//! pierced_labels/pierces/pierce_count;
+//! scene_manifest.rye owns per-object box;
+//! click_collinear.rye owns anchor centers.
+//!
+//! Bounded: cast set <= component count <= pixel
+//! ceiling; insertion sort over small set. Doubled
+//! coords < 2^21, cross product in i128. Refusals:
+//! SameGroup, EmptyClick, PointOutOfBounds,
+//! BadTarget, NotHit, HitEmpty.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/line_raycast.rye selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const scene_manifest = @import("scene_manifest.rye");
+const scene_graph = @import("scene_graph.rye");
+const hit_test = @import("hit_test.rye");
+const overlap_clusters = @import("overlap_clusters.rye");
+const click_order = @import("click_order.rye");
+const click_collinear = @import("click_collinear.rye");
+const line_pierce = @import("line_pierce.rye");
+const line_slice = @import("line_slice.rye");
+
+pub const line_raycast_version = "20260819.120000";
+
+pub const LineRaycastError = error{
+    NotHit,
+    HitEmpty,
+};
+
+/// Two anchor centers as doubled i128 coords so
+/// entry-param num/den never overflow.
+const LineD = struct {
+    ax2: i128,
+    ay2: i128,
+    bx2: i128,
+    by2: i128,
+};
+
+/// Object box in DOUBLED coords -- pixel-center
+/// rectangle corners, 2*(min,max) per axis.
+const BoxD = struct {
+    x0: i128,
+    y0: i128,
+    x1: i128,
+    y1: i128,
+};
+
+/// Exact entry param num/den, den > 0 -- slab
+/// entry where stroke crosses into box.
+const EntryT = struct {
+    num: i128,
+    den: i128,
+};
+
+/// One axis's lower slab entry. finite=false is
+/// -inf sentinel (zero direction component).
+const AxisEntry = struct {
+    finite: bool,
+    num: i128,
+    den: i128,
+};
+
+/// Resolve directed line from two anchor taps.
+/// Refuses EmptyClick, PointOutOfBounds, SameGroup.
+fn resolve_line(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !LineD {
+    // invariant: the clustering and the map describe the same scene.
+    assert(clustering.components == map.count);
+    // invariant: the graph and the manifest describe that same scene.
+    assert(graph.components == manifest.components);
+
+    const ga = try click_order.click_group_id(clustering, map, ax, ay);
+    const gb = try click_order.click_group_id(clustering, map, bx, by);
+    // invariant: each anchor resolved to a real dense group id.
+    assert(ga >= 1);
+    assert(gb >= 1);
+    if (ga == gb) return error.SameGroup;
+
+    const ca = try click_collinear
+        .click_group_center_doubled(
+        garden, graph, manifest, map, ax, ay,
+    );
+    const cb = try click_collinear
+        .click_group_center_doubled(
+        garden, graph, manifest, map, bx, by,
+    );
+    return LineD{
+        .ax2 = @as(i128, ca.cx2),
+        .ay2 = @as(i128, ca.cy2),
+        .bx2 = @as(i128, cb.cx2),
+        .by2 = @as(i128, cb.cy2),
+    };
+}
+
+/// Doubled box of query object -- each corner *2
+/// to share doubled units. Refuses BadTarget.
+fn object_box(manifest: scene_manifest.Manifest, lbl: u32) !BoxD {
+    if (lbl < 1 or lbl > manifest.components) return error.BadTarget;
+    const e = try scene_manifest.object_of(manifest, lbl);
+    // invariant: box well-formed on both axes.
+    assert(e.max_x >= e.min_x);
+    assert(e.max_y >= e.min_y);
+    return BoxD{
+        .x0 = @as(i128, e.min_x) * 2,
+        .y0 = @as(i128, e.min_y) * 2,
+        .x1 = @as(i128, e.max_x) * 2,
+        .y1 = @as(i128, e.max_y) * 2,
+    };
+}
+
+/// Lower slab entry (near_face-a)/d, positive den.
+/// d==0 returns -inf sentinel (parallel axis).
+fn axis_lower_entry(a2: i128, d: i128, lo: i128, hi: i128) AxisEntry {
+    // invariant: the box slab is well-formed on this axis.
+    assert(hi >= lo);
+    if (d == 0) return AxisEntry{ .finite = false, .num = 0, .den = 1 };
+    var num: i128 = if (d > 0) lo - a2 else hi - a2;
+    var den: i128 = d;
+    if (den < 0) {
+        num = -num;
+        den = -den;
+    }
+    // invariant: entry param has positive den.
+    assert(den > 0);
+    return AxisEntry{ .finite = true, .num = num, .den = den };
+}
+
+/// TRUE when n1/d1 < n2/d2 -- both dens positive,
+/// cross-multiply keeps sign. i128 no overflow.
+fn rat_lt(n1: i128, d1: i128, n2: i128, d2: i128) bool {
+    // invariant: both dens strictly positive.
+    assert(d1 > 0);
+    assert(d2 > 0);
+    return n1 * d2 < n2 * d1;
+}
+
+/// Exact entry param into box -- max(t_x_lo,t_y_lo),
+/// later of two axis slab entries.
+fn entry_param_of(line: LineD, box: BoxD) EntryT {
+    const ex = axis_lower_entry(line.ax2, line.bx2 - line.ax2, box.x0, box.x1);
+    const ey = axis_lower_entry(line.ay2, line.by2 - line.ay2, box.y0, box.y1);
+    // invariant: resolved stroke moves; one axis finite.
+    assert(ex.finite or ey.finite);
+    if (!ey.finite) return EntryT{ .num = ex.num, .den = ex.den };
+    if (!ex.finite) return EntryT{ .num = ey.num, .den = ey.den };
+    // both finite: the box is entered at the later of the two axis entries
+    if (rat_lt(ex.num, ex.den, ey.num, ey.den))
+        return EntryT{ .num = ey.num, .den = ey.den };
+    return EntryT{ .num = ex.num, .den = ex.den };
+}
+
+/// TRUE when a's entry < b's -- ascending entry
+/// param, ties by ascending label.
+fn cast_less(
+    n_a: i128,
+    d_a: i128,
+    lbl_a: u32,
+    n_b: i128,
+    d_b: i128,
+    lbl_b: u32,
+) bool {
+    if (rat_lt(n_a, d_a, n_b, d_b)) return true;
+    if (rat_lt(n_b, d_b, n_a, d_a)) return false;
+    return lbl_a < lbl_b;
+}
+
+/// Guard query label names a real object.
+fn check_target(
+    manifest: scene_manifest.Manifest,
+    lbl: u32,
+) !void {
+    if (lbl < 1 or lbl > manifest.components)
+        return error.BadTarget;
+}
+
+/// Exact entry param of FINITE stroke into lbl's
+/// box. Refuses NotHit, BadTarget, SameGroup,
+/// EmptyClick, PointOutOfBounds.
+pub fn entry_param(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    lbl: u32,
+) !EntryT {
+    try check_target(manifest, lbl);
+    if (!try line_pierce.pierces(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by, lbl,
+    )) return error.NotHit;
+    const line = try resolve_line(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    const box = try object_box(manifest, lbl);
+    const t = entry_param_of(line, box);
+    // invariant: returned entry has positive den.
+    assert(t.den > 0);
+    return t;
+}
+
+/// Objects the FINITE stroke pierces, ordered by
+/// ENTRY PARAMETER -- true front-to-back.
+/// Caller owns returned slice.
+pub fn line_raycast(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) ![]u32 {
+    // invariant: all four describe the same scene.
+    assert(clustering.components == graph.components);
+    assert(manifest.components == map.count);
+    // invariant: cast bounded by component count.
+    assert(manifest.components <= label.label_max_pixels);
+
+    const cast = try line_pierce.pierced_labels(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    const n: usize = cast.len;
+    // invariant: pierced set <= object count.
+    assert(n <= @as(usize, manifest.components));
+    const line = try resolve_line(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    const num = try garden.alloc(i128, n);
+    const den = try garden.alloc(i128, n);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const t = entry_param_of(line, try object_box(manifest, cast[i]));
+        num[i] = t.num;
+        den[i] = t.den;
+    }
+
+    // insertion sort by (entry param, label) asc
+    var k: usize = 1;
+    while (k < n) : (k += 1) {
+        const key_lbl = cast[k];
+        const key_num = num[k];
+        const key_den = den[k];
+        var j: usize = k;
+        while (j >= 1 and cast_less(
+            key_num, key_den, key_lbl,
+            num[j - 1], den[j - 1], cast[j - 1],
+        )) : (j -= 1) {
+            cast[j] = cast[j - 1];
+            num[j] = num[j - 1];
+            den[j] = den[j - 1];
+        }
+        cast[j] = key_lbl;
+        num[j] = key_num;
+        den[j] = key_den;
+    }
+
+    // invariant: strict total order by (entry, label).
+    var v: usize = 1;
+    // invariant: sort finished; verify order produced
+    while (v < n) : (v += 1) assert(cast_less(
+        num[v - 1], den[v - 1], cast[v - 1],
+        num[v], den[v], cast[v],
+    ));
+    return cast;
+}
+
+/// How many objects the stroke casts across.
+pub fn hit_count(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !u32 {
+    const n = try line_pierce.pierce_count(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    // invariant: cast count <= scene objects.
+    assert(n <= manifest.components);
+    return n;
+}
+
+/// 0-based place of lbl in cast order.
+/// Refuses NotHit, BadTarget, SameGroup.
+pub fn hit_rank(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    lbl: u32,
+) !u32 {
+    try check_target(manifest, lbl);
+    const cast = try line_raycast(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    var r: u32 = 0;
+    while (r < cast.len) : (r += 1) {
+        if (cast[r] == lbl) {
+            // invariant: the found rank sits inside the cast.
+            assert(r < cast.len);
+            return r;
+        }
+    }
+    return error.NotHit;
+}
+
+/// Object the stroke ENTERS first -- nearest
+/// crossing. Refuses HitEmpty, SameGroup.
+pub fn first_hit(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !u32 {
+    const cast = try line_raycast(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    if (cast.len == 0) return error.HitEmpty;
+    // invariant: a non-empty cast has a real front object.
+    assert(cast[0] >= 1);
+    return cast[0];
+}
+
+/// Object the stroke enters LAST -- far end.
+/// Refuses HitEmpty, SameGroup.
+pub fn last_hit(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+) !u32 {
+    const cast = try line_raycast(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by,
+    );
+    if (cast.len == 0) return error.HitEmpty;
+    // invariant: a non-empty cast has a real far object.
+    assert(cast[cast.len - 1] >= 1);
+    return cast[cast.len - 1];
+}
+
+/// TRUE when a entered before b along cast.
+/// Refuses NotHit, BadTarget, SameGroup.
+pub fn hit_reads_before(
+    garden: std.mem.Allocator,
+    clustering: overlap_clusters.Clustering,
+    graph: scene_graph.SceneGraph,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    ax: u32,
+    ay: u32,
+    bx: u32,
+    by: u32,
+    a: u32,
+    b: u32,
+) !bool {
+    try check_target(manifest, a);
+    try check_target(manifest, b);
+    const ra = try hit_rank(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by, a,
+    );
+    const rb = try hit_rank(
+        garden, clustering, graph, manifest,
+        map, ax, ay, bx, by, b,
+    );
+    // invariant: distinct labels never share rank.
+    assert(a == b or ra != rb);
+    return ra < rb;
+}
+
+// --- selftest: nearest-crossing crux, exact
+// rational entry, direction-truthful cast,
+// refusals by name, determinism.
+
+/// Mint one-color RGBA canvas -- local builder.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32,
+    h: u32,
+    fill: u8,
+) !qoi.Pixmap {
+    // invariant: a canvas has real extent on both axes.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: canvas within pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(
+        u8, @as(usize, @intCast(total)) * 4,
+    );
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w,
+        .height = h,
+        .channels = 4,
+        .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint solid block at (x,y) of size bw x bh.
+fn set_block(
+    img: *qoi.Pixmap,
+    x: u32,
+    y: u32,
+    bw: u32,
+    bh: u32,
+) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // --- SCENE 28x14: four objects + high D.
+    // A(1,8) Q(12,6) P(L-shape 5..20) B(23,8)
+    // D(10,1). P and Q overlap into one cluster.
+    // line_slice: [A,Q,P,B]; raycast: [A,P,Q,B]
+    // -- P's near x-face 10 < Q's 24.
+    var scene = try make_canvas(garden, 28, 14, 0);
+    set_block(&scene, 10, 1, 2, 2); // D: high
+    set_block(&scene, 12, 6, 4, 4); // Q: narrow
+    set_block(&scene, 1, 8, 2, 2); //   A: left anchor
+    // P: L shape -- column + bottom row, wide box
+    var py: u32 = 8;
+    while (py <= 11) : (py += 1)
+        set_dot(&scene, 5, py); // col x=5
+    var px: u32 = 5;
+    while (px <= 20) : (px += 1)
+        set_dot(&scene, px, 11); // row y=11
+    set_block(&scene, 23, 8, 2, 2); //  B: right anchor
+
+    const map = try label.label_components(garden, &scene);
+    if (map.count != 5) return error.SceneNotFiveComponents;
+    const manifest =
+        try scene_manifest.build_manifest(garden, &map);
+    const graph =
+        try scene_graph.build_scene_graph(
+        garden, manifest, &map,
+    );
+    // P overlaps Q -- shared cluster, crux needs it
+    const clustering =
+        try overlap_clusters.overlap_clusters(
+        garden, graph,
+    );
+    if (clustering.clusters != 4) return error.NotFourClusters;
+
+    // derive labels from taps
+    const la = try hit_test.object_label_at(&map, 1, 8);
+    const lq = try hit_test.object_label_at(&map, 12, 6);
+    const lp = try hit_test.object_label_at(&map, 5, 8);
+    const lb = try hit_test.object_label_at(&map, 23, 8);
+    const ld = try hit_test.object_label_at(&map, 10, 1);
+    if (la == 0 or lq == 0 or lp == 0 or
+        lb == 0 or ld == 0)
+        return error.TapMissedObject;
+    // P is one component -- far pixel same label
+    if (try hit_test.object_label_at(
+        &map, 20, 11,
+    ) != lp) return error.PNotOneComponent;
+    // Q rasters before P, smaller label
+    if (!(lq < lp)) return error.QNotBeforePByLabel;
+
+    // horizontal anchor taps
+    const axp: u32 = 1; //  A tap
+    const ayp: u32 = 8;
+    const bxp: u32 = 23; // B tap
+    const byp: u32 = 8;
+
+    // --- BOX ENTRY != CLUSTER ORDER --------
+    const cast = try line_raycast(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    );
+    if (cast.len != 4) return error.CastNotFour;
+    if (cast[0] != la or cast[1] != lp or
+        cast[2] != lq or cast[3] != lb)
+        return error.CastOrderWrong;
+    const sliced = try line_slice.line_slice(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    );
+    if (sliced.len != 4) return error.SliceNotFour;
+    if (sliced[0] != la or sliced[1] != lq or
+        sliced[2] != lp or sliced[3] != lb)
+        return error.SliceOrderWrong;
+    // same set, different order -- P and Q swap
+    if (cast[1] == sliced[1] or
+        cast[2] == sliced[2])
+        return error.CastMatchesSliceWrongly;
+    if (try hit_count(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    ) != 4) return error.HitCountWrong;
+    if (try first_hit(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    ) != la) return error.FirstWrong;
+    if (try last_hit(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    ) != lb) return error.LastWrong;
+    if (try hit_rank(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lp,
+    ) != 1) return error.RankPWrong;
+    if (try hit_rank(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lq,
+    ) != 2) return error.RankQWrong;
+    if (try hit_reads_before(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lp, lq,
+    ) != true) return error.PBeforeQWrong;
+    if (try hit_reads_before(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lq, lp,
+    ) != false) return error.QBeforePWrong;
+
+    // --- EXACT RATIONAL ENTRY PARAMS -------
+    const ta = try entry_param(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, la,
+    );
+    if (ta.den <= 0) return error.EntryDenNotPositive;
+    if (ta.num >= 0)
+        return error.StartEntryNotNegative;
+    // A(-1/44) P(7/44) Q(21/44) B(43/44) dx=44
+    const tp = try entry_param(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lp,
+    );
+    const tq = try entry_param(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lq,
+    );
+    const tb = try entry_param(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, lb,
+    );
+    // strictly ascending: ta < tp < tq < tb
+    if (!(rat_lt(ta.num, ta.den, tp.num, tp.den)
+        and rat_lt(tp.num, tp.den, tq.num, tq.den)
+        and rat_lt(tq.num, tq.den, tb.num, tb.den)))
+        return error.EntriesNotAscending;
+    // exact fractions (dx = 44)
+    if (ta.num * 44 != -1 * ta.den or
+        tp.num * 44 != 7 * tp.den or
+        tq.num * 44 != 21 * tq.den or
+        tb.num * 44 != 43 * tb.den)
+        return error.EntryFractionWrong;
+
+    // missed D refuses NotHit
+    if (try line_pierce.pierces(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, ld,
+    ) != false) return error.DWronglyHit;
+    if (entry_param(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, ld,
+    )) |_| return error.MissedEntryNotRefused else |err| {
+        if (err != error.NotHit) return error.WrongNotHitError;
+    }
+    if (hit_rank(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp, ld,
+    )) |_| return error.MissedRankNotRefused else |err| {
+        if (err != error.NotHit)
+            return error.WrongRankNotHitError;
+    }
+
+    // --- OBLIQUE ENTRY: max of two axes ----
+    const oxp: u32 = 1; //  A tap
+    const oyp: u32 = 8;
+    const odx: u32 = 10; // D tap
+    const ody: u32 = 1;
+    const toa = try entry_param(
+        garden, clustering, graph, manifest,
+        &map, oxp, oyp, odx, ody, la,
+    );
+    // exactly -1/18: num*18 == -1*den
+    if (toa.den <= 0 or
+        toa.num * 18 != -1 * toa.den)
+        return error.ObliqueEntryWrong;
+
+    // --- DIRECTION-TRUTHFUL, NOT MIRROR ----
+    const rev = try line_raycast(
+        garden, clustering, graph, manifest,
+        &map, bxp, byp, axp, ayp,
+    );
+    if (rev.len != 4) return error.ReversedNotFour;
+    if (rev[0] != lb or rev[1] != lp or
+        rev[2] != lq or rev[3] != la)
+        return error.ReversedOrderWrong;
+    // Q entered AFTER P from BOTH ends
+    if (try hit_reads_before(
+        garden, clustering, graph, manifest,
+        &map, bxp, byp, axp, ayp, lp, lq,
+    ) != true) return error.ReversedNestingWrong;
+    // not a simple reverse
+    if (rev[1] == lq)
+        return error.ReversedIsAMirrorWrongly;
+    if (try first_hit(
+        garden, clustering, graph, manifest,
+        &map, bxp, byp, axp, ayp,
+    ) != lb) return error.ReversedFirstWrong;
+    if (try last_hit(
+        garden, clustering, graph, manifest,
+        &map, bxp, byp, axp, ayp,
+    ) != la) return error.ReversedLastWrong;
+
+    // --- REFUSALS -------------------------
+    if (try hit_test.object_label_at(&map, 1, 8) !=
+        try hit_test.object_label_at(&map, 2, 9))
+        return error.APixelsNotSameObject;
+    if (line_raycast(
+        garden, clustering, graph, manifest,
+        &map, 1, 8, 2, 9,
+    )) |_| return error.SameGroupNotRefused else |err| {
+        if (err != error.SameGroup)
+            return error.WrongSameGroupError;
+    }
+    if (try hit_test.object_label_at(
+        &map, 0, 0,
+    ) != 0) return error.BackgroundNotEmpty;
+    if (line_raycast(
+        garden, clustering, graph, manifest,
+        &map, 0, 0, bxp, byp,
+    )) |_| return error.MissNotRefused else |err| {
+        if (err != error.EmptyClick) return error.WrongMissError;
+    }
+    if (line_raycast(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, 28, 0,
+    )) |_| return error.OffMapNotRefused else |err| {
+        if (err != error.PointOutOfBounds)
+            return error.WrongOffMapError;
+    }
+    if (hit_rank(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+        manifest.components + 1,
+    )) |_| return error.BadTargetNotRefused else |err| {
+        if (err != error.BadTarget)
+            return error.WrongBadTargetError;
+    }
+
+    // --- DETERMINISM -----------------------
+    const c1 = try line_raycast(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    );
+    const c2 = try line_raycast(
+        garden, clustering, graph, manifest,
+        &map, axp, ayp, bxp, byp,
+    );
+    if (c1.len != c2.len) return error.CastNotDeterministic;
+    var d: usize = 0;
+    while (d < c1.len) : (d += 1) {
+        if (c1[d] != c2[d]) return error.CastNotDeterministic;
+    }
+
+    print("GREEN image-line-raycast: " ++
+        "ray cast across scene by " ++
+        "entry parameter into each " ++
+        "object's OWN box. " ++
+        "BOX ENTRY != CLUSTER ORDER " ++
+        "-- [A,P,Q,B] vs [A,Q,P,B]. " ++
+        "EXACT RATIONAL entries " ++
+        "(-1/44,7/44,21/44,43/44). " ++
+        "DIRECTION-TRUTHFUL not " ++
+        "mirror -- B->A gives " ++
+        "[B,P,Q,A] not [B,Q,P,A]. " ++
+        "Refusals: NotHit, " ++
+        "SameGroup, EmptyClick, " ++
+        "PointOutOfBounds, " ++
+        "BadTarget, HitEmpty. " ++
+        "Deterministic.\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: line_raycast selftest\n", .{});
+    return 1;
+}

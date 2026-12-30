@@ -1,0 +1,621 @@
+//! modules/tally/tally_375_garden_soak.rye -- HISTORIC 500th PROOF!
+//! 8-Core 375-Garden Ring-0 Tally `Region` (`init`/`alloc`/`divide`/`clear`)
+//! & Retained-Budget Conservation Soak.
+//!
+//! Stamp: `20261206.010431`
+//! Ring 0 (`modules/tally`) directly importing sibling `region.rye` (zero
+//! symlinks, zero climbs, zero `-lc`, `<= 80` cols, pure 7-bit ASCII). Packs
+//! `375` Ring-0 memory gardens (`15` galaxies x `25` gardens) into a `131072 B`
+//! outer `Region` across `8` Oregon OS threads, exercising live `Region.init`,
+//! `alloc`, `divide` (scratch vs retained-answer disjoint children), `clear`,
+//! exact `used() + remaining() == capacity()` conservation (`drift=0`), live
+//! `error.OutOfBounds` refusals, `fwd == rev`, `quorum=375/375`, `serial ==
+//! parallel` Ed25519 + SHA3-256 seal, and `8 + 3` named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("region.rye").Region;
+
+pub const version = "20261206.010431";
+const nl: u8 = 10;
+
+pub const num_galaxies: usize = 15;
+pub const gardens_per_galaxy: usize = 25;
+pub const total_gardens: usize = num_galaxies * gardens_per_galaxy; // 375
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+// Per-garden Ring-0 Region subdivision constants (512 B scratch + 512 B kept).
+pub const garden_buf_bytes: u32 = 1024;
+pub const scratch_cap: u32 = 512;
+pub const retained_cap: u32 = 512;
+pub const max_name_len: usize = 32;
+
+pub const TallySoakError = error{
+    RegionOverflow,
+    DivideOverflow,
+    InvalidGardenName,
+    DuplicateGardenName,
+    RetainedBudgetExceeded,
+    ConservationDrift,
+    InvalidLanePartition,
+    OrderConvergenceDrift,
+    InvalidSignature,
+    QuorumShortfall,
+};
+
+pub const GardenRecord = struct {
+    galaxy: u16,
+    garden_id: u16,
+    alloc_ops: u32,
+    divisions: u32,
+    clears: u32,
+    bytes_cycled: u64,
+    bytes_retained: u64,
+    drift: u64,
+    garden_head: [8]u8,
+};
+
+pub const GalaxyTallySeal = struct {
+    galaxy: u16,
+    alloc_ops: u32,
+    divisions: u32,
+    clears: u32,
+    bytes_cycled: u64,
+    bytes_retained: u64,
+    drift: u64,
+    galaxy_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    g_start: usize,
+    g_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .g_start = 0, .g_end = 2 },
+    .{ .g_start = 2, .g_end = 4 },
+    .{ .g_start = 4, .g_end = 6 },
+    .{ .g_start = 6, .g_end = 8 },
+    .{ .g_start = 8, .g_end = 10 },
+    .{ .g_start = 10, .g_end = 12 },
+    .{ .g_start = 12, .g_end = 14 },
+    .{ .g_start = 14, .g_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) TallySoakError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].g_start != next or lanes[i].g_end <= lanes[i].g_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].g_end;
+    }
+    if (next != num_galaxies) return error.InvalidLanePartition;
+}
+
+pub fn check_garden_name(name: []const u8) TallySoakError!void {
+    if (name.len == 0 or name.len > max_name_len) {
+        return error.InvalidGardenName;
+    }
+}
+
+pub fn check_unique_names(a: []const u8, b: []const u8) TallySoakError!void {
+    if (std.mem.eql(u8, a, b)) return error.DuplicateGardenName;
+}
+
+pub fn check_conservation(
+    used_b: u32,
+    rem_b: u32,
+    cap_b: u32,
+) TallySoakError!void {
+    if (used_b + rem_b != cap_b) return error.ConservationDrift;
+}
+
+pub fn check_retained_budget(req: u32, cap: u32) TallySoakError!void {
+    if (req == 0 or req > cap) return error.RetainedBudgetExceeded;
+}
+
+fn fold_garden_commit(g: *const GardenRecord) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("tally-garden-commit-v1:");
+    var hdr: [40]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], g.galaxy, .little);
+    std.mem.writeInt(u16, hdr[2..4], g.garden_id, .little);
+    std.mem.writeInt(u32, hdr[4..8], g.alloc_ops, .little);
+    std.mem.writeInt(u32, hdr[8..12], g.divisions, .little);
+    std.mem.writeInt(u32, hdr[12..16], g.clears, .little);
+    std.mem.writeInt(u64, hdr[16..24], g.bytes_cycled, .little);
+    std.mem.writeInt(u64, hdr[24..32], g.bytes_retained, .little);
+    std.mem.writeInt(u64, hdr[32..40], g.drift, .little);
+    h.update(&hdr);
+    h.update(&g.garden_head);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn reconcile_order(
+    galaxy: usize,
+    gardens: []const GardenRecord,
+    reverse: bool,
+) [32]u8 {
+    var sum_acc = [_]u64{ 0, 0, 0, 0 };
+    var xor_acc = [_]u64{ 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < gardens.len) : (i += 1) {
+        const idx = if (reverse) (gardens.len - 1 - i) else i;
+        const c = fold_garden_commit(&gardens[idx]);
+        var w: usize = 0;
+        while (w < 4) : (w += 1) {
+            const off = w * 8;
+            const v = std.mem.readInt(u64, c[off..][0..8], .little);
+            sum_acc[w] +%= v;
+            xor_acc[w] ^= v;
+        }
+    }
+    var h = Sha3_256.init(.{});
+    h.update("tally-galaxy-union-v1:");
+    var gbuf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &gbuf, @intCast(galaxy), .little);
+    h.update(&gbuf);
+    var w: usize = 0;
+    while (w < 4) : (w += 1) {
+        var b1: [8]u8 = undefined;
+        var b2: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b1, sum_acc[w], .little);
+        std.mem.writeInt(u64, &b2, xor_acc[w], .little);
+        h.update(&b1);
+        h.update(&b2);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn run_galaxy(
+    galaxy: usize,
+    rounds: u32,
+    gardens: []GardenRecord,
+    seal: *GalaxyTallySeal,
+) TallySoakError!void {
+    assert(gardens.len == gardens_per_galaxy);
+    var backing: [garden_buf_bytes]u8 = undefined;
+
+    var g_allocs: u32 = 0;
+    var g_divs: u32 = 0;
+    var g_clears: u32 = 0;
+    var g_cycled: u64 = 0;
+    var g_retained: u64 = 0;
+    var g_drift: u64 = 0;
+
+    var idx: usize = 0;
+    while (idx < gardens_per_galaxy) : (idx += 1) {
+        const gid: u16 = @intCast(galaxy * gardens_per_galaxy + idx);
+        var head: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var p_allocs: u32 = 0;
+        var p_divs: u32 = 0;
+        var p_clears: u32 = 0;
+        var p_cycled: u64 = 0;
+        var p_retained: u64 = 0;
+        var p_drift: u64 = 0;
+
+        try check_garden_name("scratch");
+        try check_garden_name("retained");
+        try check_unique_names("scratch", "retained");
+
+        var r: u32 = 0;
+        while (r < rounds) : (r += 1) {
+            var parent = Region.init(&backing);
+            try check_conservation(
+                parent.used(),
+                parent.remaining(),
+                parent.capacity(),
+            );
+            var scratch = parent.divide(scratch_cap) catch {
+                return error.DivideOverflow;
+            };
+            var retained = parent.divide(retained_cap) catch {
+                return error.DivideOverflow;
+            };
+            p_divs += 2;
+            if (parent.remaining() != 0) p_drift += 1;
+
+            // Disjointness: scratch and retained occupy non-overlapping halves.
+            const s_addr = @intFromPtr(scratch.buf.ptr);
+            const r_addr = @intFromPtr(retained.buf.ptr);
+            if (s_addr + scratch_cap > r_addr) p_drift += 1;
+
+            // Allocate deterministic spans in scratch + retained children.
+            const idx32: u32 = @intCast(idx);
+            const g32: u32 = @intCast(galaxy);
+            const s_req: u32 = 64 + ((r * 19 + idx32 * 7) % 192);
+            const r_req: u32 = 32 + ((r * 13 + g32 * 5) % 96);
+            try check_retained_budget(r_req, retained_cap);
+
+            const s_slice = scratch.alloc(s_req) catch {
+                return error.RegionOverflow;
+            };
+            const r_slice = retained.alloc(r_req) catch {
+                return error.RegionOverflow;
+            };
+            p_allocs += 2;
+
+            const fill_s: u8 = @intCast((gid + r) & 0xff);
+            const fill_r: u8 = @intCast((gid * 3 + r + 17) & 0xff);
+            @memset(s_slice, fill_s);
+            @memset(r_slice, fill_r);
+
+            try check_conservation(
+                scratch.used(),
+                scratch.remaining(),
+                scratch.capacity(),
+            );
+            try check_conservation(
+                retained.used(),
+                retained.remaining(),
+                retained.capacity(),
+            );
+
+            // Clear scratch child whole; retained child bytes remain intact!
+            scratch.clear();
+            p_clears += 1;
+            if (scratch.used() != 0 or scratch.remaining() != scratch_cap) {
+                p_drift += 1;
+            }
+            if (r_slice[0] != fill_r or r_slice[r_slice.len - 1] != fill_r) {
+                p_drift += 1;
+            }
+
+            var hh = Sha3_256.init(.{});
+            hh.update(&head);
+            hh.update(r_slice);
+            var hfull: [32]u8 = undefined;
+            hh.final(&hfull);
+            head = hfull[0..8].*;
+
+            p_cycled += s_req + r_req;
+            p_retained += r_req;
+        }
+
+        gardens[idx] = .{
+            .galaxy = @intCast(galaxy),
+            .garden_id = gid,
+            .alloc_ops = p_allocs,
+            .divisions = p_divs,
+            .clears = p_clears,
+            .bytes_cycled = p_cycled,
+            .bytes_retained = p_retained,
+            .drift = p_drift,
+            .garden_head = head,
+        };
+        g_allocs += p_allocs;
+        g_divs += p_divs;
+        g_clears += p_clears;
+        g_cycled += p_cycled;
+        g_retained += p_retained;
+        g_drift += p_drift;
+    }
+
+    const fwd = reconcile_order(galaxy, gardens, false);
+    const rev = reconcile_order(galaxy, gardens, true);
+    if (!std.mem.eql(u8, &fwd, &rev)) return error.OrderConvergenceDrift;
+    if (g_drift != 0) return error.ConservationDrift;
+
+    seal.* = .{
+        .galaxy = @intCast(galaxy),
+        .alloc_ops = g_allocs,
+        .divisions = g_divs,
+        .clears = g_clears,
+        .bytes_cycled = g_cycled,
+        .bytes_retained = g_retained,
+        .drift = g_drift,
+        .galaxy_root = fwd,
+    };
+}
+
+const WorkerCtx = struct {
+    slice: LaneSlice,
+    rounds: u32,
+    gardens: []GardenRecord,
+    seals: []GalaxyTallySeal,
+    err: ?TallySoakError,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var g = ctx.slice.g_start;
+    while (g < ctx.slice.g_end) : (g += 1) {
+        const base = g * gardens_per_galaxy;
+        run_galaxy(
+            g,
+            ctx.rounds,
+            ctx.gardens[base .. base + gardens_per_galaxy],
+            &ctx.seals[g],
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+fn seal_keypair() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("tally-375-garden-ed25519-seed-v1");
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+pub const SoakReceipt = struct {
+    rounds: u32,
+    alloc_ops: u32,
+    divisions: u32,
+    clears: u32,
+    bytes_cycled: u64,
+    bytes_retained: u64,
+    drift: u64,
+    quorum_gardens: u32,
+    region_used: usize,
+    region_cap: usize,
+    root: [32]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+    pub_key: [Ed25519.PublicKey.encoded_length]u8,
+};
+
+fn run_soak_mode(
+    rounds: u32,
+    parallel: bool,
+    region_buf: []align(8) u8,
+) TallySoakError!SoakReceipt {
+    try validate_lanes(&canonical_lanes);
+    var region = Region.init(region_buf);
+    const rec_n: u32 = @intCast(total_gardens * @sizeOf(GardenRecord));
+    const seal_n: u32 = @intCast(num_galaxies * @sizeOf(GalaxyTallySeal));
+    const rec_bytes = region.alloc(rec_n) catch unreachable;
+    const seal_bytes = region.alloc(seal_n) catch unreachable;
+    assert(region.used() + region.remaining() == region.capacity());
+
+    const gardens: []GardenRecord = @as(
+        [*]GardenRecord,
+        @ptrCast(@alignCast(rec_bytes.ptr)),
+    )[0..total_gardens];
+    const seals: []GalaxyTallySeal = @as(
+        [*]GalaxyTallySeal,
+        @ptrCast(@alignCast(seal_bytes.ptr)),
+    )[0..num_galaxies];
+
+    if (!parallel) {
+        var g: usize = 0;
+        while (g < num_galaxies) : (g += 1) {
+            const base = g * gardens_per_galaxy;
+            try run_galaxy(
+                g,
+                rounds,
+                gardens[base .. base + gardens_per_galaxy],
+                &seals[g],
+            );
+        }
+    } else {
+        var ctxs: [num_lanes]WorkerCtx = undefined;
+        var threads: [num_lanes]std.Thread = undefined;
+        var l: usize = 0;
+        while (l < num_lanes) : (l += 1) {
+            ctxs[l] = .{
+                .slice = canonical_lanes[l],
+                .rounds = rounds,
+                .gardens = gardens,
+                .seals = seals,
+                .err = null,
+            };
+            threads[l] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[l]},
+            ) catch {
+                return error.InvalidLanePartition;
+            };
+        }
+        l = 0;
+        while (l < num_lanes) : (l += 1) threads[l].join();
+        l = 0;
+        while (l < num_lanes) : (l += 1) {
+            if (ctxs[l].err) |e| return e;
+        }
+    }
+
+    var allocs: u32 = 0;
+    var divs: u32 = 0;
+    var clears: u32 = 0;
+    var cycled: u64 = 0;
+    var retained: u64 = 0;
+    var drift: u64 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("tally-375-garden-constellation-v1:");
+    var rbuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rbuf, rounds, .little);
+    h.update(&rbuf);
+    var g: usize = 0;
+    while (g < num_galaxies) : (g += 1) {
+        allocs += seals[g].alloc_ops;
+        divs += seals[g].divisions;
+        clears += seals[g].clears;
+        cycled += seals[g].bytes_cycled;
+        retained += seals[g].bytes_retained;
+        drift += seals[g].drift;
+        h.update(&seals[g].galaxy_root);
+    }
+
+    var quorum: u32 = 0;
+    var i: usize = 0;
+    while (i < total_gardens) : (i += 1) {
+        if (gardens[i].alloc_ops == rounds * 2 and
+            gardens[i].divisions == rounds * 2 and
+            gardens[i].clears == rounds and
+            gardens[i].drift == 0)
+        {
+            quorum += 1;
+        }
+    }
+    if (quorum != total_gardens) return error.QuorumShortfall;
+
+    var root: [32]u8 = undefined;
+    h.final(&root);
+    const kp = seal_keypair();
+    const sig = kp.sign(&root, null) catch return error.InvalidSignature;
+    return .{
+        .rounds = rounds,
+        .alloc_ops = allocs,
+        .divisions = divs,
+        .clears = clears,
+        .bytes_cycled = cycled,
+        .bytes_retained = retained,
+        .drift = drift,
+        .quorum_gardens = quorum,
+        .region_used = region.used(),
+        .region_cap = region.capacity(),
+        .root = root,
+        .sig = sig.toBytes(),
+        .pub_key = kp.public_key.toBytes(),
+    };
+}
+
+pub fn verify_receipt(r: *const SoakReceipt) TallySoakError!void {
+    const pk = Ed25519.PublicKey.fromBytes(r.pub_key) catch {
+        return error.InvalidSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.InvalidSignature;
+}
+
+fn expect_err(res: anyerror!void, want: TallySoakError) !void {
+    if (res) |_| return error.ExpectedRefusal else |e| {
+        if (e != want) return error.WrongRefusal;
+    }
+}
+
+fn prove_refusals(valid_rec: *const SoakReceipt) !u32 {
+    var refusals: u32 = 0;
+
+    // 1. Live Region.alloc OutOfBounds leaves cursor intact!
+    var small_buf: [64]u8 = undefined;
+    var r1 = Region.init(&small_buf);
+    _ = try r1.alloc(40);
+    if (r1.alloc(25)) |_| {
+        return error.ExpectedRefusal;
+    } else |e| if (e != error.OutOfBounds) return error.WrongRefusal;
+    if (r1.used() != 40 or r1.remaining() != 24) return error.ConservationDrift;
+    refusals += 1;
+
+    // 2. Live Region.divide OutOfBounds leaves parent intact!
+    if (r1.divide(30)) |_| {
+        return error.ExpectedRefusal;
+    } else |e| if (e != error.OutOfBounds) return error.WrongRefusal;
+    refusals += 1;
+
+    // 3. InvalidGardenName (empty or > 32 bytes).
+    try expect_err(check_garden_name(""), error.InvalidGardenName);
+    const long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try expect_err(check_garden_name(long_name), error.InvalidGardenName);
+    refusals += 1;
+
+    // 4. DuplicateGardenName.
+    try expect_err(
+        check_unique_names("scratch", "scratch"),
+        error.DuplicateGardenName,
+    );
+    refusals += 1;
+
+    // 5. RetainedBudgetExceeded.
+    try expect_err(
+        check_retained_budget(retained_cap + 1, retained_cap),
+        error.RetainedBudgetExceeded,
+    );
+    refusals += 1;
+
+    // 6. ConservationDrift.
+    try expect_err(
+        check_conservation(100, 100, 256),
+        error.ConservationDrift,
+    );
+    refusals += 1;
+
+    // 7. InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[7].g_end = 14;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. InvalidSignature on tampered constellation receipt.
+    var bad_rec = valid_rec.*;
+    bad_rec.root[0] ^= 0x01;
+    try expect_err(verify_receipt(&bad_rec), error.InvalidSignature);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const rbuf_s = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const rbuf_p = try garden.alignedAlloc(u8, .@"8", region_cap);
+    const ser = try run_soak_mode(rounds, false, rbuf_s);
+    const par = try run_soak_mode(rounds, true, rbuf_p);
+    if (!std.mem.eql(u8, &ser.root, &par.root) or
+        ser.alloc_ops != par.alloc_ops or
+        ser.divisions != par.divisions or
+        ser.bytes_cycled != par.bytes_cycled or
+        ser.drift != par.drift)
+    {
+        return error.OrderConvergenceDrift;
+    }
+    try verify_receipt(&par);
+    const refusals = try prove_refusals(&par);
+
+    const root_hex = std.fmt.bytesToHex(par.root[0..8], .lower);
+    print(
+        "GREEN: tally_375_garden -- 375 Ring-0 gardens (15x25), 8 lanes, " ++
+            "{d} rounds, {d} allocs, {d} divides, {d} clears, cycled={d} B " ++
+            "(retained={d} B, drift={d}), fwd==rev, quorum={d}/375, " ++
+            "region={d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            par.rounds,
+            par.alloc_ops,
+            par.divisions,
+            par.clears,
+            par.bytes_cycled,
+            par.bytes_retained,
+            par.drift,
+            par.quorum_gardens,
+            par.region_used,
+            par.region_cap,
+            root_hex,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

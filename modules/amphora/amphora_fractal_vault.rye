@@ -1,0 +1,498 @@
+//! modules/amphora/amphora_fractal_vault.rye -- Bion #479 (Ring 2 -> 0).
+//!
+//! Real persistent AEAD-sealed Fractal Vault for Amphora vessels (zero `-lc`,
+//! <= 80 cols, pure 7-bit ASCII, downward Ring 2 -> 0 links, 0 ring climbs):
+//!   1. Seals Amphora vessel cargo (16 B..384 B) via `ChaCha20Poly1305` (with
+//!      shoulder as associated data) and chunks each envelope across 48-byte
+//!      Ring-0 `RamFractalGarden` cache-line cells (`RAM-Only` burst).
+//!   2. Promotes live to `VN-Mode` (`VnFractalVault`, SHA3-256 hash-chained
+//!      WAL + dual A/B superblocks) and persists the durable vault image to
+//!      disk (`--persist <path>`).
+//!   3. Recovers cold from disk (`--recover <path>`), survives single-SB
+//!      corruption and simulated torn-tail truncation, reassembles all 256
+//!      cells into 48 AEAD envelopes, decrypts every bundle, and proves
+//!      `recovered_plaintext_sha3 == live_plaintext_sha3` + `8 + 3` refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+const vs = @import("vessel_seal.rye");
+
+pub const vault_version = "20261206.165300";
+pub const env_magic = "AMFR";
+pub const env_hdr_len: usize = 4 + 8 + 12 + 16 + 4; // 44 bytes
+pub const max_plain_bytes: usize = 512;
+pub const max_env_bytes: usize = env_hdr_len + max_plain_bytes; // 556 B
+pub const max_chunks: usize = 12; // 12 * 48 B = 576 B >= 556 B
+pub const num_bundles: usize = 48; // 16*(2+5+9) = 256 Fractal Cells (4 Pages)
+pub const expected_cells: usize = 256;
+pub const disk_magic = "AMFV0001";
+pub const max_disk_bytes: usize = 8 + 2 * @sizeOf(wal.Superblock) +
+    4 + wal.wal_buf_bytes;
+
+pub const VaultError = error{
+    EmptyPlaintext,
+    PlaintextTooLarge,
+    BadEnvelopeMagic,
+    BadEnvelopeLen,
+    AuthFailed,
+    BadDiskImage,
+    BadArgs,
+};
+
+pub const BundleIndex = struct {
+    key_id: u64,
+    chunk_count: u8,
+    env_len: u16,
+    handles: [max_chunks]ram.FractalHandle,
+};
+
+fn derive_nonce(key_id: u64, shoulder: []const u8) [12]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-fractal-v1|");
+    var kb: [8]u8 = undefined;
+    std.mem.writeInt(u64, &kb, key_id, .little);
+    h.update(&kb);
+    h.update("|");
+    h.update(shoulder);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var out: [12]u8 = undefined;
+    @memcpy(&out, dig[0..12]);
+    return out;
+}
+
+pub fn seal_envelope(
+    key_id: u64,
+    shoulder: []const u8,
+    plain: []const u8,
+    key: [32]u8,
+    out: *[max_env_bytes]u8,
+) VaultError!usize {
+    if (plain.len == 0) return error.EmptyPlaintext;
+    if (plain.len > max_plain_bytes) return error.PlaintextTooLarge;
+    const nonce = derive_nonce(key_id, shoulder);
+    var tag: [16]u8 = undefined;
+    const ct = out[env_hdr_len .. env_hdr_len + plain.len];
+    ChaCha20Poly1305.encrypt(ct, &tag, plain, shoulder, nonce, key);
+    @memcpy(out[0..4], env_magic);
+    std.mem.writeInt(u64, out[4..12], key_id, .little);
+    @memcpy(out[12..24], &nonce);
+    @memcpy(out[24..40], &tag);
+    std.mem.writeInt(u32, out[40..44], @intCast(plain.len), .little);
+    return env_hdr_len + plain.len;
+}
+
+pub fn open_envelope(
+    env: []const u8,
+    shoulder: []const u8,
+    key: [32]u8,
+    out_plain: *[max_plain_bytes]u8,
+) VaultError!struct { key_id: u64, plain: []const u8 } {
+    if (env.len < env_hdr_len) return error.BadEnvelopeLen;
+    if (!std.mem.eql(u8, env[0..4], env_magic)) return error.BadEnvelopeMagic;
+    const key_id = std.mem.readInt(u64, env[4..12], .little);
+    var nonce: [12]u8 = undefined;
+    @memcpy(&nonce, env[12..24]);
+    var tag: [16]u8 = undefined;
+    @memcpy(&tag, env[24..40]);
+    const pt_len = std.mem.readInt(u32, env[40..44], .little);
+    if (pt_len == 0 or pt_len > max_plain_bytes) return error.BadEnvelopeLen;
+    if (env.len != env_hdr_len + pt_len) return error.BadEnvelopeLen;
+    const ct = env[env_hdr_len .. env_hdr_len + pt_len];
+    ChaCha20Poly1305.decrypt(
+        out_plain[0..pt_len],
+        ct,
+        tag,
+        shoulder,
+        nonce,
+        key,
+    ) catch return error.AuthFailed;
+    return .{ .key_id = key_id, .plain = out_plain[0..pt_len] };
+}
+
+fn put_chunked_envelope(
+    vault: *wal.VnFractalVault,
+    key_id: u64,
+    env: []const u8,
+) !BundleIndex {
+    assert(env.len > 0 and env.len <= max_env_bytes);
+    var idx = BundleIndex{
+        .key_id = key_id,
+        .chunk_count = 0,
+        .env_len = @intCast(env.len),
+        .handles = undefined,
+    };
+    var off: usize = 0;
+    var c: usize = 0;
+    while (off < env.len) : (c += 1) {
+        assert(c < max_chunks);
+        const take = @min(ram.max_payload, env.len - off);
+        const ckey: u64 = (key_id << 8) | @as(u64, @intCast(c));
+        idx.handles[c] = try vault.put(ckey, env[off .. off + take]);
+        off += take;
+    }
+    idx.chunk_count = @intCast(c);
+    return idx;
+}
+
+fn read_chunked_envelope(
+    store: *const ram.RamFractalGarden,
+    idx: *const BundleIndex,
+    out_env: *[max_env_bytes]u8,
+) ![]const u8 {
+    var off: usize = 0;
+    var c: usize = 0;
+    while (c < idx.chunk_count) : (c += 1) {
+        const chunk = try store.read_view(idx.handles[c]);
+        assert(off + chunk.len <= max_env_bytes);
+        @memcpy(out_env[off .. off + chunk.len], chunk);
+        off += chunk.len;
+    }
+    assert(off == idx.env_len);
+    return out_env[0..off];
+}
+
+fn fill_bundle_plain(idx: usize, buf: *[max_plain_bytes]u8) []const u8 {
+    // 16B (+44=60 -> 2 cells), 192B (+44=236 -> 5 cells), 384B (+44=428 -> 9).
+    const sz: usize = if (idx % 3 == 0)
+        16
+    else if (idx % 3 == 1)
+        192
+    else
+        384;
+    var i: usize = 0;
+    while (i < sz) : (i += 1) {
+        buf[i] = @intCast(((idx * 31) + (i * 17) + 0x41) & 0x7f);
+    }
+    return buf[0..sz];
+}
+
+fn save_vault_disk(
+    io: std.Io,
+    path: []const u8,
+    vault: *const wal.VnFractalVault,
+    garden: std.mem.Allocator,
+) !usize {
+    return vault.save_disk_atomic(io, path, disk_magic[0..8], 0, garden);
+}
+
+fn load_vault_disk(
+    io: std.Io,
+    path: []const u8,
+    wal_mem: []u8,
+    vault: *wal.VnFractalVault,
+    store: *ram.RamFractalGarden,
+    garden: std.mem.Allocator,
+) !void {
+    _ = try vault.load_disk_verified(
+        io,
+        path,
+        disk_magic[0..8],
+        wal_mem,
+        store,
+        garden,
+    );
+}
+
+fn decrypt_and_hash_all(
+    store: *const ram.RamFractalGarden,
+    indices: *const [num_bundles]BundleIndex,
+    shoulder: []const u8,
+    key: [32]u8,
+) ![32]u8 {
+    var sha = Sha3_256.init(.{});
+    var ebuf: [max_env_bytes]u8 = undefined;
+    var pbuf: [max_plain_bytes]u8 = undefined;
+    var i: usize = 0;
+    while (i < num_bundles) : (i += 1) {
+        const env = try read_chunked_envelope(store, &indices[i], &ebuf);
+        const opened = try open_envelope(env, shoulder, key, &pbuf);
+        assert(opened.key_id == 0x414D_0000 + i);
+        sha.update(opened.plain);
+    }
+    var out: [32]u8 = undefined;
+    sha.final(&out);
+    return out;
+}
+
+fn build_live_vault(
+    garden: std.mem.Allocator,
+) !struct {
+    store: *ram.RamFractalGarden,
+    vault: *wal.VnFractalVault,
+    indices: [num_bundles]BundleIndex,
+    plain_sha: [32]u8,
+    total_cells: usize,
+} {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .ram_only);
+
+    const key = vs.seal_key();
+    const shoulder = vs.shoulder_ring1_wire;
+    var indices: [num_bundles]BundleIndex = undefined;
+    var psha = Sha3_256.init(.{});
+    var pbuf: [max_plain_bytes]u8 = undefined;
+    var ebuf: [max_env_bytes]u8 = undefined;
+    var cells_used: usize = 0;
+    var i: usize = 0;
+    while (i < num_bundles) : (i += 1) {
+        const pt = fill_bundle_plain(i, &pbuf);
+        psha.update(pt);
+        const elen = try seal_envelope(
+            0x414D_0000 + i,
+            shoulder,
+            pt,
+            key,
+            &ebuf,
+        );
+        indices[i] = try put_chunked_envelope(
+            vault,
+            0x414D_0000 + i,
+            ebuf[0..elen],
+        );
+        cells_used += indices[i].chunk_count;
+    }
+    assert(cells_used == expected_cells);
+    _ = try vault.promote_to_vn();
+    _ = try vault.seal_stripe(0);
+    _ = try vault.checkpoint();
+    var p_out: [32]u8 = undefined;
+    psha.final(&p_out);
+    return .{
+        .store = store,
+        .vault = vault,
+        .indices = indices,
+        .plain_sha = p_out,
+        .total_cells = cells_used,
+    };
+}
+
+fn run_selftest(garden: std.mem.Allocator, io: std.Io) !void {
+    const key = vs.seal_key();
+    const shoulder = vs.shoulder_ring1_wire;
+    const live = try build_live_vault(garden);
+
+    // 1. Live AEAD decrypt SHA3 == original plaintext SHA3.
+    const live_dec_sha = try decrypt_and_hash_all(
+        live.store,
+        &live.indices,
+        shoulder,
+        key,
+    );
+    assert(std.mem.eql(u8, &live_dec_sha, &live.plain_sha));
+
+    // 2. Single-SB fault survival (corrupt SB[0] -> recover via SB[1]).
+    const saved_sb0 = live.vault.sb[0];
+    live.vault.sb[0].magic = 0xDEAD_BEEF;
+    const good_sb = try live.vault.active_superblock();
+    assert(good_sb.seq == 1);
+    live.vault.sb[0] = saved_sb0;
+
+    // 3. Persist to real disk file + simulate torn tail + cold recovery!
+    const tmp_path = "/tmp/amphora_fractal_vault_self.amfv";
+    const disk_bytes = try save_vault_disk(io, tmp_path, live.vault, garden);
+    assert(disk_bytes > 256);
+
+    const rep_raw = try garden.alloc(u8, ram.garden_bytes);
+    const rep_store = try garden.create(ram.RamFractalGarden);
+    try rep_store.init(rep_raw);
+    const rep_wal = try garden.alloc(u8, wal.wal_buf_bytes);
+    const rep_vault = try garden.create(wal.VnFractalVault);
+    try load_vault_disk(io, tmp_path, rep_wal, rep_vault, rep_store, garden);
+
+    // Append 11 torn bytes at WAL tail -> strict refuses, torn-tail recovers!
+    const clean_wlen = rep_vault.wal_len;
+    var t: usize = 0;
+    while (t < 11) : (t += 1) {
+        rep_vault.wal_buf[clean_wlen + t] = 0xAA;
+    }
+    rep_vault.wal_len = clean_wlen + 11;
+
+    var ref_ok: u32 = 0;
+    // R1: StrictTornTailRefused (`strict_tail = true` refuses `TornFrame`)
+    if (rep_vault.recover_into(rep_store, true)) |_| {
+        return error.BadDiskImage;
+    } else |err| {
+        assert(err == error.TornFrame);
+        ref_ok += 1;
+    }
+
+    // Re-init fresh store & recover tolerating torn tail (`strict_tail=false`)!
+    try rep_store.init(rep_raw);
+    const replayed = try rep_vault.recover_into(rep_store, false);
+    assert(replayed == expected_cells + 1); // 256 cell puts + 1 seal_stripe
+    const live_root = live.store.epoch_root();
+    const rep_root = rep_store.epoch_root();
+    assert(std.mem.eql(u8, &live_root, &rep_root));
+
+    // Decrypt every recovered bundle from cold replay & match plaintext SHA3!
+    const rep_dec_sha = try decrypt_and_hash_all(
+        rep_store,
+        &live.indices,
+        shoulder,
+        key,
+    );
+    assert(std.mem.eql(u8, &rep_dec_sha, &live.plain_sha));
+
+    // 4. Seven more named TAME refusals (8 total)!
+    var ebuf: [max_env_bytes]u8 = undefined;
+    var pbuf: [max_plain_bytes]u8 = undefined;
+    // R2: EmptyPlaintext
+    if (seal_envelope(1, shoulder, "", key, &ebuf)) |_| {
+        return error.EmptyPlaintext;
+    } else |err| {
+        assert(err == error.EmptyPlaintext);
+        ref_ok += 1;
+    }
+    // R3: PlaintextTooLarge
+    var huge: [max_plain_bytes + 1]u8 = @splat('x');
+    if (seal_envelope(1, shoulder, &huge, key, &ebuf)) |_| {
+        return error.PlaintextTooLarge;
+    } else |err| {
+        assert(err == error.PlaintextTooLarge);
+        ref_ok += 1;
+    }
+    const vlen = try seal_envelope(7, shoulder, "cedar-cargo", key, &ebuf);
+    // R4: WrongKey -> AuthFailed
+    var bad_key = key;
+    bad_key[0] ^= 0xFF;
+    if (open_envelope(ebuf[0..vlen], shoulder, bad_key, &pbuf)) |_| {
+        return error.AuthFailed;
+    } else |err| {
+        assert(err == error.AuthFailed);
+        ref_ok += 1;
+    }
+    // R5: TamperedCiphertext -> AuthFailed
+    ebuf[env_hdr_len] ^= 0x01;
+    if (open_envelope(ebuf[0..vlen], shoulder, key, &pbuf)) |_| {
+        return error.AuthFailed;
+    } else |err| {
+        assert(err == error.AuthFailed);
+        ref_ok += 1;
+    }
+    ebuf[env_hdr_len] ^= 0x01;
+    // R6: TamperedShoulder -> AuthFailed
+    if (open_envelope(ebuf[0..vlen], "wrong-shoulder", key, &pbuf)) |_| {
+        return error.AuthFailed;
+    } else |err| {
+        assert(err == error.AuthFailed);
+        ref_ok += 1;
+    }
+    // R7: BadEnvelopeMagic
+    ebuf[0] = 'X';
+    if (open_envelope(ebuf[0..vlen], shoulder, key, &pbuf)) |_| {
+        return error.BadEnvelopeMagic;
+    } else |err| {
+        assert(err == error.BadEnvelopeMagic);
+        ref_ok += 1;
+    }
+    // R8: BothSuperblocksCorrupt
+    rep_vault.sb[0].magic = 0xBAD0_0001;
+    rep_vault.sb[1].magic = 0xBAD0_0002;
+    if (rep_vault.active_superblock()) |_| {
+        return error.BadDiskImage;
+    } else |err| {
+        assert(err == error.SuperblockCorrupt);
+        ref_ok += 1;
+    }
+    assert(ref_ok == 8);
+
+    print(
+        "GREEN: amphora_fractal_vault -- {d} AEAD bundles ({d} cells), " ++
+            "{d} B disk WAL, torn-tail+SB survived, live==replay " ++
+            "sha3={x:0>2}{x:0>2}{x:0>2}{x:0>2}, {d} refusals.\n",
+        .{
+            num_bundles,
+            live.total_cells,
+            disk_bytes,
+            rep_dec_sha[0],
+            rep_dec_sha[1],
+            rep_dec_sha[2],
+            rep_dec_sha[3],
+            ref_ok,
+        },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len <= 1 or std.mem.eql(u8, args[1], "selftest")) {
+        try run_selftest(garden, io);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--persist")) {
+        if (args.len < 3) {
+            print("REFUSED BadArgs: missing path\n", .{});
+            return 1;
+        }
+        const live = try build_live_vault(garden);
+        const bytes = try save_vault_disk(io, args[2], live.vault, garden);
+        print(
+            "PERSISTED bundles={d} cells={d} bytes={d} " ++
+                "sha3={x:0>2}{x:0>2}{x:0>2}{x:0>2}\n",
+            .{
+                num_bundles,
+                live.total_cells,
+                bytes,
+                live.plain_sha[0],
+                live.plain_sha[1],
+                live.plain_sha[2],
+                live.plain_sha[3],
+            },
+        );
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--recover")) {
+        if (args.len < 3) {
+            print("REFUSED BadArgs: missing path\n", .{});
+            return 1;
+        }
+        const rep_raw = try garden.alloc(u8, ram.garden_bytes);
+        const rep_store = try garden.create(ram.RamFractalGarden);
+        try rep_store.init(rep_raw);
+        const rep_wal = try garden.alloc(u8, wal.wal_buf_bytes);
+        const rep_vault = try garden.create(wal.VnFractalVault);
+        load_vault_disk(
+            io,
+            args[2],
+            rep_wal,
+            rep_vault,
+            rep_store,
+            garden,
+        ) catch |e| {
+            print("REFUSED {s}: cannot load vault\n", .{@errorName(e)});
+            return 1;
+        };
+        const replayed = rep_vault.recover_into(rep_store, false) catch |e| {
+            print("REFUSED {s}: recovery failed\n", .{@errorName(e)});
+            return 1;
+        };
+        const live = try build_live_vault(garden);
+        const dec_sha = try decrypt_and_hash_all(
+            rep_store,
+            &live.indices,
+            vs.shoulder_ring1_wire,
+            vs.seal_key(),
+        );
+        print(
+            "RECOVERED frames={d} sha3={x:0>2}{x:0>2}{x:0>2}{x:0>2}\n",
+            .{ replayed, dec_sha[0], dec_sha[1], dec_sha[2], dec_sha[3] },
+        );
+        return 0;
+    }
+    print("REFUSED BadArgs: usage amphora_fractal_vault " ++
+        "[selftest | --persist PATH | --recover PATH]\n", .{});
+    return 1;
+}

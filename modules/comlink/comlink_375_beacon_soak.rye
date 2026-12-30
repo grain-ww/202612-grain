@@ -1,0 +1,603 @@
+//! modules/comlink/comlink_375_beacon_soak.rye -- BION #395!
+//! 8-Core 375-Beacon Ring-1 Comlink Peer Discovery & Heartbeat Soak!
+//!
+//! Stamp: `20261206.075627`
+//! Ring 1 (`modules/comlink`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../tally/region.rye`, zero climbs). Packs `15` Mesh Zones x `25`
+//! Beacons (`375` peer discovery beacons) inside a `131,072 B` Ring-0 Tally
+//! `Region` across `8` Oregon OS threads, proving:
+//!   - Exact beacon magic (`0xC0B3`), broadcast band (`1..6`), bounded hop TTL
+//!     (`1..32`), zone-boundary isolation, monotonic pulse epoch, & SHA3-256
+//!     beacon-announce seals,
+//!   - Exact conservation across announce pool (`52,500,000`) + ack reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.075627";
+const nl: u8 = 10;
+
+pub const num_zones: usize = 15;
+pub const beacons_per_zone: usize = 25;
+pub const total_beacons: usize = num_zones * beacons_per_zone; // 375
+pub const beacon_magic: u16 = 0xC0B3;
+pub const init_zone_ann: u64 = 1_000_000;
+pub const init_zone_ack: u64 = 500_000;
+pub const init_bcn_ann: u64 = 100_000;
+pub const init_bcn_ack: u64 = 50_000;
+pub const expected_ann: u64 = 52_500_000;
+pub const expected_ack: u64 = 26_250_000;
+pub const total_supply: u64 = expected_ann + expected_ack; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const ComlinkBeaconError = error{
+    ZoneBoundaryViolation,
+    BeaconMagicMismatch,
+    BandOutOfBounds,
+    HopTtlOutOfBounds,
+    PulseEpochRegression,
+    InsufficientAnnouncePool,
+    BeaconSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const BeaconPulseOp = struct {
+    zone_id: u16,
+    beacon_id: u16,
+    magic: u16,
+    band: u16,
+    pulse_epoch: u32,
+    hop_ttl: u32,
+    ann_grant: u64,
+    ack_dues: u64,
+    beacon_seal: [32]u8,
+};
+
+pub const ZoneDesk = struct {
+    zone_id: u16,
+    pad: [2]u8,
+    pulses_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_hops: u64,
+    ann_pool: u64,
+    ack_reserve: u64,
+    beacon_fold: [32]u8,
+    zone_root: [32]u8,
+};
+
+pub const BeaconState = struct {
+    ann_bal: u64,
+    ack_bal: u64,
+    last_epoch: u32,
+    pulses_ok: u32,
+    guard_hits: u32,
+    zone_id: u16,
+    beacon_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    z_start: usize,
+    z_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .z_start = 0, .z_end = 2 },
+    .{ .z_start = 2, .z_end = 4 },
+    .{ .z_start = 4, .z_end = 6 },
+    .{ .z_start = 6, .z_end = 8 },
+    .{ .z_start = 8, .z_end = 10 },
+    .{ .z_start = 10, .z_end = 12 },
+    .{ .z_start = 12, .z_end = 14 },
+    .{ .z_start = 14, .z_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) ComlinkBeaconError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].z_start != next or
+            slices[idx].z_end <= slices[idx].z_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].z_end;
+    }
+    if (next != num_zones) return error.InvalidLanePartition;
+}
+
+fn compute_beacon_seal(op: *const BeaconPulseOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.zone_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.beacon_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.band, .little);
+    std.mem.writeInt(u32, buf[8..12], op.pulse_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.hop_ttl, .little);
+    std.mem.writeInt(u64, buf[16..24], op.ann_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.ack_dues, .little);
+    h.update("COMLINK.375.BEACON.PULSE.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_pulse_op(
+    z_idx: usize,
+    b_idx: usize,
+    round: u32,
+) BeaconPulseOp {
+    const band: u16 = @intCast(1 + ((z_idx + b_idx + round) % 6));
+    const hops: u32 = @intCast(1 + ((z_idx * 7 + b_idx * 5 + round * 3) % 32));
+    const grant: u64 = 200 +
+        ((z_idx * 19 + b_idx * 13 + round * 7) % 360);
+    const dues: u64 = 100 +
+        ((z_idx * 13 + b_idx * 7 + round * 5) % 181);
+    var op: BeaconPulseOp = .{
+        .zone_id = @intCast(z_idx),
+        .beacon_id = @intCast(b_idx),
+        .magic = beacon_magic,
+        .band = band,
+        .pulse_epoch = round + 1,
+        .hop_ttl = hops,
+        .ann_grant = grant,
+        .ack_dues = dues,
+        .beacon_seal = @splat(0),
+    };
+    op.beacon_seal = compute_beacon_seal(&op);
+    return op;
+}
+
+pub fn admit_pulse_op(
+    desk: *ZoneDesk,
+    st: *BeaconState,
+    op: *const BeaconPulseOp,
+) ComlinkBeaconError!void {
+    if (op.zone_id != desk.zone_id or op.zone_id != st.zone_id) {
+        return error.ZoneBoundaryViolation;
+    }
+    if (op.magic != beacon_magic) {
+        return error.BeaconMagicMismatch;
+    }
+    if (op.band == 0 or op.band > 6) {
+        return error.BandOutOfBounds;
+    }
+    if (op.hop_ttl == 0 or op.hop_ttl > 32) {
+        return error.HopTtlOutOfBounds;
+    }
+    if (op.pulse_epoch <= st.last_epoch) {
+        return error.PulseEpochRegression;
+    }
+    if (desk.ann_pool < op.ann_grant or st.ack_bal < op.ack_dues) {
+        return error.InsufficientAnnouncePool;
+    }
+
+    const expected = compute_beacon_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.beacon_seal)) {
+        return error.BeaconSealMismatch;
+    }
+
+    desk.ann_pool -= op.ann_grant;
+    st.ann_bal += op.ann_grant;
+    st.ack_bal -= op.ack_dues;
+    desk.ack_reserve += op.ack_dues;
+
+    // Commutative XOR-of-SHA3-256 beacon fold into ZoneDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.zone_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.beacon_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.pulse_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.hop_ttl, .little);
+    h.update("COMLINK.375.BEACON.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.beacon_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    st.last_epoch = op.pulse_epoch;
+    st.pulses_ok += 1;
+    st.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.pulses_ok += 1;
+    desk.total_hops += op.hop_ttl;
+}
+
+pub fn run_zone(
+    desk: *ZoneDesk,
+    beacons: []BeaconState,
+    z_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < beacons_per_zone) : (step += 1) {
+            const b = if (reverse) beacons_per_zone - 1 - step else step;
+            const op = make_pulse_op(z_idx, b, r);
+            if ((b + r) % 5 == 0) {
+                var bad = op;
+                const mode = (z_idx + b + r) % 4;
+                if (mode == 0) {
+                    bad.magic = 0x0808;
+                } else if (mode == 1) {
+                    bad.band = 9;
+                } else if (mode == 2) {
+                    bad.hop_ttl = 64;
+                } else {
+                    bad.beacon_seal[0] ^= 0x11;
+                }
+                const res = admit_pulse_op(desk, &beacons[b], &bad);
+                assert(res == error.BeaconMagicMismatch or
+                    res == error.BandOutOfBounds or
+                    res == error.HopTtlOutOfBounds or
+                    res == error.BeaconSealMismatch);
+                desk.guard_refusals += 1;
+                beacons[b].guard_hits += 1;
+            }
+            admit_pulse_op(desk, &beacons[b], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.zone_id, .little);
+    std.mem.writeInt(u16, buf[2..4], beacon_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.pulses_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_hops, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.ann_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.ack_reserve, .little);
+    h.update("COMLINK.375.BEACON.ZONE.V1:");
+    h.update(&buf);
+    h.update(&desk.beacon_fold);
+    h.final(&desk.zone_root);
+}
+
+const WorkerCtx = struct {
+    desks: []ZoneDesk,
+    beacons: []BeaconState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var z = ctx.slice.z_start;
+    while (z < ctx.slice.z_end) : (z += 1) {
+        const base = z * beacons_per_zone;
+        run_zone(
+            &ctx.desks[z],
+            ctx.beacons[base .. base + beacons_per_zone],
+            z,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    pulses_ok: u64,
+    guard_refusals: u64,
+    total_hops: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []ZoneDesk, beacons: []BeaconState } {
+    const d_bytes = region.alloc(
+        @intCast(num_zones * @sizeOf(ZoneDesk)),
+    ) catch unreachable;
+    const b_bytes = region.alloc(
+        @intCast(total_beacons * @sizeOf(BeaconState)),
+    ) catch unreachable;
+    const desks: []ZoneDesk = @alignCast(
+        std.mem.bytesAsSlice(ZoneDesk, d_bytes),
+    );
+    const beacons: []BeaconState = @alignCast(
+        std.mem.bytesAsSlice(BeaconState, b_bytes),
+    );
+
+    var z: usize = 0;
+    while (z < num_zones) : (z += 1) {
+        desks[z] = .{
+            .zone_id = @intCast(z),
+            .pad = .{ 0, 0 },
+            .pulses_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_hops = 0,
+            .ann_pool = init_zone_ann,
+            .ack_reserve = init_zone_ack,
+            .beacon_fold = @splat(0),
+            .zone_root = @splat(0),
+        };
+        var b: usize = 0;
+        while (b < beacons_per_zone) : (b += 1) {
+            beacons[z * beacons_per_zone + b] = .{
+                .ann_bal = init_bcn_ann,
+                .ack_bal = init_bcn_ack,
+                .last_epoch = 0,
+                .pulses_ok = 0,
+                .guard_hits = 0,
+                .zone_id = @intCast(z),
+                .beacon_id = @intCast(b),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .beacons = beacons };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) ComlinkBeaconError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .beacons = world.beacons,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var z: usize = 0;
+        while (z < num_zones) : (z += 1) {
+            const base = z * beacons_per_zone;
+            run_zone(
+                &world.desks[z],
+                world.beacons[base .. base + beacons_per_zone],
+                z,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var pulses_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var hops_sum: u64 = 0;
+    var ann_sum: u64 = 0;
+    var ack_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("COMLINK.375.BEACON.ROOT.V1:");
+    for (world.desks) |dk| {
+        pulses_ok += dk.pulses_ok;
+        guard_ref += dk.guard_refusals;
+        hops_sum += dk.total_hops;
+        ann_sum += dk.ann_pool;
+        ack_sum += dk.ack_reserve;
+        gh.update(&dk.zone_root);
+    }
+    for (world.beacons) |st| {
+        if (st.pulses_ok == rounds) quorum += 1;
+        ann_sum += st.ann_bal;
+        ack_sum += st.ack_bal;
+    }
+
+    if (quorum != total_beacons) return error.QuorumShortfall;
+    const supply_sum = ann_sum + ack_sum;
+    if (ann_sum != expected_ann or ack_sum != expected_ack or
+        supply_sum != total_supply or pulses_ok != total_beacons * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .pulses_ok = pulses_ok,
+        .guard_refusals = guard_ref,
+        .total_hops = hops_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: ComlinkBeaconError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. ZoneBoundaryViolation
+    var w1 = make_pulse_op(0, 0, 0);
+    w1.zone_id = 3;
+    expect_err(
+        admit_pulse_op(&world.desks[0], &world.beacons[0], &w1),
+        error.ZoneBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. BeaconMagicMismatch
+    var w2 = make_pulse_op(0, 0, 0);
+    w2.magic = 0x9999;
+    expect_err(
+        admit_pulse_op(&world.desks[0], &world.beacons[0], &w2),
+        error.BeaconMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. BandOutOfBounds
+    var w3 = make_pulse_op(0, 0, 0);
+    w3.band = 0;
+    expect_err(
+        admit_pulse_op(&world.desks[0], &world.beacons[0], &w3),
+        error.BandOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientAnnouncePool
+    var w4 = make_pulse_op(0, 0, 0);
+    w4.ann_grant = init_zone_ann + 1;
+    expect_err(
+        admit_pulse_op(&world.desks[0], &world.beacons[0], &w4),
+        error.InsufficientAnnouncePool,
+    );
+    ref += 1;
+
+    // 5. BeaconSealMismatch
+    var w5 = make_pulse_op(0, 0, 0);
+    w5.beacon_seal[0] ^= 0xff;
+    expect_err(
+        admit_pulse_op(&world.desks[0], &world.beacons[0], &w5),
+        error.BeaconSealMismatch,
+    );
+    ref += 1;
+
+    // 6. PulseEpochRegression
+    const w6 = make_pulse_op(0, 0, 0);
+    admit_pulse_op(&world.desks[0], &world.beacons[0], &w6) catch unreachable;
+    expect_err(
+        admit_pulse_op(&world.desks[0], &world.beacons[0], &w6),
+        error.PulseEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].z_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "COMLINK.375.BEACON.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: ComlinkBeaconError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("COMLINK.375.BEACON.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: comlink_375_beacon_soak -- 375 beacons (15x25), 8 " ++
+            "workers, {d} rounds, {d} pulses ({d} hops, supply={d} " ++
+            "drift=0, {d} guard-ref), fwd==rev, quorum={d}/375, Tally " ++
+            "Region {d}/{d} B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.pulses_ok,
+            par_fwd.total_hops,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

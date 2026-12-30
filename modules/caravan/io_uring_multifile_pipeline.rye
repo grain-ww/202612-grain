@@ -1,0 +1,774 @@
+//! Caravan Zero-`-lc` `io_uring` Multi-File Checksummed Pipeline (#587)
+//!
+//! Stamp: `20261207.120400` | Gemini 1413 | Orbit 45 | Bion #587
+//! Ring 2 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine Linux `io_uring` multi-file batched pipeline across `4` registered
+//! shard files & `8` registered `4 KiB` buffers (`4` TX + `4` RX = `16,384 B`):
+//!   1. Registers `4` fixed file slots (`shard_0.dat..shard_3.dat`) and `8`
+//!      pinned `4 KiB` buffers via `io_uring_register`.
+//!   2. Submits `4` linked `WRITE_FIXED -> FSYNC` chains (`8` SQEs, `links=4`)
+//!      in one syscall, then reads all `4` shards back via batched `READ_FIXED`
+//!      (`wr=4`, `fsync=4`, `rd=4`, `exact=4`, `bytes=16384`) folding a 2-level
+//!      SHA3-256 binary Merkle tree across all `4` shard digests.
+//!   3. Proves live out-of-range fixed-file slot `9` kernel CQE refusal
+//!      (`bad_fd=1`) and live 1-bit on-disk shard corruption caught via Merkle
+//!      re-read (`tamper=1`), then cleanly restores shard 2 and unregisters
+//!      fixed files & buffers (`unreg=1`).
+//!   4. Deterministic atomic Ed25519 `.kyri` receipt (`--demo` / `--verify`)
+//!      plus `15` internal + `4` CLI named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const posix = std.posix;
+const IoUring = linux.IoUring;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const pipe_version = "20261207.120400";
+pub const file_count: usize = 4;
+pub const reg_buf_count: usize = file_count * 2;
+pub const page_bytes: usize = 4096;
+pub const total_bytes: u32 = file_count * page_bytes;
+pub const ring_entries: u16 = 32;
+pub const max_path_len: usize = 200;
+
+pub const PipeError = error{
+    BadArgs,
+    BadPath,
+    BadShardIndex,
+    RingInitFailed,
+    RegisterFailed,
+    UnregisterFailed,
+    SqeFull,
+    SubmitFailed,
+    CqeWaitFailed,
+    ShortCqe,
+    KernelCqeError,
+    ByteMismatch,
+    MerkleMismatch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const PipeReceipt = struct {
+    files: u32,
+    bufs: u32,
+    bytes: u32,
+    wr_cqes: u32,
+    fsync_cqes: u32,
+    rd_cqes: u32,
+    links: u32,
+    exact: u32,
+    bad_fd: u32,
+    tamper: u32,
+    unreg: u32,
+    merkle_root: [32]u8,
+    root: [32]u8,
+};
+
+pub fn fill_shard(idx: usize, out: *[page_bytes]u8) PipeError!void {
+    if (idx >= file_count) return error.BadShardIndex;
+    var hdr: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&hdr, "GRAIN-URING587-SHARD-{d}|", .{idx}) catch
+        unreachable;
+    @memcpy(out[0..s.len], s);
+    var i: usize = s.len;
+    while (i < page_bytes) : (i += 1) {
+        out[i] = @intCast(((idx * 37) +% (i * 13) +% 0x5a) & 0xff);
+    }
+}
+
+pub fn shard_hash(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-URING587-LEAF|");
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn merkle_fold(leaves: *const [file_count][32]u8) [32]u8 {
+    var left: [32]u8 = undefined;
+    var right: [32]u8 = undefined;
+    var hl = Sha3_256.init(.{});
+    hl.update("GRAIN-URING587-NODE|");
+    hl.update(&leaves[0]);
+    hl.update(&leaves[1]);
+    hl.final(&left);
+
+    var hr = Sha3_256.init(.{});
+    hr.update("GRAIN-URING587-NODE|");
+    hr.update(&leaves[2]);
+    hr.update(&leaves[3]);
+    hr.final(&right);
+
+    var root: [32]u8 = undefined;
+    var ht = Sha3_256.init(.{});
+    ht.update("GRAIN-URING587-ROOT|");
+    ht.update(&left);
+    ht.update(&right);
+    ht.final(&root);
+    return root;
+}
+
+fn signing_keypair() Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("grain-caravan-uring-multifile-587-ed25519-v1");
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const tbl = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = tbl[b >> 4];
+        dst[i * 2 + 1] = tbl[b & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(c: u8) PipeError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) PipeError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn compute_root(rec: *const PipeReceipt) [32]u8 {
+    var mhex: [64]u8 = undefined;
+    const ms = hex_encode(&rec.merkle_root, &mhex);
+    var buf: [384]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "ump587|{s}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{s}",
+        .{
+            pipe_version,
+            rec.files,
+            rec.bufs,
+            rec.bytes,
+            rec.wr_cqes,
+            rec.fsync_cqes,
+            rec.rd_cqes,
+            rec.links,
+            rec.exact,
+            rec.bad_fd,
+            rec.tamper,
+            rec.unreg,
+            ms,
+        },
+    ) catch unreachable;
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update(line);
+    h.final(&out);
+    return out;
+}
+
+fn render_body(rec: *const PipeReceipt, out: []u8) PipeError![]const u8 {
+    var mhex: [64]u8 = undefined;
+    var rhex: [64]u8 = undefined;
+    const ms = hex_encode(&rec.merkle_root, &mhex);
+    const rs = hex_encode(&rec.root, &rhex);
+    return std.fmt.bufPrint(
+        out,
+        "format uring-multifile-587-v1\n" ++
+            "version {s}\n" ++
+            "reg {d} {d} {d}\n" ++
+            "cqes {d} {d} {d} {d}\n" ++
+            "guards {d} {d} {d} {d}\n" ++
+            "merkle_root {s}\n" ++
+            "root {s}\n",
+        .{
+            pipe_version,
+            rec.files,
+            rec.bufs,
+            rec.bytes,
+            rec.wr_cqes,
+            rec.fsync_cqes,
+            rec.rd_cqes,
+            rec.links,
+            rec.exact,
+            rec.bad_fd,
+            rec.tamper,
+            rec.unreg,
+            ms,
+            rs,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn sign_and_render(rec: *const PipeReceipt, out: []u8) PipeError![]const u8 {
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(rec, &body_buf);
+    const kp = signing_keypair();
+    const sig = kp.sign(body, null) catch return error.BadSignature;
+    var phex: [64]u8 = undefined;
+    var shex: [128]u8 = undefined;
+    const ps = hex_encode(&kp.public_key.bytes, &phex);
+    const ss = hex_encode(&sig.toBytes(), &shex);
+    return std.fmt.bufPrint(
+        out,
+        "{s}pub {s}\nsig {s}\n",
+        .{ body, ps, ss },
+    ) catch return error.IoFailed;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) PipeError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += n;
+    }
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) PipeError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var tmp_buf: [max_path_len + 8]u8 = undefined;
+    var dst_buf: [max_path_len + 2]u8 = undefined;
+    @memcpy(tmp_buf[0..path.len], path);
+    @memcpy(tmp_buf[path.len..][0..4], ".tmp");
+    tmp_buf[path.len + 4] = 0;
+    @memcpy(dst_buf[0..path.len], path);
+    dst_buf[path.len] = 0;
+    const o_wr: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        o_wr,
+        0o600,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    write_all_fd(fd, data) catch |e| {
+        _ = linux.close(fd);
+        return e;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(
+        @ptrCast(tmp_buf[0 .. path.len + 4 :0]),
+        @ptrCast(dst_buf[0..path.len :0]),
+    )) != .SUCCESS) return error.IoFailed;
+}
+
+fn read_file_bytes(path: []const u8, out: []u8) PipeError![]const u8 {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    var pbuf: [max_path_len + 2]u8 = undefined;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const o_ro: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
+    const rc = linux.open(@ptrCast(pbuf[0..path.len :0]), o_ro, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pos: usize = 0;
+    while (pos < out.len) {
+        const n = linux.read(fd, out[pos..].ptr, out.len - pos);
+        const e = linux.errno(n);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (n == 0) break;
+        pos += n;
+    }
+    return out[0..pos];
+}
+
+fn parse_u32_tok(it: *std.mem.TokenIterator(u8, .any)) PipeError!u32 {
+    const t = it.next() orelse return error.BadReceiptFormat;
+    return std.fmt.parseInt(u32, t, 10) catch return error.BadReceiptFormat;
+}
+
+fn verify_receipt_bytes(data: []const u8) PipeError!PipeReceipt {
+    var rec = PipeReceipt{
+        .files = 0,
+        .bufs = 0,
+        .bytes = 0,
+        .wr_cqes = 0,
+        .fsync_cqes = 0,
+        .rd_cqes = 0,
+        .links = 0,
+        .exact = 0,
+        .bad_fd = 0,
+        .tamper = 0,
+        .unreg = 0,
+        .merkle_root = @splat(0),
+        .root = @splat(0),
+    };
+    var seen: u8 = 0;
+    var pub_b: [32]u8 = undefined;
+    var sig_b: [64]u8 = undefined;
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.tokenizeAny(u8, line, " ");
+        const k = it.next() orelse continue;
+        if (std.mem.eql(u8, k, "format")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, "uring-multifile-587-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "version")) {
+            const v = it.next() orelse return error.BadReceiptFormat;
+            if (!std.mem.eql(u8, v, pipe_version)) {
+                return error.BadReceiptFormat;
+            }
+        } else if (std.mem.eql(u8, k, "reg")) {
+            rec.files = try parse_u32_tok(&it);
+            rec.bufs = try parse_u32_tok(&it);
+            rec.bytes = try parse_u32_tok(&it);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "cqes")) {
+            rec.wr_cqes = try parse_u32_tok(&it);
+            rec.fsync_cqes = try parse_u32_tok(&it);
+            rec.rd_cqes = try parse_u32_tok(&it);
+            rec.links = try parse_u32_tok(&it);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "guards")) {
+            rec.exact = try parse_u32_tok(&it);
+            rec.bad_fd = try parse_u32_tok(&it);
+            rec.tamper = try parse_u32_tok(&it);
+            rec.unreg = try parse_u32_tok(&it);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "merkle_root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.merkle_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &rec.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &pub_b);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            const h = it.next() orelse return error.BadReceiptFormat;
+            try hex_decode(h, &sig_b);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != 0xff) return error.MissingField;
+    const want = compute_root(&rec);
+    if (!std.mem.eql(u8, &want, &rec.root)) return error.TamperedReceipt;
+    const kp = signing_keypair();
+    if (!std.mem.eql(u8, &kp.public_key.bytes, &pub_b)) {
+        return error.BadSignature;
+    }
+    var body_buf: [512]u8 = undefined;
+    const body = try render_body(&rec, &body_buf);
+    const pk = Ed25519.PublicKey.fromBytes(pub_b) catch {
+        return error.BadSignature;
+    };
+    const sig = Ed25519.Signature.fromBytes(sig_b);
+    sig.verify(body, pk) catch return error.BadSignature;
+    return rec;
+}
+
+fn run_demo(
+    garden: std.mem.Allocator,
+    dir: []const u8,
+    receipt_path: []const u8,
+) PipeError!PipeReceipt {
+    if (dir.len == 0 or dir.len > max_path_len - 20) return error.BadPath;
+
+    var fds: [file_count]linux.fd_t = @splat(-1);
+    defer {
+        for (fds) |f| {
+            if (f >= 0) _ = linux.close(f);
+        }
+    }
+    for (0..file_count) |i| {
+        var pb: [max_path_len]u8 = undefined;
+        const sp = std.fmt.bufPrint(&pb, "{s}/shard_{d}.dat", .{ dir, i }) catch
+            return error.BadPath;
+        pb[sp.len] = 0;
+        const o_rw: linux.O = .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .TRUNC = true,
+            .CLOEXEC = true,
+        };
+        const orc = linux.open(@ptrCast(pb[0..sp.len :0]), o_rw, 0o600);
+        if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+        fds[i] = @intCast(orc);
+    }
+
+    var ring = IoUring.init(ring_entries, 0) catch return error.RingInitFailed;
+    defer ring.deinit();
+
+    const pages = garden.alloc([page_bytes]u8, reg_buf_count) catch
+        return error.IoFailed;
+    for (0..file_count) |i| {
+        try fill_shard(i, &pages[i]);
+        @memset(&pages[file_count + i], 0);
+    }
+
+    var iovs: [reg_buf_count]posix.iovec = undefined;
+    for (0..reg_buf_count) |i| {
+        iovs[i] = .{ .base = &pages[i], .len = page_bytes };
+    }
+    ring.register_buffers(&iovs) catch return error.RegisterFailed;
+    ring.register_files(&fds) catch return error.RegisterFailed;
+
+    var cqes: [ring_entries]linux.io_uring_cqe = undefined;
+
+    // 1. 4 linked WRITE_FIXED -> FSYNC chains across 4 fixed files in 1 submit!
+    for (0..file_count) |i| {
+        const wsqe = ring.write_fixed(
+            0x100 + i,
+            @intCast(i),
+            &iovs[i],
+            0,
+            @intCast(i),
+        ) catch return error.SqeFull;
+        wsqe.flags |= linux.IOSQE_FIXED_FILE | linux.IOSQE_IO_LINK;
+        const fsqe = ring.fsync(0x200 + i, @intCast(i), 0) catch
+            return error.SqeFull;
+        fsqe.flags |= linux.IOSQE_FIXED_FILE;
+    }
+    const sw = ring.submit_and_wait(file_count * 2) catch
+        return error.SubmitFailed;
+    if (sw != file_count * 2) return error.SubmitFailed;
+    const gw = ring.copy_cqes(cqes[0 .. file_count * 2], file_count * 2) catch
+        return error.CqeWaitFailed;
+    if (gw != file_count * 2) return error.ShortCqe;
+
+    var wr_cqes: u32 = 0;
+    var fsync_cqes: u32 = 0;
+    for (cqes[0..gw]) |c| {
+        if (c.user_data >= 0x100 and c.user_data < 0x200) {
+            if (c.res != @as(i32, @intCast(page_bytes))) {
+                return error.KernelCqeError;
+            }
+            wr_cqes += 1;
+        } else if (c.user_data >= 0x200 and c.user_data < 0x300) {
+            if (c.res != 0) return error.KernelCqeError;
+            fsync_cqes += 1;
+        }
+    }
+
+    // 2. Batched READ_FIXED across all 4 registered files into RX bufs 4..7!
+    for (0..file_count) |i| {
+        const rsqe = ring.read_fixed(
+            0x300 + i,
+            @intCast(i),
+            &iovs[file_count + i],
+            0,
+            @intCast(file_count + i),
+        ) catch return error.SqeFull;
+        rsqe.flags |= linux.IOSQE_FIXED_FILE;
+    }
+    const sr = ring.submit_and_wait(file_count) catch return error.SubmitFailed;
+    if (sr != file_count) return error.SubmitFailed;
+    const gr = ring.copy_cqes(cqes[0..file_count], file_count) catch
+        return error.CqeWaitFailed;
+    if (gr != file_count) return error.ShortCqe;
+    var rd_cqes: u32 = 0;
+    for (cqes[0..gr]) |c| {
+        if (c.res != @as(i32, @intCast(page_bytes))) {
+            return error.KernelCqeError;
+        }
+        rd_cqes += 1;
+    }
+
+    var leaves: [file_count][32]u8 = undefined;
+    var exact: u32 = 0;
+    for (0..file_count) |i| {
+        if (!std.mem.eql(u8, &pages[i], &pages[file_count + i])) {
+            return error.ByteMismatch;
+        }
+        leaves[i] = shard_hash(&pages[file_count + i]);
+        exact += 1;
+    }
+    const mroot = merkle_fold(&leaves);
+
+    // 3. Live kernel refusal: out-of-range fixed-file index (9)!
+    const bsqe = ring.read_fixed(
+        0x400,
+        9,
+        &iovs[file_count],
+        0,
+        @intCast(file_count),
+    ) catch return error.SqeFull;
+    bsqe.flags |= linux.IOSQE_FIXED_FILE;
+    _ = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    const gb = ring.copy_cqes(cqes[0..1], 1) catch return error.CqeWaitFailed;
+    if (gb != 1 or cqes[0].res >= 0) return error.VerifyFailed;
+    const bad_fd: u32 = 1;
+
+    // 4. Live 1-bit disk tamper on shard_2.dat caught via io_uring re-read!
+    var flip_b = [1]u8{pages[2][128] ^ 0x01};
+    const prc = linux.pwrite(fds[2], &flip_b, 1, 128);
+    if (linux.errno(prc) != .SUCCESS or prc != 1) return error.IoFailed;
+
+    const tsqe = ring.read_fixed(
+        0x500,
+        2,
+        &iovs[file_count + 2],
+        0,
+        @intCast(file_count + 2),
+    ) catch return error.SqeFull;
+    tsqe.flags |= linux.IOSQE_FIXED_FILE;
+    _ = ring.submit_and_wait(1) catch return error.SubmitFailed;
+    const gt = ring.copy_cqes(cqes[0..1], 1) catch return error.CqeWaitFailed;
+    if (gt != 1 or cqes[0].res != @as(i32, @intCast(page_bytes))) {
+        return error.KernelCqeError;
+    }
+    var tleaves = leaves;
+    tleaves[2] = shard_hash(&pages[file_count + 2]);
+    const troot = merkle_fold(&tleaves);
+    const tamper: u32 = if (!std.mem.eql(u8, &troot, &mroot)) 1 else 0;
+    if (tamper != 1) return error.VerifyFailed;
+
+    // Restore clean shard_2.dat via linked WRITE_FIXED -> FSYNC!
+    const rwsqe = ring.write_fixed(0x600, 2, &iovs[2], 0, 2) catch
+        return error.SqeFull;
+    rwsqe.flags |= linux.IOSQE_FIXED_FILE | linux.IOSQE_IO_LINK;
+    const rfsqe = ring.fsync(0x601, 2, 0) catch return error.SqeFull;
+    rfsqe.flags |= linux.IOSQE_FIXED_FILE;
+    _ = ring.submit_and_wait(2) catch return error.SubmitFailed;
+    const grw = ring.copy_cqes(cqes[0..2], 2) catch return error.CqeWaitFailed;
+    if (grw != 2) return error.ShortCqe;
+
+    // 5. Clean kernel unregister of fixed files & buffers!
+    if (linux.errno(linux.io_uring_register(
+        ring.fd,
+        .UNREGISTER_FILES,
+        null,
+        0,
+    )) != .SUCCESS) return error.UnregisterFailed;
+    if (linux.errno(linux.io_uring_register(
+        ring.fd,
+        .UNREGISTER_BUFFERS,
+        null,
+        0,
+    )) != .SUCCESS) return error.UnregisterFailed;
+
+    var rec = PipeReceipt{
+        .files = file_count,
+        .bufs = reg_buf_count,
+        .bytes = total_bytes,
+        .wr_cqes = wr_cqes,
+        .fsync_cqes = fsync_cqes,
+        .rd_cqes = rd_cqes,
+        .links = file_count,
+        .exact = exact,
+        .bad_fd = bad_fd,
+        .tamper = tamper,
+        .unreg = 1,
+        .merkle_root = mroot,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var rbuf: [1024]u8 = undefined;
+    const rendered = try sign_and_render(&rec, &rbuf);
+    try write_file_atomic(receipt_path, rendered);
+    return rec;
+}
+
+fn expect_err(res: anytype, want: PipeError) void {
+    if (res) |_| {
+        unreachable;
+    } else |e| {
+        assert(e == want);
+    }
+}
+
+fn run_selftest() PipeError!void {
+    var s0: [page_bytes]u8 = undefined;
+    var s1: [page_bytes]u8 = undefined;
+    var s2: [page_bytes]u8 = undefined;
+    var s3: [page_bytes]u8 = undefined;
+    try fill_shard(0, &s0);
+    try fill_shard(1, &s1);
+    try fill_shard(2, &s2);
+    try fill_shard(3, &s3);
+    const leaves = [file_count][32]u8{
+        shard_hash(&s0),
+        shard_hash(&s1),
+        shard_hash(&s2),
+        shard_hash(&s3),
+    };
+    const mr1 = merkle_fold(&leaves);
+    const mr2 = merkle_fold(&leaves);
+    assert(std.mem.eql(u8, &mr1, &mr2));
+
+    // 15 explicit named internal refusals!
+    expect_err(fill_shard(4, &s0), error.BadShardIndex);
+    expect_err(fill_shard(99, &s0), error.BadShardIndex);
+    expect_err(write_file_atomic("", "x"), error.BadPath);
+    var longp: [max_path_len + 4]u8 = @splat('a');
+    expect_err(write_file_atomic(&longp, "x"), error.BadPath);
+    var dbuf: [16]u8 = undefined;
+    expect_err(read_file_bytes("", &dbuf), error.BadPath);
+    expect_err(read_file_bytes(&longp, &dbuf), error.BadPath);
+    expect_err(
+        read_file_bytes("/tmp/no_such_uring_587_file", &dbuf),
+        error.IoFailed,
+    );
+    var b4: [4]u8 = undefined;
+    expect_err(hex_decode("abcd", &b4), error.BadHexLength);
+    expect_err(hex_decode("zzzzzzzz", &b4), error.BadHexChar);
+    expect_err(verify_receipt_bytes("format bad\n"), error.BadReceiptFormat);
+    expect_err(
+        verify_receipt_bytes("format uring-multifile-587-v1\n"),
+        error.MissingField,
+    );
+    expect_err(
+        verify_receipt_bytes("format uring-multifile-587-v1\nversion 0\n"),
+        error.BadReceiptFormat,
+    );
+    expect_err(
+        verify_receipt_bytes("format uring-multifile-587-v1\nreg bad\n"),
+        error.BadReceiptFormat,
+    );
+
+    var rec = PipeReceipt{
+        .files = file_count,
+        .bufs = reg_buf_count,
+        .bytes = total_bytes,
+        .wr_cqes = 4,
+        .fsync_cqes = 4,
+        .rd_cqes = 4,
+        .links = 4,
+        .exact = 4,
+        .bad_fd = 1,
+        .tamper = 1,
+        .unreg = 1,
+        .merkle_root = mr1,
+        .root = @splat(0),
+    };
+    rec.root = compute_root(&rec);
+    var sb: [1024]u8 = undefined;
+    const good = try sign_and_render(&rec, &sb);
+    const v = try verify_receipt_bytes(good);
+    assert(std.mem.eql(u8, &v.root, &rec.root));
+
+    var bad_r: [1024]u8 = undefined;
+    @memcpy(bad_r[0..good.len], good);
+    if (std.mem.indexOf(u8, bad_r[0..good.len], "reg 4 8")) |ri| {
+        bad_r[ri + 4] = '9';
+    }
+    expect_err(verify_receipt_bytes(bad_r[0..good.len]), error.TamperedReceipt);
+
+    var bad_sg: [1024]u8 = undefined;
+    @memcpy(bad_sg[0..good.len], good);
+    if (std.mem.indexOf(u8, bad_sg[0..good.len], "sig ")) |si| {
+        const p = si + 4;
+        bad_sg[p] = if (bad_sg[p] == '0') '1' else '0';
+    }
+    expect_err(verify_receipt_bytes(bad_sg[0..good.len]), error.BadSignature);
+
+    var rhex: [64]u8 = undefined;
+    const rs = hex_encode(&rec.root, &rhex);
+    print(
+        "URINGPIPE_SELFTEST_OK files={d} bufs={d} bytes={d} refusals=15 " ++
+            "root={s}\n",
+        .{ file_count, reg_buf_count, total_bytes, rs[0..16] },
+    );
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("URINGPIPE_REFUSED BadArgs\n", .{});
+        return 1;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--selftest")) {
+        run_selftest() catch |e| {
+            print("URINGPIPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--demo")) {
+        const rec = run_demo(garden, args[2], args[3]) catch |e| {
+            print("URINGPIPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "URINGPIPE_OK files={d} bufs={d} bytes={d} wr={d} fsync={d} " ++
+                "rd={d} links={d} exact={d} bad_fd={d} tamper={d} " ++
+                "unreg={d} root={s}\n",
+            .{
+                rec.files,
+                rec.bufs,
+                rec.bytes,
+                rec.wr_cqes,
+                rec.fsync_cqes,
+                rec.rd_cqes,
+                rec.links,
+                rec.exact,
+                rec.bad_fd,
+                rec.tamper,
+                rec.unreg,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        var rbuf: [2048]u8 = undefined;
+        const bytes = read_file_bytes(args[2], &rbuf) catch |e| {
+            print("URINGPIPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        const rec = verify_receipt_bytes(bytes) catch |e| {
+            print("URINGPIPE_REFUSED {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var rhex: [64]u8 = undefined;
+        const rs = hex_encode(&rec.root, &rhex);
+        print(
+            "URINGPIPE_VERIFY_OK files={d} bytes={d} links={d} exact={d} " ++
+                "tamper={d} ed25519=1 root={s}\n",
+            .{
+                rec.files,
+                rec.bytes,
+                rec.links,
+                rec.exact,
+                rec.tamper,
+                rs[0..16],
+            },
+        );
+        return 0;
+    }
+    print("URINGPIPE_REFUSED BadArgs\n", .{});
+    return 1;
+}

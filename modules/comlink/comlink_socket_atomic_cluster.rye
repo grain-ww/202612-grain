@@ -1,0 +1,744 @@
+//! Comlink Multi-Process Loopback Socket + Ring-0 Atomic WAL Cluster.
+//!
+//! 20261206-180800-est | Gemini 1218 | Bion #486
+//! Ring 2 -> Ring 0 (`modules/comlink/` -> `../tally/*`, zero climbs,
+//! zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Spawns real OS sender and receiver child processes communicating over real
+//! Linux `AF_INET` `SOCK_DGRAM` loopback sockets (`127.0.0.1`, ephemeral port)
+//! with SHA3-256 authenticated packets & ACKs, persisted atomically via Ring-0
+//! `vn_fractal_wal.save_disk_atomic` (`fsync` + `rename` + dir-`fsync`):
+//!   - Wave 1: 2 concurrent OS sender processes stream 64 packets over UDP.
+//!   - Wave 2: pre-rename orphan `.tmp` survival + receiver child ingests 16
+//!     more packets over UDP, writes 19-byte torn tail, crashes exit code 42.
+//!   - Wave 3: cold receiver detects strict `TornFrame`, recovers calmly,
+//!     compacts via `promote_to_vn()`, ingests final 32 UDP packets (112).
+//!   - Audit: strict cold load, single-SB fault survival, & bit-exact oracle!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const ram = @import("../tally/ram_fractal_store.rye");
+const wal = @import("../tally/vn_fractal_wal.rye");
+
+pub const cluster_version = "20261206.180800";
+pub const pkt_magic = "CLSK";
+pub const ack_magic = "CACK";
+pub const disk_magic: [8]u8 = "CLSKWAL1".*;
+pub const pkt_bytes: usize = 48; // exact Ring-0 Tier-0 cell payload!
+pub const ack_bytes: usize = 12;
+pub const key_prefix: u64 = 0x434C_534B_0000_0000; // "CLSK" << 32
+pub const max_packets: usize = 512;
+const nl: u8 = 0x0a;
+
+pub const ClusterError = error{
+    BadPacketLen,
+    BadPacketMagic,
+    BadPacketTag,
+    BadAck,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    MissingSequence,
+    ParityMismatch,
+    BadArgs,
+};
+
+pub const WirePacket = struct {
+    seq: u32,
+    sender_id: u16,
+    src_peer: u16,
+    dst_peer: u16,
+    amount: u64,
+    digest16: [16]u8,
+};
+
+fn pkt_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("comlink-sock-pkt-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw8: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("comlink-sock-ack-v1|");
+    h.update(raw8);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn make_packet(seq: u32, sender_id: u16) WirePacket {
+    const src_p: u16 = @intCast((seq * 19 + 5) % 375);
+    const dst_p: u16 = @intCast((seq * 31 + 13) % 375);
+    const amt: u64 = 200 + @as(u64, seq) * 11 + @as(u64, sender_id) * 17;
+    var h = Sha3_256.init(.{});
+    h.update("clsk-body|");
+    var sb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sb, seq, .little);
+    h.update(&sb);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    var d16: [16]u8 = undefined;
+    @memcpy(&d16, dig[0..16]);
+    return .{
+        .seq = seq,
+        .sender_id = sender_id,
+        .src_peer = src_p,
+        .dst_peer = dst_p,
+        .amount = amt,
+        .digest16 = d16,
+    };
+}
+
+pub fn encode_packet(p: WirePacket, out: *[pkt_bytes]u8) void {
+    @memcpy(out[0..4], pkt_magic);
+    std.mem.writeInt(u32, out[4..8], p.seq, .little);
+    std.mem.writeInt(u16, out[8..10], p.sender_id, .little);
+    std.mem.writeInt(u16, out[10..12], p.src_peer, .little);
+    std.mem.writeInt(u16, out[12..14], p.dst_peer, .little);
+    std.mem.writeInt(u16, out[14..16], 0, .little);
+    std.mem.writeInt(u64, out[16..24], p.amount, .little);
+    @memcpy(out[24..40], &p.digest16);
+    std.mem.writeInt(u32, out[40..44], 0x3750_0486, .little);
+    std.mem.writeInt(u32, out[44..48], pkt_tag(out[0..44]), .little);
+}
+
+pub fn decode_packet(raw: []const u8) ClusterError!WirePacket {
+    if (raw.len != pkt_bytes) return error.BadPacketLen;
+    if (!std.mem.eql(u8, raw[0..4], pkt_magic)) return error.BadPacketMagic;
+    const got = std.mem.readInt(u32, raw[44..48], .little);
+    if (got != pkt_tag(raw[0..44])) return error.BadPacketTag;
+    var d16: [16]u8 = undefined;
+    @memcpy(&d16, raw[24..40]);
+    return .{
+        .seq = std.mem.readInt(u32, raw[4..8], .little),
+        .sender_id = std.mem.readInt(u16, raw[8..10], .little),
+        .src_peer = std.mem.readInt(u16, raw[10..12], .little),
+        .dst_peer = std.mem.readInt(u16, raw[12..14], .little),
+        .amount = std.mem.readInt(u64, raw[16..24], .little),
+        .digest16 = d16,
+    };
+}
+
+pub fn encode_ack(seq: u32, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u32, out[4..8], seq, .little);
+    std.mem.writeInt(u32, out[8..12], ack_tag(out[0..8]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) ClusterError!u32 {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    const got = std.mem.readInt(u32, raw[8..12], .little);
+    if (got != ack_tag(raw[0..8])) return error.BadAck;
+    return std.mem.readInt(u32, raw[4..8], .little);
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn open_udp_loopback() ClusterError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+
+    const bind_a = loopback_addr(0);
+    const b_rc = linux.bind(
+        fd,
+        @ptrCast(&bind_a),
+        @sizeOf(linux.sockaddr.in),
+    );
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+
+    var actual: linux.sockaddr.in = undefined;
+    var alen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const g_rc = linux.getsockname(fd, @ptrCast(&actual), &alen);
+    if (linux.errno(g_rc) != .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
+}
+
+fn poll_readable(fd: std.posix.fd_t, timeout_ms: i32) ClusterError!bool {
+    var pfd = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.IN,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.SocketFailed;
+        return rc > 0;
+    }
+}
+
+fn run_sender(
+    port: u16,
+    sender_id: u16,
+    start_seq: u32,
+    count: u32,
+) !u8 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+    const dst = loopback_addr(port);
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const seq = start_seq + i;
+        var pbuf: [pkt_bytes]u8 = undefined;
+        encode_packet(make_packet(seq, sender_id), &pbuf);
+
+        var acked = false;
+        var tries: u32 = 0;
+        while (!acked and tries < 40) : (tries += 1) {
+            const wrc = linux.sendto(
+                sock.fd,
+                &pbuf,
+                pkt_bytes,
+                0,
+                @ptrCast(&dst),
+                @sizeOf(linux.sockaddr.in),
+            );
+            if (linux.errno(wrc) != .SUCCESS or wrc != pkt_bytes) {
+                return error.SocketFailed;
+            }
+            if (try poll_readable(sock.fd, 50)) {
+                var abuf: [ack_bytes]u8 = undefined;
+                const rrc = linux.recvfrom(
+                    sock.fd,
+                    &abuf,
+                    ack_bytes,
+                    0,
+                    null,
+                    null,
+                );
+                if (linux.errno(rrc) == .SUCCESS and rrc == ack_bytes) {
+                    const got_seq = decode_ack(&abuf) catch continue;
+                    if (got_seq == seq) acked = true;
+                }
+            }
+        }
+        if (!acked) return error.Timeout;
+    }
+    return 0;
+}
+
+const SenderSpec = struct {
+    sender_id: u16,
+    start_seq: u32,
+    count: u32,
+};
+
+fn recv_from_senders(
+    io: std.Io,
+    self_exe: []const u8,
+    vault: *wal.VnFractalVault,
+    specs: []const SenderSpec,
+) !u32 {
+    const sock = try open_udp_loopback();
+    defer _ = linux.close(sock.fd);
+
+    var total_want: u32 = 0;
+    var children: [4]std.process.Child = undefined;
+    assert(specs.len <= children.len);
+
+    var port_buf: [16]u8 = undefined;
+    const port_s = std.fmt.bufPrint(&port_buf, "{d}", .{sock.port}) catch
+        return error.BadArgs;
+
+    var arg_bufs: [4][3][16]u8 = undefined;
+    for (specs, 0..) |sp, idx| {
+        total_want += sp.count;
+        const s_id = std.fmt.bufPrint(
+            &arg_bufs[idx][0],
+            "{d}",
+            .{sp.sender_id},
+        ) catch return error.BadArgs;
+        const s_st = std.fmt.bufPrint(
+            &arg_bufs[idx][1],
+            "{d}",
+            .{sp.start_seq},
+        ) catch return error.BadArgs;
+        const s_ct = std.fmt.bufPrint(
+            &arg_bufs[idx][2],
+            "{d}",
+            .{sp.count},
+        ) catch return error.BadArgs;
+        const argv = [_][]const u8{
+            self_exe,
+            "--sender",
+            port_s,
+            s_id,
+            s_st,
+            s_ct,
+        };
+        children[idx] = try std.process.spawn(io, .{ .argv = &argv });
+    }
+
+    var seen: [max_packets]bool = undefined;
+    @memset(&seen, false);
+    var got_unique: u32 = 0;
+
+    while (got_unique < total_want) {
+        if (!(try poll_readable(sock.fd, 5000))) return error.Timeout;
+        var pbuf: [pkt_bytes]u8 = undefined;
+        var peer: linux.sockaddr.in = undefined;
+        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rrc = linux.recvfrom(
+            sock.fd,
+            &pbuf,
+            pkt_bytes,
+            0,
+            @ptrCast(&peer),
+            &plen,
+        );
+        if (linux.errno(rrc) != .SUCCESS) return error.SocketFailed;
+        const pkt = try decode_packet(pbuf[0..rrc]);
+        if (pkt.seq < max_packets and !seen[pkt.seq]) {
+            seen[pkt.seq] = true;
+            _ = try vault.put(key_prefix | @as(u64, pkt.seq), &pbuf);
+            got_unique += 1;
+        }
+        var abuf: [ack_bytes]u8 = undefined;
+        encode_ack(pkt.seq, &abuf);
+        const src = linux.sendto(
+            sock.fd,
+            &abuf,
+            ack_bytes,
+            0,
+            @ptrCast(&peer),
+            plen,
+        );
+        if (linux.errno(src) != .SUCCESS or src != ack_bytes) {
+            return error.SocketFailed;
+        }
+    }
+
+    for (specs, 0..) |_, idx| {
+        const term = try children[idx].wait(io);
+        switch (term) {
+            .exited => |c| if (c != 0) return error.ChildFailed,
+            else => return error.ChildFailed,
+        }
+    }
+    return got_unique;
+}
+
+const ClusterSummary = struct {
+    count: u32,
+    amount_sum: u64,
+    digest: [32]u8,
+};
+
+fn summarize_store(
+    store: *const ram.RamFractalGarden,
+    expect_count: u32,
+) ClusterError!ClusterSummary {
+    var by_seq: [max_packets]?WirePacket = undefined;
+    @memset(&by_seq, null);
+    var found: u32 = 0;
+    var page: usize = 0;
+    while (page < ram.total_pages) : (page += 1) {
+        var mask = store.page_occ[page];
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const slot: u16 = @intCast(page * 64 + bit);
+            const h = ram.FractalHandle{
+                .slot = slot,
+                .gen = store.gens[slot],
+            };
+            const view = store.read_view(h) catch
+                return error.MissingSequence;
+            const pkt = try decode_packet(view);
+            if (pkt.seq >= max_packets) return error.MissingSequence;
+            by_seq[pkt.seq] = pkt;
+            found += 1;
+        }
+    }
+    if (found != expect_count) return error.MissingSequence;
+
+    var sha = Sha3_256.init(.{});
+    sha.update("comlink-sock-cluster-root-v1|");
+    var sum: u64 = 0;
+    var seq: u32 = 0;
+    while (seq < expect_count) : (seq += 1) {
+        const pkt = by_seq[seq] orelse return error.MissingSequence;
+        sum += pkt.amount;
+        var raw: [pkt_bytes]u8 = undefined;
+        encode_packet(pkt, &raw);
+        sha.update(&raw);
+    }
+    var dig: [32]u8 = undefined;
+    sha.final(&dig);
+    return .{ .count = found, .amount_sum = sum, .digest = dig };
+}
+
+fn oracle_summary(specs: []const SenderSpec) ClusterSummary {
+    var by_seq: [max_packets]?WirePacket = undefined;
+    @memset(&by_seq, null);
+    var total: u32 = 0;
+    for (specs) |sp| {
+        var i: u32 = 0;
+        while (i < sp.count) : (i += 1) {
+            const seq = sp.start_seq + i;
+            by_seq[seq] = make_packet(seq, sp.sender_id);
+            total += 1;
+        }
+    }
+    var sha = Sha3_256.init(.{});
+    sha.update("comlink-sock-cluster-root-v1|");
+    var sum: u64 = 0;
+    var seq: u32 = 0;
+    while (seq < total) : (seq += 1) {
+        const pkt = by_seq[seq].?;
+        sum += pkt.amount;
+        var raw: [pkt_bytes]u8 = undefined;
+        encode_packet(pkt, &raw);
+        sha.update(&raw);
+    }
+    var dig: [32]u8 = undefined;
+    sha.final(&dig);
+    return .{ .count = total, .amount_sum = sum, .digest = dig };
+}
+
+fn run_recv_crash(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    // 1. Clean up planted pre-rename orphan `.tmp`, leaving Wave 1 untouched!
+    assert(try wal.cleanup_stale_tmp(io, wal_path));
+    assert(!(try wal.cleanup_stale_tmp(io, wal_path)));
+
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    const prev = try vault.recover_and_resume(store, true);
+    assert(prev == 64);
+
+    // 2. Receive Wave 2 (16 UDP packets) from spawned Sender 2, persist torn!
+    const w2 = [_]SenderSpec{.{ .sender_id = 2, .start_seq = 64, .count = 16 }};
+    const got = try recv_from_senders(io, self_exe, vault, &w2);
+    assert(got == 16);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 19, garden);
+    return 42; // simulated crash exit code!
+}
+
+fn run_recv_recover(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    _ = try vault.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+
+    // Prove strict replay catches the 19-byte torn tail (`TornFrame`)!
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |err| {
+        assert(err == error.TornFrame);
+    }
+
+    // Calm tolerant recovery + compaction via `promote_to_vn()`!
+    try store.init(raw);
+    const rec_n = try vault.recover_and_resume(store, false);
+    assert(rec_n == 80);
+    _ = try vault.demote_to_ram();
+    _ = try vault.promote_to_vn();
+
+    // Receive Wave 3 (32 UDP packets) from spawned Sender 3 & save clean!
+    const w3 = [_]SenderSpec{.{ .sender_id = 3, .start_seq = 80, .count = 32 }};
+    const got = try recv_from_senders(io, self_exe, vault, &w3);
+    assert(got == 32);
+    _ = try vault.checkpoint();
+    _ = try vault.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+    return 0;
+}
+
+fn run_cluster(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    self_exe: []const u8,
+    wal_path: []const u8,
+) !u8 {
+    if (wal_path.len == 0 or wal_path.len > wal.max_disk_path_bytes) {
+        print("REFUSED PathTooLong{c}", .{nl});
+        return 1;
+    }
+
+    // Wave 1: 2 concurrent OS sender processes stream 64 packets over UDP.
+    const raw1 = try garden.alloc(u8, ram.garden_bytes);
+    const store1 = try garden.create(ram.RamFractalGarden);
+    try store1.init(raw1);
+    const wal1 = try garden.alloc(u8, wal.wal_buf_bytes);
+    const v1 = try garden.create(wal.VnFractalVault);
+    v1.init(store1, wal1, .vn_durable);
+
+    const w1 = [_]SenderSpec{
+        .{ .sender_id = 0, .start_seq = 0, .count = 32 },
+        .{ .sender_id = 1, .start_seq = 32, .count = 32 },
+    };
+    const g1 = try recv_from_senders(io, self_exe, v1, &w1);
+    assert(g1 == 64);
+    _ = try v1.checkpoint();
+    _ = try v1.save_disk_atomic(io, wal_path, &disk_magic, 0, garden);
+
+    // Plant simulated pre-rename power-cut orphan `<wal_path>.tmp`.
+    var tmp_buf: [wal.max_disk_path_bytes + 4]u8 = undefined;
+    @memcpy(tmp_buf[0..wal_path.len], wal_path);
+    @memcpy(tmp_buf[wal_path.len..][0..4], ".tmp");
+    const tmp_path = tmp_buf[0 .. wal_path.len + 4];
+    const cwd = std.Io.Dir.cwd();
+    {
+        var tf = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+        defer tf.close(io);
+        try tf.writeStreamingAll(io, "PRE-RENAME-CRASH-JUNK");
+    }
+
+    // Wave 2: Spawn OS child receiver that cleans orphan, ingests 16, crashes!
+    const argv2 = [_][]const u8{ self_exe, "--recv-crash", wal_path };
+    var ch2 = try std.process.spawn(io, .{ .argv = &argv2 });
+    const t2 = try ch2.wait(io);
+    switch (t2) {
+        .exited => |c| if (c != 42) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Wave 3: Spawn OS child receiver that recovers torn tail & ingests 32!
+    const argv3 = [_][]const u8{ self_exe, "--recv-recover", wal_path };
+    var ch3 = try std.process.spawn(io, .{ .argv = &argv3 });
+    const t3 = try ch3.wait(io);
+    switch (t3) {
+        .exited => |c| if (c != 0) return error.ChildFailed,
+        else => return error.ChildFailed,
+    }
+
+    // Final Supervisor Audit: cold strict load + single-SB fault + oracle!
+    const raw_f = try garden.alloc(u8, ram.garden_bytes);
+    const store_f = try garden.create(ram.RamFractalGarden);
+    try store_f.init(raw_f);
+    const wal_f = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vf = try garden.create(wal.VnFractalVault);
+    const disk_bytes = try vf.load_disk_verified(
+        io,
+        wal_path,
+        &disk_magic,
+        wal_f,
+        store_f,
+        garden,
+    );
+    const replayed = try vf.recover_and_resume(store_f, true);
+    assert(replayed == 112);
+
+    // Single-SB fault survival check.
+    const saved_sb0 = vf.sb[0];
+    vf.sb[0].magic ^= 0xffff;
+    const surv = try vf.active_superblock();
+    assert(surv.seq > 0);
+    vf.sb[0] = saved_sb0;
+
+    const got_sum = try summarize_store(store_f, 112);
+    const all_specs = [_]SenderSpec{
+        .{ .sender_id = 0, .start_seq = 0, .count = 32 },
+        .{ .sender_id = 1, .start_seq = 32, .count = 32 },
+        .{ .sender_id = 2, .start_seq = 64, .count = 16 },
+        .{ .sender_id = 3, .start_seq = 80, .count = 32 },
+    };
+    const want_sum = oracle_summary(&all_specs);
+    if (got_sum.count != want_sum.count or
+        got_sum.amount_sum != want_sum.amount_sum or
+        !std.mem.eql(u8, &got_sum.digest, &want_sum.digest))
+    {
+        return error.ParityMismatch;
+    }
+
+    const hex = std.fmt.bytesToHex(got_sum.digest[0..8], .lower);
+    print(
+        "CLUSTER_OK procs=7 pkts={d} sum={d} disk_bytes={d} " ++
+            "crash=42 orphan_cleaned=1 sb_survived=1 sha3={s}{c}",
+        .{ got_sum.count, got_sum.amount_sum, disk_bytes, hex, nl },
+    );
+    return 0;
+}
+
+fn run_selftest(io: std.Io, garden: std.mem.Allocator) !u8 {
+    var refusals: u32 = 0;
+
+    // 1. Packet & ACK encode/decode round-trip + 4 wire refusals.
+    var pbuf: [pkt_bytes]u8 = undefined;
+    encode_packet(make_packet(7, 1), &pbuf);
+    const dp = try decode_packet(&pbuf);
+    assert(dp.seq == 7 and dp.sender_id == 1);
+
+    if (decode_packet(pbuf[0..40])) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadPacketLen);
+        refusals += 1;
+    }
+    pbuf[0] ^= 0x01;
+    if (decode_packet(&pbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadPacketMagic);
+        refusals += 1;
+    }
+    pbuf[0] ^= 0x01;
+    pbuf[20] ^= 0x80;
+    if (decode_packet(&pbuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadPacketTag);
+        refusals += 1;
+    }
+
+    var abuf: [ack_bytes]u8 = undefined;
+    encode_ack(7, &abuf);
+    assert((try decode_ack(&abuf)) == 7);
+    abuf[10] ^= 0x04;
+    if (decode_ack(&abuf)) |_| return error.ParityMismatch else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+
+    // 2. Ring-0 WAL disk & SB refusals (4 more -> 8 total).
+    const raw = try garden.alloc(u8, ram.garden_bytes);
+    const store = try garden.create(ram.RamFractalGarden);
+    try store.init(raw);
+    const wal_mem = try garden.alloc(u8, wal.wal_buf_bytes);
+    const vault = try garden.create(wal.VnFractalVault);
+    vault.init(store, wal_mem, .vn_durable);
+    _ = try vault.put(key_prefix | 1, &pbuf);
+    _ = try vault.checkpoint();
+
+    if (vault.save_disk_atomic(io, "", &disk_magic, 0, garden)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.PathTooLong);
+        refusals += 1;
+    }
+
+    const tmp_wal = "/tmp/comlink_sock_st.wal";
+    _ = try vault.save_disk_atomic(io, tmp_wal, &disk_magic, 13, garden);
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_wal) catch {};
+
+    const wrong_m: [8]u8 = "WRONGMAG".*;
+    if (vault.load_disk_verified(
+        io,
+        tmp_wal,
+        &wrong_m,
+        wal_mem,
+        store,
+        garden,
+    )) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.BadDiskImage);
+        refusals += 1;
+    }
+
+    _ = try vault.load_disk_verified(
+        io,
+        tmp_wal,
+        &disk_magic,
+        wal_mem,
+        store,
+        garden,
+    );
+    try store.init(raw);
+    if (vault.recover_into(store, true)) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.TornFrame);
+        refusals += 1;
+    }
+
+    vault.sb[0].magic ^= 0xffff;
+    vault.sb[1].magic ^= 0xffff;
+    if (vault.active_superblock()) |_| {
+        return error.ParityMismatch;
+    } else |e| {
+        assert(e == error.SuperblockCorrupt);
+        refusals += 1;
+    }
+
+    print("SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 1 or
+        (args.len == 2 and std.mem.eql(u8, args[1], "selftest")))
+    {
+        return run_selftest(io, garden);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--cluster")) {
+        return run_cluster(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--recv-crash")) {
+        return run_recv_crash(io, garden, args[0], args[2]);
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--recv-recover")) {
+        return run_recv_recover(io, garden, args[0], args[2]);
+    }
+    if (args.len == 6 and std.mem.eql(u8, args[1], "--sender")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const sid = std.fmt.parseInt(u16, args[3], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const st = std.fmt.parseInt(u32, args[4], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        const ct = std.fmt.parseInt(u32, args[5], 10) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        };
+        if (port == 0 or ct == 0 or st + ct > max_packets) {
+            print("REFUSED BadArgs{c}", .{nl});
+            return 1;
+        }
+        return run_sender(port, sid, st, ct);
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

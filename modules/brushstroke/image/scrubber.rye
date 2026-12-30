@@ -1,0 +1,617 @@
+//! image/scrubber.rye -- the playback scrubber: a
+//! data-driven progress bar composited over the reel
+//! (Chapter G, open media).
+//!
+//! Chapter G (Open Media Primitives) - the rung
+//! beside text_subtitle.rye. Where a subtitle track
+//! pins TIMED TEXT over a moving reel, a scrubber
+//! pins TIMED GEOMETRY: the playback progress bar a
+//! video player draws along the bottom edge, its
+//! elapsed portion growing left to right as the clip
+//! plays. shape.rye's own docstring names "a
+//! progress-bar track" as one of the shapes
+//! fill_rect and stroke_rect are drawn from -- this
+//! rung is that shape made literal, and it braids
+//! nothing beneath it: it renders the same mostly-
+//! still moving background text_subtitle.rye proved,
+//! then composites a fixed-place bar onto each frame
+//! whose FILL WIDTH is a pure function of playback
+//! progress.
+//!
+//! The crux this rung proves is that the elapsed
+//! fill is a monotone, data-driven function of the
+//! frame index -- it never runs backward, it starts
+//! empty, and it ends full. Four measurable halves,
+//! each against the plain no-scrubber background as
+//! ground truth:
+//!   * the fill grows with playback -- the count of
+//!     elapsed pixels is non-decreasing frame to
+//!     frame, and strictly grows from empty (frame
+//!     zero paints zero) to full (the last frame
+//!     fills the whole inner track),
+//!   * the overlay touches only the bar -- a
+//!     scrubbed frame differs from the background
+//!     only WITHIN the scrubber rectangle, leaving
+//!     the moving picture beneath it untouched, and
+//!   * the fill is a superset over time -- every
+//!     column lit at an earlier frame stays lit at a
+//!     later one (the elapsed edge only ever
+//!     advances), which the non-decreasing count
+//!     plus the left-anchored fill together prove.
+//! The whole scrubbed reel then round-trips byte for
+//! byte through BOTH open codecs, and the
+//! delta/keyframe mix is REPORTED, never claimed a
+//! compression win (REDS %82). Pure composition over
+//! public APIs (the background verbs,
+//! shape.fill_rect, shape.stroke_rect, both codecs);
+//! no new storage, codec, palette, glyph, or font
+//! -- integer arithmetic maps progress to a pixel
+//! width, so no float ever enters. No network, no
+//! key, no funds -- the progress bar a surface plays
+//! under live video, on our own open geometry.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/scrubber.rye \
+//!     selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const color = @import("color.rye");
+const qoi = @import("qoi.rye");
+const text_paint = @import("text_paint.rye");
+const shape = @import("shape.rye");
+const frames = @import("frames.rye");
+const frames_delta = @import("frames_delta.rye");
+
+pub const scrubber_version =
+    "20260817.072000";
+
+/// The frame window the background moves through
+/// and the scrubber is pinned onto. Landscape,
+/// matching the caption and subtitle rungs.
+pub const scrubber_frame_w: u32 = 96;
+pub const scrubber_frame_h: u32 = 48;
+
+/// Playback rate stored in both containers.
+pub const scrubber_fps: u8 = 12;
+
+/// Safe ceiling on the reel's frame count.
+pub const scrubber_max_frames: u32 = 256;
+
+/// The playback scrubber -- a fixed rectangle
+/// drawn along the bottom edge of the frame. The
+/// border ring frames the bar; the inner track
+/// (inset by `thickness` on every side) holds the
+/// empty `track` color, over which the elapsed
+/// portion is filled in `fill`. Opaque by
+/// construction (every color's alpha is 255).
+pub const Scrubber = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    thickness: u32,
+    track: color.Rgba,
+    fill: color.Rgba,
+    border: color.Rgba,
+};
+
+/// The default scrubber for the selftest.
+pub const default_scrubber = Scrubber{
+    .x = 6,
+    .y = 40,
+    .w = 84,
+    .h = 6,
+    .thickness = 1,
+    .track = color.Rgba{
+        .r = 70, .g = 76, .b = 90, .a = 255,
+    },
+    .fill = color.Rgba{
+        .r = 230, .g = 170, .b = 60, .a = 255,
+    },
+    .border = color.Rgba{
+        .r = 40, .g = 80, .b = 200, .a = 255,
+    },
+};
+
+pub const default_frame_count: u32 = 24;
+
+/// The moving subject beneath the scrubber.
+const block_w: u32 = 12;
+const block_h: u32 = 12;
+const block_y: u32 = 10;
+const block_step: u32 = 2;
+const block_x0: u32 = 4;
+
+/// The still ground behind the moving block.
+const ground_color = color.Rgba{
+    .r = 30, .g = 34, .b = 44, .a = 255,
+};
+/// The moving block's color.
+const block_color = color.Rgba{
+    .r = 90, .g = 200, .b = 160, .a = 255,
+};
+
+/// Prove a scrubber is well-formed BEFORE a pixel
+/// is painted: real extent, a border that fits, an
+/// inner track with real area, and a placement
+/// wholly within the frame.
+pub fn validate_scrubber(
+    bar: Scrubber,
+) !void {
+    // invariant: drawable bar has real extent.
+    if (bar.w == 0 or bar.h == 0)
+        return error.BadScrubberDims;
+    // invariant: two borders fit within the box.
+    if (2 * bar.thickness > bar.w)
+        return error.ScrubberBorderTooThick;
+    if (2 * bar.thickness > bar.h)
+        return error.ScrubberBorderTooThick;
+    // invariant: inner track has real area.
+    const inner_w: u32 =
+        bar.w - 2 * bar.thickness;
+    const inner_h: u32 =
+        bar.h - 2 * bar.thickness;
+    if (inner_w == 0 or inner_h == 0)
+        return error.ScrubberTooSmall;
+    // invariant: bar lands inside frame.
+    const right: u64 =
+        @as(u64, bar.x) + @as(u64, bar.w);
+    const bottom: u64 =
+        @as(u64, bar.y) + @as(u64, bar.h);
+    if (right > @as(u64, scrubber_frame_w))
+        return error.ScrubberOutOfBounds;
+    if (bottom > @as(u64, scrubber_frame_h))
+        return error.ScrubberOutOfBounds;
+}
+
+/// The width in pixels of the elapsed portion of
+/// the inner track at frame `k` of `frame_count`.
+/// A pure integer map: 0 at first, `inner_w` at
+/// last. Monotone non-decreasing in `k`.
+pub fn elapsed_width(
+    inner_w: u32,
+    k: u32,
+    frame_count: u32,
+) u32 {
+    // invariant: reel has >= 2 frames.
+    assert(frame_count >= 2);
+    // invariant: frame index within reel.
+    assert(k < frame_count);
+    const num: u64 =
+        @as(u64, inner_w) * @as(u64, k);
+    const filled: u64 =
+        num / @as(u64, frame_count - 1);
+    // invariant: fill <= inner track.
+    assert(filled <= @as(u64, inner_w));
+    return @as(u32, @intCast(filled));
+}
+
+/// Build one background frame: a still ground with
+/// the moving block at its left edge for frame `k`.
+pub fn background_frame(
+    garden: std.mem.Allocator,
+    k: u32,
+) !qoi.Pixmap {
+    // invariant: block travel window has room.
+    const last_bx: u32 =
+        scrubber_frame_w - block_w;
+    // invariant: block starts at or after last.
+    assert(block_x0 <= last_bx);
+    // invariant: block wholly in frame.
+    assert(
+        block_y + block_h <= scrubber_frame_h,
+    );
+    var bx: u32 = block_x0 + k * block_step;
+    if (bx > last_bx) bx = last_bx;
+    var frame = try text_paint.solid(
+        garden,
+        scrubber_frame_w,
+        scrubber_frame_h,
+        ground_color,
+    );
+    try shape.fill_rect(
+        &frame,
+        bx, block_y, block_w, block_h,
+        block_color,
+    );
+    return frame;
+}
+
+/// Paint the scrubber onto `frame` at progress
+/// frame `k`: the empty track, then the elapsed
+/// portion, then the border ring. Returns the
+/// elapsed width painted.
+pub fn paint_scrubber(
+    frame: *qoi.Pixmap,
+    bar: Scrubber,
+    k: u32,
+    frame_count: u32,
+) !u32 {
+    try validate_scrubber(bar);
+    // invariant: frame is module's window.
+    assert(frame.width == scrubber_frame_w);
+    assert(frame.height == scrubber_frame_h);
+    const inner_x: u32 =
+        bar.x + bar.thickness;
+    const inner_y: u32 =
+        bar.y + bar.thickness;
+    const inner_w: u32 =
+        bar.w - 2 * bar.thickness;
+    const inner_h: u32 =
+        bar.h - 2 * bar.thickness;
+    try shape.fill_rect(
+        frame,
+        inner_x, inner_y,
+        inner_w, inner_h,
+        bar.track,
+    );
+    const filled: u32 = elapsed_width(
+        inner_w, k, frame_count,
+    );
+    // invariant: fill <= inner track.
+    assert(filled <= inner_w);
+    if (filled > 0) {
+        try shape.fill_rect(
+            frame,
+            inner_x, inner_y,
+            filled, inner_h,
+            bar.fill,
+        );
+    }
+    if (bar.thickness > 0) {
+        try shape.stroke_rect(
+            frame,
+            bar.x, bar.y,
+            bar.w, bar.h,
+            bar.thickness,
+            bar.border,
+        );
+    }
+    return filled;
+}
+
+/// Build the scrubbed reel: the moving background
+/// on every frame, with the progress bar composited
+/// onto it at the fixed lower-edge place.
+pub fn build_scrubbed_reel(
+    garden: std.mem.Allocator,
+    bar: Scrubber,
+    frame_count: u32,
+) !frames.Video {
+    try validate_scrubber(bar);
+    // invariant: reel has first and last frame.
+    assert(frame_count >= 2);
+    // invariant: within module and codec bounds.
+    assert(frame_count <= scrubber_max_frames);
+    assert(frame_count <= frames.gfv_max_frames);
+
+    const pms = try garden.alloc(
+        qoi.Pixmap, frame_count,
+    );
+    var k: u32 = 0;
+    while (k < frame_count) : (k += 1) {
+        var frame = try background_frame(
+            garden, k,
+        );
+        _ = try paint_scrubber(
+            &frame, bar, k, frame_count,
+        );
+        pms[k] = frame;
+    }
+
+    return frames.Video{
+        .width = scrubber_frame_w,
+        .height = scrubber_frame_h,
+        .orientation = frames.derive_orientation(
+            scrubber_frame_w,
+            scrubber_frame_h,
+        ),
+        .fps = scrubber_fps,
+        .frames = pms,
+    };
+}
+
+/// True when two videos carry the same header and
+/// the same frames byte for byte.
+pub fn videos_equal(
+    a: *const frames.Video,
+    b: *const frames.Video,
+) bool {
+    if (a.width != b.width or
+        a.height != b.height)
+        return false;
+    if (a.orientation != b.orientation or
+        a.fps != b.fps)
+        return false;
+    if (a.frames.len != b.frames.len)
+        return false;
+    var f: usize = 0;
+    while (f < a.frames.len) : (f += 1) {
+        if (!a.frames[f].same_bytes(
+            &b.frames[f],
+        )) return false;
+    }
+    return true;
+}
+
+/// Count the pixels of `img` whose RGBA equals
+/// `want`.
+fn count_color(
+    img: *const qoi.Pixmap,
+    want: color.Rgba,
+) u32 {
+    // invariant: buffer is 4 bytes per pixel.
+    assert(img.pixels.len % 4 == 0);
+    var n: u32 = 0;
+    var i: usize = 0;
+    while (i < img.pixels.len) : (i += 4) {
+        const px = color.Rgba{
+            .r = img.pixels[i],
+            .g = img.pixels[i + 1],
+            .b = img.pixels[i + 2],
+            .a = img.pixels[i + 3],
+        };
+        if (px.eql(want)) n += 1;
+    }
+    return n;
+}
+
+/// Count the pixels that differ between two
+/// same-sized frames but lie OUTSIDE the scrubber
+/// rectangle. Zero proves a scrubbed frame touches
+/// only the bar.
+fn diff_outside_bar(
+    a: *const qoi.Pixmap,
+    b: *const qoi.Pixmap,
+    bar: Scrubber,
+) u32 {
+    // invariant: same-sized frames.
+    assert(a.pixels.len == b.pixels.len);
+    assert(a.width == b.width);
+    var count: u32 = 0;
+    var y: u32 = 0;
+    while (y < a.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < a.width) : (x += 1) {
+            const in_x =
+                x >= bar.x and
+                x < bar.x + bar.w;
+            const in_y =
+                y >= bar.y and
+                y < bar.y + bar.h;
+            if (in_x and in_y) continue;
+            const ci = (@as(usize, y) *
+                @as(usize, a.width) +
+                @as(usize, x)) * 4;
+            const same_rg =
+                a.pixels[ci] ==
+                b.pixels[ci] and
+                a.pixels[ci + 1] ==
+                b.pixels[ci + 1];
+            const same_ba =
+                a.pixels[ci + 2] ==
+                b.pixels[ci + 2] and
+                a.pixels[ci + 3] ==
+                b.pixels[ci + 3];
+            if (!(same_rg and same_ba))
+                count += 1;
+        }
+    }
+    return count;
+}
+
+/// Read one pixel's RGBA at (x, y).
+fn pixel_at(
+    img: *const qoi.Pixmap,
+    x: u32,
+    y: u32,
+) color.Rgba {
+    // invariant: read inside buffer.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) *
+        @as(usize, img.width) +
+        @as(usize, x)) * 4;
+    return color.Rgba{
+        .r = img.pixels[di],
+        .g = img.pixels[di + 1],
+        .b = img.pixels[di + 2],
+        .a = img.pixels[di + 3],
+    };
+}
+
+// --- selftest: prove the fill is a monotone
+//     data-driven function of progress, and the
+//     reel round-trips both codecs --------
+
+fn run_selftest(
+    garden: std.mem.Allocator,
+) !u8 {
+    const bar = default_scrubber;
+    const frame_count: u32 =
+        default_frame_count;
+    const inner_w: u32 =
+        bar.w - 2 * bar.thickness;
+    const inner_h: u32 =
+        bar.h - 2 * bar.thickness;
+    const video = try build_scrubbed_reel(
+        garden, bar, frame_count,
+    );
+    // invariant: reel has requested frames.
+    assert(video.frames.len == frame_count);
+    const pixel_count = video.frame_pixels();
+
+    // The CRUX: elapsed fill grows with playback
+    // and never runs backward.
+    var prev_fill: u32 = 0;
+    {
+        var k: u32 = 0;
+        while (k < frame_count) : (k += 1) {
+            const lit = count_color(
+                &video.frames[k], bar.fill,
+            );
+            const want = elapsed_width(
+                inner_w, k, frame_count,
+            ) * inner_h;
+            if (lit != want)
+                return error.FillCountOffModel;
+            // invariant: fill never shrinks.
+            if (lit < prev_fill)
+                return error.FillRanBackward;
+            prev_fill = lit;
+        }
+    }
+    // first frame empty, last frame full
+    if (count_color(
+        &video.frames[0], bar.fill,
+    ) != 0)
+        return error.FirstFrameNotEmpty;
+    if (count_color(
+        &video.frames[frame_count - 1],
+        bar.fill,
+    ) != inner_w * inner_h)
+        return error.LastFrameNotFull;
+
+    // scrubbed frame differs from background
+    // only WITHIN the scrubber rectangle
+    {
+        var k: u32 = 0;
+        while (k < frame_count) : (k += 1) {
+            const bg = try background_frame(
+                garden, k,
+            );
+            if (diff_outside_bar(
+                &video.frames[k], &bg, bar,
+            ) != 0)
+                return error
+                    .ScrubberPaintedOutsideBar;
+        }
+    }
+
+    // bar's corner reads opaque border
+    const corner = pixel_at(
+        &video.frames[frame_count - 1],
+        bar.x, bar.y,
+    );
+    if (!corner.eql(bar.border))
+        return error.ScrubberCornerNotBorder;
+    // mid-reel trailing column reads track
+    const mid: u32 = frame_count / 2;
+    const inner_x: u32 =
+        bar.x + bar.thickness;
+    const inner_y: u32 =
+        bar.y + bar.thickness;
+    const tail = pixel_at(
+        &video.frames[mid],
+        inner_x + inner_w - 1,
+        inner_y,
+    );
+    if (!tail.eql(bar.track))
+        return error.TrackNotLaid;
+
+    // --- gfv1 intra-frame round-trip -------
+    const gfv_cap = frames.encoded_bound(
+        pixel_count, frame_count,
+    );
+    const gfv_dst = try garden.alloc(
+        u8, gfv_cap,
+    );
+    const gfv_res = try frames.encode(
+        garden, &video, gfv_dst,
+    );
+    // invariant: encoder wrote every frame.
+    assert(gfv_res.frame_count == frame_count);
+    const gfv_back = try frames.decode(
+        garden, gfv_dst[0..gfv_res.len],
+    );
+    if (!videos_equal(&gfv_back, &video))
+        return error.GfvRoundTripBroke;
+
+    // --- gfd1 inter-frame round-trip -------
+    const gfd_cap = frames_delta.encoded_bound(
+        pixel_count, frame_count,
+    );
+    const gfd_dst = try garden.alloc(
+        u8, gfd_cap,
+    );
+    const gfd_res = try frames_delta.encode(
+        garden, &video, gfd_dst,
+    );
+    assert(gfd_res.frame_count == frame_count);
+    const gfd_back = try frames_delta.decode(
+        garden, gfd_dst[0..gfd_res.len],
+    );
+    if (!videos_equal(&gfd_back, &video))
+        return error.GfdRoundTripBroke;
+
+    // gfv1 stream refuses at gfd1 magic
+    if (frames_delta.decode(
+        garden, gfv_dst[0..gfv_res.len],
+    )) |_| {
+        return error.MagicSlipped;
+    } else |e| {
+        if (e != error.BadMagic)
+            return error.WrongMagic;
+    }
+
+    // malformed bar refuses by name
+    const too_thick = Scrubber{
+        .x = 6, .y = 40,
+        .w = 84, .h = 6,
+        .thickness = 3,
+        .track = bar.track,
+        .fill = bar.fill,
+        .border = bar.border,
+    };
+    if (validate_scrubber(too_thick)) |_| {
+        return error.ExpectedScrubberTooSmall;
+    } else |e| {
+        if (e != error.ScrubberTooSmall)
+            return error.WrongScrubberError;
+    }
+
+    const keyframes: u32 =
+        frame_count - gfd_res.delta_frames;
+    print("GREEN image-scrubber" ++
+        ": progress bar over" ++
+        " {d} frames of {d}x{d}" ++
+        " moving video; fill grows" ++
+        " {d}->{d} px monotone" ++
+        " (empty first, full last)," ++
+        " touching only {d}x{d}" ++
+        " bar; round-trip both" ++
+        " codecs; gfd1 {d} deltas" ++
+        " + {d} keyframes ({d}" ++
+        " vs gfv1 {d}); BadMagic" ++
+        " refused\n", .{
+        frame_count,
+        scrubber_frame_w,
+        scrubber_frame_h,
+        @as(u32, 0),
+        inner_w * inner_h,
+        bar.w,
+        bar.h,
+        gfd_res.delta_frames,
+        keyframes,
+        gfd_res.len,
+        gfv_res.len,
+    });
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(
+        garden,
+    );
+    if (args.len >= 2 and std.mem.eql(
+        u8, args[1], "selftest",
+    )) {
+        return run_selftest(garden);
+    }
+    print("usage: scrubber" ++
+        " selftest\n", .{});
+    return 1;
+}

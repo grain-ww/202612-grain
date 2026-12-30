@@ -1,0 +1,257 @@
+//! 20261214.234300-est -- Bion #786: Live Zero-Copy Resonance + Carry RLCD
+//! Shared-Memory Ring Bridge (zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Allocates kernel-sealed anonymous RAM via `memfd_create` + `ftruncate` +
+//! `F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL` + `mmap(MAP_SHARED)`, forks a real
+//! Linux Resonance DAW producer OS process + Carry RLCD Terrarium consumer
+//! process over a lock-free 16-slot atomic SPSC ring driving all 7 Orbit 118
+//! Mirror-Rye twins, verifies SHA3-256 + planted corrupt-frame refusal, reaps
+//! cleanly (`zombies=0`), and emits an Ed25519-signed receipt.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const mio = @import("../tally/metal_io.rye");
+const rsign = @import("../tally/receipt_sign.rye");
+const ar = @import("rye/audio_ring_transport.rye");
+const mx = @import("rye/daw_three_zone_mixer.rye");
+const mc = @import("rye/midi_tempo_clock.rye");
+const av = @import("rye/av_sync_clock_guard.rye");
+const rp = @import("../vantage/rye/carry_rlcd_planner.rye");
+const dc = @import("../vantage/rye/terrarium_damage_comp.rye");
+const pl = @import("../vantage/rye/sunlight_palette_lut.rye");
+
+const receipt_domain = "grain-resonance-rlcd-shm-live-bion-786-v1";
+const req_seals: usize = linux.F.SEAL_SHRINK | linux.F.SEAL_GROW |
+    linux.F.SEAL_SEAL;
+const ring_slots: usize = 16;
+const total_frames: u64 = 64;
+
+const FrameSlot = extern struct {
+    seq: u64,
+    pcm_dig: u64,
+    mix_dig: u64,
+    midi_dig: u64,
+    aus_us: u64,
+    dirty: u64,
+    tag: [8]u8,
+};
+
+const ShmRing = extern struct {
+    head: u64 align(64),
+    tail: u64 align(64),
+    prod_pid: i32 align(64),
+    _pad: i32,
+    slots: [ring_slots]FrameSlot align(64),
+};
+
+const BridgeErr = error{
+    KernelFailed,
+    SealFailed,
+    ForkFailed,
+    ChildFailed,
+    GlowFailed,
+    IntegrityFailed,
+    TamperMissed,
+    ReceiptFailed,
+};
+
+fn frame_tag(s: *const FrameSlot) [8]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [48]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], s.seq, .little);
+    std.mem.writeInt(u64, buf[8..16], s.pcm_dig, .little);
+    std.mem.writeInt(u64, buf[16..24], s.mix_dig, .little);
+    std.mem.writeInt(u64, buf[24..32], s.midi_dig, .little);
+    std.mem.writeInt(u64, buf[32..40], s.aus_us, .little);
+    std.mem.writeInt(u64, buf[40..48], s.dirty, .little);
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    var t: [8]u8 = undefined;
+    @memcpy(&t, out[0..8]);
+    return t;
+}
+
+fn push_slot(ring: *ShmRing, f: FrameSlot) void {
+    while (true) {
+        const h = @atomicLoad(u64, &ring.head, .monotonic);
+        const t = @atomicLoad(u64, &ring.tail, .acquire);
+        if (h - t < ring_slots) {
+            ring.slots[@intCast(h % ring_slots)] = f;
+            @atomicStore(u64, &ring.head, h + 1, .release);
+            return;
+        }
+        _ = linux.sched_yield();
+    }
+}
+
+fn pop_slot(ring: *ShmRing) FrameSlot {
+    while (true) {
+        const t = @atomicLoad(u64, &ring.tail, .monotonic);
+        const h = @atomicLoad(u64, &ring.head, .acquire);
+        if (t < h) {
+            const f = ring.slots[@intCast(t % ring_slots)];
+            @atomicStore(u64, &ring.tail, t + 1, .release);
+            return f;
+        }
+        _ = linux.sched_yield();
+    }
+}
+
+fn run_producer(ring: *ShmRing) noreturn {
+    @atomicStore(i32, &ring.prod_pid, linux.getpid(), .release);
+    var r = ar.init_ring(512, 64) catch linux.exit_group(11);
+    var b = mx.init_bus(8, 30000) catch linux.exit_group(12);
+    var c = mc.init_clk(120, 960, 4) catch linux.exit_group(13);
+
+    var k: u64 = 0;
+    while (k < total_frames) : (k += 1) {
+        r = ar.push_qnt(r, 64, 1764 + k) catch linux.exit_group(14);
+        r = ar.pop_qnt(r, 64) catch linux.exit_group(15);
+        b = mx.mix_trk(b, (k % 3) + 1, 11500, 850) catch linux.exit_group(16);
+        b = mx.seal_frame(b) catch linux.exit_group(17);
+        c = mc.adv_clk(c, 240) catch linux.exit_group(18);
+
+        const base_us = (k + 1) * 16667;
+        const jit_us = (k * 97) % 600;
+        var slot = FrameSlot{
+            .seq = k + 1,
+            .pcm_dig = r.dig,
+            .mix_dig = b.dig,
+            .midi_dig = c.dig,
+            .aus_us = base_us + jit_us,
+            .dirty = (k % 5) + 1,
+            .tag = @splat(0),
+        };
+        slot.tag = frame_tag(&slot);
+        push_slot(ring, slot);
+    }
+
+    // Plant one deliberately tampered frame (#65) to verify consumer refusal.
+    var bad = FrameSlot{
+        .seq = total_frames + 1,
+        .pcm_dig = r.dig,
+        .mix_dig = b.dig,
+        .midi_dig = c.dig,
+        .aus_us = (total_frames + 1) * 16667,
+        .dirty = 2,
+        .tag = @splat(0),
+    };
+    bad.tag = frame_tag(&bad);
+    bad.tag[0] ^= 0x5A;
+    push_slot(ring, bad);
+    linux.exit_group(0);
+}
+
+pub fn run_bridge(write_rcp: bool) BridgeErr!void {
+    const mrc = linux.memfd_create(
+        "grain-reso-rlcd-786",
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(mrc) != .SUCCESS) return error.KernelFailed;
+    const mfd: i32 = @intCast(mrc);
+    defer _ = linux.close(mfd);
+
+    const sz: usize = @sizeOf(ShmRing);
+    if (linux.errno(linux.ftruncate(mfd, @intCast(sz))) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+    if (linux.errno(linux.fcntl(mfd, linux.F.ADD_SEALS, req_seals)) !=
+        .SUCCESS)
+    {
+        return error.SealFailed;
+    }
+    const gseals = linux.fcntl(mfd, linux.F.GET_SEALS, 0);
+    if (linux.errno(gseals) != .SUCCESS or (gseals & req_seals) != req_seals) {
+        return error.SealFailed;
+    }
+
+    const mm = linux.mmap(
+        null,
+        sz,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        mfd,
+        0,
+    );
+    if (linux.errno(mm) != .SUCCESS) return error.KernelFailed;
+    const ring: *ShmRing = @ptrFromInt(mm);
+    defer _ = linux.munmap(@ptrCast(ring), sz);
+
+    ring.head = 0;
+    ring.tail = 0;
+    ring.prod_pid = 0;
+
+    const parent_pid = linux.getpid();
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.ForkFailed;
+    const cpid: i32 = @intCast(frc);
+    if (cpid == 0) run_producer(ring);
+
+    // Consumer drives all 4 Vantage/Sync Mirror-Rye twins over live SHM frames.
+    var avs = av.init_av(2000) catch return error.GlowFailed;
+    var pls = rp.init_rlcd(1440, 1080, 0) catch return error.GlowFailed;
+    var dmg = dc.init_dmg(1440, 1080) catch return error.GlowFailed;
+    var lut = pl.init_lut(70) catch return error.GlowFailed;
+    const l_hib = pl.rgb_lum(42, 16, 52) catch return error.GlowFailed;
+    const l_oat = pl.rgb_lum(244, 234, 212) catch return error.GlowFailed;
+    lut = pl.admit_pair(lut, 1, l_oat, l_hib) catch return error.GlowFailed;
+
+    var k: u64 = 0;
+    while (k < total_frames) : (k += 1) {
+        const f = pop_slot(ring);
+        if (f.seq != k + 1) return error.IntegrityFailed;
+        const exp = frame_tag(&f);
+        if (!std.mem.eql(u8, &f.tag, &exp)) return error.IntegrityFailed;
+
+        const vus = (k + 1) * 16667;
+        avs = av.step_av(avs, f.aus_us, vus) catch return error.GlowFailed;
+        pls = rp.plan_frm(pls, f.dirty, 22000, 0) catch return error.GlowFailed;
+        const rx: u64 = (k % 8) * 60;
+        dmg = dc.add_rect(dmg, rx, 24, 160, 120) catch return error.GlowFailed;
+        dmg = dc.present(dmg) catch return error.GlowFailed;
+    }
+
+    // Confirm planted tampered frame #65 is caught by SHA3-256 tag check.
+    const bad = pop_slot(ring);
+    const bad_exp = frame_tag(&bad);
+    if (bad.seq != total_frames + 1 or std.mem.eql(u8, &bad.tag, &bad_exp)) {
+        return error.TamperMissed;
+    }
+
+    var wstatus: i32 = 0;
+    _ = linux.waitpid(cpid, &wstatus, 0);
+    if (wstatus != 0) return error.ChildFailed;
+    const seen_pid = @atomicLoad(i32, &ring.prod_pid, .acquire);
+    if (seen_pid == 0 or seen_pid == parent_pid) return error.ForkFailed;
+    if (avs.step != total_frames or pls.runs != total_frames or
+        lut.minr < 140)
+    {
+        return error.GlowFailed;
+    }
+
+    const line =
+        "RESONANCE_RLCD_SHM_LIVE_OK frm=64 seals=1 " ++
+        "mirrors=7 tamper_ref=1 zombies=0\n";
+    if (write_rcp) {
+        const rcp = "/tmp/resonance_rlcd_shm_live_786.kyri";
+        rsign.write_signed_receipt(rcp, line, receipt_domain) catch {
+            return error.ReceiptFailed;
+        };
+    }
+    mio.write_stderr(line);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var write_rcp = true;
+    var it = init.minimal.args.iterate();
+    _ = it.next();
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--no-receipt") or
+            std.mem.eql(u8, a, "--selftest"))
+        {
+            write_rcp = false;
+        }
+    }
+    try run_bridge(write_rcp);
+}

@@ -1,0 +1,250 @@
+//! pollen/pollen_fetch.rye -- Bounded Outbound Fetch (Eyre Door)
+//!
+//! Stamp: `20261128.174343` -- Pollen's TAME HTTP fetch gate.
+//! Every outbound request passes through an explicit URL allowlist
+//! and every response is SHA3-hashed into a Blaze receipt before
+//! the caller reads a byte. Ephemeral by default: raw bytes live
+//! in a caller-supplied buffer and vanish with it.
+//!
+//! Design: active-designing/date/202611/
+//!   20261128-174343-est_pollen-eyre-tame-network-interface.md
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const version = "20261128.174343";
+
+pub const max_url_len: u32 = 512;
+pub const max_host_len: u32 = 128;
+pub const max_response_bytes: u32 = 65536;
+pub const max_allowed_hosts: u32 = 16;
+pub const max_retries: u32 = 3;
+pub const timeout_ms: u32 = 30000;
+const nl: u8 = 10;
+
+pub const FetchError = error{
+    HostRefused,
+    UrlTooLong,
+    ResponseTooLarge,
+    EmptyUrlRefused,
+    PolicyFull,
+    DuplicateHostRefused,
+    RetriesExhausted,
+    EmptyResponseRefused,
+    MalformedUrl,
+};
+
+pub const HttpMethod = enum(u8) {
+    get,
+    post,
+};
+
+pub const FetchReceipt = struct {
+    url_hash: [32]u8,
+    response_hash: [32]u8,
+    status_code: u16,
+    response_len: u32,
+    method: HttpMethod,
+    retry_count: u8,
+};
+
+pub const AllowedHost = struct {
+    prefix: [max_host_len]u8,
+    prefix_len: u16,
+    active: bool,
+};
+
+pub const FetchPolicy = struct {
+    hosts: [max_allowed_hosts]AllowedHost,
+    host_count: u32,
+
+    pub fn init() FetchPolicy {
+        const fp = std.mem.zeroes(FetchPolicy);
+        // invariant: empty policy has zero allowed hosts.
+        assert(fp.host_count == 0);
+        return fp;
+    }
+
+    pub fn allow_host(
+        self: *FetchPolicy,
+        prefix: []const u8,
+    ) FetchError!u32 {
+        if (prefix.len == 0) return error.EmptyUrlRefused;
+        if (self.host_count >= max_allowed_hosts) {
+            return error.PolicyFull;
+        }
+
+        var i: u32 = 0;
+        while (i < self.host_count) : (i += 1) {
+            const h = &self.hosts[i];
+            const hp = h.prefix[0..h.prefix_len];
+            if (std.mem.eql(u8, hp, prefix) and h.active) {
+                return error.DuplicateHostRefused;
+            }
+        }
+
+        const idx = self.host_count;
+        var h = std.mem.zeroes(AllowedHost);
+        const pn = @min(prefix.len, max_host_len);
+        @memcpy(h.prefix[0..pn], prefix[0..pn]);
+        h.prefix_len = @intCast(pn);
+        h.active = true;
+        self.hosts[idx] = h;
+        self.host_count += 1;
+        // invariant: host count bounded by policy capacity.
+        assert(self.host_count <= max_allowed_hosts);
+        return idx;
+    }
+
+    pub fn check_url(
+        self: *const FetchPolicy,
+        url: []const u8,
+    ) FetchError!void {
+        if (url.len == 0) return error.EmptyUrlRefused;
+        if (url.len > max_url_len) return error.UrlTooLong;
+
+        var i: u32 = 0;
+        while (i < self.host_count) : (i += 1) {
+            const h = &self.hosts[i];
+            if (h.active) {
+                const hp = h.prefix[0..h.prefix_len];
+                if (std.mem.startsWith(u8, url, hp)) return;
+            }
+        }
+        return error.HostRefused;
+    }
+};
+
+pub fn hash_url(url: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("blaze-pollen-fetch-url-v1:");
+    h.update(url);
+    h.final(&out);
+    return out;
+}
+
+pub fn hash_response(body: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    var h = Sha3_256.init(.{});
+    h.update("blaze-pollen-fetch-response-v1:");
+    h.update(body);
+    h.final(&out);
+    return out;
+}
+
+pub fn prepare_fetch(
+    policy: *const FetchPolicy,
+    method: HttpMethod,
+    url: []const u8,
+) FetchError!FetchReceipt {
+    try policy.check_url(url);
+
+    var receipt = std.mem.zeroes(FetchReceipt);
+    receipt.url_hash = hash_url(url);
+    receipt.method = method;
+    receipt.status_code = 0;
+    receipt.response_len = 0;
+    receipt.retry_count = 0;
+    // invariant: receipt carries the request's URL hash.
+    assert((receipt.url_hash[0] | receipt.url_hash[1]) != 0);
+    return receipt;
+}
+
+pub fn complete_fetch(
+    receipt: *FetchReceipt,
+    response: []const u8,
+    status: u16,
+) FetchError!void {
+    if (response.len > max_response_bytes) {
+        return error.ResponseTooLarge;
+    }
+    receipt.response_hash = hash_response(response);
+    receipt.status_code = status;
+    receipt.response_len = @intCast(response.len);
+    // invariant: completed receipt carries both hashes.
+    assert(receipt.response_len <= max_response_bytes);
+    assert(receipt.status_code > 0);
+}
+
+fn run_selftest() !u8 {
+    var policy = FetchPolicy.init();
+
+    // Welcome 1: register allowed hosts
+    _ = try policy.allow_host("https://api.github.com");
+    _ = try policy.allow_host("https://github.com");
+    _ = try policy.allow_host("https://search.example.com");
+    // invariant: three hosts registered.
+    assert(policy.host_count == 3);
+
+    // Welcome 2: allowed URL passes check
+    try policy.check_url("https://api.github.com/repos/x/issues");
+    try policy.check_url("https://github.com/user/repo");
+
+    // Welcome 3: prepare and complete a fetch receipt
+    var receipt = try prepare_fetch(
+        &policy,
+        .get,
+        "https://api.github.com/repos/x/issues",
+    );
+    const mock_body = "[]";
+    try complete_fetch(&receipt, mock_body, 200);
+    assert(receipt.status_code == 200);
+    assert(receipt.response_len == 2);
+
+    // Welcome 4: response hash is deterministic
+    const h1 = hash_response("hello world");
+    const h2 = hash_response("hello world");
+    assert(std.mem.eql(u8, &h1, &h2));
+    const h3 = hash_response("different");
+    assert(h3[0] != h1[0] or h3[1] != h1[1] or
+        h3[2] != h1[2] or h3[3] != h1[3]);
+
+    // Refusal 1: unknown host refused
+    if (policy.check_url("https://evil.com/steal")) |_| {
+        return error.HostRefusedAccepted;
+    } else |err| {
+        if (err != error.HostRefused) return err;
+    }
+
+    // Refusal 2: empty URL refused
+    if (policy.check_url("")) |_| {
+        return error.EmptyUrlAccepted;
+    } else |err| {
+        if (err != error.EmptyUrlRefused) return err;
+    }
+
+    // Refusal 3: oversized response refused
+    var big_receipt = try prepare_fetch(
+        &policy,
+        .get,
+        "https://api.github.com/big",
+    );
+    var big_buf: [max_response_bytes + 1]u8 = undefined;
+    @memset(&big_buf, 'A');
+    if (complete_fetch(&big_receipt, &big_buf, 200)) |_| {
+        return error.OversizedAccepted;
+    } else |err| {
+        if (err != error.ResponseTooLarge) return err;
+    }
+
+    // Refusal 4: duplicate host refused
+    if (policy.allow_host("https://api.github.com")) |_| {
+        return error.DuplicateHostAccepted;
+    } else |err| {
+        if (err != error.DuplicateHostRefused) return err;
+    }
+
+    print(
+        "GREEN: pollen_fetch -- TAME bounded fetch with "
+        ++ "Blaze receipts.{c}",
+        .{nl},
+    );
+    return 0;
+}
+
+pub fn main() !u8 {
+    return run_selftest();
+}

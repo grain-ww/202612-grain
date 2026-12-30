@@ -1,0 +1,812 @@
+//! modules/pond/apps/amphora_375_vessel_soak.rye -- 8-Core 375-Peer Amphora
+//! Vessel Fetch & Signed Resin Cache Soak.
+//!
+//! Stamp: `20261206.020910`
+//! Ring 4 (`modules/pond/apps`) reaching downward to Ring 0 (`tally_region.rye
+//! -> ../../tally/region.rye`, zero climbs). Packs `15` Amphora Cellars x `25`
+//! Peer Vessels (`375` peers, `3,000` full 256-bit SHA3-256 cache slots) inside
+//! a single `131,072 B` Ring-0 Tally `Region` across `8` Oregon OS threads,
+//! proving Ed25519-signed `amphora-v1` resin manifests, SHA3-256 content-
+//! addressed chunk fetches (`1..=256 B`), bounded 8-slot cache hit/miss &
+//! eviction conservation (`hits + misses == fetches`, `evictions == misses -
+//! live_slots`), `fwd == rev` folds, `quorum=375/375`, `serial == parallel`
+//! Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//! `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../../tally/region.rye").Region;
+
+pub const version = "20261206.020910";
+const nl: u8 = 10;
+
+pub const num_cellars: usize = 15;
+pub const peers_per_cellar: usize = 25;
+pub const total_peers: usize = num_cellars * peers_per_cellar; // 375
+pub const cache_slots: usize = 8;
+pub const max_chunk_bytes: usize = 256;
+pub const num_lanes: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const AmphoraError = error{
+    BadManifestFormat,
+    InvalidManifestSig,
+    EmptyChunk,
+    ChunkTooLarge,
+    CorruptChunkDigest,
+    CacheDigestMismatch,
+    AccountingDrift,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+};
+
+pub const ResinManifest = struct {
+    format_tag: [10]u8, // "amphora-v1"
+    cellar: u16,
+    epoch: u32,
+    chunk_count: u32,
+    content_root: [32]u8,
+    sig: [Ed25519.Signature.encoded_length]u8,
+};
+
+pub const VesselPeer = struct {
+    slot_hashes: [cache_slots][32]u8,
+    slot_ids: [cache_slots]u32,
+    bytes_fetched: u64,
+    fetches: u32,
+    hits: u32,
+    misses: u32,
+    evictions: u32,
+    cellar: u16,
+    peer_id: u16,
+    live_slots: u8,
+    evict_cursor: u8,
+};
+
+pub const CellarBook = struct {
+    cellar: u16,
+    fetches_total: u32,
+    hits_total: u32,
+    misses_total: u32,
+    evictions_total: u32,
+    bytes_total: u64,
+    fetch_fold: [32]u8,
+    cellar_root: [32]u8,
+};
+
+pub const LaneSlice = struct {
+    c_start: usize,
+    c_end: usize,
+};
+
+pub const canonical_lanes = [num_lanes]LaneSlice{
+    .{ .c_start = 0, .c_end = 2 },
+    .{ .c_start = 2, .c_end = 4 },
+    .{ .c_start = 4, .c_end = 6 },
+    .{ .c_start = 6, .c_end = 8 },
+    .{ .c_start = 8, .c_end = 10 },
+    .{ .c_start = 10, .c_end = 12 },
+    .{ .c_start = 12, .c_end = 14 },
+    .{ .c_start = 14, .c_end = 15 },
+};
+
+pub fn validate_lanes(lanes: []const LaneSlice) AmphoraError!void {
+    if (lanes.len != num_lanes) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < lanes.len) : (i += 1) {
+        if (lanes[i].c_start != next or lanes[i].c_end <= lanes[i].c_start) {
+            return error.InvalidLanePartition;
+        }
+        next = lanes[i].c_end;
+    }
+    if (next != num_cellars) return error.InvalidLanePartition;
+}
+
+fn mix_u64_le(h: *Sha3_256, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}
+
+fn xor_fold(acc: *[32]u8, item: [32]u8) void {
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        acc[i] ^= item[i];
+    }
+}
+
+fn amphora_keypair() Ed25519.KeyPair {
+    const seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x62);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn manifest_signing_digest(
+    format_tag: [10]u8,
+    cellar: u16,
+    epoch: u32,
+    chunk_count: u32,
+    content_root: [32]u8,
+) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("grain-amphora-resin-manifest-v1");
+    h.update(&format_tag);
+    mix_u64_le(&h, cellar);
+    mix_u64_le(&h, epoch);
+    mix_u64_le(&h, chunk_count);
+    h.update(&content_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn build_signed_manifest(
+    kp: Ed25519.KeyPair,
+    cellar: u16,
+    epoch: u32,
+    chunk_count: u32,
+    content_root: [32]u8,
+) AmphoraError!ResinManifest {
+    const tag = "amphora-v1".*;
+    const digest = manifest_signing_digest(
+        tag,
+        cellar,
+        epoch,
+        chunk_count,
+        content_root,
+    );
+    const sig = kp.sign(&digest, null) catch return error.InvalidManifestSig;
+    return .{
+        .format_tag = tag,
+        .cellar = cellar,
+        .epoch = epoch,
+        .chunk_count = chunk_count,
+        .content_root = content_root,
+        .sig = sig.toBytes(),
+    };
+}
+
+pub fn verify_manifest(
+    m: ResinManifest,
+    pk: Ed25519.PublicKey,
+) AmphoraError![32]u8 {
+    if (!std.mem.eql(u8, &m.format_tag, "amphora-v1")) {
+        return error.BadManifestFormat;
+    }
+    const digest = manifest_signing_digest(
+        m.format_tag,
+        m.cellar,
+        m.epoch,
+        m.chunk_count,
+        m.content_root,
+    );
+    const sig = Ed25519.Signature.fromBytes(m.sig);
+    sig.verify(&digest, pk) catch return error.InvalidManifestSig;
+    return digest;
+}
+
+pub fn chunk_content_digest(
+    cellar: u16,
+    chunk_id: u32,
+    payload: []const u8,
+) AmphoraError![32]u8 {
+    if (payload.len == 0) return error.EmptyChunk;
+    if (payload.len > max_chunk_bytes) return error.ChunkTooLarge;
+    var h = Sha3_256.init(.{});
+    h.update("grain-amphora-chunk-v1");
+    mix_u64_le(&h, cellar);
+    mix_u64_le(&h, chunk_id);
+    mix_u64_le(&h, payload.len);
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn fill_chunk_payload(
+    cellar: u16,
+    peer_idx: u16,
+    chunk_id: u32,
+    out: *[max_chunk_bytes]u8,
+) usize {
+    const plen: usize =
+        32 + ((@as(usize, cellar) * 7 + @as(usize, peer_idx) * 11 +
+            @as(usize, chunk_id) * 5) % 97);
+    var i: usize = 0;
+    while (i < plen) : (i += 1) {
+        const v: usize =
+            (@as(usize, cellar) * 13 + @as(usize, peer_idx) * 3 +
+                @as(usize, chunk_id) * 17 + i) % 62;
+        out[i] = if (v < 26)
+            @as(u8, @intCast('a' + v))
+        else if (v < 52)
+            @as(u8, @intCast('A' + (v - 26)))
+        else
+            @as(u8, @intCast('0' + (v - 52)));
+    }
+    return plen;
+}
+
+pub fn fetch_verified_chunk(
+    peer: *VesselPeer,
+    chunk_id: u32,
+    payload: []const u8,
+    expected_digest: [32]u8,
+) AmphoraError![32]u8 {
+    const got = try chunk_content_digest(peer.cellar, chunk_id, payload);
+    if (!std.mem.eql(u8, &got, &expected_digest)) {
+        return error.CorruptChunkDigest;
+    }
+    peer.fetches += 1;
+    peer.bytes_fetched += payload.len;
+
+    // Check bounded 8-slot content-addressed resin cache.
+    var s: usize = 0;
+    while (s < peer.live_slots) : (s += 1) {
+        if (peer.slot_ids[s] == chunk_id) {
+            if (!std.mem.eql(u8, &peer.slot_hashes[s], &got)) {
+                return error.CacheDigestMismatch;
+            }
+            peer.hits += 1;
+            return got;
+        }
+    }
+
+    // Cache miss: insert or perform deterministic bounded eviction.
+    peer.misses += 1;
+    if (peer.live_slots < cache_slots) {
+        const slot = peer.live_slots;
+        peer.slot_ids[slot] = chunk_id;
+        peer.slot_hashes[slot] = got;
+        peer.live_slots += 1;
+    } else {
+        const slot = peer.evict_cursor;
+        peer.slot_ids[slot] = chunk_id;
+        peer.slot_hashes[slot] = got;
+        peer.evict_cursor = @intCast((@as(usize, slot) + 1) % cache_slots);
+        peer.evictions += 1;
+    }
+
+    if (peer.hits + peer.misses != peer.fetches) return error.AccountingDrift;
+    if (peer.evictions + peer.live_slots != peer.misses) {
+        return error.AccountingDrift;
+    }
+    return got;
+}
+
+fn init_cellar(
+    cellar_idx: usize,
+    peers: []VesselPeer,
+    book: *CellarBook,
+) void {
+    assert(peers.len == peers_per_cellar);
+    var p: usize = 0;
+    while (p < peers_per_cellar) : (p += 1) {
+        peers[p] = .{
+            .slot_hashes = @splat(@splat(0)),
+            .slot_ids = @splat(0),
+            .bytes_fetched = 0,
+            .fetches = 0,
+            .hits = 0,
+            .misses = 0,
+            .evictions = 0,
+            .cellar = @intCast(cellar_idx),
+            .peer_id = @intCast(cellar_idx * peers_per_cellar + p),
+            .live_slots = 0,
+            .evict_cursor = 0,
+        };
+    }
+    book.* = .{
+        .cellar = @intCast(cellar_idx),
+        .fetches_total = 0,
+        .hits_total = 0,
+        .misses_total = 0,
+        .evictions_total = 0,
+        .bytes_total = 0,
+        .fetch_fold = @splat(0),
+        .cellar_root = @splat(0),
+    };
+}
+
+fn run_cellar_epoch(
+    kp: Ed25519.KeyPair,
+    cellar_idx: usize,
+    peers: []VesselPeer,
+    book: *CellarBook,
+    rounds: u32,
+) AmphoraError!void {
+    assert(peers.len == peers_per_cellar);
+    var buf: [max_chunk_bytes]u8 = undefined;
+    var fwd_fold: [32]u8 = @splat(0);
+    var rev_fold: [32]u8 = @splat(0);
+    const c_u16: u16 = @intCast(cellar_idx);
+
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var r_root: [32]u8 = @splat(0);
+        var p: usize = 0;
+        while (p < peers_per_cellar) : (p += 1) {
+            const cid_a: u32 = r * 2 + 1;
+            const len_a = fill_chunk_payload(
+                c_u16,
+                @intCast(p),
+                cid_a,
+                &buf,
+            );
+            const dig_a = try chunk_content_digest(c_u16, cid_a, buf[0..len_a]);
+            xor_fold(&r_root, dig_a);
+        }
+        const manifest = try build_signed_manifest(
+            kp,
+            c_u16,
+            r + 1,
+            @intCast(peers_per_cellar * 2),
+            r_root,
+        );
+        const m_digest = try verify_manifest(manifest, kp.public_key);
+        xor_fold(&fwd_fold, m_digest);
+
+        p = 0;
+        while (p < peers_per_cellar) : (p += 1) {
+            // Fetch A: fresh content-addressed chunk.
+            const cid_a: u32 = r * 2 + 1;
+            const len_a = fill_chunk_payload(
+                c_u16,
+                @intCast(p),
+                cid_a,
+                &buf,
+            );
+            const exp_a = try chunk_content_digest(c_u16, cid_a, buf[0..len_a]);
+            const got_a = try fetch_verified_chunk(
+                &peers[p],
+                cid_a,
+                buf[0..len_a],
+                exp_a,
+            );
+            xor_fold(&fwd_fold, got_a);
+
+            // Fetch B: even (r + p) re-fetches cid_a (verified cache hit);
+            // odd (r + p) fetches distinct cid_b (miss / bounded eviction).
+            if (((r + @as(u32, @intCast(p))) & 1) == 0) {
+                const got_hit = try fetch_verified_chunk(
+                    &peers[p],
+                    cid_a,
+                    buf[0..len_a],
+                    exp_a,
+                );
+                xor_fold(&fwd_fold, got_hit);
+            } else {
+                const cid_b: u32 = r * 2 + 2;
+                const len_b = fill_chunk_payload(
+                    c_u16,
+                    @intCast(p),
+                    cid_b,
+                    &buf,
+                );
+                const exp_b = try chunk_content_digest(
+                    c_u16,
+                    cid_b,
+                    buf[0..len_b],
+                );
+                const got_b = try fetch_verified_chunk(
+                    &peers[p],
+                    cid_b,
+                    buf[0..len_b],
+                    exp_b,
+                );
+                xor_fold(&fwd_fold, got_b);
+            }
+        }
+    }
+
+    // Independent reverse-order verification across all 25 peers.
+    r = rounds;
+    while (r > 0) {
+        r -= 1;
+        var r_root: [32]u8 = @splat(0);
+        var p: usize = peers_per_cellar;
+        while (p > 0) {
+            p -= 1;
+            const cid_a: u32 = r * 2 + 1;
+            const len_a = fill_chunk_payload(
+                c_u16,
+                @intCast(p),
+                cid_a,
+                &buf,
+            );
+            const dig_a = try chunk_content_digest(c_u16, cid_a, buf[0..len_a]);
+            xor_fold(&r_root, dig_a);
+        }
+        const manifest = try build_signed_manifest(
+            kp,
+            c_u16,
+            r + 1,
+            @intCast(peers_per_cellar * 2),
+            r_root,
+        );
+        const m_digest = try verify_manifest(manifest, kp.public_key);
+        xor_fold(&rev_fold, m_digest);
+
+        p = peers_per_cellar;
+        while (p > 0) {
+            p -= 1;
+            const cid_a: u32 = r * 2 + 1;
+            const len_a = fill_chunk_payload(
+                c_u16,
+                @intCast(p),
+                cid_a,
+                &buf,
+            );
+            const exp_a = try chunk_content_digest(c_u16, cid_a, buf[0..len_a]);
+            xor_fold(&rev_fold, exp_a);
+            if (((r + @as(u32, @intCast(p))) & 1) == 0) {
+                xor_fold(&rev_fold, exp_a);
+            } else {
+                const cid_b: u32 = r * 2 + 2;
+                const len_b = fill_chunk_payload(
+                    c_u16,
+                    @intCast(p),
+                    cid_b,
+                    &buf,
+                );
+                const exp_b = try chunk_content_digest(
+                    c_u16,
+                    cid_b,
+                    buf[0..len_b],
+                );
+                xor_fold(&rev_fold, exp_b);
+            }
+        }
+    }
+
+    if (!std.mem.eql(u8, &fwd_fold, &rev_fold)) {
+        return error.OrderConvergenceDrift;
+    }
+
+    var fetches_sum: u32 = 0;
+    var hits_sum: u32 = 0;
+    var misses_sum: u32 = 0;
+    var evictions_sum: u32 = 0;
+    var bytes_sum: u64 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-amphora-cellar-root-v1");
+    mix_u64_le(&h, cellar_idx);
+    h.update(&fwd_fold);
+
+    var p: usize = 0;
+    while (p < peers_per_cellar) : (p += 1) {
+        if (peers[p].hits + peers[p].misses != peers[p].fetches) {
+            return error.AccountingDrift;
+        }
+        if (peers[p].evictions + peers[p].live_slots != peers[p].misses) {
+            return error.AccountingDrift;
+        }
+        fetches_sum += peers[p].fetches;
+        hits_sum += peers[p].hits;
+        misses_sum += peers[p].misses;
+        evictions_sum += peers[p].evictions;
+        bytes_sum += peers[p].bytes_fetched;
+        mix_u64_le(&h, peers[p].peer_id);
+        mix_u64_le(&h, peers[p].fetches);
+        mix_u64_le(&h, peers[p].hits);
+        mix_u64_le(&h, peers[p].misses);
+        mix_u64_le(&h, peers[p].evictions);
+        mix_u64_le(&h, peers[p].bytes_fetched);
+    }
+
+    book.fetches_total = fetches_sum;
+    book.hits_total = hits_sum;
+    book.misses_total = misses_sum;
+    book.evictions_total = evictions_sum;
+    book.bytes_total = bytes_sum;
+    book.fetch_fold = fwd_fold;
+    h.final(&book.cellar_root);
+}
+
+const WorkerCtx = struct {
+    kp: Ed25519.KeyPair,
+    slice: LaneSlice,
+    peers: []VesselPeer,
+    books: []CellarBook,
+    rounds: u32,
+    err: ?AmphoraError = null,
+};
+
+fn worker_main(ctx: *WorkerCtx) void {
+    var c: usize = ctx.slice.c_start;
+    while (c < ctx.slice.c_end) : (c += 1) {
+        const base = c * peers_per_cellar;
+        run_cellar_epoch(
+            ctx.kp,
+            c,
+            ctx.peers[base .. base + peers_per_cellar],
+            &ctx.books[c],
+            ctx.rounds,
+        ) catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+}
+
+pub const SoakSummary = struct {
+    fetches_total: u64,
+    hits_total: u64,
+    misses_total: u64,
+    evictions_total: u64,
+    bytes_total: u64,
+    quorum_peers: u32,
+    region_used: usize,
+    summary_root: [32]u8,
+};
+
+pub fn run_soak(rounds: u32, parallel: bool) AmphoraError!SoakSummary {
+    try validate_lanes(&canonical_lanes);
+    const kp = amphora_keypair();
+    var backing: [region_cap]u8 align(16) = undefined;
+    var reg = Region.init(&backing);
+
+    const peer_bytes = reg.alloc(total_peers * @sizeOf(VesselPeer)) catch
+        return error.AccountingDrift;
+    const book_bytes = reg.alloc(num_cellars * @sizeOf(CellarBook)) catch
+        return error.AccountingDrift;
+    const peers: []VesselPeer = @alignCast(
+        std.mem.bytesAsSlice(VesselPeer, peer_bytes),
+    );
+    const books: []CellarBook = @alignCast(
+        std.mem.bytesAsSlice(CellarBook, book_bytes),
+    );
+    const region_used = reg.used();
+
+    var c: usize = 0;
+    while (c < num_cellars) : (c += 1) {
+        const base = c * peers_per_cellar;
+        init_cellar(c, peers[base .. base + peers_per_cellar], &books[c]);
+    }
+
+    var ctxs: [num_lanes]WorkerCtx = undefined;
+    var i: usize = 0;
+    while (i < num_lanes) : (i += 1) {
+        ctxs[i] = .{
+            .kp = kp,
+            .slice = canonical_lanes[i],
+            .peers = peers,
+            .books = books,
+            .rounds = rounds,
+            .err = null,
+        };
+    }
+
+    if (parallel) {
+        var threads: [num_lanes]std.Thread = undefined;
+        var spawned: usize = 0;
+        while (spawned < num_lanes) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(
+                .{},
+                worker_main,
+                .{&ctxs[spawned]},
+            ) catch return error.InvalidLanePartition;
+        }
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            threads[j].join();
+        }
+    } else {
+        var j: usize = 0;
+        while (j < num_lanes) : (j += 1) {
+            worker_main(&ctxs[j]);
+        }
+    }
+
+    var k: usize = 0;
+    while (k < num_lanes) : (k += 1) {
+        if (ctxs[k].err) |e| return e;
+    }
+
+    var fetches_total: u64 = 0;
+    var hits_total: u64 = 0;
+    var misses_total: u64 = 0;
+    var evictions_total: u64 = 0;
+    var bytes_total: u64 = 0;
+    var quorum_peers: u32 = 0;
+    var h = Sha3_256.init(.{});
+    h.update("grain-amphora-375-soak-v1");
+    mix_u64_le(&h, rounds);
+
+    c = 0;
+    while (c < num_cellars) : (c += 1) {
+        fetches_total += books[c].fetches_total;
+        hits_total += books[c].hits_total;
+        misses_total += books[c].misses_total;
+        evictions_total += books[c].evictions_total;
+        bytes_total += books[c].bytes_total;
+        h.update(&books[c].cellar_root);
+        var p: usize = 0;
+        while (p < peers_per_cellar) : (p += 1) {
+            if (peers[c * peers_per_cellar + p].fetches == rounds * 2) {
+                quorum_peers += 1;
+            }
+        }
+    }
+    if (quorum_peers != total_peers) return error.QuorumShortfall;
+    if (hits_total + misses_total != fetches_total) {
+        return error.AccountingDrift;
+    }
+
+    var summary_root: [32]u8 = undefined;
+    h.final(&summary_root);
+
+    const sig = kp.sign(&summary_root, null) catch
+        return error.InvalidReceiptSig;
+    sig.verify(&summary_root, kp.public_key) catch
+        return error.InvalidReceiptSig;
+
+    return .{
+        .fetches_total = fetches_total,
+        .hits_total = hits_total,
+        .misses_total = misses_total,
+        .evictions_total = evictions_total,
+        .bytes_total = bytes_total,
+        .quorum_peers = quorum_peers,
+        .region_used = region_used,
+        .summary_root = summary_root,
+    };
+}
+
+fn expect_err(res: anytype, want: AmphoraError) !void {
+    if (res) |_| {
+        return error.UnexpectedSuccess;
+    } else |got| {
+        if (got != want) return error.WrongError;
+    }
+}
+
+pub fn run_refusal_suite() !u32 {
+    var refusals: u32 = 0;
+    const kp = amphora_keypair();
+    var peers: [peers_per_cellar]VesselPeer = undefined;
+    var book: CellarBook = undefined;
+    init_cellar(0, &peers, &book);
+
+    const root0: [32]u8 = @splat(0x41);
+    var m = try build_signed_manifest(kp, 0, 1, 50, root0);
+
+    // 1. Bad manifest format header refused as BadManifestFormat.
+    m.format_tag[0] = 'X';
+    try expect_err(
+        verify_manifest(m, kp.public_key),
+        error.BadManifestFormat,
+    );
+    refusals += 1;
+
+    // 2. 1-bit tamper on signed resin manifest refused as InvalidManifestSig.
+    var m2 = try build_signed_manifest(kp, 0, 1, 50, root0);
+    m2.content_root[0] ^= 0x01;
+    try expect_err(
+        verify_manifest(m2, kp.public_key),
+        error.InvalidManifestSig,
+    );
+    refusals += 1;
+
+    // 3. Empty vessel chunk refused as EmptyChunk.
+    try expect_err(chunk_content_digest(0, 1, ""), error.EmptyChunk);
+    refusals += 1;
+
+    // 4. Oversized vessel chunk (257 B > 256 B) refused as ChunkTooLarge.
+    var big: [max_chunk_bytes + 1]u8 = @splat('r');
+    try expect_err(chunk_content_digest(0, 1, &big), error.ChunkTooLarge);
+    refusals += 1;
+
+    // 5. 1-bit payload flip vs expected SHA3 refused as CorruptChunkDigest.
+    const good_d = try chunk_content_digest(0, 7, "resin-vessel-chunk");
+    try expect_err(
+        fetch_verified_chunk(&peers[0], 7, "resin-vessel-chunK", good_d),
+        error.CorruptChunkDigest,
+    );
+    refusals += 1;
+
+    // 6. Tampered cached slot digest detected as CacheDigestMismatch.
+    _ = try fetch_verified_chunk(&peers[0], 7, "resin-vessel-chunk", good_d);
+    peers[0].slot_hashes[0][0] ^= 0x80;
+    try expect_err(
+        fetch_verified_chunk(&peers[0], 7, "resin-vessel-chunk", good_d),
+        error.CacheDigestMismatch,
+    );
+    refusals += 1;
+
+    // 7. Broken 8-lane partition refused as InvalidLanePartition.
+    var bad_lanes = canonical_lanes;
+    bad_lanes[0].c_end = 1;
+    try expect_err(validate_lanes(&bad_lanes), error.InvalidLanePartition);
+    refusals += 1;
+
+    // 8. 1-bit tamper on Ed25519 receipt sig refused as InvalidReceiptSig.
+    var msg: [32]u8 = @splat(0x33);
+    const sig = try kp.sign(&msg, null);
+    msg[0] ^= 0x01;
+    const bad_v: AmphoraError!void = blk: {
+        sig.verify(&msg, kp.public_key) catch
+            break :blk error.InvalidReceiptSig;
+        break :blk {};
+    };
+    try expect_err(bad_v, error.InvalidReceiptSig);
+    refusals += 1;
+
+    assert(refusals == 8);
+    return refusals;
+}
+
+fn hex16(bytes: [32]u8) [16]u8 {
+    const dig = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        out[i * 2] = dig[bytes[i] >> 4];
+        out[i * 2 + 1] = dig[bytes[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds{c}", .{nl});
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds{c}", .{nl});
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    const ser = try run_soak(rounds, false);
+    const par = try run_soak(rounds, true);
+    if (!std.mem.eql(u8, &ser.summary_root, &par.summary_root)) {
+        print("REFUSED SerialParallelDrift{c}", .{nl});
+        return 1;
+    }
+    if (ser.hits_total != par.hits_total or
+        ser.misses_total != par.misses_total or
+        ser.evictions_total != par.evictions_total)
+    {
+        print("REFUSED AccountingDrift{c}", .{nl});
+        return 1;
+    }
+    const refusals = try run_refusal_suite();
+    const h = hex16(par.summary_root);
+    print(
+        "GREEN: amphora_375_vessel_soak -- 375 peers (15x25), {d} lanes, " ++
+            "{d} rounds, {d} fetches ({d} hit/{d} miss/{d} evict, {d} B), " ++
+            "region={d}/{d} B, fwd==rev, quorum={d}/375, " ++
+            "ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            num_lanes,
+            rounds,
+            par.fetches_total,
+            par.hits_total,
+            par.misses_total,
+            par.evictions_total,
+            par.bytes_total,
+            par.region_used,
+            region_cap,
+            par.quorum_peers,
+            h,
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

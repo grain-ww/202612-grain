@@ -1,0 +1,1124 @@
+//! Caravan Zero-`-lc` Linux `memfd` + `eventfd` Zero-Copy Ring RPC Broker!
+//!
+//! Stamp: `20261207.053900` | Aries 1351 | Orbit 41 | Bion #553
+//! Ring 2 (`modules/caravan/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine multi-process zero-copy shared-memory RPC broker on Linux metal:
+//!   1. Allocates anonymous RAM-only `memfd_create(MFD_CLOEXEC|ALLOW_SEALING)`,
+//!      sizes with `ftruncate`, locks with `F_SEAL_SHRINK|F_SEAL_GROW|SEAL`,
+//!      and verifies seals via `F_GET_SEALS` (`seals_ok=1`).
+//!   2. Maps dual cache-line-padded lock-free request/response rings + 16-slot
+//!      zero-copy payload slabs via `mmap(MAP_SHARED)` across forked server and
+//!      client OS processes (`distinct_pid=1`), woken via `eventfd` + `epoll`.
+//!   3. Pipelines 3 full 16-slot waves (`48` RPCs, `3` wrap-arounds): `45`
+//!      SHA3-verified replies (`ECHO`, `XOR_FOLD`, `PING`) + `3` live in-band
+//!      `STATUS_BAD_OP` refusals, zero drops, clean server exit, byte-identical
+//!      atomic Ed25519 `.kyri` receipt, & `15` named selftest refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const broker_version = "20261207.053900";
+pub const magic_hdr: [8]u8 = "CRVRPC53".*;
+pub const abi_ver: u32 = 1;
+pub const ring_cap: usize = 16;
+pub const ring_mask: u64 = ring_cap - 1;
+pub const slab_bytes: usize = 128;
+pub const max_req_payload: usize = 64;
+pub const max_path_len: usize = 200;
+
+pub const default_waves: u32 = 3;
+pub const max_waves: u32 = 8;
+
+pub const op_sha3_echo: u8 = 1;
+pub const op_xor_fold: u8 = 2;
+pub const op_status_ping: u8 = 3;
+pub const op_bad_probe: u8 = 99;
+pub const op_shutdown: u8 = 255;
+
+pub const status_ok: u8 = 0;
+pub const status_bad_op: u8 = 1;
+pub const status_bad_len: u8 = 2;
+
+const seal_seal: usize = 0x0001;
+const seal_shrink: usize = 0x0002;
+const seal_grow: usize = 0x0004;
+const required_seals: usize = seal_seal | seal_shrink | seal_grow;
+
+pub const RpcError = error{
+    BadArgs,
+    BadPath,
+    BadWaveCount,
+    BadMagic,
+    BadAbiVersion,
+    BadRingCap,
+    BadPayloadLen,
+    BadOpCode,
+    RingFull,
+    RingEmpty,
+    DigestMismatch,
+    PidCollision,
+    SealFailed,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    MissingField,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const RpcDesc = extern struct {
+    seq: u32,
+    slot: u16,
+    len: u16,
+    op: u8,
+    status: u8,
+    pad: [6]u8,
+    tag: u64,
+    rsv: u64,
+};
+
+pub const RpcGarden = extern struct {
+    magic: [8]u8,
+    abi_ver: u32,
+    ring_cap: u32,
+    server_pid: i32,
+    served: u32,
+    pad_hdr: [40]u8,
+
+    req_head: u64,
+    pad_rh: [56]u8,
+    req_tail: u64,
+    pad_rt: [56]u8,
+
+    resp_head: u64,
+    pad_ph: [56]u8,
+    resp_tail: u64,
+    pad_pt: [56]u8,
+
+    req_desc: [ring_cap]RpcDesc,
+    resp_desc: [ring_cap]RpcDesc,
+    req_slab: [ring_cap][slab_bytes]u8,
+    resp_slab: [ring_cap][slab_bytes]u8,
+};
+
+pub const BrokerConfig = struct {
+    waves: u32,
+
+    pub fn canonical() BrokerConfig {
+        return .{ .waves = default_waves };
+    }
+
+    pub fn validate(self: *const BrokerConfig) RpcError!void {
+        if (self.waves < 1 or self.waves > max_waves) {
+            return error.BadWaveCount;
+        }
+    }
+};
+
+pub const BrokerReport = struct {
+    waves: u32,
+    calls: u32,
+    ok_replies: u32,
+    bad_op_replies: u32,
+    drops: u32,
+    seals_ok: u32,
+    distinct_pid: u32,
+    efd_ok: u32,
+    clean_exit: u32,
+    rpc_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) RpcError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+pub fn init_garden(g: *RpcGarden) void {
+    @memset(std.mem.asBytes(g), 0);
+    g.magic = magic_hdr;
+    g.abi_ver = abi_ver;
+    g.ring_cap = ring_cap;
+}
+
+pub fn verify_garden_hdr(g: *const RpcGarden) RpcError!void {
+    if (!std.mem.eql(u8, &g.magic, &magic_hdr)) return error.BadMagic;
+    if (g.abi_ver != abi_ver) return error.BadAbiVersion;
+    if (g.ring_cap != ring_cap) return error.BadRingCap;
+}
+
+pub fn push_req(g: *RpcGarden, d: RpcDesc) RpcError!void {
+    const head = @atomicLoad(u64, &g.req_head, .monotonic);
+    const tail = @atomicLoad(u64, &g.req_tail, .acquire);
+    if (head - tail >= ring_cap) return error.RingFull;
+    g.req_desc[@intCast(head & ring_mask)] = d;
+    @atomicStore(u64, &g.req_head, head + 1, .release);
+}
+
+pub fn pop_req(g: *RpcGarden) RpcError!RpcDesc {
+    const tail = @atomicLoad(u64, &g.req_tail, .monotonic);
+    const head = @atomicLoad(u64, &g.req_head, .acquire);
+    if (tail == head) return error.RingEmpty;
+    const d = g.req_desc[@intCast(tail & ring_mask)];
+    @atomicStore(u64, &g.req_tail, tail + 1, .release);
+    return d;
+}
+
+pub fn push_resp(g: *RpcGarden, d: RpcDesc) RpcError!void {
+    const head = @atomicLoad(u64, &g.resp_head, .monotonic);
+    const tail = @atomicLoad(u64, &g.resp_tail, .acquire);
+    if (head - tail >= ring_cap) return error.RingFull;
+    g.resp_desc[@intCast(head & ring_mask)] = d;
+    @atomicStore(u64, &g.resp_head, head + 1, .release);
+}
+
+pub fn pop_resp(g: *RpcGarden) RpcError!RpcDesc {
+    const tail = @atomicLoad(u64, &g.resp_tail, .monotonic);
+    const head = @atomicLoad(u64, &g.resp_head, .acquire);
+    if (tail == head) return error.RingEmpty;
+    const d = g.resp_desc[@intCast(tail & ring_mask)];
+    @atomicStore(u64, &g.resp_tail, tail + 1, .release);
+    return d;
+}
+
+pub fn fill_req_payload(seq: u32, buf: []u8) usize {
+    const n: usize = 24 + (seq % 17);
+    assert(n <= max_req_payload and n <= buf.len);
+    for (0..n) |i| {
+        const v: u32 = (seq *% 31 +% @as(u32, @intCast(i)) *% 17 +% 0x43);
+        buf[i] = @truncate(v);
+    }
+    return n;
+}
+
+pub fn compute_echo_digest(seq: u32, payload: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("RPC-553-ECHO|");
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, seq, .little);
+    h.update(&b4);
+    h.update(payload);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_xor_resp(seq: u32, payload: []const u8, out: []u8) usize {
+    assert(payload.len + 32 <= out.len);
+    const k: u8 = @as(u8, 0x5a) ^ @as(u8, @truncate(seq));
+    for (payload, 0..) |b, i| {
+        out[i] = b ^ k;
+    }
+    var h = Sha3_256.init(.{});
+    h.update("RPC-553-XOR|");
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, seq, .little);
+    h.update(&b4);
+    h.update(out[0..payload.len]);
+    var mac: [32]u8 = undefined;
+    h.final(&mac);
+    @memcpy(out[payload.len .. payload.len + 32], &mac);
+    return payload.len + 32;
+}
+
+pub fn compute_ping_digest(seq: u32) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("RPC-553-PING|");
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, seq, .little);
+    h.update(&b4);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encode_hex(bytes: []const u8, out: []u8) void {
+    const lut = "0123456789abcdef";
+    assert(out.len == bytes.len * 2);
+    for (bytes, 0..) |b, pos| {
+        out[pos * 2] = lut[b >> 4];
+        out[pos * 2 + 1] = lut[b & 0x0f];
+    }
+}
+
+fn hex_nibble(c: u8) RpcError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return error.BadHexChar;
+}
+
+fn decode_hex(hex: []const u8, out: []u8) RpcError!void {
+    if (hex.len != out.len * 2) return error.BadHexLength;
+    for (0..out.len) |i| {
+        const hi = try hex_nibble(hex[i * 2]);
+        const lo = try hex_nibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+}
+
+fn signing_seed() [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-MEMFD-EVENTFD-RPC-553-KEY|");
+    h.update(broker_version);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn compute_report_root(rep: *const BrokerReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("GRAIN-MEMFD-EVENTFD-RPC-553-ROOT|");
+    h.update(broker_version);
+    h.update("|");
+    var b36: [36]u8 = undefined;
+    std.mem.writeInt(u32, b36[0..4], rep.waves, .little);
+    std.mem.writeInt(u32, b36[4..8], rep.calls, .little);
+    std.mem.writeInt(u32, b36[8..12], rep.ok_replies, .little);
+    std.mem.writeInt(u32, b36[12..16], rep.bad_op_replies, .little);
+    std.mem.writeInt(u32, b36[16..20], rep.drops, .little);
+    std.mem.writeInt(u32, b36[20..24], rep.seals_ok, .little);
+    std.mem.writeInt(u32, b36[24..28], rep.distinct_pid, .little);
+    std.mem.writeInt(u32, b36[28..32], rep.efd_ok, .little);
+    std.mem.writeInt(u32, b36[32..36], rep.clean_exit, .little);
+    h.update(&b36);
+    h.update(&rep.rpc_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(rep: *BrokerReport) RpcError!void {
+    rep.root = compute_report_root(rep);
+    const kp = Ed25519.KeyPair.generateDeterministic(signing_seed()) catch
+        return error.BadSignature;
+    rep.pubkey = kp.public_key.bytes;
+    const sig = kp.sign(&rep.root, null) catch return error.BadSignature;
+    rep.sig = sig.toBytes();
+}
+
+pub fn verify_report_sig(rep: *const BrokerReport) RpcError!void {
+    const want = compute_report_root(rep);
+    if (!std.mem.eql(u8, &want, &rep.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(rep.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(rep.sig);
+    sig.verify(&rep.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(rep: *const BrokerReport, out: []u8) RpcError![]const u8 {
+    var rh: [64]u8 = undefined;
+    var rth: [64]u8 = undefined;
+    var pkh: [64]u8 = undefined;
+    var sgh: [128]u8 = undefined;
+    encode_hex(&rep.rpc_root, &rh);
+    encode_hex(&rep.root, &rth);
+    encode_hex(&rep.pubkey, &pkh);
+    encode_hex(&rep.sig, &sgh);
+    return std.fmt.bufPrint(
+        out,
+        "grain.memfd_eventfd_rpc_broker 1\n" ++
+            "version {s}\n" ++
+            "waves {d}\n" ++
+            "calls {d}\n" ++
+            "ok_replies {d}\n" ++
+            "bad_op_replies {d}\n" ++
+            "drops {d}\n" ++
+            "seals_ok {d}\n" ++
+            "distinct_pid {d}\n" ++
+            "efd_ok {d}\n" ++
+            "clean_exit {d}\n" ++
+            "rpc_root {s}\n" ++
+            "root {s}\n" ++
+            "pubkey {s}\n" ++
+            "sig {s}\n",
+        .{
+            broker_version,
+            rep.waves,
+            rep.calls,
+            rep.ok_replies,
+            rep.bad_op_replies,
+            rep.drops,
+            rep.seals_ok,
+            rep.distinct_pid,
+            rep.efd_ok,
+            rep.clean_exit,
+            rh,
+            rth,
+            pkh,
+            sgh,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_field(val: []const u8) RpcError!u32 {
+    return std.fmt.parseInt(u32, val, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(text: []const u8) RpcError!BrokerReport {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    const hdr = it.next() orelse return error.BadReceiptFormat;
+    if (!std.mem.eql(u8, hdr, "grain.memfd_eventfd_rpc_broker 1")) {
+        return error.BadReceiptFormat;
+    }
+    var rep = BrokerReport{
+        .waves = 0,
+        .calls = 0,
+        .ok_replies = 0,
+        .bad_op_replies = 0,
+        .drops = 0,
+        .seals_ok = 0,
+        .distinct_pid = 0,
+        .efd_ok = 0,
+        .clean_exit = 0,
+        .rpc_root = @splat(0),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    var seen: u32 = 0;
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "version")) {
+            if (!std.mem.eql(u8, v, broker_version)) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "waves")) {
+            rep.waves = try parse_u32_field(v);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "calls")) {
+            rep.calls = try parse_u32_field(v);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "ok_replies")) {
+            rep.ok_replies = try parse_u32_field(v);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "bad_op_replies")) {
+            rep.bad_op_replies = try parse_u32_field(v);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "drops")) {
+            rep.drops = try parse_u32_field(v);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "seals_ok")) {
+            rep.seals_ok = try parse_u32_field(v);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "distinct_pid")) {
+            rep.distinct_pid = try parse_u32_field(v);
+            seen |= 1 << 7;
+        } else if (std.mem.eql(u8, k, "efd_ok")) {
+            rep.efd_ok = try parse_u32_field(v);
+            seen |= 1 << 8;
+        } else if (std.mem.eql(u8, k, "clean_exit")) {
+            rep.clean_exit = try parse_u32_field(v);
+            seen |= 1 << 9;
+        } else if (std.mem.eql(u8, k, "rpc_root")) {
+            try decode_hex(v, &rep.rpc_root);
+            seen |= 1 << 10;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &rep.root);
+            seen |= 1 << 11;
+        } else if (std.mem.eql(u8, k, "pubkey")) {
+            try decode_hex(v, &rep.pubkey);
+            seen |= 1 << 12;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &rep.sig);
+            seen |= 1 << 13;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 14) - 1)) return error.MissingField;
+    try verify_report_sig(&rep);
+    return rep;
+}
+
+fn path_to_z(path: []const u8, buf: []u8) RpcError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_all_fd(fd: i32, data: []const u8) RpcError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const wrc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(wrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        off += wrc;
+    }
+}
+
+pub fn write_receipt_atomic(
+    path: []const u8,
+    rep: *const BrokerReport,
+) RpcError!void {
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(rep, &rbuf);
+
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, txt);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+pub fn read_and_verify_receipt(path: []const u8) RpcError!BrokerReport {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rrc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rrc == 0) break;
+        total += rrc;
+    }
+    return parse_receipt(buf[0..total]);
+}
+
+fn ring_eventfd(efd: i32) void {
+    var val: u64 = 1;
+    _ = linux.write(efd, @ptrCast(&val), 8);
+}
+
+fn drain_eventfd(efd: i32) u32 {
+    var val: u64 = 0;
+    const rc = linux.read(efd, @ptrCast(&val), 8);
+    if (linux.errno(rc) == .SUCCESS and rc == 8 and val > 0) return 1;
+    return 0;
+}
+
+fn epoll_watch(efd: i32) RpcError!i32 {
+    const eprc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(eprc) != .SUCCESS) return error.KernelFailed;
+    const epfd: i32 = @intCast(eprc);
+    var ev = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    const crc = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, efd, &ev);
+    if (linux.errno(crc) != .SUCCESS) {
+        _ = linux.close(epfd);
+        return error.KernelFailed;
+    }
+    return epfd;
+}
+
+fn run_server_child(g: *RpcGarden, req_efd: i32, resp_efd: i32) noreturn {
+    const spid: i32 = @intCast(linux.getpid());
+    @atomicStore(i32, &g.server_pid, spid, .release);
+
+    const epfd = epoll_watch(req_efd) catch linux.exit_group(2);
+    defer _ = linux.close(epfd);
+
+    var served: u32 = 0;
+    var running = true;
+    var events: [4]linux.epoll_event = undefined;
+
+    while (running) {
+        while (true) {
+            const req = pop_req(g) catch break;
+            if (req.op == op_shutdown) {
+                const ack = RpcDesc{
+                    .seq = req.seq,
+                    .slot = req.slot,
+                    .len = 0,
+                    .op = op_shutdown,
+                    .status = status_ok,
+                    .pad = @splat(0),
+                    .tag = req.tag,
+                    .rsv = 0,
+                };
+                while (true) {
+                    push_resp(g, ack) catch continue;
+                    break;
+                }
+                ring_eventfd(resp_efd);
+                running = false;
+                break;
+            }
+            const slot: usize = req.slot;
+            if (slot >= ring_cap or req.len > max_req_payload) {
+                const err_d = RpcDesc{
+                    .seq = req.seq,
+                    .slot = req.slot,
+                    .len = 0,
+                    .op = req.op,
+                    .status = status_bad_len,
+                    .pad = @splat(0),
+                    .tag = req.tag,
+                    .rsv = 0,
+                };
+                while (true) {
+                    push_resp(g, err_d) catch continue;
+                    break;
+                }
+                ring_eventfd(resp_efd);
+                continue;
+            }
+            const in_slice = g.req_slab[slot][0..req.len];
+            var out_len: u16 = 0;
+            var st: u8 = status_ok;
+
+            if (req.op == op_sha3_echo) {
+                const d = compute_echo_digest(req.seq, in_slice);
+                @memcpy(g.resp_slab[slot][0..32], &d);
+                out_len = 32;
+            } else if (req.op == op_xor_fold) {
+                const n = compute_xor_resp(
+                    req.seq,
+                    in_slice,
+                    &g.resp_slab[slot],
+                );
+                out_len = @intCast(n);
+            } else if (req.op == op_status_ping) {
+                served += 1;
+                std.mem.writeInt(i32, g.resp_slab[slot][0..4], spid, .little);
+                std.mem.writeInt(
+                    u32,
+                    g.resp_slab[slot][4..8],
+                    served,
+                    .little,
+                );
+                const pd = compute_ping_digest(req.seq);
+                @memcpy(g.resp_slab[slot][8..40], &pd);
+                out_len = 40;
+            } else {
+                st = status_bad_op;
+                out_len = 0;
+            }
+            if (req.op != op_status_ping and st == status_ok) {
+                served += 1;
+            }
+            @atomicStore(u32, &g.served, served, .release);
+
+            const resp = RpcDesc{
+                .seq = req.seq,
+                .slot = req.slot,
+                .len = out_len,
+                .op = req.op,
+                .status = st,
+                .pad = @splat(0),
+                .tag = req.tag,
+                .rsv = 0,
+            };
+            while (true) {
+                push_resp(g, resp) catch continue;
+                break;
+            }
+            ring_eventfd(resp_efd);
+        }
+        if (!running) break;
+        const nrc = linux.epoll_wait(epfd, &events, events.len, 250);
+        if (linux.errno(nrc) == .SUCCESS and nrc > 0) {
+            _ = drain_eventfd(req_efd);
+        }
+    }
+    linux.exit_group(0);
+}
+
+fn create_sealed_garden() RpcError!struct { mfd: i32, garden: *RpcGarden } {
+    const mrc = linux.memfd_create(
+        "grain-rpc-553",
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(mrc) != .SUCCESS) return error.KernelFailed;
+    const mfd: i32 = @intCast(mrc);
+    errdefer _ = linux.close(mfd);
+
+    const sz: usize = @sizeOf(RpcGarden);
+    const trc = linux.ftruncate(mfd, @intCast(sz));
+    if (linux.errno(trc) != .SUCCESS) return error.KernelFailed;
+
+    const src = linux.fcntl(mfd, linux.F.ADD_SEALS, required_seals);
+    if (linux.errno(src) != .SUCCESS) return error.SealFailed;
+
+    const grc = linux.fcntl(mfd, linux.F.GET_SEALS, 0);
+    if (linux.errno(grc) != .SUCCESS or
+        (grc & required_seals) != required_seals)
+    {
+        return error.SealFailed;
+    }
+
+    const mm = linux.mmap(
+        null,
+        sz,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        mfd,
+        0,
+    );
+    if (linux.errno(mm) != .SUCCESS) return error.KernelFailed;
+    const g: *RpcGarden = @ptrFromInt(mm);
+    init_garden(g);
+    return .{ .mfd = mfd, .garden = g };
+}
+
+pub fn run_live_broker(cfg: BrokerConfig) RpcError!BrokerReport {
+    try cfg.validate();
+
+    const shm = try create_sealed_garden();
+    defer {
+        _ = linux.munmap(@ptrCast(shm.garden), @sizeOf(RpcGarden));
+        _ = linux.close(shm.mfd);
+    }
+    const g = shm.garden;
+    try verify_garden_hdr(g);
+
+    const r1 = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(r1) != .SUCCESS) return error.KernelFailed;
+    const req_efd: i32 = @intCast(r1);
+    defer _ = linux.close(req_efd);
+
+    const r2 = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(r2) != .SUCCESS) return error.KernelFailed;
+    const resp_efd: i32 = @intCast(r2);
+    defer _ = linux.close(resp_efd);
+
+    const parent_pid: i32 = @intCast(linux.getpid());
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) return error.KernelFailed;
+    if (frc == 0) {
+        run_server_child(g, req_efd, resp_efd);
+    }
+    const child_pid: i32 = @intCast(frc);
+
+    const epfd = try epoll_watch(resp_efd);
+    defer _ = linux.close(epfd);
+
+    var chain = Sha3_256.init(.{});
+    chain.update("RPC-553-CHAIN|");
+
+    var seq: u32 = 0;
+    var ok_cnt: u32 = 0;
+    var bad_op_cnt: u32 = 0;
+    var efd_wakes: u32 = 0;
+    var observed_spid: i32 = 0;
+    var events: [4]linux.epoll_event = undefined;
+
+    for (0..cfg.waves) |_| {
+        // Pipeline all 16 slots of the ring per wave (full ring wrap-around!).
+        var expect_ops: [ring_cap]u8 = undefined;
+        var expect_lens: [ring_cap]usize = undefined;
+        var expect_seqs: [ring_cap]u32 = undefined;
+
+        for (0..ring_cap) |slot| {
+            seq += 1;
+            const op: u8 = if (slot == ring_cap - 1)
+                op_bad_probe
+            else switch (slot % 3) {
+                0 => op_sha3_echo,
+                1 => op_xor_fold,
+                else => op_status_ping,
+            };
+            const plen = fill_req_payload(seq, &g.req_slab[slot]);
+            expect_ops[slot] = op;
+            expect_lens[slot] = plen;
+            expect_seqs[slot] = seq;
+
+            const d = RpcDesc{
+                .seq = seq,
+                .slot = @intCast(slot),
+                .len = @intCast(plen),
+                .op = op,
+                .status = 0,
+                .pad = @splat(0),
+                .tag = @as(u64, seq) *% 0x9e3779b9,
+                .rsv = 0,
+            };
+            try push_req(g, d);
+        }
+        ring_eventfd(req_efd);
+
+        var got: usize = 0;
+        var spins: u32 = 0;
+        while (got < ring_cap) {
+            while (pop_resp(g)) |resp| {
+                const slot: usize = resp.slot;
+                if (slot >= ring_cap or resp.seq != expect_seqs[slot]) {
+                    return error.VerifyFailed;
+                }
+                const op = expect_ops[slot];
+                var b8: [8]u8 = undefined;
+                std.mem.writeInt(u32, b8[0..4], resp.seq, .little);
+                std.mem.writeInt(u16, b8[4..6], resp.len, .little);
+                b8[6] = resp.op;
+                b8[7] = resp.status;
+                chain.update(&b8);
+
+                if (op == op_bad_probe) {
+                    if (resp.status != status_bad_op or resp.len != 0) {
+                        return error.VerifyFailed;
+                    }
+                    bad_op_cnt += 1;
+                } else if (op == op_sha3_echo) {
+                    if (resp.status != status_ok or resp.len != 32) {
+                        return error.VerifyFailed;
+                    }
+                    const want = compute_echo_digest(
+                        resp.seq,
+                        g.req_slab[slot][0..expect_lens[slot]],
+                    );
+                    if (!std.mem.eql(u8, g.resp_slab[slot][0..32], &want)) {
+                        return error.DigestMismatch;
+                    }
+                    chain.update(&want);
+                    ok_cnt += 1;
+                } else if (op == op_xor_fold) {
+                    var want_buf: [slab_bytes]u8 = undefined;
+                    const wlen = compute_xor_resp(
+                        resp.seq,
+                        g.req_slab[slot][0..expect_lens[slot]],
+                        &want_buf,
+                    );
+                    if (resp.status != status_ok or resp.len != wlen) {
+                        return error.VerifyFailed;
+                    }
+                    if (!std.mem.eql(
+                        u8,
+                        g.resp_slab[slot][0..wlen],
+                        want_buf[0..wlen],
+                    )) {
+                        return error.DigestMismatch;
+                    }
+                    chain.update(want_buf[0..wlen]);
+                    ok_cnt += 1;
+                } else if (op == op_status_ping) {
+                    if (resp.status != status_ok or resp.len != 40) {
+                        return error.VerifyFailed;
+                    }
+                    const sp = std.mem.readInt(
+                        i32,
+                        g.resp_slab[slot][0..4],
+                        .little,
+                    );
+                    observed_spid = sp;
+                    const want = compute_ping_digest(resp.seq);
+                    if (!std.mem.eql(u8, g.resp_slab[slot][8..40], &want)) {
+                        return error.DigestMismatch;
+                    }
+                    chain.update(&want);
+                    ok_cnt += 1;
+                }
+                got += 1;
+            } else |_| {
+                spins += 1;
+                if (spins > 200) return error.KernelFailed;
+                const nrc = linux.epoll_wait(epfd, &events, events.len, 100);
+                if (linux.errno(nrc) == .SUCCESS and nrc > 0) {
+                    efd_wakes += drain_eventfd(resp_efd);
+                }
+            }
+        }
+    }
+
+    // Send graceful shutdown RPC & wait for ack + child exit.
+    const shut = RpcDesc{
+        .seq = seq + 1,
+        .slot = 0,
+        .len = 0,
+        .op = op_shutdown,
+        .status = 0,
+        .pad = @splat(0),
+        .tag = 0,
+        .rsv = 0,
+    };
+    try push_req(g, shut);
+    ring_eventfd(req_efd);
+
+    var acked = false;
+    var asp: u32 = 0;
+    while (!acked and asp < 200) : (asp += 1) {
+        if (pop_resp(g)) |r| {
+            if (r.op == op_shutdown and r.status == status_ok) acked = true;
+        } else |_| {
+            const nrc = linux.epoll_wait(epfd, &events, events.len, 100);
+            if (linux.errno(nrc) == .SUCCESS and nrc > 0) {
+                efd_wakes += drain_eventfd(resp_efd);
+            }
+        }
+    }
+    if (!acked) return error.KernelFailed;
+
+    var ws: i32 = 0;
+    const wrc = linux.waitpid(child_pid, &ws, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const wu: u32 = @bitCast(ws);
+    if ((wu & 0x7f) != 0 or ((wu >> 8) & 0xff) != 0) {
+        return error.KernelFailed;
+    }
+
+    const spid = @atomicLoad(i32, &g.server_pid, .acquire);
+    if (spid <= 0 or spid == parent_pid or observed_spid != spid) {
+        return error.PidCollision;
+    }
+    if (efd_wakes == 0) return error.KernelFailed;
+
+    var rpc_root: [32]u8 = undefined;
+    chain.final(&rpc_root);
+
+    const total_calls: u32 = cfg.waves * @as(u32, ring_cap);
+    if (ok_cnt + bad_op_cnt != total_calls) return error.VerifyFailed;
+
+    var rep = BrokerReport{
+        .waves = cfg.waves,
+        .calls = total_calls,
+        .ok_replies = ok_cnt,
+        .bad_op_replies = bad_op_cnt,
+        .drops = 0,
+        .seals_ok = 1,
+        .distinct_pid = 1,
+        .efd_ok = 1,
+        .clean_exit = 1,
+        .rpc_root = rpc_root,
+        .root = undefined,
+        .pubkey = undefined,
+        .sig = undefined,
+    };
+    try sign_report(&rep);
+    return rep;
+}
+
+fn expect_err(res: anytype, want: RpcError) RpcError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() RpcError!void {
+    const rep = try run_live_broker(BrokerConfig.canonical());
+    try verify_report_sig(&rep);
+
+    var rbuf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &rbuf);
+    const parsed = try parse_receipt(txt);
+    if (!std.mem.eql(u8, &parsed.root, &rep.root)) return error.VerifyFailed;
+
+    var refusals: u32 = 0;
+    // 1..2 Wave config refusals
+    var c0 = BrokerConfig{ .waves = 0 };
+    try expect_err(c0.validate(), error.BadWaveCount);
+    refusals += 1;
+    var c9 = BrokerConfig{ .waves = 9 };
+    try expect_err(c9.validate(), error.BadWaveCount);
+    refusals += 1;
+
+    // 3..5 Header & ring full/empty refusals
+    var local: RpcGarden = undefined;
+    init_garden(&local);
+    try expect_err(pop_req(&local), error.RingEmpty);
+    refusals += 1;
+    for (0..ring_cap) |i| {
+        try push_req(&local, .{
+            .seq = @intCast(i),
+            .slot = @intCast(i),
+            .len = 0,
+            .op = op_sha3_echo,
+            .status = 0,
+            .pad = @splat(0),
+            .tag = 0,
+            .rsv = 0,
+        });
+    }
+    try expect_err(push_req(&local, .{
+        .seq = 99,
+        .slot = 0,
+        .len = 0,
+        .op = op_sha3_echo,
+        .status = 0,
+        .pad = @splat(0),
+        .tag = 0,
+        .rsv = 0,
+    }), error.RingFull);
+    refusals += 1;
+    local.magic[0] = 'X';
+    try expect_err(verify_garden_hdr(&local), error.BadMagic);
+    refusals += 1;
+    init_garden(&local);
+    local.abi_ver = 99;
+    try expect_err(verify_garden_hdr(&local), error.BadAbiVersion);
+    refusals += 1;
+    init_garden(&local);
+    local.ring_cap = 32;
+    try expect_err(verify_garden_hdr(&local), error.BadRingCap);
+    refusals += 1;
+
+    // 8..9 Path refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(validate_path("/tmp/bad\npath"), error.BadPath);
+    refusals += 1;
+
+    // 10..11 Hex decoder refusals
+    var h4: [4]u8 = undefined;
+    try expect_err(decode_hex("abcd", &h4), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &h4), error.BadHexChar);
+    refusals += 1;
+
+    // 12..15 Receipt format, missing field, tamper, & signature refusals
+    try expect_err(parse_receipt("bad.hdr 1\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt(
+            "grain.memfd_eventfd_rpc_broker 1\nversion 20261207.053900\n",
+        ),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    var tamp = rep;
+    tamp.ok_replies += 1;
+    var tbuf: [1024]u8 = undefined;
+    const ttxt = try format_receipt(&tamp, &tbuf);
+    try expect_err(parse_receipt(ttxt), error.TamperedReceipt);
+    refusals += 1;
+
+    var bsig = rep;
+    bsig.sig[0] ^= 0x01;
+    var sbuf: [1024]u8 = undefined;
+    const stxt = try format_receipt(&bsig, &sbuf);
+    try expect_err(parse_receipt(stxt), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "MEMFD_RPC_SELFTEST_OK waves={d} calls={d} ok={d} badop={d} " ++
+            "drops={d} seals={d} pids={d} efd={d} exit={d} refusals={d} " ++
+            "root={s}\n",
+        .{
+            rep.waves,
+            rep.calls,
+            rep.ok_replies,
+            rep.bad_op_replies,
+            rep.drops,
+            rep.seals_ok,
+            rep.distinct_pid,
+            rep.efd_ok,
+            rep.clean_exit,
+            refusals,
+            rhex,
+        },
+    );
+}
+
+fn usage() void {
+    print(
+        "usage: memfd_eventfd_rpc_broker selftest | --demo <receipt.kyri>" ++
+            " | --verify <receipt.kyri>\n",
+        .{},
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) RpcError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try run_live_broker(BrokerConfig.canonical());
+        try write_receipt_atomic(args[2], &rep);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "MEMFD_RPC_OK waves={d} calls={d} ok={d} badop={d} drops={d} " ++
+                "seals={d} pids={d} efd={d} exit={d} atomic=1 root={s}\n",
+            .{
+                rep.waves,
+                rep.calls,
+                rep.ok_replies,
+                rep.bad_op_replies,
+                rep.drops,
+                rep.seals_ok,
+                rep.distinct_pid,
+                rep.efd_ok,
+                rep.clean_exit,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const rep = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(rep.root[0..8], &rhex);
+        print(
+            "MEMFD_RPC_VERIFY_OK waves={d} calls={d} ok={d} badop={d} " ++
+                "ed25519=1 root={s}\n",
+            .{
+                rep.waves,
+                rep.calls,
+                rep.ok_replies,
+                rep.bad_op_replies,
+                rhex,
+            },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        usage();
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}

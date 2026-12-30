@@ -1,0 +1,491 @@
+//! image/region_summary.rye -- read a query RECTANGLE
+//! as a small DIGEST TABLE: join region_partition's
+//! three window-versus-crossing classes (CONTAINED,
+//! CLIPPED, OUTSIDE) with scene_manifest's per-object
+//! facts (area, holes) into one struct a surface reads
+//! to fill a marquee status line. Exact integers, NO
+//! float and NO tolerance.
+//!
+//! Chapter G (Open Media Primitives) --
+//! region_partition splits a rectangle's crossing set
+//! into objects held WHOLE and held only in PART; it
+//! reads class SIZES. This rung reads class FACTS:
+//! `region_summary` walks the manifest once, classifies
+//! each object by the exact box test, folds area and
+//! hole count into its class. `largest_contained` names
+//! the biggest object a window select keeps. Composes
+//! over region_partition for classification and over
+//! scene_manifest for per-object area and holes -- a
+//! reading over two readings, no plane of its own.
+//!
+//! The DECISIVE crux -- the box-is-a-prefilter lesson
+//! lifted from the OBJECT to its AREA. A per-class area
+//! sum reads each object's WHOLE foreground area. For
+//! CONTAINED objects that whole area IS the in-rect
+//! pixels (every pixel inside) so `contained_area` is
+//! exact. For CLIPPED objects the whole area STRICTLY
+//! EXCEEDS in-rect pixels (some outside by definition)
+//! so `clipped_area` OVER-COUNTS and `touched_area` is
+//! only an UPPER BOUND on true in-rect foreground.
+//!
+//!   THE CONTAINED AREA IS EXACT, THE CLIPPED AREA
+//!   OVER-COUNTS -- rect (0,0)-(6,7) holds {A,D}
+//!   whole and clips B. `contained_area` reads 17
+//!   (A's 9 + D's 8), confirmed by pixel scan.
+//!   `clipped_area` reads 8 (B's whole area) yet
+//!   only 4 of B's pixels lie inside (right half
+//!   cut at x=6). Whole-area sum names 8 where
+//!   marquee covers 4 -- the over-count at area.
+//!
+//!   THE TOUCHED AREA IS AN UPPER BOUND, TIGHT ONLY
+//!   WHEN NOTHING IS CLIPPED -- `touched_area` 25
+//!   (17+8) vs true in-rect 21 (17+4). The gap is
+//!   exactly B's clipped-away pixels. When rect
+//!   holds the whole scene nothing is clipped, so
+//!   the bound is tight at the no-clip fixed point.
+//!
+//! Compose not braid. This rung OWNS only the
+//! per-class FOLD of area and holes over a rectangle
+//! query. region_partition owns classification and
+//! crossing set; scene_manifest owns per-object rows
+//! and area/holes; region_select owns `QueryRect`.
+//! No count re-derived, no box re-measured.
+//!
+//! Everything bounded before a byte: classification
+//! walk runs `components` times (bounded by
+//! label_max_pixels); per-class accumulators sum at
+//! most `components` whole areas under pixel ceiling,
+//! so u32 never overflows. `BadRect` refuses malformed
+//! rectangles; off-map rects yield valid all-OUTSIDE
+//! digests; `NoContained` refuses when nothing whole.
+//!
+//!   env RYE_ZIG=vendor/zig-toolchain/zig \
+//!     rye/bin/rye run image/region_summary.rye \
+//!     selftest
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const label = @import("label.rye");
+const qoi = @import("qoi.rye");
+const scene_manifest = @import("scene_manifest.rye");
+const region_select = @import("region_select.rye");
+const region_partition = @import("region_partition.rye");
+
+pub const region_summary_version = "20260819.045412";
+
+pub const RegionSummaryError = error{
+    BadRect,
+    NoContained,
+};
+
+/// Whole digest of a rectangle query as one small
+/// table. Three counts partition the scene (sum to
+/// component count). `contained_area` is EXACT
+/// in-rect foreground; `clipped_area` is WHOLE-
+/// object area (EXCEEDS in-rect); `contained_holed`
+/// and `clipped_holed` count holed objects per class.
+pub const RegionSummary = struct {
+    contained_count: u32 = 0,
+    clipped_count: u32 = 0,
+    outside_count: u32 = 0,
+    contained_area: u32 = 0,
+    clipped_area: u32 = 0,
+    contained_holed: u32 = 0,
+    clipped_holed: u32 = 0,
+
+    /// Total objects -- invariant sum for component count.
+    pub fn object_total(self: *const RegionSummary) u32 {
+        return self.contained_count + self.clipped_count + self.outside_count;
+    }
+
+    /// Whole-object area of everything the rectangle
+    /// CROSSES -- UPPER BOUND on true in-rect area.
+    pub fn touched_area(self: *const RegionSummary) u32 {
+        return self.contained_area + self.clipped_area;
+    }
+};
+
+/// TRUE when `want` appears in an ascending crossing
+/// set -- bounded membership read over sorted result.
+fn is_in(set: []const u32, want: u32) bool {
+    // invariant: a real query names a foreground label, never background.
+    assert(want >= 1);
+    // invariant: set bounded by component span.
+    assert(
+        set.len <= @as(usize, label.label_max_pixels),
+    );
+    var i: usize = 0;
+    while (i < set.len) : (i += 1) {
+        if (set[i] == want) return true;
+    }
+    return false;
+}
+
+/// Walk the manifest once and fold every object's
+/// area and hole count into its window-versus-crossing
+/// class, reading the whole DIGEST in one pass.
+/// CONTAINED = box wholly inside; CLIPPED = crosses
+/// but not whole; OUTSIDE = never crosses. Refuses
+/// `BadRect` for a malformed rectangle.
+pub fn region_summary(
+    allocator: std.mem.Allocator,
+    manifest: scene_manifest.Manifest,
+    map: *const label.LabelMap,
+    rect: region_select.QueryRect,
+) !RegionSummary {
+    // invariant: the manifest holds exactly one row per component.
+    assert(manifest.objects.len == @as(usize, manifest.components));
+    // invariant: manifest and map same component count.
+    assert(manifest.components == map.count);
+    if (!rect.is_well_formed()) return error.BadRect;
+
+    const crossing = try region_select.select_in_rect(
+        allocator, manifest, map, rect,
+    );
+    // invariant: no more objects cross the rectangle than the scene holds.
+    assert(crossing.len <= @as(usize, manifest.components));
+
+    var out = RegionSummary{};
+    var i: usize = 0;
+    while (i < manifest.objects.len) : (i += 1) {
+        const entry = manifest.objects[i];
+        const holed: u32 = if (entry.holes >= 1) 1 else 0;
+        if (region_partition.rect_contains_bbox(entry, rect)) {
+            out.contained_count += 1;
+            out.contained_area += entry.area;
+            out.contained_holed += holed;
+        } else if (is_in(crossing, entry.label)) {
+            out.clipped_count += 1;
+            out.clipped_area += entry.area;
+            out.clipped_holed += holed;
+        } else {
+            out.outside_count += 1;
+        }
+    }
+    // invariant: three classes partition the scene.
+    assert(out.object_total() == manifest.components);
+    // invariant: contained+clipped == crossing set.
+    assert(
+        out.contained_count + out.clipped_count ==
+            @as(u32, @intCast(crossing.len)),
+    );
+    // invariant: touched area <= whole scene area.
+    assert(
+        @as(u64, out.touched_area()) <=
+            scene_manifest.total_area(manifest),
+    );
+    return out;
+}
+
+/// LABEL of the LARGEST object the rectangle holds
+/// WHOLE -- biggest window-select keep, ties to
+/// earliest label. Refuses `NoContained` when nothing
+/// whole, `BadRect` for a malformed rectangle.
+pub fn largest_contained(
+    allocator: std.mem.Allocator,
+    manifest: scene_manifest.Manifest,
+    rect: region_select.QueryRect,
+) !u32 {
+    // invariant: the manifest holds exactly one row per component.
+    assert(manifest.objects.len == @as(usize, manifest.components));
+    // invariant: containment scan bounded by pixel ceiling.
+    assert(manifest.components <= label.label_max_pixels);
+    if (!rect.is_well_formed()) return error.BadRect;
+
+    const contained =
+        try region_partition.contained_in_rect(
+            allocator, manifest, rect,
+        );
+    if (contained.len == 0) return error.NoContained;
+
+    var best_label: u32 = 0;
+    var best_area: u32 = 0;
+    var found: bool = false;
+    var i: usize = 0;
+    while (i < contained.len) : (i += 1) {
+        const entry = try scene_manifest.object_of(manifest, contained[i]);
+        // invariant: strictly greater keeps earliest label on tie.
+        if (!found or entry.area > best_area) {
+            found = true;
+            best_label = entry.label;
+            best_area = entry.area;
+        }
+    }
+    // invariant: a non-empty contained set names a real winner.
+    assert(found);
+    // invariant: the winner is a real foreground label.
+    assert(best_label >= 1);
+    return best_label;
+}
+
+// --- selftest: area-over-count crux, per-class
+//     holed fold, largest_contained, partition
+//     counts, off-map digest, NoContained refusal,
+//     BadRect refusal, determinism ----------------
+
+/// Mint a one-color RGBA canvas -- local bounded
+/// builder so this rung leans on no higher module.
+fn make_canvas(
+    garden: std.mem.Allocator,
+    w: u32, h: u32, fill: u8,
+) !qoi.Pixmap {
+    // invariant: a canvas has real extent on both axes.
+    assert(w >= 1);
+    assert(h >= 1);
+    const total: u64 = @as(u64, w) * @as(u64, h);
+    // invariant: canvas within pixel ceiling.
+    assert(total <= qoi.qoi_max_pixels);
+    const pixels = try garden.alloc(u8, @as(usize, @intCast(total)) * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i] = fill;
+        pixels[i + 1] = fill;
+        pixels[i + 2] = fill;
+        pixels[i + 3] = 255;
+    }
+    return qoi.Pixmap{
+        .width = w, .height = h,
+        .channels = 4, .colorspace = 0,
+        .pixels = pixels,
+    };
+}
+
+/// Set one foreground pixel at (x, y).
+fn set_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 255;
+    img.pixels[di + 1] = 255;
+    img.pixels[di + 2] = 255;
+    img.pixels[di + 3] = 255;
+}
+
+/// Set one pixel back to background at (x, y).
+fn clear_dot(img: *qoi.Pixmap, x: u32, y: u32) void {
+    // invariant: the write stays inside the buffer on both axes.
+    assert(x < img.width);
+    assert(y < img.height);
+    const di = (@as(usize, y) * @as(usize, img.width) + @as(usize, x)) * 4;
+    img.pixels[di] = 0;
+    img.pixels[di + 1] = 0;
+    img.pixels[di + 2] = 0;
+    img.pixels[di + 3] = 255;
+}
+
+/// Paint solid `bw` x `bh` foreground block at (x,y).
+fn set_block(img: *qoi.Pixmap, x: u32, y: u32, bw: u32, bh: u32) void {
+    // invariant: the block stays inside the buffer on both axes.
+    assert(x + bw <= img.width);
+    assert(y + bh <= img.height);
+    var yy: u32 = y;
+    while (yy < y + bh) : (yy += 1) {
+        var xx: u32 = x;
+        while (xx < x + bw) : (xx += 1) set_dot(img, xx, yy);
+    }
+}
+
+/// Count foreground pixels of `want` INSIDE `rect`
+/// -- ground-truth in-rect foreground for proofs.
+fn pixels_in_rect(
+    map: *const label.LabelMap,
+    rect: region_select.QueryRect,
+    want: u32,
+) u32 {
+    // invariant: a real query names a foreground label, never background.
+    assert(want >= 1);
+    // invariant: rect well-formed before pixel scan.
+    assert(rect.max_x >= rect.min_x);
+    var count: u32 = 0;
+    var y: u32 = 0;
+    while (y < map.height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < map.width) : (x += 1) {
+            const in_x = x >= rect.min_x and
+                x <= rect.max_x;
+            const in_y = y >= rect.min_y and
+                y <= rect.max_y;
+            if (map.at(x, y) == want and
+                in_x and in_y) count += 1;
+        }
+    }
+    return count;
+}
+
+fn run_selftest(garden: std.mem.Allocator) !u8 {
+    // --- PARTITION SCENE -- 4 objects, dense labels
+    //     1..4. A(1,1)-(3,3) area 9; C(9,1)-(11,3)
+    //     area 9; D(1,5)-(3,7) holed area 8;
+    //     B(5,5)-(8,6) area 8. Canvas 14x8 --------
+    var scene = try make_canvas(garden, 14, 8, 0);
+    set_block(&scene, 1, 1, 3, 3); // A: solid block, box (1,1)-(3,3), area 9
+    set_block(&scene, 9, 1, 3, 3); // C: solid block, box (9,1)-(11,3), area 9
+    set_block(&scene, 1, 5, 3, 3); // D: 3x3 ring...
+    clear_dot(&scene, 2, 6); // hole in D
+    set_block(&scene, 5, 5, 4, 2); // B: solid block, box (5,5)-(8,6), area 8
+
+    const map = try label.label_components(garden, &scene);
+    if (map.count != 4) return error.SceneNotFourComponents;
+    const manifest = try scene_manifest.build_manifest(garden, &map);
+    if (scene_manifest.object_count(manifest) != 4)
+        return error.ManifestNotFourObjects;
+
+    // confirm: A=1 area 9, D=3 holed area 8, B=4 area 8
+    const a_entry = try scene_manifest.object_of(manifest, 1);
+    const d_entry = try scene_manifest.object_of(manifest, 3);
+    const b_entry = try scene_manifest.object_of(manifest, 4);
+    if (a_entry.area != 9) return error.ANotAreaNine;
+    if (!d_entry.is_holed() or d_entry.area != 8)
+        return error.DNotHoledAreaEight;
+    if (b_entry.min_x != 5 or
+        b_entry.max_x != 8 or
+        b_entry.area != 8)
+        return error.BNotAtExpectedBox;
+
+    // --- DIGEST -- R=(0,0)-(6,7): A,D CONTAINED;
+    //     B CLIPPED (straddles x=6); C OUTSIDE ----
+    const r = region_select.QueryRect{
+        .min_x = 0, .min_y = 0,
+        .max_x = 6, .max_y = 7,
+    };
+    const s = try region_summary(garden, manifest, &map, r);
+    if (s.contained_count != 2 or
+        s.clipped_count != 1 or
+        s.outside_count != 1)
+        return error.CountsRNotTwoOneOne;
+    if (s.object_total() != 4) return error.TotalRNotFour;
+    // contained_area=17; clipped_area=8; holed=1,0
+    if (s.contained_area != 17) return error.ContainedAreaRNotSeventeen;
+    if (s.clipped_area != 8) return error.ClippedAreaRNotEight;
+    if (s.contained_holed != 1 or
+        s.clipped_holed != 0)
+        return error.HoledFoldRWrong;
+    if (s.touched_area() != 25) return error.TouchedAreaRNotTwentyFive;
+
+    // --- CONTAINED EXACT, CLIPPED OVER-COUNTS --
+    //     pixel scan confirms contained=17 exact;
+    //     B whole=8 but only 4 pixels inside ------
+    const contained_pixels =
+        pixels_in_rect(&map, r, 1) +
+        pixels_in_rect(&map, r, 3);
+    if (contained_pixels != s.contained_area)
+        return error.ContainedAreaNotExactByPixels;
+    const b_in_rect = pixels_in_rect(&map, r, 4);
+    if (b_in_rect != 4) return error.BInRectNotFour;
+    if (!(s.clipped_area > b_in_rect))
+        return error.ClippedAreaNotStrictOverCount;
+    // touched_area(25) upper bound; true in-rect=21
+    const true_in_rect = contained_pixels + b_in_rect;
+    if (true_in_rect != 21) return error.TrueInRectRNotTwentyOne;
+    if (!(s.touched_area() > true_in_rect)) return error.TouchedNotUpperBound;
+
+    // --- LARGEST CONTAINED: A (label 1) wins ----
+    const big = try largest_contained(garden, manifest, r);
+    if (big != 1) return error.LargestContainedRNotA;
+
+    // --- FIXED POINT -- R2 whole canvas: all
+    //     CONTAINED, bound tight, nothing clipped --
+    const r2 = region_select.QueryRect{
+        .min_x = 0, .min_y = 0,
+        .max_x = 13, .max_y = 7,
+    };
+    const s2 = try region_summary(garden, manifest, &map, r2);
+    if (s2.contained_count != 4 or
+        s2.clipped_count != 0 or
+        s2.outside_count != 0)
+        return error.CountsR2NotFourZeroZero;
+    if (s2.contained_area != 34 or
+        s2.clipped_area != 0)
+        return error.AreaR2NotThirtyFourZero;
+    if (s2.touched_area() !=
+        @as(u32, @intCast(
+            scene_manifest.total_area(manifest),
+        )))
+        return error.TouchedR2NotWholeScene;
+    if (s2.contained_holed != 1) return error.HoledR2NotOne;
+
+    // --- ALL CLIPPED -- R3 (2,2)-(6,6): A,D,B
+    //     cross but none whole; C outside ----------
+    const r3 = region_select.QueryRect{
+        .min_x = 2, .min_y = 2,
+        .max_x = 6, .max_y = 6,
+    };
+    const s3 = try region_summary(garden, manifest, &map, r3);
+    if (s3.contained_count != 0 or
+        s3.clipped_count != 3 or
+        s3.outside_count != 1)
+        return error.CountsR3NotZeroThreeOne;
+    if (s3.contained_area != 0) return error.ContainedAreaR3NotZero;
+    if (s3.clipped_area != 25) return error.ClippedAreaR3NotTwentyFive;
+    if (s3.clipped_holed != 1) return error.ClippedHoledR3NotOne;
+    if (largest_contained(garden, manifest, r3)) |_|
+        return error.NoContainedNotRefused
+    else |err| {
+        if (err != error.NoContained) return error.WrongNoContainedError;
+    }
+
+    // --- OFF THE MAP -- valid all-OUTSIDE digest --
+    const off_map = region_select.QueryRect{
+        .min_x = 20, .min_y = 20,
+        .max_x = 30, .max_y = 30,
+    };
+    const s_off = try region_summary(garden, manifest, &map, off_map);
+    if (s_off.contained_count != 0 or
+        s_off.clipped_count != 0 or
+        s_off.outside_count != 4)
+        return error.OffNotAllOutside;
+    if (s_off.touched_area() != 0) return error.OffTouchedNotZero;
+
+    // --- MALFORMED RECTANGLE -- refuses BadRect ---
+    const bad = region_select.QueryRect{
+        .min_x = 6, .min_y = 1,
+        .max_x = 2, .max_y = 3,
+    };
+    if (bad.is_well_formed()) return error.BadRectClaimedWellFormed;
+    if (region_summary(
+        garden, manifest, &map, bad,
+    )) |_| return error.BadSummaryNotRefused
+    else |err| {
+        if (err != error.BadRect) return error.WrongBadSummaryError;
+    }
+    if (largest_contained(
+        garden, manifest, bad,
+    )) |_| return error.BadLargestNotRefused
+    else |err| {
+        if (err != error.BadRect) return error.WrongBadLargestError;
+    }
+
+    // --- DETERMINISM -- same rect, same digest ---
+    const d1 = try region_summary(garden, manifest, &map, r);
+    const d2 = try region_summary(garden, manifest, &map, r);
+    if (d1.contained_area != d2.contained_area or
+        d1.clipped_area != d2.clipped_area or
+        d1.touched_area() != d2.touched_area())
+        return error.SummaryNotDeterministic;
+
+    print("GREEN image-region-summary: " ++
+        "rectangle DIGEST TABLE joining " ++
+        "partition classes with manifest " ++
+        "area and holes; contained_area " ++
+        "EXACT by pixel scan, " ++
+        "clipped_area over-counts, " ++
+        "touched_area upper bound tight " ++
+        "at no-clip fixed point; " ++
+        "largest_contained names biggest" ++
+        " window keep; off-map valid; " ++
+        "bad rect refused; deterministic" ++
+        "\n", .{});
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden);
+    }
+    print("usage: region_summary selftest\n", .{});
+    return 1;
+}

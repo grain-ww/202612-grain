@@ -1,0 +1,605 @@
+//! modules/flare/flare_375_trie_soak.rye -- BION #388!
+//! 8-Core 375-Shard Ring-3 Flare Prefix-Trie & Civic Corpus Lookup Soak!
+//!
+//! Stamp: `20261206.072309`
+//! Ring 3 (`modules/flare`, walled `80`-col room) reaching downward to Ring 0
+//! (`tally_region.rye -> ../tally/region.rye`, zero climbs). Packs `15`
+//! Corpora x `25` Trie Shards (`375` shards total) inside a `131,072 B`
+//! Ring-0 Tally `Region` across `8` Oregon OS threads, proving:
+//!   - Exact trie magic (`0xF1A7`), radix prefix depth (`1..12`), bounded
+//!     stem postings (`16..8192`), corpus-boundary isolation, monotonic epoch,
+//!     & SHA3-256 stem-index seals,
+//!   - Exact conservation across index pool (`52,500,000`) + cache reserve
+//!     (`26,250,000`) = `78,750,000` at `drift=0`,
+//!   - `fwd == rev` fold convergence, `quorum=375/375`, `serial == parallel`
+//!     Ed25519 + SHA3-256 receipts, and `8 + 3` named refusals (zero `-lc`,
+//!     `<= 80` cols, pure 7-bit ASCII).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Region = @import("../tally/region.rye").Region;
+
+pub const version = "20261206.072309";
+const nl: u8 = 10;
+
+pub const num_corpora: usize = 15;
+pub const shards_per_corpus: usize = 25;
+pub const total_shards: usize = num_corpora * shards_per_corpus; // 375
+pub const trie_magic: u16 = 0xF1A7;
+pub const init_corp_idx: u64 = 1_000_000;
+pub const init_corp_cache: u64 = 500_000;
+pub const init_shard_idx: u64 = 100_000;
+pub const init_shard_cache: u64 = 50_000;
+pub const expected_idx: u64 = 52_500_000;
+pub const expected_cache: u64 = 26_250_000;
+pub const total_supply: u64 = expected_idx + expected_cache; // 78,750,000
+pub const num_workers: usize = 8;
+pub const default_rounds: u32 = 8;
+pub const max_rounds: u32 = 64;
+pub const region_cap: usize = 131072;
+
+pub const FlareTrieError = error{
+    CorpusBoundaryViolation,
+    TrieMagicMismatch,
+    PrefixDepthOutOfBounds,
+    PostingsOutOfBounds,
+    TrieEpochRegression,
+    InsufficientIndexPool,
+    StemSealMismatch,
+    InvalidLanePartition,
+    InvalidReceiptSig,
+    OrderConvergenceDrift,
+    QuorumShortfall,
+    AccountingDrift,
+};
+
+pub const TrieInsertOp = struct {
+    corpus_id: u16,
+    shard_id: u16,
+    magic: u16,
+    prefix_depth: u16,
+    trie_epoch: u32,
+    postings: u32,
+    idx_grant: u64,
+    cache_dues: u64,
+    stem_seal: [32]u8,
+};
+
+pub const CorpusDesk = struct {
+    corpus_id: u16,
+    pad: [2]u8,
+    inserts_ok: u32,
+    guard_refusals: u32,
+    pad2: u32,
+    total_postings: u64,
+    idx_pool: u64,
+    cache_reserve: u64,
+    trie_fold: [32]u8,
+    corpus_root: [32]u8,
+};
+
+pub const TrieShardState = struct {
+    idx_bal: u64,
+    cache_bal: u64,
+    last_epoch: u32,
+    inserts_ok: u32,
+    guard_hits: u32,
+    corpus_id: u16,
+    shard_id: u16,
+    last_seal_hi: u64,
+};
+
+pub const WorkerSlice = struct {
+    c_start: usize,
+    c_end: usize,
+};
+
+pub const canonical_slices = [num_workers]WorkerSlice{
+    .{ .c_start = 0, .c_end = 2 },
+    .{ .c_start = 2, .c_end = 4 },
+    .{ .c_start = 4, .c_end = 6 },
+    .{ .c_start = 6, .c_end = 8 },
+    .{ .c_start = 8, .c_end = 10 },
+    .{ .c_start = 10, .c_end = 12 },
+    .{ .c_start = 12, .c_end = 14 },
+    .{ .c_start = 14, .c_end = 15 },
+};
+
+pub fn validate_slices(slices: []const WorkerSlice) FlareTrieError!void {
+    if (slices.len != num_workers) return error.InvalidLanePartition;
+    var next: usize = 0;
+    var idx: usize = 0;
+    while (idx < slices.len) : (idx += 1) {
+        if (slices[idx].c_start != next or
+            slices[idx].c_end <= slices[idx].c_start)
+        {
+            return error.InvalidLanePartition;
+        }
+        next = slices[idx].c_end;
+    }
+    if (next != num_corpora) return error.InvalidLanePartition;
+}
+
+fn compute_stem_seal(op: *const TrieInsertOp) [32]u8 {
+    var h = Sha3_256.init(.{});
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], op.corpus_id, .little);
+    std.mem.writeInt(u16, buf[2..4], op.shard_id, .little);
+    std.mem.writeInt(u16, buf[4..6], op.magic, .little);
+    std.mem.writeInt(u16, buf[6..8], op.prefix_depth, .little);
+    std.mem.writeInt(u32, buf[8..12], op.trie_epoch, .little);
+    std.mem.writeInt(u32, buf[12..16], op.postings, .little);
+    std.mem.writeInt(u64, buf[16..24], op.idx_grant, .little);
+    std.mem.writeInt(u64, buf[24..32], op.cache_dues, .little);
+    h.update("FLARE.375.TRIE.STEM.V1:");
+    h.update(&buf);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_insert_op(
+    c_idx: usize,
+    s_idx: usize,
+    round: u32,
+) TrieInsertOp {
+    const depth: u16 = @intCast(1 + ((c_idx + s_idx + round) % 12));
+    const post: u32 = @intCast(
+        64 + ((c_idx * 317 + s_idx * 179 + round * 97) % 7800),
+    );
+    const grant: u64 = 160 +
+        ((c_idx * 19 + s_idx * 11 + round * 5) % 341);
+    const dues: u64 = 80 +
+        ((c_idx * 11 + s_idx * 7 + round * 3) % 171);
+    var op: TrieInsertOp = .{
+        .corpus_id = @intCast(c_idx),
+        .shard_id = @intCast(s_idx),
+        .magic = trie_magic,
+        .prefix_depth = depth,
+        .trie_epoch = round + 1,
+        .postings = post,
+        .idx_grant = grant,
+        .cache_dues = dues,
+        .stem_seal = @splat(0),
+    };
+    op.stem_seal = compute_stem_seal(&op);
+    return op;
+}
+
+pub fn admit_insert_op(
+    desk: *CorpusDesk,
+    sh: *TrieShardState,
+    op: *const TrieInsertOp,
+) FlareTrieError!void {
+    if (op.corpus_id != desk.corpus_id or op.corpus_id != sh.corpus_id) {
+        return error.CorpusBoundaryViolation;
+    }
+    if (op.magic != trie_magic) {
+        return error.TrieMagicMismatch;
+    }
+    if (op.prefix_depth == 0 or op.prefix_depth > 12) {
+        return error.PrefixDepthOutOfBounds;
+    }
+    if (op.postings < 16 or op.postings > 8_192) {
+        return error.PostingsOutOfBounds;
+    }
+    if (op.trie_epoch <= sh.last_epoch) {
+        return error.TrieEpochRegression;
+    }
+    if (desk.idx_pool < op.idx_grant or sh.cache_bal < op.cache_dues) {
+        return error.InsufficientIndexPool;
+    }
+
+    const expected = compute_stem_seal(op);
+    if (!std.mem.eql(u8, &expected, &op.stem_seal)) {
+        return error.StemSealMismatch;
+    }
+
+    desk.idx_pool -= op.idx_grant;
+    sh.idx_bal += op.idx_grant;
+    sh.cache_bal -= op.cache_dues;
+    desk.cache_reserve += op.cache_dues;
+
+    // Commutative XOR-of-SHA3-256 trie fold into CorpusDesk.
+    var h = Sha3_256.init(.{});
+    var meta: [12]u8 = undefined;
+    std.mem.writeInt(u16, meta[0..2], op.corpus_id, .little);
+    std.mem.writeInt(u16, meta[2..4], op.shard_id, .little);
+    std.mem.writeInt(u32, meta[4..8], op.trie_epoch, .little);
+    std.mem.writeInt(u32, meta[8..12], op.postings, .little);
+    h.update("FLARE.375.TRIE.FOLD.V1:");
+    h.update(&meta);
+    h.update(&expected);
+    var leaf: [32]u8 = undefined;
+    h.final(&leaf);
+    for (&desk.trie_fold, leaf) |*lane, byte| lane.* ^= byte;
+
+    sh.last_epoch = op.trie_epoch;
+    sh.inserts_ok += 1;
+    sh.last_seal_hi = std.mem.readInt(u64, expected[0..8], .little);
+    desk.inserts_ok += 1;
+    desk.total_postings += op.postings;
+}
+
+pub fn run_corpus(
+    desk: *CorpusDesk,
+    shards: []TrieShardState,
+    c_idx: usize,
+    rounds: u32,
+    reverse: bool,
+) void {
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        var step: usize = 0;
+        while (step < shards_per_corpus) : (step += 1) {
+            const s = if (reverse) shards_per_corpus - 1 - step else step;
+            const op = make_insert_op(c_idx, s, r);
+            if ((s + r) % 5 == 0) {
+                var bad = op;
+                const mode = (c_idx + s + r) % 4;
+                if (mode == 0) {
+                    bad.magic = 0x0101;
+                } else if (mode == 1) {
+                    bad.prefix_depth = 19;
+                } else if (mode == 2) {
+                    bad.postings = 4;
+                } else {
+                    bad.stem_seal[0] ^= 0x33;
+                }
+                const res = admit_insert_op(desk, &shards[s], &bad);
+                assert(res == error.TrieMagicMismatch or
+                    res == error.PrefixDepthOutOfBounds or
+                    res == error.PostingsOutOfBounds or
+                    res == error.StemSealMismatch);
+                desk.guard_refusals += 1;
+                shards[s].guard_hits += 1;
+            }
+            admit_insert_op(desk, &shards[s], &op) catch unreachable;
+        }
+    }
+
+    var h = Sha3_256.init(.{});
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], desk.corpus_id, .little);
+    std.mem.writeInt(u16, buf[2..4], trie_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], desk.inserts_ok, .little);
+    std.mem.writeInt(u32, buf[8..12], desk.guard_refusals, .little);
+    std.mem.writeInt(u64, buf[12..20], desk.total_postings, .little);
+    std.mem.writeInt(u64, buf[20..28], desk.idx_pool, .little);
+    std.mem.writeInt(u64, buf[28..36], desk.cache_reserve, .little);
+    h.update("FLARE.375.TRIE.CORPUS.V1:");
+    h.update(&buf);
+    h.update(&desk.trie_fold);
+    h.final(&desk.corpus_root);
+}
+
+const WorkerCtx = struct {
+    desks: []CorpusDesk,
+    shards: []TrieShardState,
+    slice: WorkerSlice,
+    rounds: u32,
+    reverse: bool,
+};
+
+fn worker_entry(ctx: *WorkerCtx) void {
+    var c = ctx.slice.c_start;
+    while (c < ctx.slice.c_end) : (c += 1) {
+        const base = c * shards_per_corpus;
+        run_corpus(
+            &ctx.desks[c],
+            ctx.shards[base .. base + shards_per_corpus],
+            c,
+            ctx.rounds,
+            ctx.reverse,
+        );
+    }
+}
+
+pub const RunOutcome = struct {
+    inserts_ok: u64,
+    guard_refusals: u64,
+    total_postings: u64,
+    supply_sum: u64,
+    region_used: usize,
+    quorum: usize,
+    root: [32]u8,
+    sig: Ed25519.Signature,
+};
+
+fn init_world(
+    region: *Region,
+) struct { desks: []CorpusDesk, shards: []TrieShardState } {
+    const d_bytes = region.alloc(
+        @intCast(num_corpora * @sizeOf(CorpusDesk)),
+    ) catch unreachable;
+    const s_bytes = region.alloc(
+        @intCast(total_shards * @sizeOf(TrieShardState)),
+    ) catch unreachable;
+    const desks: []CorpusDesk = @alignCast(
+        std.mem.bytesAsSlice(CorpusDesk, d_bytes),
+    );
+    const shards: []TrieShardState = @alignCast(
+        std.mem.bytesAsSlice(TrieShardState, s_bytes),
+    );
+
+    var c: usize = 0;
+    while (c < num_corpora) : (c += 1) {
+        desks[c] = .{
+            .corpus_id = @intCast(c),
+            .pad = .{ 0, 0 },
+            .inserts_ok = 0,
+            .guard_refusals = 0,
+            .pad2 = 0,
+            .total_postings = 0,
+            .idx_pool = init_corp_idx,
+            .cache_reserve = init_corp_cache,
+            .trie_fold = @splat(0),
+            .corpus_root = @splat(0),
+        };
+        var s: usize = 0;
+        while (s < shards_per_corpus) : (s += 1) {
+            shards[c * shards_per_corpus + s] = .{
+                .idx_bal = init_shard_idx,
+                .cache_bal = init_shard_cache,
+                .last_epoch = 0,
+                .inserts_ok = 0,
+                .guard_hits = 0,
+                .corpus_id = @intCast(c),
+                .shard_id = @intCast(s),
+                .last_seal_hi = 0,
+            };
+        }
+    }
+    return .{ .desks = desks, .shards = shards };
+}
+
+pub fn execute_soak(
+    rounds: u32,
+    parallel: bool,
+    reverse: bool,
+    kp: Ed25519.KeyPair,
+) FlareTrieError!RunOutcome {
+    try validate_slices(&canonical_slices);
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+
+    if (parallel) {
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        var w: usize = 0;
+        while (w < num_workers) : (w += 1) {
+            ctxs[w] = .{
+                .desks = world.desks,
+                .shards = world.shards,
+                .slice = canonical_slices[w],
+                .rounds = rounds,
+                .reverse = reverse,
+            };
+            threads[w] = std.Thread.spawn(
+                .{},
+                worker_entry,
+                .{&ctxs[w]},
+            ) catch unreachable;
+        }
+        w = 0;
+        while (w < num_workers) : (w += 1) threads[w].join();
+    } else {
+        var c: usize = 0;
+        while (c < num_corpora) : (c += 1) {
+            const base = c * shards_per_corpus;
+            run_corpus(
+                &world.desks[c],
+                world.shards[base .. base + shards_per_corpus],
+                c,
+                rounds,
+                reverse,
+            );
+        }
+    }
+
+    var inserts_ok: u64 = 0;
+    var guard_ref: u64 = 0;
+    var post_sum: u64 = 0;
+    var idx_sum: u64 = 0;
+    var cache_sum: u64 = 0;
+    var quorum: usize = 0;
+
+    var gh = Sha3_256.init(.{});
+    gh.update("FLARE.375.TRIE.ROOT.V1:");
+    for (world.desks) |dk| {
+        inserts_ok += dk.inserts_ok;
+        guard_ref += dk.guard_refusals;
+        post_sum += dk.total_postings;
+        idx_sum += dk.idx_pool;
+        cache_sum += dk.cache_reserve;
+        gh.update(&dk.corpus_root);
+    }
+    for (world.shards) |sh| {
+        if (sh.inserts_ok == rounds) quorum += 1;
+        idx_sum += sh.idx_bal;
+        cache_sum += sh.cache_bal;
+    }
+
+    if (quorum != total_shards) return error.QuorumShortfall;
+    const supply_sum = idx_sum + cache_sum;
+    if (idx_sum != expected_idx or cache_sum != expected_cache or
+        supply_sum != total_supply or inserts_ok != total_shards * rounds)
+    {
+        return error.AccountingDrift;
+    }
+
+    var root: [32]u8 = undefined;
+    gh.final(&root);
+    const sig = kp.sign(&root, null) catch unreachable;
+    sig.verify(&root, kp.public_key) catch return error.InvalidReceiptSig;
+
+    return .{
+        .inserts_ok = inserts_ok,
+        .guard_refusals = guard_ref,
+        .total_postings = post_sum,
+        .supply_sum = supply_sum,
+        .region_used = region.used(),
+        .quorum = quorum,
+        .root = root,
+        .sig = sig,
+    };
+}
+
+fn expect_err(res: anytype, want: FlareTrieError) void {
+    if (res) |_| {
+        assert(false);
+    } else |err| {
+        assert(err == want);
+    }
+}
+
+pub fn prove_refusals(kp: Ed25519.KeyPair) u32 {
+    var storage: [region_cap]u8 align(16) = undefined;
+    var region = Region.init(&storage);
+    const world = init_world(&region);
+    var ref: u32 = 0;
+
+    // 1. CorpusBoundaryViolation
+    var t1 = make_insert_op(0, 0, 0);
+    t1.corpus_id = 4;
+    expect_err(
+        admit_insert_op(&world.desks[0], &world.shards[0], &t1),
+        error.CorpusBoundaryViolation,
+    );
+    ref += 1;
+
+    // 2. TrieMagicMismatch
+    var t2 = make_insert_op(0, 0, 0);
+    t2.magic = 0x8888;
+    expect_err(
+        admit_insert_op(&world.desks[0], &world.shards[0], &t2),
+        error.TrieMagicMismatch,
+    );
+    ref += 1;
+
+    // 3. PrefixDepthOutOfBounds
+    var t3 = make_insert_op(0, 0, 0);
+    t3.prefix_depth = 0;
+    expect_err(
+        admit_insert_op(&world.desks[0], &world.shards[0], &t3),
+        error.PrefixDepthOutOfBounds,
+    );
+    ref += 1;
+
+    // 4. InsufficientIndexPool
+    var t4 = make_insert_op(0, 0, 0);
+    t4.idx_grant = init_corp_idx + 1;
+    expect_err(
+        admit_insert_op(&world.desks[0], &world.shards[0], &t4),
+        error.InsufficientIndexPool,
+    );
+    ref += 1;
+
+    // 5. StemSealMismatch
+    var t5 = make_insert_op(0, 0, 0);
+    t5.stem_seal[0] ^= 0xff;
+    expect_err(
+        admit_insert_op(&world.desks[0], &world.shards[0], &t5),
+        error.StemSealMismatch,
+    );
+    ref += 1;
+
+    // 6. TrieEpochRegression
+    const t6 = make_insert_op(0, 0, 0);
+    admit_insert_op(&world.desks[0], &world.shards[0], &t6) catch unreachable;
+    expect_err(
+        admit_insert_op(&world.desks[0], &world.shards[0], &t6),
+        error.TrieEpochRegression,
+    );
+    ref += 1;
+
+    // 7. InvalidLanePartition
+    var bad_slices = canonical_slices;
+    bad_slices[0].c_end = 1;
+    expect_err(validate_slices(&bad_slices), error.InvalidLanePartition);
+    ref += 1;
+
+    // 8. InvalidReceiptSig
+    const msg = "FLARE.375.TRIE.TAMPER.CHECK";
+    var sig = kp.sign(msg, null) catch unreachable;
+    sig.r[0] ^= 0x80;
+    const vr: FlareTrieError!void = if (sig.verify(msg, kp.public_key))
+        {}
+    else |_|
+        error.InvalidReceiptSig;
+    expect_err(vr, error.InvalidReceiptSig);
+    ref += 1;
+
+    return ref;
+}
+
+fn hex_prefix8(digest: [32]u8, out: *[16]u8) void {
+    const hex = "0123456789abcdef";
+    var idx: usize = 0;
+    while (idx < 8) : (idx += 1) {
+        out[idx * 2] = hex[digest[idx] >> 4];
+        out[idx * 2 + 1] = hex[digest[idx] & 0x0f];
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    var rounds: u32 = default_rounds;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--rounds")) {
+        rounds = std.fmt.parseInt(u32, args[2], 10) catch {
+            print("REFUSED BadRounds arg={s}{c}", .{ args[2], nl });
+            return 1;
+        };
+        if (rounds == 0 or rounds > max_rounds) {
+            print("REFUSED RoundsOutOfBounds rounds={d}{c}", .{ rounds, nl });
+            return 1;
+        }
+    } else if (args.len != 1) {
+        print("REFUSED BadArgs{c}", .{nl});
+        return 1;
+    }
+
+    var seed: [32]u8 = @splat(0);
+    Sha3_256.hash("FLARE.375.TRIE.KEY.V1", &seed, .{});
+    const kp = Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+
+    const par_fwd = try execute_soak(rounds, true, false, kp);
+    const par_rev = try execute_soak(rounds, true, true, kp);
+    const ser_fwd = try execute_soak(rounds, false, false, kp);
+
+    if (!std.mem.eql(u8, &par_fwd.root, &par_rev.root) or
+        !std.mem.eql(u8, &par_fwd.root, &ser_fwd.root))
+    {
+        return error.OrderConvergenceDrift;
+    }
+    const refusals = prove_refusals(kp);
+    assert(refusals == 8);
+
+    var rhex: [16]u8 = undefined;
+    hex_prefix8(par_fwd.root, &rhex);
+    print(
+        "GREEN: flare_375_trie_soak -- 375 shards (15x25), 8 workers, " ++
+            "{d} rounds, {d} inserts ({d} post, supply={d} drift=0, {d} " ++
+            "guard-ref), fwd==rev, quorum={d}/375, Tally Region {d}/{d} " ++
+            "B, ed25519+sha3={s}, {d} refusals.{c}",
+        .{
+            rounds,
+            par_fwd.inserts_ok,
+            par_fwd.total_postings,
+            par_fwd.supply_sum,
+            par_fwd.guard_refusals,
+            par_fwd.quorum,
+            par_fwd.region_used,
+            region_cap,
+            rhex[0..],
+            refusals,
+            nl,
+        },
+    );
+    return 0;
+}

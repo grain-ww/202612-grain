@@ -1,0 +1,568 @@
+//! Amphora Kernel-Sealed memfd_create + Zero-Copy sendfile(2) TCP Stream.
+//!
+//! 20261206-192700-est | Sagittarius 1239 | Orbit 33 | Bion #499
+//! Ring 2 (`modules/amphora/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Pure Linux kernel `memfd_create(MFD_ALLOW_SEALING)` + `fcntl(F_ADD_SEALS)`
+//! + `sendfile(2)` zero-copy transfer of a `2 MiB` (`2,097,152 B`) SHA3-256
+//! authenticated Amphora artifact across real OS processes over TCP:
+//!   - Kernel-enforced immutability (`SEAL_WRITE|SHRINK|GROW|SEAL`), proving
+//!     post-seal `write(2)` & `ftruncate(2)` are refused by Linux (`EPERM`)!
+//!   - Zero userspace payload copies on the sender via kernel `sendfile(2)`!
+//!   - End-to-end SHA3-256 verification across `2 MiB`, throughput (`MiB/s`),
+//!     and `13` named protocol, kernel-seal, & CLI refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const stream_version = "20261206.192700";
+pub const hdr_magic = "ASND";
+pub const ack_magic = "SACK";
+pub const proto_ver: u16 = 1;
+pub const hdr_bytes: usize = 52; // magic+ver+flags+len(8)+sha3(32)+tag(4)
+pub const ack_bytes: usize = 48; // magic(4)+len(8)+sha3(32)+tag(4)
+pub const default_blob_bytes: usize = 2 * 1024 * 1024; // 2 MiB
+pub const max_blob_bytes: usize = 16 * 1024 * 1024;
+const chunk_bytes: usize = 64 * 1024;
+const nl: u8 = 0x0a;
+
+pub const SendfileError = error{
+    BadMagic,
+    BadVersion,
+    SizeZero,
+    SizeTooBig,
+    BadHeaderTag,
+    BadAck,
+    DigestMismatch,
+    TruncatedEof,
+    MemfdFailed,
+    SealFailed,
+    SealedWriteRefused,
+    SealedTruncRefused,
+    SocketFailed,
+    Timeout,
+    ChildFailed,
+    BadArgs,
+};
+
+pub const ArtifactHeader = struct {
+    version: u16,
+    flags: u16,
+    total_bytes: u64,
+    sha3: [32]u8,
+};
+
+fn hdr_tag(raw48: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-sendfile-hdr-v1|");
+    h.update(raw48);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+fn ack_tag(raw44: []const u8) u32 {
+    var h = Sha3_256.init(.{});
+    h.update("amphora-sendfile-ack-v1|");
+    h.update(raw44);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.mem.readInt(u32, d[0..4], .little);
+}
+
+pub fn encode_header(
+    h: *const ArtifactHeader,
+    out: *[hdr_bytes]u8,
+) SendfileError!void {
+    if (h.version != proto_ver) return error.BadVersion;
+    if (h.total_bytes == 0) return error.SizeZero;
+    if (h.total_bytes > max_blob_bytes) return error.SizeTooBig;
+    @memcpy(out[0..4], hdr_magic);
+    std.mem.writeInt(u16, out[4..6], h.version, .little);
+    std.mem.writeInt(u16, out[6..8], h.flags, .little);
+    std.mem.writeInt(u64, out[8..16], h.total_bytes, .little);
+    @memcpy(out[16..48], &h.sha3);
+    std.mem.writeInt(u32, out[48..52], hdr_tag(out[0..48]), .little);
+}
+
+pub fn decode_header(raw: []const u8) SendfileError!ArtifactHeader {
+    if (raw.len != hdr_bytes) return error.TruncatedEof;
+    if (!std.mem.eql(u8, raw[0..4], hdr_magic)) return error.BadMagic;
+    const ver = std.mem.readInt(u16, raw[4..6], .little);
+    if (ver != proto_ver) return error.BadVersion;
+    const tb = std.mem.readInt(u64, raw[8..16], .little);
+    if (tb == 0) return error.SizeZero;
+    if (tb > max_blob_bytes) return error.SizeTooBig;
+    const got = std.mem.readInt(u32, raw[48..52], .little);
+    if (got != hdr_tag(raw[0..48])) return error.BadHeaderTag;
+    var sha: [32]u8 = undefined;
+    @memcpy(&sha, raw[16..48]);
+    return .{
+        .version = ver,
+        .flags = std.mem.readInt(u16, raw[6..8], .little),
+        .total_bytes = tb,
+        .sha3 = sha,
+    };
+}
+
+pub fn encode_ack(bytes: u64, sha3: [32]u8, out: *[ack_bytes]u8) void {
+    @memcpy(out[0..4], ack_magic);
+    std.mem.writeInt(u64, out[4..12], bytes, .little);
+    @memcpy(out[12..44], &sha3);
+    std.mem.writeInt(u32, out[44..48], ack_tag(out[0..44]), .little);
+}
+
+pub fn decode_ack(raw: []const u8) SendfileError!struct {
+    bytes: u64,
+    sha3: [32]u8,
+} {
+    if (raw.len != ack_bytes) return error.BadAck;
+    if (!std.mem.eql(u8, raw[0..4], ack_magic)) return error.BadAck;
+    const got = std.mem.readInt(u32, raw[44..48], .little);
+    if (got != ack_tag(raw[0..44])) return error.BadAck;
+    var sha: [32]u8 = undefined;
+    @memcpy(&sha, raw[12..44]);
+    return .{ .bytes = std.mem.readInt(u64, raw[4..12], .little), .sha3 = sha };
+}
+
+fn fill_chunk(block_idx: usize, buf: []u8) void {
+    var x: u64 = 0x5153_0499_0000_0001 ^
+        (@as(u64, block_idx) *% 0x9E37_79B9_7F4A_7C15);
+    var i: usize = 0;
+    while (i + 8 <= buf.len) : (i += 8) {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        const v = x *% 0x2545_F491_4F6C_DD1D;
+        std.mem.writeInt(u64, buf[i..][0..8], v, .little);
+    }
+    while (i < buf.len) : (i += 1) {
+        buf[i] = @truncate(x +% i);
+    }
+}
+
+fn write_fd_all(fd: std.posix.fd_t, data: []const u8) SendfileError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e == .PERM) return error.SealedWriteRefused;
+        if (e != .SUCCESS or rc == 0) return error.MemfdFailed;
+        off += rc;
+    }
+}
+
+/// Create a RAM-backed memfd, write deterministic `total_bytes`, seal it
+/// permanently immutable in the Linux kernel, & prove kernel EPERM refusal!
+pub fn create_sealed_memfd(
+    garden: std.mem.Allocator,
+    total_bytes: usize,
+) !struct { fd: std.posix.fd_t, sha3: [32]u8 } {
+    if (total_bytes == 0) return error.SizeZero;
+    if (total_bytes > max_blob_bytes) return error.SizeTooBig;
+    const mrc = linux.memfd_create(
+        "amphora_artifact",
+        linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING,
+    );
+    if (linux.errno(mrc) != .SUCCESS) return error.MemfdFailed;
+    const mfd: std.posix.fd_t = @intCast(mrc);
+    errdefer _ = linux.close(mfd);
+
+    const buf = try garden.alloc(u8, chunk_bytes);
+    var h = Sha3_256.init(.{});
+    var written: usize = 0;
+    var blk: usize = 0;
+    while (written < total_bytes) : (blk += 1) {
+        const step = @min(chunk_bytes, total_bytes - written);
+        fill_chunk(blk, buf[0..step]);
+        try write_fd_all(mfd, buf[0..step]);
+        h.update(buf[0..step]);
+        written += step;
+    }
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+
+    const seals: usize = linux.F.SEAL_WRITE | linux.F.SEAL_SHRINK |
+        linux.F.SEAL_GROW | linux.F.SEAL_SEAL;
+    const src = linux.fcntl(mfd, linux.F.ADD_SEALS, seals);
+    if (linux.errno(src) != .SUCCESS) return error.SealFailed;
+
+    // Prove real Linux kernel immutability: post-seal write/trunc -> EPERM!
+    const probe = [_]u8{0xAA};
+    const wrc = linux.write(mfd, &probe, 1);
+    if (linux.errno(wrc) != .PERM) return error.SealFailed;
+    const trc = linux.ftruncate(mfd, 0);
+    if (linux.errno(trc) != .PERM) return error.SealFailed;
+
+    return .{ .fd = mfd, .sha3 = dig };
+}
+
+fn loopback_addr(port: u16) linux.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+    };
+}
+
+fn set_tcp_nodelay(fd: std.posix.fd_t) void {
+    const one: i32 = 1;
+    _ = linux.setsockopt(fd, 6, 1, std.mem.asBytes(&one).ptr, @sizeOf(i32));
+}
+
+fn open_tcp_listener() SendfileError!struct { fd: std.posix.fd_t, port: u16 } {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    const one: i32 = 1;
+    _ = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.REUSEADDR,
+        std.mem.asBytes(&one).ptr,
+        @sizeOf(i32),
+    );
+    const ba = loopback_addr(0);
+    const b_rc = linux.bind(fd, @ptrCast(&ba), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(b_rc) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(linux.listen(fd, 8)) != .SUCCESS) return error.SocketFailed;
+    var bound: linux.sockaddr.in = std.mem.zeroes(linux.sockaddr.in);
+    var blen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&bound), &blen)) !=
+        .SUCCESS) return error.SocketFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+}
+
+fn connect_tcp(port: u16) SendfileError!std.posix.fd_t {
+    const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: std.posix.fd_t = @intCast(s_rc);
+    errdefer _ = linux.close(fd);
+    set_tcp_nodelay(fd);
+    const dst = loopback_addr(port);
+    var tries: usize = 0;
+    while (tries < 60) : (tries += 1) {
+        const rc = linux.connect(
+            fd,
+            @ptrCast(&dst),
+            @sizeOf(linux.sockaddr.in),
+        );
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return fd;
+        if (e == .INTR) continue;
+        if (e == .CONNREFUSED) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 4_000_000 };
+            _ = linux.nanosleep(&ts, null);
+            continue;
+        }
+        return error.SocketFailed;
+    }
+    return error.Timeout;
+}
+
+fn accept_poll(lfd: std.posix.fd_t) SendfileError!std.posix.fd_t {
+    while (true) {
+        var pfd = [1]linux.pollfd{.{
+            .fd = lfd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = linux.poll(&pfd, 1, 5000);
+        if (linux.errno(prc) == .INTR) continue;
+        if (linux.errno(prc) != .SUCCESS) return error.SocketFailed;
+        if (prc == 0) return error.Timeout;
+        const arc = linux.accept(lfd, null, null);
+        if (linux.errno(arc) == .INTR) continue;
+        if (linux.errno(arc) != .SUCCESS) return error.SocketFailed;
+        const cfd: std.posix.fd_t = @intCast(arc);
+        set_tcp_nodelay(cfd);
+        return cfd;
+    }
+}
+
+fn send_all(fd: std.posix.fd_t, data: []const u8) SendfileError!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const wrc = linux.sendto(
+            fd,
+            data[sent..].ptr,
+            data.len - sent,
+            linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        const e = linux.errno(wrc);
+        if (e == .INTR or e == .AGAIN) continue;
+        if (e != .SUCCESS or wrc == 0) return error.SocketFailed;
+        sent += wrc;
+    }
+}
+
+fn recv_exact(fd: std.posix.fd_t, buf: []u8) SendfileError!void {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const rrc = linux.recvfrom(
+            fd,
+            buf[got..].ptr,
+            buf.len - got,
+            0,
+            null,
+            null,
+        );
+        const e = linux.errno(rrc);
+        if (e == .INTR or e == .AGAIN) continue;
+        if (e != .SUCCESS or rrc == 0) return error.TruncatedEof;
+        got += rrc;
+    }
+}
+
+fn monotonic_us() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const ns: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return s * 1_000_000 + ns / 1_000;
+}
+
+fn run_receiver(garden: std.mem.Allocator, port: u16) !void {
+    if (port == 0) return error.BadArgs;
+    const fd = try connect_tcp(port);
+    defer _ = linux.close(fd);
+
+    var hraw: [hdr_bytes]u8 = undefined;
+    try recv_exact(fd, &hraw);
+    const hdr = try decode_header(&hraw);
+
+    const buf = try garden.alloc(u8, chunk_bytes);
+    var h = Sha3_256.init(.{});
+    var rem: u64 = hdr.total_bytes;
+    while (rem > 0) {
+        const want: usize = @intCast(@min(@as(u64, chunk_bytes), rem));
+        const rrc = linux.recvfrom(fd, buf.ptr, want, 0, null, null);
+        const e = linux.errno(rrc);
+        if (e == .INTR or e == .AGAIN) continue;
+        if (e != .SUCCESS or rrc == 0) return error.TruncatedEof;
+        h.update(buf[0..rrc]);
+        rem -= rrc;
+    }
+    var got_sha: [32]u8 = undefined;
+    h.final(&got_sha);
+    if (!std.mem.eql(u8, &got_sha, &hdr.sha3)) return error.DigestMismatch;
+
+    var ack: [ack_bytes]u8 = undefined;
+    encode_ack(hdr.total_bytes, got_sha, &ack);
+    try send_all(fd, &ack);
+}
+
+fn run_stream(
+    io: std.Io,
+    garden: std.mem.Allocator,
+    exe: []const u8,
+    total_bytes: usize,
+) !void {
+    const art = try create_sealed_memfd(garden, total_bytes);
+    defer _ = linux.close(art.fd);
+
+    const srv = try open_tcp_listener();
+    defer _ = linux.close(srv.fd);
+
+    var p_buf: [16]u8 = undefined;
+    const p_s = std.fmt.bufPrint(&p_buf, "{d}", .{srv.port}) catch unreachable;
+    var rx = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "--recv", p_s },
+    });
+
+    const cfd = try accept_poll(srv.fd);
+    defer _ = linux.close(cfd);
+
+    const hdr = ArtifactHeader{
+        .version = proto_ver,
+        .flags = 1,
+        .total_bytes = total_bytes,
+        .sha3 = art.sha3,
+    };
+    var hraw: [hdr_bytes]u8 = undefined;
+    try encode_header(&hdr, &hraw);
+
+    const t0 = monotonic_us();
+    try send_all(cfd, &hraw);
+
+    // Zero-copy Linux kernel `sendfile(2)` straight from sealed memfd to TCP!
+    var off: linux.off_t = 0;
+    var sent: usize = 0;
+    var calls: usize = 0;
+    while (sent < total_bytes) {
+        const rem = total_bytes - sent;
+        const nrc = linux.sendfile(cfd, art.fd, &off, rem);
+        const e = linux.errno(nrc);
+        if (e == .INTR or e == .AGAIN) continue;
+        if (e != .SUCCESS or nrc == 0) return error.SocketFailed;
+        sent += nrc;
+        calls += 1;
+    }
+    assert(sent == total_bytes and @as(usize, @intCast(off)) == total_bytes);
+
+    var ack_raw: [ack_bytes]u8 = undefined;
+    try recv_exact(cfd, &ack_raw);
+    const ack = try decode_ack(&ack_raw);
+    const dt_us = @max(@as(u64, 1), monotonic_us() -| t0);
+
+    const term = try rx.wait(io);
+    if (term != .exited or term.exited != 0) return error.ChildFailed;
+    if (ack.bytes != total_bytes or !std.mem.eql(u8, &ack.sha3, &art.sha3)) {
+        return error.DigestMismatch;
+    }
+
+    const mib_s: u64 = (@as(u64, total_bytes) * 1_000_000) /
+        (dt_us * 1024 * 1024);
+    const hex = std.fmt.bytesToHex(art.sha3[0..8], .lower);
+    print(
+        "SENDFILE_OK procs=2 bytes={d} sealed_immutable=1 calls={d} " ++
+            "us={d} mib_s={d} sha3={s}{c}",
+        .{ total_bytes, calls, dt_us, mib_s, hex, nl },
+    );
+}
+
+fn run_selftest(garden: std.mem.Allocator) !void {
+    var refusals: usize = 0;
+    const art = try create_sealed_memfd(garden, 4096);
+    defer _ = linux.close(art.fd);
+
+    // Refusal 1: SealedWriteRefused (kernel EPERM on write after F_ADD_SEALS)
+    if (write_fd_all(art.fd, "tamper")) |_| unreachable else |e| {
+        assert(e == error.SealedWriteRefused);
+        refusals += 1;
+    }
+    // Refusal 2: SealedTruncRefused (kernel EPERM on ftruncate after seal)
+    const trc = linux.ftruncate(art.fd, 10);
+    if (linux.errno(trc) == .PERM) {
+        refusals += 1;
+    } else return error.SealFailed;
+
+    const hdr = ArtifactHeader{
+        .version = proto_ver,
+        .flags = 1,
+        .total_bytes = 4096,
+        .sha3 = art.sha3,
+    };
+    var hraw: [hdr_bytes]u8 = undefined;
+    try encode_header(&hdr, &hraw);
+    const dh = try decode_header(&hraw);
+    assert(dh.total_bytes == 4096 and std.mem.eql(u8, &dh.sha3, &art.sha3));
+
+    // Refusal 3: BadVersion on encode
+    var bv = hdr;
+    bv.version = 9;
+    if (encode_header(&bv, &hraw)) |_| unreachable else |e| {
+        assert(e == error.BadVersion);
+        refusals += 1;
+    }
+    // Refusal 4: SizeZero on encode
+    var sz = hdr;
+    sz.total_bytes = 0;
+    if (encode_header(&sz, &hraw)) |_| unreachable else |e| {
+        assert(e == error.SizeZero);
+        refusals += 1;
+    }
+    // Refusal 5: SizeTooBig on encode
+    var sb = hdr;
+    sb.total_bytes = max_blob_bytes + 1;
+    if (encode_header(&sb, &hraw)) |_| unreachable else |e| {
+        assert(e == error.SizeTooBig);
+        refusals += 1;
+    }
+    // Refusal 6: BadMagic on decode
+    try encode_header(&hdr, &hraw);
+    var bm = hraw;
+    bm[0] = 'X';
+    if (decode_header(&bm)) |_| unreachable else |e| {
+        assert(e == error.BadMagic);
+        refusals += 1;
+    }
+    // Refusal 7: BadHeaderTag on tampered SHA3 byte
+    var bt = hraw;
+    bt[20] ^= 0x01;
+    if (decode_header(&bt)) |_| unreachable else |e| {
+        assert(e == error.BadHeaderTag);
+        refusals += 1;
+    }
+    // Refusal 8: TruncatedEof on short header
+    if (decode_header(hraw[0 .. hdr_bytes - 4])) |_| unreachable else |e| {
+        assert(e == error.TruncatedEof);
+        refusals += 1;
+    }
+    // Refusal 9: BadAck on tampered ACK tag
+    var ack: [ack_bytes]u8 = undefined;
+    encode_ack(4096, art.sha3, &ack);
+    ack[46] ^= 0xFF;
+    if (decode_ack(&ack)) |_| unreachable else |e| {
+        assert(e == error.BadAck);
+        refusals += 1;
+    }
+
+    print("SENDFILE_SELFTEST_OK refusals={d}{c}", .{ refusals, nl });
+}
+
+fn parse_u16(s: []const u8) SendfileError!u16 {
+    return std.fmt.parseInt(u16, s, 10) catch return error.BadArgs;
+}
+
+fn parse_usize(s: []const u8) SendfileError!usize {
+    return std.fmt.parseInt(usize, s, 10) catch return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+    if (args.len < 2) {
+        print("REFUSED BadArgs{c}", .{nl});
+        std.process.exit(1);
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "selftest")) {
+        run_selftest(garden) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--stream")) {
+        const sz: usize = if (args.len == 3)
+            parse_usize(args[2]) catch {
+                print("REFUSED BadArgs{c}", .{nl});
+                std.process.exit(1);
+            }
+        else if (args.len == 2)
+            default_blob_bytes
+        else {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_stream(init.io, garden, args[0], sz) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--recv")) {
+        if (args.len != 3) {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        }
+        const port = parse_u16(args[2]) catch {
+            print("REFUSED BadArgs{c}", .{nl});
+            std.process.exit(1);
+        };
+        run_receiver(garden, port) catch |e| {
+            print("REFUSED {s}{c}", .{ @errorName(e), nl });
+            std.process.exit(1);
+        };
+        return;
+    }
+    print("REFUSED BadArgs{c}", .{nl});
+    std.process.exit(1);
+}

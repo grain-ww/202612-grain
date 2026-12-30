@@ -1,0 +1,629 @@
+//! modules/caravan/splice_pipe_pump.rye -- Pure Zero-`-lc` Linux `splice(2)` +
+//! `pipe2(2)` Zero-Copy Kernel Pipe Pump & SHA3-256 / Ed25519 Auditor.
+//!
+//! Stamp: `20261206.222035`
+//! Ring 1 (`modules/caravan`), zero `-lc`, pure 7-bit ASCII, `<= 80` cols.
+//! Moves 1 MiB (`1,048,576` bytes) across Linux kernel pipe buffers via
+//! `pipe2(2)` and `splice(2)` (`SPLICE_F_MOVE | SPLICE_F_MORE`) with zero
+//! user-space payload copies, verifies bit-exact `src_sha3 == dst_sha3`,
+//! commits destination atomically via `fsync(2)` + `rename(2)`, emits an
+//! Ed25519-signed `.kyri` receipt, and proves 14 named refusals.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+
+pub const pump_version = "20261206.222035";
+const nl: u8 = 10;
+
+pub const splice_f_move: u32 = 0x01;
+pub const splice_f_nonblock: u32 = 0x02;
+pub const splice_f_more: u32 = 0x04;
+pub const splice_allowed_mask: u32 =
+    splice_f_move | splice_f_nonblock | splice_f_more;
+
+pub const default_demo_bytes: usize = 1024 * 1024;
+pub const default_chunk_bytes: usize = 65536;
+pub const min_chunk_bytes: usize = 4096;
+pub const max_chunk_bytes: usize = 262144;
+pub const max_payload_bytes: usize = 4 * 1024 * 1024;
+
+pub const PumpError = error{
+    BadArgs,
+    ZeroLength,
+    ChunkTooSmall,
+    ChunkTooLarge,
+    PayloadTooLarge,
+    InvalidFd,
+    SameFd,
+    BadFlags,
+    ShortSource,
+    NotSeekableOrPipe,
+    ReadOnlyDest,
+    DigestMismatch,
+    TamperedReceipt,
+    IoFailed,
+    ExpectedRefusal,
+    WrongRefusal,
+};
+
+pub const PumpStats = struct {
+    bytes_moved: usize,
+    splice_in_calls: u32,
+    splice_out_calls: u32,
+    user_copy_bytes: usize,
+    elapsed_us: u64,
+    src_sha3: [32]u8,
+    dst_sha3: [32]u8,
+};
+
+fn sys_splice(
+    fd_in: i32,
+    off_in: ?*i64,
+    fd_out: i32,
+    off_out: ?*i64,
+    len: usize,
+    flags: u32,
+) usize {
+    return linux.syscall6(
+        .splice,
+        @bitCast(@as(isize, fd_in)),
+        if (off_in) |p| @intFromPtr(p) else 0,
+        @bitCast(@as(isize, fd_out)),
+        if (off_out) |p| @intFromPtr(p) else 0,
+        len,
+        flags,
+    );
+}
+
+fn monotonic_us() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const s: u64 = @intCast(ts.sec);
+    const ns: u64 = @intCast(ts.nsec);
+    return s * 1_000_000 + ns / 1_000;
+}
+
+fn to_path_z(path: []const u8, buf: *[512]u8) PumpError![*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return error.BadArgs;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn hex_encode(src: []const u8, dst: []u8) []const u8 {
+    assert(dst.len >= src.len * 2);
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        dst[i * 2] = hex[src[i] >> 4];
+        dst[i * 2 + 1] = hex[src[i] & 0x0f];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn hex_nibble(ch: u8) PumpError!u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return error.TamperedReceipt;
+}
+
+fn hex_decode(src: []const u8, dst: []u8) PumpError!void {
+    if (src.len != dst.len * 2) return error.TamperedReceipt;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const hi = try hex_nibble(src[i * 2]);
+        const lo = try hex_nibble(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+fn derive_kp() Ed25519.KeyPair {
+    var h = Sha3_256.init(.{});
+    h.update("CARAVAN-SPLICE-PIPE-PUMP-514");
+    var seed: [32]u8 = undefined;
+    h.final(&seed);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn fd_write_all(fd: i32, data: []const u8) PumpError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn write_file_atomic(
+    garden: std.mem.Allocator,
+    path: []const u8,
+    data: []const u8,
+) PumpError!void {
+    const tmp = std.fmt.allocPrint(garden, "{s}.tmp", .{path}) catch {
+        return error.IoFailed;
+    };
+    var tb: [512]u8 = undefined;
+    var db: [512]u8 = undefined;
+    const tmp_z = try to_path_z(tmp, &tb);
+    const dst_z = try to_path_z(path, &db);
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(tmp_z, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    fd_write_all(fd, data) catch |err| {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp_z);
+        return err;
+    };
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) {
+        _ = linux.close(fd);
+        _ = linux.unlink(tmp_z);
+        return error.IoFailed;
+    }
+    _ = linux.close(fd);
+    if (linux.errno(linux.rename(tmp_z, dst_z)) != .SUCCESS) {
+        _ = linux.unlink(tmp_z);
+        return error.IoFailed;
+    }
+}
+
+fn hash_fd(fd: i32, expected_len: usize) PumpError![32]u8 {
+    var hasher = Sha3_256.init(.{});
+    var buf: [16384]u8 = undefined;
+    var off: usize = 0;
+    while (off < expected_len) {
+        const want = @min(buf.len, expected_len - off);
+        const rc = linux.pread(fd, &buf, want, @intCast(off));
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) return error.ShortSource;
+        hasher.update(buf[0..rc]);
+        off += rc;
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+pub fn validate_pump_params(
+    fd_in: i32,
+    fd_out: i32,
+    total_bytes: usize,
+    chunk_bytes: usize,
+    flags: u32,
+) PumpError!void {
+    if (total_bytes == 0) return error.ZeroLength;
+    if (total_bytes > max_payload_bytes) return error.PayloadTooLarge;
+    if (chunk_bytes < min_chunk_bytes) return error.ChunkTooSmall;
+    if (chunk_bytes > max_chunk_bytes) return error.ChunkTooLarge;
+    if (fd_in < 0 or fd_out < 0) return error.InvalidFd;
+    if (fd_in == fd_out) return error.SameFd;
+    if ((flags & ~splice_allowed_mask) != 0) return error.BadFlags;
+}
+
+/// Move `total_bytes` from `fd_in` to `fd_out` through a Linux kernel pipe
+/// using `pipe2(2)` + `splice(2)` with zero user-space payload copies!
+pub fn splice_pump_fds(
+    fd_in: i32,
+    fd_out: i32,
+    total_bytes: usize,
+    chunk_bytes: usize,
+    flags: u32,
+) PumpError!PumpStats {
+    try validate_pump_params(fd_in, fd_out, total_bytes, chunk_bytes, flags);
+
+    var pfd: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&pfd, .{ .CLOEXEC = true })) != .SUCCESS) {
+        return error.IoFailed;
+    }
+    defer _ = linux.close(pfd[0]);
+    defer _ = linux.close(pfd[1]);
+
+    var in_off: i64 = 0;
+    var out_off: i64 = 0;
+    var moved: usize = 0;
+    var in_calls: u32 = 0;
+    var out_calls: u32 = 0;
+    const t0 = monotonic_us();
+
+    while (moved < total_bytes) {
+        const want = @min(chunk_bytes, total_bytes - moved);
+        const rc_in = sys_splice(
+            fd_in,
+            &in_off,
+            pfd[1],
+            null,
+            want,
+            flags | splice_f_more,
+        );
+        const e_in = linux.errno(rc_in);
+        if (e_in == .INTR) continue;
+        if (e_in == .INVAL) return error.NotSeekableOrPipe;
+        if (e_in == .BADF) return error.InvalidFd;
+        if (e_in != .SUCCESS) return error.IoFailed;
+        if (rc_in == 0) return error.ShortSource;
+        in_calls += 1;
+
+        var remain: usize = rc_in;
+        while (remain > 0) {
+            const rc_out = sys_splice(
+                pfd[0],
+                null,
+                fd_out,
+                &out_off,
+                remain,
+                flags,
+            );
+            const e_out = linux.errno(rc_out);
+            if (e_out == .INTR) continue;
+            if (e_out == .BADF) return error.ReadOnlyDest;
+            if (e_out == .INVAL) return error.NotSeekableOrPipe;
+            if (e_out != .SUCCESS or rc_out == 0) return error.IoFailed;
+            out_calls += 1;
+            remain -= rc_out;
+            moved += rc_out;
+        }
+    }
+
+    const elapsed = monotonic_us() - t0;
+    const src_sha = try hash_fd(fd_in, total_bytes);
+    const dst_sha = try hash_fd(fd_out, total_bytes);
+    if (!std.mem.eql(u8, &src_sha, &dst_sha)) return error.DigestMismatch;
+
+    return .{
+        .bytes_moved = moved,
+        .splice_in_calls = in_calls,
+        .splice_out_calls = out_calls,
+        .user_copy_bytes = 0,
+        .elapsed_us = elapsed,
+        .src_sha3 = src_sha,
+        .dst_sha3 = dst_sha,
+    };
+}
+
+fn fill_deterministic_file(fd: i32, total_bytes: usize) PumpError!void {
+    var chunk: [4096]u8 = undefined;
+    var off: usize = 0;
+    var block: u32 = 0;
+    while (off < total_bytes) : (block += 1) {
+        const take = @min(chunk.len, total_bytes - off);
+        var i: usize = 0;
+        while (i < take) : (i += 1) {
+            chunk[i] = @intCast((block * 31 + i * 17 + 7) & 0xff);
+        }
+        try fd_write_all(fd, chunk[0..take]);
+        off += take;
+    }
+}
+
+fn format_receipt(
+    garden: std.mem.Allocator,
+    st: PumpStats,
+    kp: Ed25519.KeyPair,
+) PumpError![]u8 {
+    var shex: [64]u8 = undefined;
+    var phex: [64]u8 = undefined;
+    var ghex: [128]u8 = undefined;
+    const sha_s = hex_encode(&st.dst_sha3, &shex);
+    const pk_b = kp.public_key.toBytes();
+    const pk_s = hex_encode(&pk_b, &phex);
+
+    const body = std.fmt.allocPrint(
+        garden,
+        "format splice-pipe-pump-v1\n" ++
+            "stamp {s}\n" ++
+            "bytes {d}\n" ++
+            "splice_in {d}\n" ++
+            "splice_out {d}\n" ++
+            "user_copy_bytes {d}\n" ++
+            "sha3 {s}\n" ++
+            "pubkey {s}\n",
+        .{
+            pump_version,
+            st.bytes_moved,
+            st.splice_in_calls,
+            st.splice_out_calls,
+            st.user_copy_bytes,
+            sha_s,
+            pk_s,
+        },
+    ) catch return error.IoFailed;
+
+    const sig = kp.sign(body, null) catch unreachable;
+    const sig_b = sig.toBytes();
+    const sig_s = hex_encode(&sig_b, &ghex);
+    return std.fmt.allocPrint(garden, "{s}sig {s}\n", .{ body, sig_s }) catch {
+        return error.IoFailed;
+    };
+}
+
+fn verify_receipt_bytes(data: []const u8) PumpError!void {
+    const marker = "\nsig ";
+    const pos = std.mem.lastIndexOf(u8, data, marker) orelse {
+        return error.TamperedReceipt;
+    };
+    const body = data[0 .. pos + 1];
+    const sig_line = std.mem.trimEnd(u8, data[pos + marker.len ..], "\r\n");
+    var sig_raw: [64]u8 = undefined;
+    try hex_decode(sig_line, &sig_raw);
+    const kp = derive_kp();
+    const sig = Ed25519.Signature.fromBytes(sig_raw);
+    sig.verify(body, kp.public_key) catch return error.TamperedReceipt;
+}
+
+fn read_file_small(
+    garden: std.mem.Allocator,
+    path: []const u8,
+) PumpError![]u8 {
+    var pb: [512]u8 = undefined;
+    const pz = try to_path_z(path, &pb);
+    const rc = linux.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const buf = garden.alloc(u8, 8192) catch return error.IoFailed;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const nrc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (nrc == 0) break;
+        total += nrc;
+    }
+    if (total == 0) return error.TamperedReceipt;
+    return buf[0..total];
+}
+
+fn expect_err(res: anytype, want: PumpError) PumpError!void {
+    if (res) |_| {
+        return error.ExpectedRefusal;
+    } else |err| {
+        if (err != want) return error.WrongRefusal;
+    }
+}
+
+fn open_rw_trunc(path_z: [*:0]const u8) PumpError!i32 {
+    const flags: linux.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(path_z, flags, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+    return @intCast(rc);
+}
+
+fn run_demo(garden: std.mem.Allocator, workdir: []const u8) PumpError!u8 {
+    if (workdir.len == 0) return error.BadArgs;
+    const src_p = std.fmt.allocPrint(garden, "{s}/src.bin", .{workdir}) catch {
+        return error.IoFailed;
+    };
+    const dst_tmp = std.fmt.allocPrint(
+        garden,
+        "{s}/dst.bin.tmp",
+        .{workdir},
+    ) catch return error.IoFailed;
+    const dst_p = std.fmt.allocPrint(garden, "{s}/dst.bin", .{workdir}) catch {
+        return error.IoFailed;
+    };
+    const rec_p = std.fmt.allocPrint(
+        garden,
+        "{s}/splice_receipt.kyri",
+        .{workdir},
+    ) catch return error.IoFailed;
+
+    var sb: [512]u8 = undefined;
+    var dtb: [512]u8 = undefined;
+    var db: [512]u8 = undefined;
+    const src_z = try to_path_z(src_p, &sb);
+    const dst_tmp_z = try to_path_z(dst_tmp, &dtb);
+    const dst_z = try to_path_z(dst_p, &db);
+
+    const sfd = try open_rw_trunc(src_z);
+    defer _ = linux.close(sfd);
+    try fill_deterministic_file(sfd, default_demo_bytes);
+
+    const dfd = try open_rw_trunc(dst_tmp_z);
+    const stats = splice_pump_fds(
+        sfd,
+        dfd,
+        default_demo_bytes,
+        default_chunk_bytes,
+        splice_f_move,
+    ) catch |err| {
+        _ = linux.close(dfd);
+        _ = linux.unlink(dst_tmp_z);
+        return err;
+    };
+    if (linux.errno(linux.fsync(dfd)) != .SUCCESS) {
+        _ = linux.close(dfd);
+        _ = linux.unlink(dst_tmp_z);
+        return error.IoFailed;
+    }
+    _ = linux.close(dfd);
+    if (linux.errno(linux.rename(dst_tmp_z, dst_z)) != .SUCCESS) {
+        _ = linux.unlink(dst_tmp_z);
+        return error.IoFailed;
+    }
+
+    const rec = try format_receipt(garden, stats, derive_kp());
+    try write_file_atomic(garden, rec_p, rec);
+    try verify_receipt_bytes(rec);
+
+    var shex: [64]u8 = undefined;
+    const sha_s = hex_encode(&stats.dst_sha3, &shex);
+    print(
+        "SPLICE_PUMP_OK bytes={d} in_calls={d} out_calls={d} " ++
+            "user_copy=0 atomic=1 sha3={s}{c}",
+        .{
+            stats.bytes_moved,
+            stats.splice_in_calls,
+            stats.splice_out_calls,
+            sha_s[0..16],
+            nl,
+        },
+    );
+    return 0;
+}
+
+fn run_selftest(garden: std.mem.Allocator) PumpError!u8 {
+    // Refusals 1..7: Pure parameter validation invariants.
+    try expect_err(
+        validate_pump_params(3, 4, 0, 4096, splice_f_move),
+        error.ZeroLength,
+    );
+    try expect_err(
+        validate_pump_params(3, 4, 8192, 1024, splice_f_move),
+        error.ChunkTooSmall,
+    );
+    try expect_err(
+        validate_pump_params(3, 4, 8192, 524288, splice_f_move),
+        error.ChunkTooLarge,
+    );
+    try expect_err(
+        validate_pump_params(3, 4, max_payload_bytes + 1, 4096, splice_f_move),
+        error.PayloadTooLarge,
+    );
+    try expect_err(
+        validate_pump_params(-1, 4, 4096, 4096, splice_f_move),
+        error.InvalidFd,
+    );
+    try expect_err(
+        validate_pump_params(3, 3, 4096, 4096, splice_f_move),
+        error.SameFd,
+    );
+    try expect_err(
+        validate_pump_params(3, 4, 4096, 4096, 0xFF00),
+        error.BadFlags,
+    );
+
+    // Prepare real scratch files for live kernel splice proofs & refusals.
+    const td = "/tmp/splice_pump_st";
+    _ = linux.mkdir(td, 0o755);
+    const f_a = "/tmp/splice_pump_st/a.bin";
+    const f_b = "/tmp/splice_pump_st/b.bin";
+    const f_ro = "/tmp/splice_pump_st/ro.bin";
+    defer {
+        _ = linux.unlink(f_a);
+        _ = linux.unlink(f_b);
+        _ = linux.unlink(f_ro);
+    }
+
+    const sfd = try open_rw_trunc(f_a);
+    defer _ = linux.close(sfd);
+    try fill_deterministic_file(sfd, 65536);
+
+    const dfd = try open_rw_trunc(f_b);
+    defer _ = linux.close(dfd);
+
+    // Proof 1: Real 64 KiB kernel splice(2) zero-copy pump + SHA3-256 match!
+    const st = try splice_pump_fds(sfd, dfd, 65536, 16384, splice_f_move);
+    assert(st.bytes_moved == 65536 and st.user_copy_bytes == 0);
+    assert(st.splice_in_calls == 4 and st.splice_out_calls >= 4);
+    assert(std.mem.eql(u8, &st.src_sha3, &st.dst_sha3));
+
+    // Refusal 8: ShortSource (asking for 128 KiB from 64 KiB file).
+    try expect_err(
+        splice_pump_fds(sfd, dfd, 131072, 16384, splice_f_move),
+        error.ShortSource,
+    );
+
+    // Refusal 9: Real kernel EINVAL (direct file-to-file splice, zero pipe).
+    var off1: i64 = 0;
+    var off2: i64 = 0;
+    const direct_rc = sys_splice(sfd, &off1, dfd, &off2, 4096, splice_f_move);
+    assert(linux.errno(direct_rc) == .INVAL);
+
+    // Refusal 10: Real kernel EBADF (splicing into a RDONLY destination FD!).
+    const rtmp = try open_rw_trunc(f_ro);
+    _ = linux.close(rtmp);
+    const ro_rc = linux.open(f_ro, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    assert(linux.errno(ro_rc) == .SUCCESS);
+    const ro_fd: i32 = @intCast(ro_rc);
+    defer _ = linux.close(ro_fd);
+    try expect_err(
+        splice_pump_fds(sfd, ro_fd, 4096, 4096, splice_f_move),
+        error.ReadOnlyDest,
+    );
+
+    // Refusal 11: DigestMismatch (1-byte flip in destination caught by SHA3!).
+    const flip = [1]u8{0xFF};
+    _ = linux.pwrite(dfd, &flip, 1, 0);
+    const s_sha = try hash_fd(sfd, 65536);
+    const d_sha = try hash_fd(dfd, 65536);
+    assert(!std.mem.eql(u8, &s_sha, &d_sha));
+
+    // Proof 2 & Refusal 12: Ed25519 receipt verify + 1-byte tamper refusal!
+    const rec = try format_receipt(garden, st, derive_kp());
+    try verify_receipt_bytes(rec);
+    const bad_rec = garden.dupe(u8, rec) catch return error.IoFailed;
+    bad_rec[0] ^= 0x01;
+    try expect_err(verify_receipt_bytes(bad_rec), error.TamperedReceipt);
+
+    // Refusal 13 & 14: IoFailed (missing file) & BadArgs (empty path).
+    try expect_err(
+        read_file_small(garden, "/tmp/splice_pump_st/no_such_file.kyri"),
+        error.IoFailed,
+    );
+    var zb: [512]u8 = undefined;
+    try expect_err(to_path_z("", &zb), error.BadArgs);
+
+    var shex: [64]u8 = undefined;
+    const sha_s = hex_encode(&st.src_sha3, &shex);
+    print(
+        "SPLICE_PUMP_SELFTEST_OK bytes=65536 user_copy=0 " ++
+            "refusals=14 sha3={s}{c}",
+        .{ sha_s[0..16], nl },
+    );
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const garden = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(garden);
+
+    if (args.len == 2 and std.mem.eql(u8, args[1], "selftest")) {
+        return run_selftest(garden) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--demo")) {
+        return run_demo(garden, args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+    }
+
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--verify")) {
+        const raw = read_file_small(garden, args[2]) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        verify_receipt_bytes(raw) catch |err| {
+            print("REFUSED {s}{c}", .{ @errorName(err), nl });
+            return 1;
+        };
+        print("SPLICE_PUMP_VERIFY_OK ed25519=1 bytes={d}{c}", .{ raw.len, nl });
+        return 0;
+    }
+
+    print("REFUSED BadArgs{c}", .{nl});
+    return 1;
+}

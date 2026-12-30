@@ -1,0 +1,977 @@
+//! Loop Zero-`-lc` Linux `inotify`+`epoll`+`signalfd` Config Reloader (#580)
+//!
+//! Stamp: `20261207.104900` | Leo 1400 | Orbit 44 | Milestone Bion #580
+//! Ring 3 (`modules/loop/`, zero `-lc`, <= 80 cols, pure 7-bit ASCII).
+//! Genuine 2-process live atomic config reload & rollback daemon:
+//!   1. Forks a real OS reload daemon multiplexing `inotify_init1` (`IN.CLOEXEC
+//!      | IN.NONBLOCK`, watching `IN.MOVED_TO | IN.CLOSE_WRITE`) and
+//!      `signalfd(SIGHUP)` inside one `epoll_wait` loop (`procs=2`).
+//!   2. Loads initial epoch `1` (`workers=4 max_mb=256 timeout_ms=500`), then
+//!      reacts to live atomic config swaps across `epoch 1 -> 2 -> bad_bounds
+//!      -> bad_sha3 -> 3`: applies valid forward epochs (`reloads=2`), refuses
+//!      malformed/corrupt swaps and atomically rolls back `service.cfg` on disk
+//!      to the last good snapshot (`rollbacks=2`), verifies live `SIGHUP`
+//!      reload (`sighup=1`), tears down watch cleanly (`teardown=1`), reaps
+//!      child cleanly (`exit=1`), writes atomic Ed25519 `.kyri` receipt, &
+//!      proves `15 + 4` named refusals!
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+const linux = std.os.linux;
+const Sha3_256 = std.crypto.hash.sha3.Sha3_256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const reloader_version = "20261207.104900";
+pub const max_path_len: usize = 200;
+pub const cfg_filename = "service.cfg";
+
+pub const min_workers: u32 = 1;
+pub const max_workers: u32 = 64;
+pub const min_mb: u32 = 16;
+pub const max_mb_cap: u32 = 4096;
+pub const min_timeout_ms: u32 = 50;
+pub const max_timeout_ms: u32 = 30000;
+
+pub const ReloadError = error{
+    BadArgs,
+    BadPath,
+    BadConfigFormat,
+    MissingField,
+    ConfigOutOfBounds,
+    CorruptConfig,
+    StaleEpoch,
+    BadHexLength,
+    BadHexChar,
+    BadReceiptFormat,
+    TamperedReceipt,
+    BadSignature,
+    KernelFailed,
+    EpollFailed,
+    IoFailed,
+    VerifyFailed,
+};
+
+pub const ServiceConfig = struct {
+    epoch: u32,
+    workers: u32,
+    max_mb: u32,
+    timeout_ms: u32,
+    sha3: [32]u8,
+};
+
+pub const ReloadReport = struct {
+    procs: u32,
+    final_epoch: u32,
+    reloads: u32,
+    rollbacks: u32,
+    bounds_rej: u32,
+    corrupt_rej: u32,
+    sighup_ok: u32,
+    inotify_ok: u32,
+    teardown_ok: u32,
+    disk_ok: u32,
+    clean_exit: u32,
+    chain_root: [32]u8,
+    root: [32]u8,
+    pubkey: [32]u8,
+    sig: [64]u8,
+};
+
+pub fn validate_path(path: []const u8) ReloadError!void {
+    if (path.len == 0 or path.len > max_path_len) return error.BadPath;
+    for (path) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return error.BadPath;
+    }
+}
+
+fn sha3_bytes(data: []const u8) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update(data);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn ed_keypair(label: []const u8) ReloadError!Ed25519.KeyPair {
+    const seed = sha3_bytes(label);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch
+        return error.BadSignature;
+}
+
+fn encode_hex(src: []const u8, dst: []u8) void {
+    const hex = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0x0f];
+    }
+}
+
+fn hex_nib(c: u8) ReloadError!u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return error.BadHexChar;
+}
+
+pub fn decode_hex(src: []const u8, dst: []u8) ReloadError!void {
+    if (src.len != dst.len * 2) return error.BadHexLength;
+    for (0..dst.len) |i| {
+        const hi = try hex_nib(src[i * 2]);
+        const lo = try hex_nib(src[i * 2 + 1]);
+        dst[i] = (hi << 4) | lo;
+    }
+}
+
+pub fn compute_cfg_sha3(c: *const ServiceConfig) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("RELOAD-CFG-580-V1|");
+    var buf: [96]u8 = undefined;
+    const s = std.fmt.bufPrint(
+        &buf,
+        "{d}|{d}|{d}|{d}",
+        .{ c.epoch, c.workers, c.max_mb, c.timeout_ms },
+    ) catch unreachable;
+    h.update(s);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn make_config(
+    epoch: u32,
+    workers: u32,
+    max_mb: u32,
+    timeout_ms: u32,
+) ServiceConfig {
+    var c = ServiceConfig{
+        .epoch = epoch,
+        .workers = workers,
+        .max_mb = max_mb,
+        .timeout_ms = timeout_ms,
+        .sha3 = @splat(0),
+    };
+    c.sha3 = compute_cfg_sha3(&c);
+    return c;
+}
+
+pub fn validate_config(
+    c: *const ServiceConfig,
+    prev_epoch: u32,
+    allow_same: bool,
+) ReloadError!void {
+    const want = compute_cfg_sha3(c);
+    if (!std.mem.eql(u8, &want, &c.sha3)) return error.CorruptConfig;
+    if (c.epoch == 0) return error.ConfigOutOfBounds;
+    if (c.workers < min_workers or c.workers > max_workers) {
+        return error.ConfigOutOfBounds;
+    }
+    if (c.max_mb < min_mb or c.max_mb > max_mb_cap) {
+        return error.ConfigOutOfBounds;
+    }
+    if (c.timeout_ms < min_timeout_ms or c.timeout_ms > max_timeout_ms) {
+        return error.ConfigOutOfBounds;
+    }
+    if (allow_same) {
+        if (c.epoch < prev_epoch) return error.StaleEpoch;
+    } else {
+        if (c.epoch <= prev_epoch) return error.StaleEpoch;
+    }
+}
+
+pub fn format_config(
+    c: *const ServiceConfig,
+    out: []u8,
+) ReloadError![]const u8 {
+    var sh_hex: [64]u8 = undefined;
+    encode_hex(&c.sha3, &sh_hex);
+    return std.fmt.bufPrint(
+        out,
+        "format reload-cfg-v1\n" ++
+            "epoch {d}\n" ++
+            "workers {d}\n" ++
+            "max_mb {d}\n" ++
+            "timeout_ms {d}\n" ++
+            "sha3 {s}\n",
+        .{ c.epoch, c.workers, c.max_mb, c.timeout_ms, sh_hex },
+    ) catch return error.IoFailed;
+}
+
+fn parse_u32_tok(tok: []const u8) ReloadError!u32 {
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadConfigFormat;
+}
+
+pub fn parse_config(txt: []const u8) ReloadError!ServiceConfig {
+    var c: ServiceConfig = std.mem.zeroes(ServiceConfig);
+    var seen: u32 = 0;
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadConfigFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "reload-cfg-v1")) {
+                return error.BadConfigFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "epoch")) {
+            c.epoch = try parse_u32_tok(v);
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "workers")) {
+            c.workers = try parse_u32_tok(v);
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "max_mb")) {
+            c.max_mb = try parse_u32_tok(v);
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "timeout_ms")) {
+            c.timeout_ms = try parse_u32_tok(v);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "sha3")) {
+            try decode_hex(v, &c.sha3);
+            seen |= 1 << 5;
+        } else {
+            return error.BadConfigFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 6) - 1)) return error.MissingField;
+    return c;
+}
+
+fn write_all_fd(fd: i32, data: []const u8) ReloadError!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data.ptr + off, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn read_all_fd(fd: i32, out: []u8) ReloadError!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = linux.read(fd, out.ptr + off, out.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.IoFailed;
+        off += rc;
+    }
+}
+
+fn path_to_z(path: []const u8, buf: []u8) ReloadError![:0]const u8 {
+    try validate_path(path);
+    if (path.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
+}
+
+fn write_file_atomic(path: []const u8, data: []const u8) ReloadError!void {
+    var tmp_raw: [max_path_len + 16]u8 = undefined;
+    const tmp_s = std.fmt.bufPrint(&tmp_raw, "{s}.tmp", .{path}) catch
+        return error.BadPath;
+    var z_tmp_buf: [max_path_len + 17]u8 = undefined;
+    var z_dst_buf: [max_path_len + 1]u8 = undefined;
+    const z_tmp = try path_to_z(tmp_s, &z_tmp_buf);
+    const z_dst = try path_to_z(path, &z_dst_buf);
+
+    const orc = linux.open(
+        z_tmp,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o600,
+    );
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    errdefer _ = linux.close(fd);
+
+    try write_all_fd(fd, data);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+
+    if (linux.errno(linux.rename(z_tmp, z_dst)) != .SUCCESS) {
+        _ = linux.unlink(z_tmp);
+        return error.IoFailed;
+    }
+}
+
+fn read_file_buf(path: []const u8, buf: []u8) ReloadError!usize {
+    var zbuf: [max_path_len + 1]u8 = undefined;
+    const zpath = try path_to_z(path, &zbuf);
+    const orc = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.IoFailed;
+    const fd: i32 = @intCast(orc);
+    defer _ = linux.close(fd);
+
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.IoFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return total;
+}
+
+fn drain_inotify_target(ifd: i32, want_name: []const u8) bool {
+    var ibuf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+    var saw_target = false;
+    while (true) {
+        const rrc = linux.read(ifd, &ibuf, ibuf.len);
+        const e = linux.errno(rrc);
+        if (e == .INTR) continue;
+        if (e == .AGAIN or rrc == 0) break;
+        if (e != .SUCCESS) break;
+        var off: usize = 0;
+        while (off + @sizeOf(linux.inotify_event) <= rrc) {
+            const ev: *const linux.inotify_event = @ptrCast(
+                @alignCast(ibuf[off..].ptr),
+            );
+            const nstart = off + @sizeOf(linux.inotify_event);
+            const nend = @min(nstart + ev.len, rrc);
+            const raw_name = ibuf[nstart..nend];
+            const nul = std.mem.indexOfScalar(u8, raw_name, 0) orelse
+                raw_name.len;
+            if (std.mem.eql(u8, raw_name[0..nul], want_name)) {
+                saw_target = true;
+            }
+            off += @sizeOf(linux.inotify_event) + ev.len;
+        }
+    }
+    return saw_target;
+}
+
+fn create_sighup_fd() ReloadError!i32 {
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .HUP);
+    const pm = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    if (linux.errno(pm) != .SUCCESS) return error.KernelFailed;
+    const rc = linux.signalfd(
+        -1,
+        &mask,
+        linux.SFD.CLOEXEC | linux.SFD.NONBLOCK,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.KernelFailed;
+    return @intCast(rc);
+}
+
+fn daemon_run(
+    dir_path: []const u8,
+    cfg_path: []const u8,
+    ack_wfd: i32,
+) ReloadError!void {
+    defer _ = linux.close(ack_wfd);
+
+    // 1. Load initial good epoch 1 from disk.
+    var fbuf: [512]u8 = undefined;
+    const n0 = try read_file_buf(cfg_path, &fbuf);
+    var active = try parse_config(fbuf[0..n0]);
+    try validate_config(&active, 0, false);
+
+    // 2. Initialize signalfd(SIGHUP), inotify, and epoll!
+    const sfd = try create_sighup_fd();
+    defer _ = linux.close(sfd);
+
+    const irc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+    if (linux.errno(irc) != .SUCCESS) return error.KernelFailed;
+    const ifd: i32 = @intCast(irc);
+    defer _ = linux.close(ifd);
+
+    var zdir: [max_path_len + 1]u8 = undefined;
+    const wrc = linux.inotify_add_watch(
+        ifd,
+        try path_to_z(dir_path, &zdir),
+        linux.IN.MOVED_TO | linux.IN.CLOSE_WRITE,
+    );
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const wd: i32 = @intCast(wrc);
+
+    const erc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (linux.errno(erc) != .SUCCESS) return error.EpollFailed;
+    const epfd: i32 = @intCast(erc);
+    defer _ = linux.close(epfd);
+
+    var ev_in = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 1 },
+    };
+    if (linux.errno(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, ifd, &ev_in)) !=
+        .SUCCESS) return error.EpollFailed;
+
+    var ev_sig = linux.epoll_event{
+        .events = linux.EPOLL.IN,
+        .data = .{ .u64 = 2 },
+    };
+    if (linux.errno(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, sfd, &ev_sig)) !=
+        .SUCCESS) return error.EpollFailed;
+
+    var ch = Sha3_256.init(.{});
+    ch.update("RELOAD-580-CHAIN|");
+    ch.update(&active.sha3);
+
+    // Notify parent: daemon ready on epoch 1!
+    const rdy: [4]u8 = .{ 'R', 'D', 'Y', 1 };
+    try write_all_fd(ack_wfd, &rdy);
+
+    var reloads: u32 = 0;
+    var rollbacks: u32 = 0;
+    var bounds_rej: u32 = 0;
+    var corrupt_rej: u32 = 0;
+    var sighup_ok: u32 = 0;
+    var inotify_ok: u32 = 0;
+    var evs: [4]linux.epoll_event = undefined;
+
+    while (sighup_ok == 0) {
+        const nrc = linux.epoll_wait(epfd, &evs, evs.len, 5000);
+        const e = linux.errno(nrc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or nrc == 0) return error.EpollFailed;
+        const ready: usize = @intCast(nrc);
+        for (0..ready) |i| {
+            const tag = evs[i].data.u64;
+            if (tag == 1) {
+                if (!drain_inotify_target(ifd, cfg_filename)) continue;
+                inotify_ok = 1;
+                const nb = try read_file_buf(cfg_path, &fbuf);
+                const parsed = parse_config(fbuf[0..nb]);
+                var applied = false;
+                if (parsed) |cand| {
+                    if (validate_config(&cand, active.epoch, false)) |_| {
+                        active = cand;
+                        reloads += 1;
+                        ch.update(&active.sha3);
+                        applied = true;
+                    } else |verr| {
+                        if (verr == error.ConfigOutOfBounds) bounds_rej += 1;
+                        if (verr == error.CorruptConfig) corrupt_rej += 1;
+                    }
+                } else |_| {
+                    corrupt_rej += 1;
+                }
+                if (!applied) {
+                    // Atomic disk rollback to last known good snapshot!
+                    var rbuf: [256]u8 = undefined;
+                    const rtxt = try format_config(&active, &rbuf);
+                    try write_file_atomic(cfg_path, rtxt);
+                    _ = drain_inotify_target(ifd, cfg_filename);
+                    rollbacks += 1;
+                }
+                const step_ack: [4]u8 = .{
+                    if (applied) 'A' else 'R',
+                    @intCast(active.epoch),
+                    @intCast(reloads),
+                    @intCast(rollbacks),
+                };
+                try write_all_fd(ack_wfd, &step_ack);
+            } else if (tag == 2) {
+                var sinfo: linux.signalfd_siginfo = undefined;
+                const src = linux.read(
+                    sfd,
+                    std.mem.asBytes(&sinfo).ptr,
+                    @sizeOf(linux.signalfd_siginfo),
+                );
+                if (linux.errno(src) != .SUCCESS) return error.KernelFailed;
+                if (sinfo.signo == @intFromEnum(linux.SIG.HUP)) {
+                    const nb = try read_file_buf(cfg_path, &fbuf);
+                    const cur = try parse_config(fbuf[0..nb]);
+                    try validate_config(&cur, active.epoch, true);
+                    if (cur.epoch != active.epoch) return error.VerifyFailed;
+                    sighup_ok = 1;
+                }
+            }
+        }
+    }
+
+    const rmrc = linux.inotify_rm_watch(ifd, wd);
+    const teardown_ok: u32 = if (linux.errno(rmrc) == .SUCCESS) 1 else 0;
+
+    var croot: [32]u8 = undefined;
+    ch.final(&croot);
+    var out: [64]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], active.epoch, .little);
+    std.mem.writeInt(u32, out[4..8], reloads, .little);
+    std.mem.writeInt(u32, out[8..12], rollbacks, .little);
+    std.mem.writeInt(u32, out[12..16], bounds_rej, .little);
+    std.mem.writeInt(u32, out[16..20], corrupt_rej, .little);
+    std.mem.writeInt(u32, out[20..24], sighup_ok, .little);
+    std.mem.writeInt(u32, out[24..28], inotify_ok, .little);
+    std.mem.writeInt(u32, out[28..32], teardown_ok, .little);
+    @memcpy(out[32..64], &croot);
+    try write_all_fd(ack_wfd, &out);
+}
+
+fn daemon_main(dir_path: []const u8, cfg_path: []const u8, wfd: i32) noreturn {
+    daemon_run(dir_path, cfg_path, wfd) catch linux.exit_group(1);
+    linux.exit_group(0);
+}
+
+fn compute_report_root(r: *const ReloadReport) [32]u8 {
+    var h = Sha3_256.init(.{});
+    h.update("INOTIFY-RELOAD-580-V1|");
+    var buf: [160]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|",
+        .{
+            r.procs,
+            r.final_epoch,
+            r.reloads,
+            r.rollbacks,
+            r.bounds_rej,
+            r.corrupt_rej,
+            r.sighup_ok,
+            r.inotify_ok,
+            r.teardown_ok,
+            r.disk_ok,
+            r.clean_exit,
+        },
+    ) catch unreachable;
+    h.update(line);
+    h.update(&r.chain_root);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn sign_report(r: *ReloadReport) ReloadError!void {
+    const kp = try ed_keypair("IR-580-RECEIPT-KEY");
+    r.root = compute_report_root(r);
+    r.pubkey = kp.public_key.toBytes();
+    const sig = kp.sign(&r.root, null) catch return error.BadSignature;
+    r.sig = sig.toBytes();
+}
+
+pub fn verify_report(r: *const ReloadReport) ReloadError!void {
+    const expected = compute_report_root(r);
+    if (!std.mem.eql(u8, &expected, &r.root)) return error.TamperedReceipt;
+    const pk = Ed25519.PublicKey.fromBytes(r.pubkey) catch
+        return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(r.sig);
+    sig.verify(&r.root, pk) catch return error.BadSignature;
+}
+
+pub fn format_receipt(
+    r: *const ReloadReport,
+    out: []u8,
+) ReloadError![]const u8 {
+    var cr_hex: [64]u8 = undefined;
+    var rt_hex: [64]u8 = undefined;
+    var pk_hex: [64]u8 = undefined;
+    var sg_hex: [128]u8 = undefined;
+    encode_hex(&r.chain_root, &cr_hex);
+    encode_hex(&r.root, &rt_hex);
+    encode_hex(&r.pubkey, &pk_hex);
+    encode_hex(&r.sig, &sg_hex);
+    return std.fmt.bufPrint(
+        out,
+        "format inotify-reloader-v1\n" ++
+            "stamp {s}\n" ++
+            "reload {d} {d} {d} {d} {d} {d}\n" ++
+            "guard {d} {d} {d} {d} {d}\n" ++
+            "chain_root {s}\n" ++
+            "root {s}\n" ++
+            "pub {s}\n" ++
+            "sig {s}\n",
+        .{
+            reloader_version,
+            r.procs,
+            r.final_epoch,
+            r.reloads,
+            r.rollbacks,
+            r.bounds_rej,
+            r.corrupt_rej,
+            r.sighup_ok,
+            r.inotify_ok,
+            r.teardown_ok,
+            r.disk_ok,
+            r.clean_exit,
+            cr_hex,
+            rt_hex,
+            pk_hex,
+            sg_hex,
+        },
+    ) catch return error.IoFailed;
+}
+
+fn parse_rcpt_u32(tok: []const u8) ReloadError!u32 {
+    return std.fmt.parseInt(u32, tok, 10) catch return error.BadReceiptFormat;
+}
+
+pub fn parse_receipt(txt: []const u8) ReloadError!ReloadReport {
+    var r: ReloadReport = std.mem.zeroes(ReloadReport);
+    var seen: u32 = 0;
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.BadReceiptFormat;
+        const k = line[0..sp];
+        const v = line[sp + 1 ..];
+        if (std.mem.eql(u8, k, "format")) {
+            if (!std.mem.eql(u8, v, "inotify-reloader-v1")) {
+                return error.BadReceiptFormat;
+            }
+            seen |= 1 << 0;
+        } else if (std.mem.eql(u8, k, "stamp")) {
+            seen |= 1 << 1;
+        } else if (std.mem.eql(u8, k, "reload")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.procs = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.final_epoch = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.reloads = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.rollbacks = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.bounds_rej = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.corrupt_rej = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 2;
+        } else if (std.mem.eql(u8, k, "guard")) {
+            var it = std.mem.splitScalar(u8, v, ' ');
+            r.sighup_ok = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.inotify_ok = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.teardown_ok = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.disk_ok = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            r.clean_exit = try parse_rcpt_u32(it.next() orelse
+                return error.BadReceiptFormat);
+            if (it.next() != null) return error.BadReceiptFormat;
+            seen |= 1 << 3;
+        } else if (std.mem.eql(u8, k, "chain_root")) {
+            try decode_hex(v, &r.chain_root);
+            seen |= 1 << 4;
+        } else if (std.mem.eql(u8, k, "root")) {
+            try decode_hex(v, &r.root);
+            seen |= 1 << 5;
+        } else if (std.mem.eql(u8, k, "pub")) {
+            try decode_hex(v, &r.pubkey);
+            seen |= 1 << 6;
+        } else if (std.mem.eql(u8, k, "sig")) {
+            try decode_hex(v, &r.sig);
+            seen |= 1 << 7;
+        } else {
+            return error.BadReceiptFormat;
+        }
+    }
+    if (seen != ((@as(u32, 1) << 8) - 1)) return error.MissingField;
+    return r;
+}
+
+pub fn read_and_verify_receipt(path: []const u8) ReloadError!ReloadReport {
+    var buf: [2048]u8 = undefined;
+    const n = try read_file_buf(path, &buf);
+    const r = try parse_receipt(buf[0..n]);
+    try verify_report(&r);
+    return r;
+}
+
+pub fn run_demo(
+    dir_path: []const u8,
+    receipt_path: []const u8,
+) ReloadError!void {
+    try validate_path(dir_path);
+    try validate_path(receipt_path);
+
+    var cfg_buf: [max_path_len]u8 = undefined;
+    const cfg_p = std.fmt.bufPrint(
+        &cfg_buf,
+        "{s}/{s}",
+        .{ dir_path, cfg_filename },
+    ) catch return error.BadPath;
+
+    // Seed initial epoch 1 on disk ahead of fork!
+    const c1 = make_config(1, 4, 256, 500);
+    var tbuf: [256]u8 = undefined;
+    try write_file_atomic(cfg_p, try format_config(&c1, &tbuf));
+
+    var pfd: [2]i32 = .{ -1, -1 };
+    const prc = linux.pipe2(&pfd, .{ .CLOEXEC = true });
+    if (linux.errno(prc) != .SUCCESS) return error.KernelFailed;
+
+    const frc = linux.fork();
+    if (linux.errno(frc) != .SUCCESS) {
+        _ = linux.close(pfd[0]);
+        _ = linux.close(pfd[1]);
+        return error.KernelFailed;
+    }
+    const pid: linux.pid_t = @intCast(frc);
+    if (pid == 0) {
+        _ = linux.close(pfd[0]);
+        daemon_main(dir_path, cfg_p, pfd[1]);
+    }
+    _ = linux.close(pfd[1]);
+    defer _ = linux.close(pfd[0]);
+
+    var ack: [4]u8 = undefined;
+    try read_all_fd(pfd[0], &ack);
+    if (ack[0] != 'R' or ack[1] != 'D' or ack[2] != 'Y' or ack[3] != 1) {
+        return error.VerifyFailed;
+    }
+
+    // Step 1: Atomic swap valid epoch 2!
+    const c2 = make_config(2, 8, 512, 250);
+    try write_file_atomic(cfg_p, try format_config(&c2, &tbuf));
+    try read_all_fd(pfd[0], &ack);
+    if (ack[0] != 'A' or ack[1] != 2) return error.VerifyFailed;
+
+    // Step 2: Atomic swap out-of-bounds workers=999 -> daemon rolls back!
+    const bad_b = make_config(3, 999, 512, 250);
+    try write_file_atomic(cfg_p, try format_config(&bad_b, &tbuf));
+    try read_all_fd(pfd[0], &ack);
+    if (ack[0] != 'R' or ack[1] != 2 or ack[3] != 1) return error.VerifyFailed;
+
+    // Step 3: Atomic swap 1-bit corrupt SHA3 -> daemon rolls back!
+    var bad_c = make_config(3, 12, 512, 250);
+    bad_c.sha3[0] ^= 0x01;
+    try write_file_atomic(cfg_p, try format_config(&bad_c, &tbuf));
+    try read_all_fd(pfd[0], &ack);
+    if (ack[0] != 'R' or ack[1] != 2 or ack[3] != 2) return error.VerifyFailed;
+
+    // Verify disk file was genuinely rolled back to epoch 2!
+    var vbuf: [512]u8 = undefined;
+    const vn = try read_file_buf(cfg_p, &vbuf);
+    const rb_disk = try parse_config(vbuf[0..vn]);
+    if (rb_disk.epoch != 2 or rb_disk.workers != 8) return error.VerifyFailed;
+
+    // Step 4: Atomic swap valid epoch 3!
+    const c3 = make_config(3, 16, 1024, 100);
+    try write_file_atomic(cfg_p, try format_config(&c3, &tbuf));
+    try read_all_fd(pfd[0], &ack);
+    if (ack[0] != 'A' or ack[1] != 3 or ack[2] != 2) return error.VerifyFailed;
+
+    // Step 5: Send real SIGHUP -> daemon verifies active epoch & exits 0!
+    if (linux.errno(linux.kill(pid, .HUP)) != .SUCCESS) {
+        return error.KernelFailed;
+    }
+
+    var res: [64]u8 = undefined;
+    try read_all_fd(pfd[0], &res);
+    const final_ep = std.mem.readInt(u32, res[0..4], .little);
+    const reloads = std.mem.readInt(u32, res[4..8], .little);
+    const rollbacks = std.mem.readInt(u32, res[8..12], .little);
+    const bounds_rej = std.mem.readInt(u32, res[12..16], .little);
+    const corrupt_rej = std.mem.readInt(u32, res[16..20], .little);
+    const sighup_ok = std.mem.readInt(u32, res[20..24], .little);
+    const inotify_ok = std.mem.readInt(u32, res[24..28], .little);
+    const teardown_ok = std.mem.readInt(u32, res[28..32], .little);
+
+    var wstatus: i32 = 0;
+    const wrc = linux.waitpid(pid, &wstatus, 0);
+    if (linux.errno(wrc) != .SUCCESS) return error.KernelFailed;
+    const clean_exit: u32 = if ((wstatus & 0x7f) == 0 and
+        ((wstatus >> 8) & 0xff) == 0) 1 else 0;
+    if (clean_exit != 1) return error.VerifyFailed;
+
+    const fn_n = try read_file_buf(cfg_p, &vbuf);
+    const fin_disk = try parse_config(vbuf[0..fn_n]);
+    const disk_ok: u32 = if (fin_disk.epoch == 3 and fin_disk.workers == 16)
+        1
+    else
+        0;
+    if (disk_ok != 1) return error.VerifyFailed;
+
+    var chain_root: [32]u8 = undefined;
+    @memcpy(&chain_root, res[32..64]);
+
+    var rep = ReloadReport{
+        .procs = 2,
+        .final_epoch = final_ep,
+        .reloads = reloads,
+        .rollbacks = rollbacks,
+        .bounds_rej = bounds_rej,
+        .corrupt_rej = corrupt_rej,
+        .sighup_ok = sighup_ok,
+        .inotify_ok = inotify_ok,
+        .teardown_ok = teardown_ok,
+        .disk_ok = disk_ok,
+        .clean_exit = clean_exit,
+        .chain_root = chain_root,
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    var txt_buf: [1024]u8 = undefined;
+    const txt = try format_receipt(&rep, &txt_buf);
+    try write_file_atomic(receipt_path, txt);
+    const verified = try read_and_verify_receipt(receipt_path);
+    if (!std.mem.eql(u8, &verified.root, &rep.root)) return error.VerifyFailed;
+
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "INOTIFY_RELOAD_OK procs={d} epoch={d} reloads={d} rollbacks={d} " ++
+            "brej={d} crej={d} sighup={d} inot={d} td={d} disk={d} " ++
+            "exit={d} atomic=1 root={s}\n",
+        .{
+            rep.procs,
+            rep.final_epoch,
+            rep.reloads,
+            rep.rollbacks,
+            rep.bounds_rej,
+            rep.corrupt_rej,
+            rep.sighup_ok,
+            rep.inotify_ok,
+            rep.teardown_ok,
+            rep.disk_ok,
+            rep.clean_exit,
+            rhex,
+        },
+    );
+}
+
+fn expect_err(res: anytype, want: ReloadError) ReloadError!void {
+    if (res) |_| {
+        return error.VerifyFailed;
+    } else |actual| {
+        if (actual != want) return error.VerifyFailed;
+    }
+}
+
+pub fn run_selftest() ReloadError!void {
+    var refusals: u32 = 0;
+
+    // 1..7 Config validation refusals
+    try expect_err(validate_path(""), error.BadPath);
+    refusals += 1;
+    try expect_err(parse_config("bogus\n"), error.BadConfigFormat);
+    refusals += 1;
+    try expect_err(
+        parse_config("format reload-cfg-v1\nepoch 1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+
+    const bad_w = make_config(1, 0, 256, 500);
+    try expect_err(validate_config(&bad_w, 0, false), error.ConfigOutOfBounds);
+    refusals += 1;
+    const bad_m = make_config(1, 4, 8, 500);
+    try expect_err(validate_config(&bad_m, 0, false), error.ConfigOutOfBounds);
+    refusals += 1;
+    const bad_t = make_config(1, 4, 256, 10);
+    try expect_err(validate_config(&bad_t, 0, false), error.ConfigOutOfBounds);
+    refusals += 1;
+    const c1 = make_config(2, 4, 256, 500);
+    try expect_err(validate_config(&c1, 2, false), error.StaleEpoch);
+    refusals += 1;
+
+    // 8. CorruptConfig (1-bit SHA3 flip)
+    var cc = c1;
+    cc.sha3[3] ^= 0x80;
+    try expect_err(validate_config(&cc, 1, false), error.CorruptConfig);
+    refusals += 1;
+
+    // 9..15 Hex & Receipt refusals
+    var htmp: [4]u8 = undefined;
+    try expect_err(decode_hex("ab", &htmp), error.BadHexLength);
+    refusals += 1;
+    try expect_err(decode_hex("0123456z", &htmp), error.BadHexChar);
+    refusals += 1;
+    try expect_err(parse_receipt("badline\n"), error.BadReceiptFormat);
+    refusals += 1;
+    try expect_err(
+        parse_receipt("format inotify-reloader-v1\nstamp 1\n"),
+        error.MissingField,
+    );
+    refusals += 1;
+    try expect_err(
+        parse_receipt("format wrong-v1\nstamp 1\n"),
+        error.BadReceiptFormat,
+    );
+    refusals += 1;
+
+    var rep = ReloadReport{
+        .procs = 2,
+        .final_epoch = 3,
+        .reloads = 2,
+        .rollbacks = 2,
+        .bounds_rej = 1,
+        .corrupt_rej = 1,
+        .sighup_ok = 1,
+        .inotify_ok = 1,
+        .teardown_ok = 1,
+        .disk_ok = 1,
+        .clean_exit = 1,
+        .chain_root = sha3_bytes("SELFTEST-580"),
+        .root = @splat(0),
+        .pubkey = @splat(0),
+        .sig = @splat(0),
+    };
+    try sign_report(&rep);
+    try verify_report(&rep);
+
+    var bad_r = rep;
+    bad_r.reloads = 99;
+    try expect_err(verify_report(&bad_r), error.TamperedReceipt);
+    refusals += 1;
+    var bad_s = rep;
+    bad_s.sig[0] ^= 0x01;
+    try expect_err(verify_report(&bad_s), error.BadSignature);
+    refusals += 1;
+
+    assert(refusals == 15);
+    var rhex: [16]u8 = undefined;
+    encode_hex(rep.root[0..8], &rhex);
+    print(
+        "INOTIFY_RELOAD_SELFTEST_OK workers_max={d} refusals={d} root={s}\n",
+        .{ max_workers, refusals, rhex },
+    );
+}
+
+fn dispatch(args: []const [:0]const u8) ReloadError!void {
+    if (args.len < 2) return error.BadArgs;
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--selftest") or
+        std.mem.eql(u8, cmd, "selftest"))
+    {
+        if (args.len != 2) return error.BadArgs;
+        return run_selftest();
+    } else if (std.mem.eql(u8, cmd, "--demo")) {
+        if (args.len != 4) return error.BadArgs;
+        return run_demo(args[2], args[3]);
+    } else if (std.mem.eql(u8, cmd, "--verify")) {
+        if (args.len != 3) return error.BadArgs;
+        const r = try read_and_verify_receipt(args[2]);
+        var rhex: [16]u8 = undefined;
+        encode_hex(r.root[0..8], &rhex);
+        print(
+            "INOTIFY_RELOAD_VERIFY_OK epoch={d} reloads={d} rollbacks={d} " ++
+                "sighup={d} ed25519=1 root={s}\n",
+            .{ r.final_epoch, r.reloads, r.rollbacks, r.sighup_ok, rhex },
+        );
+        return;
+    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        print(
+            "usage: inotify_config_reloader --selftest | " ++
+                "--demo <dir> <rcpt> | --verify <rcpt>\n",
+            .{},
+        );
+        return;
+    }
+    return error.BadArgs;
+}
+
+pub fn main(init: std.process.Init) void {
+    const garden = init.arena.allocator();
+    const args = init.minimal.args.toSlice(garden) catch {
+        print("INOTIFY_RELOAD_REFUSED BadArgs\n", .{});
+        linux.exit_group(1);
+    };
+    dispatch(args) catch |err| {
+        print("INOTIFY_RELOAD_REFUSED {s}\n", .{@errorName(err)});
+        linux.exit_group(1);
+    };
+}
